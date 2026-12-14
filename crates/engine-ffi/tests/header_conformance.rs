@@ -126,13 +126,35 @@ fn header_structs(code: &str) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-/// The `#[no_mangle] extern "C"` functions of the crate's sources. Panics on an exported-looking
-/// function without `#[no_mangle]`.
+/// Every `.rs` file under `folder`, at any depth, sorted.
+fn rust_files(folder: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The `#[no_mangle] extern "C"` functions of the crate's sources, in every folder. Panics on an
+/// exported-looking function without `#[no_mangle]`.
 fn rust_functions() -> BTreeSet<String> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut names = BTreeSet::new();
-    for entry in std::fs::read_dir(folder).unwrap() {
-        let path = entry.unwrap().path();
+    let files = rust_files(&folder);
+    assert!(
+        files.iter().any(|path| path.ends_with("scene/mesh.rs")),
+        "the scene folder is read"
+    );
+    for path in files {
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         for (index, line) in lines.iter().enumerate() {

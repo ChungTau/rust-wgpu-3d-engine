@@ -1,0 +1,198 @@
+//! Nodes: creating them, changing their transform, tint, visibility, material and instances,
+//! and removing them.
+use engine_core::glam::Mat4;
+use engine_ios::{MaterialId, MeshId, NodeId};
+use engine_render::InstanceTransform;
+
+use super::{engine_handle, nonzero, rgba, MAX_INSTANCES};
+use crate::guard::{guard, invalid, ui_thread, Outcome};
+use crate::read::{flag, floats, out_ptr, values, write};
+use crate::registry::with_engine;
+use crate::types::*;
+
+/// A column-major matrix of 16 floats.
+///
+/// # Safety
+///
+/// `ptr` is null or holds 16 floats.
+unsafe fn matrix(ptr: *const f32, what: &str) -> Outcome<Mat4> {
+    // SAFETY: forwarded.
+    Ok(Mat4::from_cols_array(&unsafe { floats::<16>(ptr, what) }?))
+}
+
+/// Creates a node that draws `mesh` with `material`; `transform` null means identity.
+///
+/// # Safety
+///
+/// `transform` is null or holds 16 floats; `out_node` is null or valid for a write.
+#[no_mangle]
+pub unsafe extern "C" fn w3d_node_create(
+    engine: W3DEngine,
+    mesh: W3DMesh,
+    material: W3DMaterial,
+    transform: *const f32,
+    out_node: *mut W3DNode,
+) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        nonzero(mesh, "mesh")?;
+        nonzero(material, "material")?;
+        out_ptr(out_node, "out_node")?;
+        let transform = if transform.is_null() {
+            Mat4::IDENTITY
+        } else {
+            // SAFETY: 16 floats by the caller's contract.
+            unsafe { matrix(transform, "transform") }?
+        };
+        ui_thread()?;
+        let id = with_engine(engine, |engine| {
+            let id = engine.client.create_node(
+                MeshId::from_raw(mesh),
+                MaterialId::from_raw(material),
+                transform,
+            )?;
+            engine.changed();
+            Ok(id)
+        })?;
+        // SAFETY: checked non-null; writable by the caller's contract.
+        unsafe { write(out_node, id.get()) };
+        Ok(())
+    })
+}
+
+/// Runs a node change.
+fn node_change(
+    engine: W3DEngine,
+    node: W3DNode,
+    change: impl FnOnce(&mut engine_ios::SceneClient, NodeId) -> Result<(), engine_ios::ClientError>,
+) -> Outcome {
+    ui_thread()?;
+    with_engine(engine, |engine| {
+        change(&mut engine.client, NodeId::from_raw(node))?;
+        engine.changed();
+        Ok(())
+    })
+}
+
+/// Moves a node.
+///
+/// # Safety
+///
+/// `transform` is null or holds 16 floats.
+#[no_mangle]
+pub unsafe extern "C" fn w3d_node_set_transform(
+    engine: W3DEngine,
+    node: W3DNode,
+    transform: *const f32,
+) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        nonzero(node, "node")?;
+        // SAFETY: null or 16 floats by the caller's contract.
+        let transform = unsafe { matrix(transform, "transform") }?;
+        node_change(engine, node, |client, node| {
+            client.set_node_transform(node, transform)
+        })
+    })
+}
+
+/// Tints a node (linear RGBA).
+///
+/// # Safety
+///
+/// `rgba` is null or holds 4 floats.
+#[no_mangle]
+pub unsafe extern "C" fn w3d_node_set_tint(
+    engine: W3DEngine,
+    node: W3DNode,
+    rgba: *const f32,
+) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        nonzero(node, "node")?;
+        // SAFETY: null or 4 floats by the caller's contract.
+        let tint = self::rgba(unsafe { floats::<4>(rgba, "rgba") }?);
+        node_change(engine, node, |client, node| {
+            client.set_node_tint(node, tint)
+        })
+    })
+}
+
+/// Shows or hides a node. `visible` is a C `bool` (any non-zero byte is true).
+#[no_mangle]
+pub extern "C" fn w3d_node_set_visible(engine: W3DEngine, node: W3DNode, visible: u8) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        nonzero(node, "node")?;
+        node_change(engine, node, |client, node| {
+            client.set_node_visible(node, flag(visible))
+        })
+    })
+}
+
+/// Changes a node's material.
+#[no_mangle]
+pub extern "C" fn w3d_node_set_material(
+    engine: W3DEngine,
+    node: W3DNode,
+    material: W3DMaterial,
+) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        nonzero(node, "node")?;
+        nonzero(material, "material")?;
+        node_change(engine, node, |client, node| {
+            client.set_node_material(node, MaterialId::from_raw(material))
+        })
+    })
+}
+
+/// Draws the node once per instance; `count` 0 makes it a single, non-instanced draw again.
+///
+/// # Safety
+///
+/// `instances` is null or holds `count` instances.
+#[no_mangle]
+pub unsafe extern "C" fn w3d_node_set_instances(
+    engine: W3DEngine,
+    node: W3DNode,
+    instances: *const W3DInstance,
+    count: u32,
+) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        nonzero(node, "node")?;
+        if count > MAX_INSTANCES {
+            return Err(invalid(format!(
+                "{count} instances (at most {MAX_INSTANCES})"
+            )));
+        }
+        let instances = if count == 0 {
+            None
+        } else {
+            // SAFETY: null or `count` instances by the caller's contract.
+            let raw = unsafe { values(instances, count as usize, "instances") }?;
+            Some(
+                raw.iter()
+                    .map(|instance| InstanceTransform {
+                        transform: Mat4::from_cols_array(&instance.transform),
+                        tint: rgba(instance.tint),
+                    })
+                    .collect(),
+            )
+        };
+        node_change(engine, node, |client, node| {
+            client.set_node_instances(node, instances)
+        })
+    })
+}
+
+/// Removes a node.
+#[no_mangle]
+pub extern "C" fn w3d_node_destroy(engine: W3DEngine, node: W3DNode) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        nonzero(node, "node")?;
+        node_change(engine, node, |client, node| client.destroy_node(node))
+    })
+}
