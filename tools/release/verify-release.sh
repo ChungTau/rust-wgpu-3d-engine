@@ -222,7 +222,7 @@ swiftpm_args=(
 
 echo "==> swift run (macOS)"
 output="$(swift run "${swiftpm_args[@]}" ReleaseCheck)"
-echo "$output" | sed 's/^/    /'
+printf '    %s\n' "${output//$'\n'/$'\n    '}"
 if [[ "$(echo "$output" | tail -1)" != "OK $version" ]]; then
     echo "error: expected the last line to be \"OK $version\"" >&2
     exit 1

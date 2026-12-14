@@ -45,6 +45,7 @@ manifest="$root/Package.swift"
 name="WGPU3DEngineFFI"
 
 # The block as it is on `main`; keep the two identical. --restore writes it back verbatim.
+# shellcheck disable=SC2016
 local_block='        // BEGIN binary-target: on `main` this is the locally built XCFramework; tagged
         // releases replace this block with the release download (tools/release/prepare-release.sh).
         .binaryTarget(name: "WGPU3DEngineFFI", path: "build/WGPU3DEngineFFI.xcframework"),
