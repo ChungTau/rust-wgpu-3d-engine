@@ -70,9 +70,7 @@ impl MeshViewer {
         }
         for (i, item) in self.items.iter().enumerate() {
             for &node in &item.nodes {
-                if let Some(node) = scene.node_mut(node) {
-                    node.visible = i == index;
-                }
+                let _ = scene.set_node_visible(node, i == index);
             }
         }
         self.current = index;
@@ -129,28 +127,23 @@ impl MeshViewer {
         name: &str,
         parts: Vec<(MeshData, Mat4, Material)>,
     ) -> Result<Item, ExampleError> {
-        // Bake each placement into the vertices, so the bounds are exact
-        // (a transformed bounding box would be conservative and the shape
-        // would float above the ground).
-        let mut baked = Vec::with_capacity(parts.len());
-        for (mut mesh, transform, material) in parts {
-            mesh.transform(&transform)?;
-            baked.push((mesh, material));
-        }
-        let bounds = baked
+        // Exact world bounds of the placed meshes (a transformed bounding
+        // box would be conservative under rotation and the shape would
+        // float above the ground).
+        let bounds = parts
             .iter()
-            .map(|(mesh, _)| mesh.bounds())
+            .filter_map(|(mesh, transform, _)| mesh.bounds_transformed(transform))
             .reduce(|a, b| a.union(&b))
-            .ok_or("an item needs at least one mesh")?;
+            .ok_or("an item needs at least one mesh with positions")?;
         let rest = rest_on_ground(&bounds);
         let mut nodes = Vec::new();
-        for (mesh, material) in baked {
+        for (mesh, transform, material) in parts {
             let mesh = scene.add_mesh(mesh)?;
             let material = scene.add_material(material)?;
             nodes.push(
                 scene.add_node(
                     Node::new(mesh, material)
-                        .with_transform(rest)
+                        .with_transform(rest * transform)
                         .with_visible(false),
                 ),
             );

@@ -102,8 +102,10 @@ pub trait Example: Sized + 'static {
     /// Builds the scene and returns the example state.
     fn build(scene: &mut Scene, setup: &Setup<'_>) -> Result<Self, ExampleError>;
 
-    /// Frame hooks to install (called once after `build`, and again after
-    /// device loss, since hooks own device objects).
+    /// Frame hooks to install (called once, after `build`). The hooks stay
+    /// installed for the engine's lifetime, device loss included: hooks
+    /// that own device objects re-create them when `FrameContext::device`
+    /// changes. Reach them again with `Engine::hooks_mut`.
     fn hooks(&mut self) -> Option<Box<dyn FrameHooks>> {
         None
     }
@@ -124,10 +126,10 @@ pub trait Example: Sized + 'static {
         false
     }
 
-    /// One visible scene change, used by `--idle-check`.
+    /// One scene change, used by `--idle-check`. The default marks the
+    /// scene changed without changing anything.
     fn mutate(&mut self, engine: &mut Engine) {
-        let camera = *engine.scene().camera();
-        engine.scene_mut().set_camera(camera);
+        engine.scene_mut().mark_changed();
     }
 }
 
@@ -278,7 +280,7 @@ impl<E: Example> App<E> {
             size.width,
             size.height,
             engine.surface().map(|s| s.format()),
-            engine.renderer().settings().sample_count,
+            engine.sample_count(),
         );
         if !self.info.controls.is_empty() && self.options.frames.is_none() {
             println!("[{}] controls: {}", self.info.name, self.info.controls);
@@ -319,13 +321,10 @@ impl<E: Example> App<E> {
             Ok(outcome) => outcome,
             Err(RenderError::DeviceLost) => {
                 eprintln!("[{}] device lost, recreating it", self.info.name);
-                match run.engine.recover_device() {
-                    Ok(()) => {
-                        if let Some(hooks) = run.example.hooks() {
-                            run.engine.set_hooks(hooks);
-                        }
-                    }
-                    Err(e) => self.fail(event_loop, format!("device recovery failed: {e}")),
+                // The installed hooks stay: they re-create their device
+                // objects when they see the new device.
+                if let Err(e) = run.engine.recover_device() {
+                    self.fail(event_loop, format!("device recovery failed: {e}"));
                 }
                 return;
             }

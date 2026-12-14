@@ -12,10 +12,13 @@
 //!   [`FrameHooks::before_main_pass`] writing a second storage buffer that
 //!   the same frame's draw reads;
 //! * a post-processing pass ([`FullscreenPass`], `grade.wgsl`) in
-//!   [`FrameHooks::after_main_pass`], toggled with `V`.
-
-use std::cell::Cell;
-use std::rc::Rc;
+//!   [`FrameHooks::after_main_pass`], toggled with `V`. The pass handles
+//!   sRGB and non-sRGB outputs itself and keeps its bind group until the
+//!   scene colour view changes.
+//!
+//! The hooks own their switches; key presses reach them through
+//! [`Engine::hooks_mut`], which also requests the frame that shows the
+//! change.
 
 use bytemuck::{Pod, Zeroable};
 use engine_core::glam::Vec3;
@@ -156,35 +159,64 @@ pub fn field_mesh() -> Result<MeshData, ExampleError> {
         .build()?)
 }
 
-/// Switches shared between the example (keys) and its hooks.
-#[derive(Debug)]
-pub struct Toggles {
+/// The frame hooks: the compute pass before and the post-processing pass
+/// after the main pass, plus their switches. They own device objects,
+/// created lazily from the frame context and re-created when the device
+/// changes (device loss).
+pub struct FieldHooks {
     /// Post-processing on/off (`V`).
-    pub post: Cell<bool>,
+    pub post: bool,
     /// Compute pass on/off (`C`); when off the lift buffer keeps its last
     /// contents.
-    pub compute: Cell<bool>,
-}
-
-/// The frame hooks: the compute pass before and the post-processing pass
-/// after the main pass. They own device objects, created lazily from the
-/// frame context.
-pub struct FieldHooks {
-    toggles: Rc<Toggles>,
+    pub compute: bool,
     table: BufferHandle,
     lift: BufferHandle,
-    compute: Option<ComputeTask>,
-    post: Option<FullscreenPass>,
+    device: Option<wgpu::Device>,
+    compute_task: Option<ComputeTask>,
+    post_pass: Option<FullscreenPass>,
     sampler: Option<wgpu::Sampler>,
     failed: bool,
 }
 
 impl FieldHooks {
+    /// Hooks with both passes on, reading and writing the given buffers.
+    pub fn new(table: BufferHandle, lift: BufferHandle) -> Self {
+        Self {
+            post: true,
+            compute: true,
+            table,
+            lift,
+            device: None,
+            compute_task: None,
+            post_pass: None,
+            sampler: None,
+            failed: false,
+        }
+    }
+
+    /// The post-processing pass, once created.
+    #[allow(dead_code)] // read by the regression tests
+    pub fn post_pass(&self) -> Option<&FullscreenPass> {
+        self.post_pass.as_ref()
+    }
+
     fn report(&mut self, what: &str, error: &dyn std::fmt::Display) {
         if !self.failed {
             eprintln!("[custom-shader] {what} failed: {error}");
         }
         self.failed = true;
+    }
+
+    /// Drops every device object if `device` is not the one they were
+    /// made with.
+    fn use_device(&mut self, device: &wgpu::Device) {
+        if self.device.as_ref() != Some(device) {
+            self.device = Some(device.clone());
+            self.compute_task = None;
+            self.post_pass = None;
+            self.sampler = None;
+            self.failed = false;
+        }
     }
 }
 
@@ -194,21 +226,22 @@ pub const SCENE_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16F
 
 impl FrameHooks for FieldHooks {
     fn intermediate_format(&self) -> Option<wgpu::TextureFormat> {
-        (self.toggles.post.get() && !self.failed).then_some(SCENE_COLOR_FORMAT)
+        (self.post && !self.failed).then_some(SCENE_COLOR_FORMAT)
     }
 
     fn before_main_pass(&mut self, ctx: &mut FrameContext<'_>) {
-        if !self.toggles.compute.get() {
+        self.use_device(ctx.device);
+        if !self.compute {
             return;
         }
-        if self.compute.is_none() {
+        if self.compute_task.is_none() {
             match ComputeTask::new(ctx.device, "lift", LIFT_WGSL, "update_lift", None) {
-                Ok(task) => self.compute = Some(task),
+                Ok(task) => self.compute_task = Some(task),
                 Err(e) => return self.report("compute pipeline", &e),
             }
         }
         let (Some(task), Some(table), Some(lift)) = (
-            &self.compute,
+            &self.compute_task,
             ctx.storage_buffer(self.table),
             ctx.storage_buffer(self.lift),
         ) else {
@@ -239,21 +272,20 @@ impl FrameHooks for FieldHooks {
         if ctx.scene_color_format != SCENE_COLOR_FORMAT {
             return;
         }
-        if self.post.as_ref().map(FullscreenPass::format) != Some(ctx.output_format) {
-            let source = format!(
-                "const ENCODE_SRGB: bool = {};\n{GRADE_WGSL}",
-                !ctx.output_format.is_srgb()
-            );
+        self.use_device(ctx.device);
+        if self.post_pass.is_none() {
+            // Any output format: the pass makes a pipeline per format and
+            // applies the sRGB encode where the format needs it.
             let desc = FullscreenPassDesc {
                 label: "grade",
-                fragment_wgsl: &source,
+                fragment_wgsl: GRADE_WGSL,
                 fragment_entry: None,
                 format: ctx.output_format,
                 blend: None,
                 bind_group_layouts: None,
             };
             match FullscreenPass::new(ctx.device, &desc) {
-                Ok(pass) => self.post = Some(pass),
+                Ok(pass) => self.post_pass = Some(pass),
                 Err(e) => return self.report("post-processing pipeline", &e),
             }
         }
@@ -265,24 +297,33 @@ impl FrameHooks for FieldHooks {
                 ..Default::default()
             })
         });
-        let Some(pass) = &self.post else {
+        let Some(pass) = &mut self.post_pass else {
             return;
         };
-        let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("grade"),
-            layout: &pass.bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(ctx.scene_color),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
+        let Some(layout) = pass.bind_group_layout(0).cloned() else {
+            return self.report("post-processing pass", &"grade.wgsl binds no group 0");
+        };
+        // Re-created only when the scene colour view is (resize, device
+        // loss, …), not every frame.
+        let group = pass.bind_group(ctx.scene_color_generation, |_| {
+            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("grade"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(ctx.scene_color),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            })
         });
-        pass.draw(ctx.encoder, ctx.output_view, &[&group], None);
+        if let Err(e) = pass.draw_to_output(ctx, &[&group], None) {
+            self.report("post-processing pass", &e);
+        }
     }
 }
 
@@ -292,8 +333,6 @@ pub struct CustomShader {
     pub table: BufferHandle,
     /// The per-tile lift (compute-written storage buffer).
     pub lift: BufferHandle,
-    /// Hook switches.
-    pub toggles: Rc<Toggles>,
     /// Wave amplitude scale (`+`/`-`).
     pub amplitude: f32,
     /// Mouse-driven camera.
@@ -343,25 +382,13 @@ impl Example for CustomShader {
         Ok(Self {
             table,
             lift,
-            toggles: Rc::new(Toggles {
-                post: Cell::new(true),
-                compute: Cell::new(true),
-            }),
             amplitude: 1.0,
             orbit,
         })
     }
 
     fn hooks(&mut self) -> Option<Box<dyn FrameHooks>> {
-        Some(Box::new(FieldHooks {
-            toggles: Rc::clone(&self.toggles),
-            table: self.table,
-            lift: self.lift,
-            compute: None,
-            post: None,
-            sampler: None,
-            failed: false,
-        }))
+        Some(Box::new(FieldHooks::new(self.table, self.lift)))
     }
 
     fn orbit(&mut self) -> Option<&mut OrbitController> {
@@ -376,27 +403,24 @@ impl Example for CustomShader {
 
     fn key(&mut self, key: Key, engine: &mut Engine) -> bool {
         match key {
+            // `hooks_mut` requests the frame that shows the change (hook
+            // state is invisible to the scene).
             Key::Char('v') => {
-                self.toggles.post.set(!self.toggles.post.get());
-                println!(
-                    "[custom-shader] post-processing {}",
-                    on_off(self.toggles.post.get())
-                );
+                if let Some(hooks) = engine.hooks_mut::<FieldHooks>() {
+                    hooks.post = !hooks.post;
+                    println!("[custom-shader] post-processing {}", on_off(hooks.post));
+                }
             }
             Key::Char('c') => {
-                self.toggles.compute.set(!self.toggles.compute.get());
-                println!(
-                    "[custom-shader] compute pass {}",
-                    on_off(self.toggles.compute.get())
-                );
+                if let Some(hooks) = engine.hooks_mut::<FieldHooks>() {
+                    hooks.compute = !hooks.compute;
+                    println!("[custom-shader] compute pass {}", on_off(hooks.compute));
+                }
             }
             Key::Char('+' | '=') => self.amplitude = (self.amplitude * 1.25).min(4.0),
             Key::Char('-') => self.amplitude = (self.amplitude / 1.25).max(0.1),
             _ => return false,
         }
-        // Hook state is invisible to the scene: request a frame explicitly
-        // (matters only if the example is switched to on-demand mode).
-        engine.request_frame();
         true
     }
 }

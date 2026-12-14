@@ -20,7 +20,16 @@ beyond the generic plumbing:
 5. **Post-processing** — `grade.wgsl` (colour grade + vignette) runs as a
    `FullscreenPass` in `FrameHooks::after_main_pass`; the main pass then
    renders into an engine-owned linear `Rgba16Float` intermediate
-   (`FrameHooks::intermediate_format`).
+   (`FrameHooks::intermediate_format`). The shader works in linear colour
+   and returns `fullscreen_output(...)`: the pass builds one pipeline per
+   output format and sRGB-encodes in the shader only where the target does
+   not (UNORM swapchains). Its bind group is made once per scene-colour
+   view (`FullscreenPass::bind_group` keyed by
+   `FrameContext::scene_color_generation`), not every frame.
+
+The hooks are installed once and stay owned by the engine; the key
+handlers change them through `Engine::hooks_mut::<FieldHooks>()`, which also
+requests the frame that shows the change.
 
 | Key | Action |
 |---|---|

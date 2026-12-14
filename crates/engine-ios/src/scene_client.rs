@@ -1262,6 +1262,7 @@ impl SceneInbox {
                 let handle = mesh(self, id);
                 self.scene
                     .update_mesh_vertices(handle, first_vertex, &bytes)
+                    .map(|_| ())
                     .map_err(|error| failed("updating vertices", &error))
             }
             SceneCommand::DestroyMesh(id) => {
@@ -1298,6 +1299,7 @@ impl SceneInbox {
                     .unwrap_or(stale(BufferHandle::from_raw_parts));
                 self.scene
                     .update_buffer(handle, offset, &bytes)
+                    .map(|_| ())
                     .map_err(|error| failed("updating a buffer", &error))
             }
             SceneCommand::DestroyBuffer(id) => {
@@ -1369,6 +1371,7 @@ impl SceneInbox {
                 let handle = node(self, id);
                 self.scene
                     .set_node_transform(handle, transform)
+                    .map(|_| ())
                     .map_err(|error| failed("moving a node", &error))
             }
             SceneCommand::SetNodeTint { id, tint } => self.edit_node(node(self, id), |node| {

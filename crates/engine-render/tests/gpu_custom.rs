@@ -189,9 +189,12 @@ fn compute_hook_writes_a_buffer_consumed_by_the_main_pass() {
 
 /// Renders the main pass into an intermediate texture and inverts it into
 /// the output.
+#[derive(Default)]
 struct InvertHook {
     pass: Option<FullscreenPass>,
     sampler: Option<wgpu::Sampler>,
+    /// `FrameContext::scene_color_generation` of every frame.
+    generations: Vec<u64>,
 }
 
 const INVERT_WGSL: &str = r#"
@@ -211,6 +214,7 @@ impl FrameHooks for InvertHook {
     }
 
     fn after_main_pass(&mut self, ctx: &mut FrameContext<'_>) {
+        self.generations.push(ctx.scene_color_generation);
         let pass = self.pass.get_or_insert_with(|| {
             FullscreenPass::new(
                 ctx.device,
@@ -229,29 +233,27 @@ impl FrameHooks for InvertHook {
             ctx.device
                 .create_sampler(&wgpu::SamplerDescriptor::default())
         });
-        let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("invert"),
-            layout: &pass.bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(ctx.scene_color),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
+        let group = pass.bind_group(ctx.scene_color_generation, |pass| {
+            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("invert"),
+                layout: pass.bind_group_layout(0).expect("group 0"),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(ctx.scene_color),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            })
         });
-        pass.draw(ctx.encoder, ctx.output_view, &[&group], None);
+        pass.draw_to_output(ctx, &[&group], None).expect("draw");
     }
 }
 
-#[test]
-fn fullscreen_post_process_through_an_intermediate_target() {
-    let Some(mut engine) = engine(64, 64) else {
-        return;
-    };
+fn red_quad_scene(engine: &mut Engine) {
     let scene = engine.scene_mut();
     scene.set_camera(ortho_camera());
     scene.set_clear_color(Color::BLACK);
@@ -262,16 +264,60 @@ fn fullscreen_post_process_through_an_intermediate_target() {
         .add_material(Material::unlit(Color::RED))
         .expect("material");
     scene.add_node(Node::new(mesh, material));
-    engine.set_hooks(Box::new(InvertHook {
-        pass: None,
-        sampler: None,
-    }));
+}
+
+#[test]
+fn fullscreen_post_process_through_an_intermediate_target() {
+    let Some(mut engine) = engine(64, 64) else {
+        return;
+    };
+    red_quad_scene(&mut engine);
+    engine.set_hooks(Box::new(InvertHook::default()));
     let image = render(&mut engine);
     save_png("post_invert", &image);
     // Red on black becomes cyan on white (the intermediate is non-sRGB, so
     // the built-in shader stores encoded values and inversion is exact).
     assert_px(&image, 32, 32, [0, 255, 255], 2);
     assert_px(&image, 2, 2, [255, 255, 255], 2);
+}
+
+#[test]
+fn post_pass_bind_group_is_made_once_per_scene_colour_view() {
+    let Some(mut engine) = engine(64, 64) else {
+        return;
+    };
+    red_quad_scene(&mut engine);
+    engine.set_hooks(Box::new(InvertHook::default()));
+    const FRAMES: usize = 6;
+    for _ in 0..FRAMES {
+        engine.render_to_image(64, 64).expect("render");
+    }
+    let hook = engine.hooks::<InvertHook>().expect("installed hook");
+    assert_eq!(hook.generations.len(), FRAMES);
+    assert!(
+        hook.generations.windows(2).all(|w| w[0] == w[1]),
+        "constant size: one scene colour view {:?}",
+        hook.generations
+    );
+    let pass = hook.pass.as_ref().expect("pass");
+    assert_eq!(pass.bind_groups_created(), 1);
+
+    // A new size re-creates the intermediate: one more bind group, kept
+    // for the following frames.
+    for _ in 0..3 {
+        engine.render_to_image(48, 40).expect("render");
+    }
+    let hook = engine.hooks::<InvertHook>().expect("installed hook");
+    assert_ne!(hook.generations[FRAMES - 1], hook.generations[FRAMES]);
+    assert_eq!(hook.pass.as_ref().expect("pass").bind_groups_created(), 2);
+    // So does dropping the attachments (trim).
+    engine.trim();
+    engine.render_to_image(48, 40).expect("render");
+    let hook = engine.hooks::<InvertHook>().expect("installed hook");
+    assert_eq!(hook.pass.as_ref().expect("pass").bind_groups_created(), 3);
+    let image = engine.render_to_image(48, 40).expect("render");
+    assert_px(&image, 24, 20, [0, 255, 255], 2);
+    assert!(engine.take_errors().is_empty());
 }
 
 #[test]

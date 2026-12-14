@@ -1,7 +1,8 @@
 //! [`Engine`]: the batteries-included owner of a device, renderer, scene,
 //! upload queue and frame scheduler.
 
-use std::time::Duration;
+use std::any::Any;
+use std::time::{Duration, Instant};
 
 use engine_core::{FrameDecision, FramePacing, FrameScheduler, ImageData, RenderMode};
 
@@ -9,17 +10,18 @@ use crate::context::{GpuConfig, GpuContext};
 use crate::error::RenderError;
 use crate::hooks::{FrameHooks, NoHooks};
 use crate::offscreen::OffscreenTarget;
-use crate::renderer::{FrameStats, RenderSettings, Renderer};
+use crate::renderer::{RenderSettings, RenderStats, Renderer};
 use crate::scene::Scene;
 use crate::surface::{AcquireOutcome, RenderSurface, SurfaceConfig};
 use crate::target::FrameTarget;
 use crate::upload::UploadQueue;
 
-/// Engine configuration.
+/// Engine configuration. Read it back with [`Engine::config`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineConfig {
-    /// Renderer settings (the sample count is clamped to what the adapter
-    /// supports for the target formats).
+    /// Requested renderer settings. The engine clamps the sample count to
+    /// what the device supports for its target formats; the count in use
+    /// is [`Engine::sample_count`], while this field keeps the request.
     pub render: RenderSettings,
     /// Continuous or on-demand rendering.
     pub mode: RenderMode,
@@ -68,7 +70,7 @@ pub enum SkipReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameOutcome {
     /// A frame was submitted (and presented, with a surface).
-    Rendered(FrameStats),
+    Rendered(RenderStats),
     /// Nothing was submitted.
     Skipped(SkipReason),
 }
@@ -81,6 +83,25 @@ pub enum FrameOutcome {
 /// automatically, so in [`RenderMode::OnDemand`] an unchanged scene costs
 /// nothing: [`Engine::render_frame`] returns
 /// `Skipped(SkipReason::Idle)` without touching the GPU.
+///
+/// # Scene time
+///
+/// The engine has a current *scene time* in seconds ([`Engine::time`]),
+/// exposed to shaders as the frame time (`FrameGlobals::params.x`) and to
+/// hooks as [`FrameContext::time_seconds`](crate::FrameContext). It starts
+/// at 0. [`Engine::render_frame`] sets it from its `now` argument when it
+/// renders (not on skipped ticks); [`Engine::set_time`] sets it
+/// explicitly. Every rendering call
+/// ([`Engine::render_frame`], [`Engine::render_to`],
+/// [`Engine::render_to_image`]) renders at the current scene time, so a
+/// headless render is reproducible: set the time, then render.
+///
+/// # Headless submissions
+///
+/// Without a surface nothing presents frames and so nothing drives wgpu's
+/// reclamation of finished submissions. After every headless submission
+/// the engine therefore polls the device once without blocking;
+/// [`Engine::maintain`] does the same on request.
 pub struct Engine {
     context: GpuContext,
     renderer: Renderer,
@@ -93,6 +114,10 @@ pub struct Engine {
     config: EngineConfig,
     submissions: u64,
     rendered_revision: Option<u64>,
+    /// Scene time in seconds.
+    time: f64,
+    /// The target [`Engine::render_to_image`] renders into, kept for reuse.
+    image_target: Option<OffscreenTarget>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -162,15 +187,22 @@ impl Engine {
             config,
             submissions: 0,
             rendered_revision: None,
+            time: 0.0,
+            image_target: None,
         };
         engine.apply_sample_count();
         Ok(engine)
     }
 
     /// Clamps the requested sample count to what the adapter supports for
-    /// the current colour and depth formats.
+    /// the main pass's colour format (the hooks' intermediate format, or
+    /// the output format) and depth format, and resolves it on the device,
+    /// so [`Engine::sample_count`] is known before the first frame.
     fn apply_sample_count(&mut self) {
-        let color = self.color_format();
+        let color = self
+            .hooks
+            .intermediate_format()
+            .unwrap_or_else(|| self.color_format());
         let mut settings = self.config.render;
         let mut formats = vec![color];
         formats.extend(settings.depth_format);
@@ -178,6 +210,8 @@ impl Engine {
             .context
             .clamp_sample_count(settings.sample_count, &formats);
         self.renderer.set_settings(settings);
+        self.renderer
+            .resolve_sample_count(self.context.device(), color);
     }
 
     fn color_format(&self) -> wgpu::TextureFormat {
@@ -185,6 +219,45 @@ impl Engine {
             Some(s) => s.format(),
             None => self.config.headless_format,
         }
+    }
+
+    /// The configuration the engine was created with, as changed since by
+    /// [`Engine::set_render_mode`] and [`Engine::set_pacing`]. Its
+    /// `render.sample_count` is the *requested* count; see
+    /// [`Engine::sample_count`] for the one in use.
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    /// The render mode (continuous or on-demand).
+    pub fn render_mode(&self) -> RenderMode {
+        self.config.mode
+    }
+
+    /// The MSAA sample count frames are rendered with: the requested count
+    /// clamped to what the device supports for the target's formats.
+    /// Known from creation on, before any frame (never 0); it can change
+    /// with the surface ([`Engine::replace_surface`]), the hooks'
+    /// intermediate format ([`Engine::set_hooks`]) or the device
+    /// ([`Engine::recover_device`]).
+    pub fn sample_count(&self) -> u32 {
+        self.renderer
+            .sample_count()
+            .unwrap_or_else(|| self.renderer.settings().sample_count.max(1))
+    }
+
+    /// The current scene time in seconds (see [Scene time](Engine#scene-time)).
+    pub fn time(&self) -> f64 {
+        self.time
+    }
+
+    /// Sets the scene time in seconds used by the next rendering call (see
+    /// [Scene time](Engine#scene-time)). It does not request a frame: in
+    /// [`RenderMode::OnDemand`] call [`Engine::request_frame`] if
+    /// time-dependent shaders should show the new time. The next
+    /// [`Engine::render_frame`] replaces it with its own `now`.
+    pub fn set_time(&mut self, seconds: f64) {
+        self.time = seconds;
     }
 
     /// The scene.
@@ -304,14 +377,48 @@ impl Engine {
     }
 
     /// Installs frame hooks (replacing the previous ones) and requests a
-    /// frame.
+    /// frame. They stay reachable through [`Engine::hooks`] and
+    /// [`Engine::hooks_mut`].
     pub fn set_hooks(&mut self, hooks: Box<dyn FrameHooks>) {
         self.hooks = hooks;
+        self.apply_sample_count();
         self.scheduler.request_frame();
     }
 
-    /// Renders a frame if the scheduler allows it; `now` is a monotonic
-    /// time (also exposed to shaders as the frame time).
+    /// The installed hooks, if they are a `T`.
+    pub fn hooks<T: FrameHooks>(&self) -> Option<&T> {
+        let hooks: &dyn Any = &*self.hooks;
+        hooks.downcast_ref::<T>()
+    }
+
+    /// The installed hooks, for modification, if they are a `T`.
+    ///
+    /// Hook state is invisible to the scene's revision, so this requests a
+    /// frame (whenever it returns `Some`): in [`RenderMode::OnDemand`] a
+    /// change made through it is shown by the next [`Engine::render_frame`]
+    /// without a separate [`Engine::request_frame`].
+    pub fn hooks_mut<T: FrameHooks>(&mut self) -> Option<&mut T> {
+        let hooks: &mut dyn Any = &mut *self.hooks;
+        let hooks = hooks.downcast_mut::<T>()?;
+        self.scheduler.request_frame();
+        Some(hooks)
+    }
+
+    /// Removes the installed hooks and returns them, leaving [`NoHooks`]
+    /// (requests a frame). The returned box can be downcast with
+    /// `Box<dyn Any>` upcasting.
+    pub fn take_hooks(&mut self) -> Box<dyn FrameHooks> {
+        let hooks = std::mem::replace(&mut self.hooks, Box::new(NoHooks));
+        self.apply_sample_count();
+        self.scheduler.request_frame();
+        hooks
+    }
+
+    /// Renders a frame if the scheduler allows it. `now` is a monotonic
+    /// time used for pacing; when the scheduler lets the frame render it
+    /// also becomes the scene time ([`Engine::time`]). A skipped tick
+    /// leaves the scene time alone, which keeps idle ticks as cheap as
+    /// before.
     ///
     /// Errors: [`RenderError::DeviceLost`] (call
     /// [`Engine::recover_device`]), [`RenderError::SurfaceLost`] (call
@@ -325,7 +432,7 @@ impl Engine {
             self.scheduler.request_frame();
         }
         match self.scheduler.should_render(now) {
-            FrameDecision::Render => {}
+            FrameDecision::Render => self.time = now.as_secs_f64(),
             FrameDecision::SkipIdle => return Ok(FrameOutcome::Skipped(SkipReason::Idle)),
             FrameDecision::SkipPaused => return Ok(FrameOutcome::Skipped(SkipReason::Paused)),
             FrameDecision::SkipPaced => return Ok(FrameOutcome::Skipped(SkipReason::Paced)),
@@ -335,7 +442,6 @@ impl Engine {
             self.scheduler.frame_skipped();
             return Ok(FrameOutcome::Skipped(SkipReason::ZeroSize));
         }
-        self.renderer.set_time(now.as_secs_f64());
         let result = self.render_scheduled_frame();
         match result {
             Ok(FrameOutcome::Rendered(_)) => {
@@ -367,6 +473,7 @@ impl Engine {
                 width,
                 height,
             };
+            self.renderer.set_time(self.time);
             let encoded = match self.renderer.encode(
                 device,
                 &mut self.scene,
@@ -380,38 +487,46 @@ impl Engine {
                     return Err(e);
                 }
             };
+            let started = Instant::now();
             self.uploads.flush(queue);
             queue.submit([encoded.commands]);
+            let mut stats = encoded.stats;
+            stats.submit_time = started.elapsed();
             self.submissions += 1;
             queue.present(frame.texture);
             if frame.suboptimal {
                 surface.reconfigure(device);
             }
-            return Ok(FrameOutcome::Rendered(encoded.stats));
+            return Ok(FrameOutcome::Rendered(stats));
         }
         let Some(target) = &self.headless else {
             return Ok(FrameOutcome::Skipped(SkipReason::ZeroSize));
         };
-        let stats = Self::submit_to(
+        let stats = Self::submit_headless(
             &self.context,
             &mut self.renderer,
             &mut self.scene,
             self.hooks.as_mut(),
             &mut self.uploads,
             &target.frame_target(),
+            self.time,
         )?;
         self.submissions += 1;
         Ok(FrameOutcome::Rendered(stats))
     }
 
-    fn submit_to(
+    /// Encodes at scene time `time`, flushes, submits and polls once
+    /// without blocking.
+    fn submit_headless(
         context: &GpuContext,
         renderer: &mut Renderer,
         scene: &mut Scene,
         hooks: &mut dyn FrameHooks,
         uploads: &mut UploadQueue,
         target: &FrameTarget<'_>,
-    ) -> Result<FrameStats, RenderError> {
+        time: f64,
+    ) -> Result<RenderStats, RenderError> {
+        renderer.set_time(time);
         let encoded = match renderer.encode(context.device(), scene, target, hooks, uploads) {
             Ok(encoded) => encoded,
             Err(e) => {
@@ -419,39 +534,110 @@ impl Engine {
                 return Err(e);
             }
         };
+        let started = Instant::now();
         uploads.flush(context.queue());
         context.queue().submit([encoded.commands]);
-        Ok(encoded.stats)
+        let mut stats = encoded.stats;
+        stats.submit_time = started.elapsed();
+        // Lets wgpu reclaim finished submissions; nothing else would
+        // without a surface. A failed poll shows up as device loss.
+        let _ = context.device().poll(wgpu::PollType::Poll);
+        Ok(stats)
     }
 
-    /// Renders the scene into `target` now, regardless of the scheduler.
-    pub fn render_to(&mut self, target: &OffscreenTarget) -> Result<FrameStats, RenderError> {
+    /// Renders the scene into `target` now, at the current scene time
+    /// ([`Engine::time`]), regardless of the scheduler.
+    pub fn render_to(&mut self, target: &OffscreenTarget) -> Result<RenderStats, RenderError> {
         if self.context.is_device_lost() {
             return Err(RenderError::DeviceLost);
         }
-        let stats = Self::submit_to(
+        let stats = Self::submit_headless(
             &self.context,
             &mut self.renderer,
             &mut self.scene,
             self.hooks.as_mut(),
             &mut self.uploads,
             &target.frame_target(),
+            self.time,
         )?;
         self.submissions += 1;
         Ok(stats)
     }
 
-    /// Renders the scene into a new `width`×`height` image (format
-    /// `EngineConfig::headless_format`) and reads it back.
+    /// Renders the scene now, at the current scene time ([`Engine::time`]),
+    /// into a `width`×`height` image of format
+    /// `EngineConfig::headless_format`, and reads it back (blocking).
+    ///
+    /// The offscreen target is kept and reused by later calls of the same
+    /// size ([`Engine::image_target`]); a different size replaces it. Free
+    /// it with [`Engine::release_image_target`] (also done by
+    /// [`Engine::trim`] and [`Engine::recover_device`]).
     pub fn render_to_image(&mut self, width: u32, height: u32) -> Result<ImageData, RenderError> {
-        let target = OffscreenTarget::new(
-            self.context.device(),
-            width,
-            height,
-            self.config.headless_format,
+        if self.context.is_device_lost() {
+            return Err(RenderError::DeviceLost);
+        }
+        let format = self.config.headless_format;
+        let reusable = self
+            .image_target
+            .as_ref()
+            .is_some_and(|t| t.size() == (width, height) && t.format() == format);
+        if !reusable {
+            // Free the old target before allocating the new one.
+            self.image_target = None;
+            self.image_target = Some(OffscreenTarget::new(
+                self.context.device(),
+                width,
+                height,
+                format,
+            )?);
+        }
+        let Some(target) = &self.image_target else {
+            return Err(RenderError::InvalidTarget("no image target".to_owned()));
+        };
+        Self::submit_headless(
+            &self.context,
+            &mut self.renderer,
+            &mut self.scene,
+            self.hooks.as_mut(),
+            &mut self.uploads,
+            &target.frame_target(),
+            self.time,
         )?;
-        self.render_to(&target)?;
+        self.submissions += 1;
         target.read_pixels(self.context.device(), self.context.queue())
+    }
+
+    /// The offscreen target kept by [`Engine::render_to_image`], if any.
+    pub fn image_target(&self) -> Option<&OffscreenTarget> {
+        self.image_target.as_ref()
+    }
+
+    /// Frees the offscreen target kept by [`Engine::render_to_image`]; the
+    /// next call allocates a new one.
+    pub fn release_image_target(&mut self) {
+        self.image_target = None;
+    }
+
+    /// Drops what is rebuilt on demand: the renderer's caches
+    /// ([`Renderer::trim`]) and the [`Engine::render_to_image`] target.
+    /// Call on memory pressure.
+    pub fn trim(&mut self) {
+        self.renderer.trim();
+        self.image_target = None;
+    }
+
+    /// Polls the device once without blocking, letting wgpu finish its
+    /// bookkeeping for completed submissions (freeing their resources and
+    /// running their callbacks). Headless rendering calls already do this
+    /// after each submission; call it when the engine sits idle with work
+    /// in flight, or after submitting work of your own through
+    /// [`Engine::queue`]. Returns whether no submission is still in flight.
+    pub fn maintain(&self) -> Result<bool, RenderError> {
+        self.context
+            .device()
+            .poll(wgpu::PollType::Poll)
+            .map(|status| status.is_queue_empty())
+            .map_err(|e| RenderError::Validation(e.to_string()))
     }
 
     /// Reads back the internal offscreen target of a headless engine (the
@@ -498,6 +684,7 @@ impl Engine {
             .recreate_device(self.surface.as_ref().map(RenderSurface::surface))?;
         self.renderer.invalidate_device();
         self.uploads.discard();
+        self.image_target = None;
         if let Some(surface) = &mut self.surface {
             let (width, height) = surface.size();
             surface.resize(self.context.device(), width, height);

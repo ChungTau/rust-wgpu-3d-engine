@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use engine_render::{Engine, FrameStats};
+use engine_render::{Engine, RenderStats};
 
 /// Counters of presented frames.
 #[derive(Clone, Debug, Default)]
@@ -12,13 +12,13 @@ pub struct RunStats {
     first: Option<Instant>,
     last: Option<Instant>,
     cpu_total: Duration,
-    last_frame: FrameStats,
+    last_frame: RenderStats,
 }
 
 impl RunStats {
     /// Records a rendered frame whose `Engine::render_frame` call took
     /// `cpu` (acquire + encode + submit + present).
-    pub fn record(&mut self, cpu: Duration, stats: FrameStats) {
+    pub fn record(&mut self, cpu: Duration, stats: RenderStats) {
         let now = Instant::now();
         self.first.get_or_insert(now);
         self.last = Some(now);
@@ -33,7 +33,7 @@ impl RunStats {
     }
 
     /// Statistics of the most recent frame.
-    pub fn last_frame(&self) -> FrameStats {
+    pub fn last_frame(&self) -> RenderStats {
         self.last_frame
     }
 

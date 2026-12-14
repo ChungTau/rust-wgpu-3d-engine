@@ -88,6 +88,39 @@ fn create_view(
 const TRANSIENT: wgpu::TextureUsages =
     wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::TRANSIENT_ATTACHMENT);
 
+/// The MSAA sample count the device accepts for a colour attachment of
+/// `color` and (optionally) a depth attachment of `depth`: `requested`
+/// rounded down to a power of two, stepped down (8 → 4 → 2 → 1) while the
+/// device rejects a 1×1 probe texture. The same rule as
+/// [`Attachments::ensure`], without allocating full-size attachments.
+pub(crate) fn probe_sample_count(
+    device: &wgpu::Device,
+    color: wgpu::TextureFormat,
+    depth: Option<wgpu::TextureFormat>,
+    requested: u32,
+) -> u32 {
+    let mut samples = normalize_sample_count(requested);
+    while samples > 1 {
+        let accepted = std::iter::once(color).chain(depth).all(|format| {
+            let (_view, error) = create_view(
+                device,
+                "engine msaa probe",
+                1,
+                1,
+                format,
+                samples,
+                TRANSIENT,
+            );
+            error.is_none()
+        });
+        if accepted {
+            break;
+        }
+        samples /= 2;
+    }
+    samples
+}
+
 impl Attachments {
     /// Makes the attachments match `key`, stepping the sample count down
     /// (8 → 4 → 2 → 1) when the device rejects a multisampled texture.

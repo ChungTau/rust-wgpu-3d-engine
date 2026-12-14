@@ -1,18 +1,11 @@
 // Post-processing pass of the custom-shader example: colour grading and a
-// vignette, drawn with `FullscreenPass` (which prepends `vs_fullscreen`
-// and `FullscreenVertex`). The example prepends
-// `const ENCODE_SRGB: bool = ...;`, true when the output format is not
-// sRGB (the scene colour is linear `Rgba16Float`).
+// vignette, drawn with `FullscreenPass`, which prepends `vs_fullscreen`,
+// `FullscreenVertex` and `fullscreen_output`. All maths is linear (the
+// scene colour is linear `Rgba16Float`); `fullscreen_output` applies the
+// sRGB encode when the output format needs it.
 
 @group(0) @binding(0) var scene_color: texture_2d<f32>;
 @group(0) @binding(1) var scene_sampler: sampler;
-
-fn to_srgb(c: vec3<f32>) -> vec3<f32> {
-    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-    let low = x * 12.92;
-    let high = 1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
-    return select(high, low, x <= vec3<f32>(0.0031308));
-}
 
 @fragment
 fn fs_main(v: FullscreenVertex) -> @location(0) vec4<f32> {
@@ -28,8 +21,5 @@ fn fs_main(v: FullscreenVertex) -> @location(0) vec4<f32> {
     let d = distance(v.uv, vec2<f32>(0.5));
     c = c * mix(0.25, 1.0, smoothstep(0.85, 0.3, d));
 
-    if ENCODE_SRGB {
-        c = to_srgb(c);
-    }
-    return vec4<f32>(c, 1.0);
+    return fullscreen_output(vec4<f32>(c, 1.0));
 }

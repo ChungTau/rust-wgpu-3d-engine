@@ -91,18 +91,26 @@ fn parse_error(name: &str, source: &str, e: &naga::front::wgsl::ParseError) -> S
 /// Uses naga's default capabilities (the WebGPU baseline); shaders relying
 /// on optional device features are rejected here.
 pub fn validate_wgsl(name: &str, source: &str) -> Result<naga::Module, ShaderError> {
+    validate_wgsl_with_info(name, source).map(|(module, _)| module)
+}
+
+/// [`validate_wgsl`], also returning naga's analysis of the module.
+pub(crate) fn validate_wgsl_with_info(
+    name: &str,
+    source: &str,
+) -> Result<(naga::Module, naga::valid::ModuleInfo), ShaderError> {
     let module = naga::front::wgsl::parse_str(source).map_err(|e| parse_error(name, source, &e))?;
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::default(),
     );
-    validator
+    let info = validator
         .validate(&module)
         .map_err(|e| ShaderError::Validation {
             name: name.to_owned(),
             message: e.emit_to_string(source),
         })?;
-    Ok(module)
+    Ok((module, info))
 }
 
 /// Finds the entry point of `stage`: the one named `preferred` if it

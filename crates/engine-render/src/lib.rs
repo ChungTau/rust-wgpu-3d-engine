@@ -90,9 +90,11 @@ pub use material::{
 };
 pub use offscreen::{padded_bytes_per_row, OffscreenTarget};
 pub use pipeline::TargetKey;
-pub use postfx::{ComputeTask, FullscreenPass, FullscreenPassDesc, FULLSCREEN_VERTEX_WGSL};
+pub use postfx::{
+    ComputeTask, FullscreenPass, FullscreenPassDesc, FULLSCREEN_OUTPUT_WGSL, FULLSCREEN_VERTEX_WGSL,
+};
 pub use renderer::{
-    needs_manual_srgb, EncodedFrame, FrameStats, RenderSettings, Renderer, ResourceCounts,
+    needs_manual_srgb, EncodedFrame, RenderSettings, RenderStats, Renderer, ResourceCounts,
 };
 pub use scene::{
     InstanceTransform, MeshInfo, MeshUsage, Node, ResourceRetention, Scene, TextureInfo,
@@ -116,8 +118,8 @@ pub mod prelude {
         BlendMode, BufferHandle, CullMode, Engine, EngineConfig, FrameContext, FrameHooks,
         FrameOutcome, FrameTarget, GpuConfig, GpuContext, InstanceTransform, Material,
         MaterialHandle, MeshHandle, MeshUsage, Node, NodeHandle, OffscreenTarget, RenderError,
-        RenderSettings, Renderer, Scene, ShaderHandle, SkipReason, TextureHandle, TextureOptions,
-        UploadQueue,
+        RenderSettings, RenderStats, Renderer, Scene, ShaderHandle, SkipReason, TextureHandle,
+        TextureOptions, UploadQueue,
     };
     pub use engine_core::prelude::*;
 }

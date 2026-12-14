@@ -124,9 +124,9 @@ impl Example for OnDemand {
             Key::Char('r') => self.rotate(engine.scene_mut(), STEP),
             Key::Char('c') => {
                 self.color = (self.color + 1) % 6;
-                if let Some(material) = engine.scene_mut().material_mut(self.sphere_material) {
-                    material.set_base_color(style::palette(self.color));
-                }
+                let _ = engine
+                    .scene_mut()
+                    .set_material_color(self.sphere_material, style::palette(self.color));
             }
             Key::Space => {
                 let mode = match engine.scheduler().mode() {

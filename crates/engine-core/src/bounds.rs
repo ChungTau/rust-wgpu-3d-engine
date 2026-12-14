@@ -129,6 +129,11 @@ impl Aabb {
     /// Uses the centre/extent method (exact bounds of the 8 transformed
     /// corners). `matrix` must be affine; projective matrices are not
     /// supported. An empty box stays empty.
+    ///
+    /// This is conservative for the geometry inside the box: under rotation
+    /// the result can be larger than the tightest box around the transformed
+    /// geometry. For exact mesh bounds use
+    /// [`MeshData::bounds_transformed`](crate::MeshData::bounds_transformed).
     #[must_use]
     pub fn transformed(&self, matrix: &Mat4) -> Self {
         if self.is_empty() {

@@ -54,14 +54,17 @@ impl<E: Example> HeadlessExample<E> {
         Ok(Self { engine, example })
     }
 
-    /// Advances the example to `time` seconds ([`Example::update`]) and
-    /// renders an image of the engine's size.
+    /// Advances the example to `time` seconds ([`Example::update`] and the
+    /// engine's scene time, which shaders see) and renders an image of the
+    /// engine's size.
     pub fn render_at(&mut self, time: f32) -> Result<ImageData, ExampleError> {
         self.example.update(&mut self.engine, time);
+        self.engine.set_time(f64::from(time));
         self.render()
     }
 
-    /// Renders an image of the engine's size without advancing time.
+    /// Renders an image of the engine's size at the engine's current scene
+    /// time.
     pub fn render(&mut self) -> Result<ImageData, ExampleError> {
         let (width, height) = self.engine.size();
         let image = self.engine.render_to_image(width, height)?;

@@ -1054,6 +1054,18 @@ impl MeshData {
         Aabb::from_points(self.positions())
     }
 
+    /// The exact axis-aligned bounds of all vertex positions after
+    /// `transform` (an affine matrix), computed from the transformed
+    /// positions themselves; `None` if the mesh has no positions.
+    ///
+    /// Unlike `self.bounds().transformed(transform)`, which encloses the
+    /// transformed *box* and grows under rotation, this is the tightest box
+    /// around the transformed geometry. It visits every vertex.
+    pub fn bounds_transformed(&self, transform: &Mat4) -> Option<Aabb> {
+        let bounds = Aabb::from_points(self.positions().map(|p| transform.transform_point3(p)));
+        (!bounds.is_empty()).then_some(bounds)
+    }
+
     /// A bounding sphere of all vertex positions (see
     /// [`BoundingSphere::from_points`]).
     pub fn bounding_sphere(&self) -> BoundingSphere {
@@ -2303,6 +2315,36 @@ mod tests {
             assert!(s.radius + 1e-5 >= p.distance(s.center));
         }
         assert_eq!(mesh.positions().count(), 3);
+    }
+
+    #[test]
+    fn transformed_bounds_are_exact() {
+        // A unit sphere rotated 45° about Y: the exact bounds stay (about)
+        // the unit cube, while the transformed box grows by √2 in x and z.
+        let sphere = crate::primitives::uv_sphere(1.0, 64, 32);
+        let rotation = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        let exact = sphere.bounds_transformed(&rotation).unwrap();
+        let conservative = sphere.bounds().transformed(&rotation);
+        assert!(
+            exact.max.x <= 1.0 + 1e-4 && exact.min.x >= -1.0 - 1e-4,
+            "{exact:?}"
+        );
+        assert!(conservative.max.x > 1.4, "{conservative:?}");
+        // Identity: the plain bounds.
+        assert_eq!(
+            sphere.bounds_transformed(&Mat4::IDENTITY),
+            Some(sphere.bounds())
+        );
+        // Translation moves the box exactly.
+        let t = Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0));
+        let moved = sphere.bounds_transformed(&t).unwrap();
+        assert!((moved.min.y - 1.0).abs() < 1e-5 && (moved.max.y - 3.0).abs() < 1e-5);
+        // No vertices (public fields edited by hand): no bounds.
+        let mut empty = sphere.clone();
+        empty.vertex_data.clear();
+        empty.vertex_count = 0;
+        empty.indices = None;
+        assert_eq!(empty.bounds_transformed(&rotation), None);
     }
 
     #[test]

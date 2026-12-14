@@ -144,6 +144,9 @@ impl RenderState {
 ///
 /// Raw bind groups belong to the device they were created on: after a
 /// device loss the application must build and assign new ones.
+///
+/// Two raw bind groups are equal when they share the same layout and bind
+/// group objects (`Arc` identity).
 #[derive(Clone, Debug)]
 pub struct RawBindGroup {
     /// Layout the bind group was created with.
@@ -151,6 +154,14 @@ pub struct RawBindGroup {
     /// The bind group.
     pub group: Arc<wgpu::BindGroup>,
 }
+
+impl PartialEq for RawBindGroup {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.layout, &other.layout) && Arc::ptr_eq(&self.group, &other.group)
+    }
+}
+
+impl Eq for RawBindGroup {}
 
 /// How a surface is drawn: a shader, render state, a parameter block and
 /// bound resources.
@@ -160,7 +171,11 @@ pub struct RawBindGroup {
 /// texture). Bind group 2 holds either up to four application storage
 /// buffers (`buffers`, read-only, binding *i* = `buffers[i]`) or an
 /// application-built [`RawBindGroup`]; the two are mutually exclusive.
-#[derive(Clone, Debug)]
+///
+/// Materials compare equal field by field (raw bind groups by identity);
+/// [`Scene`](crate::Scene)'s material setters use this to skip changes that
+/// change nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Material {
     /// The shader (built-in or registered with
     /// [`Scene::add_shader`](crate::Scene::add_shader)).

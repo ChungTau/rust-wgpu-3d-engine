@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use engine_core::color::linear_to_srgb;
 use engine_core::Color;
@@ -17,7 +18,7 @@ use crate::pipeline::{
 use crate::scene::{ResourceRetention, Scene};
 use crate::scope;
 use crate::shader::{ShaderInfo, MATERIAL_TEXTURE_SLOTS, MAX_PARAMS_SIZE};
-use crate::target::{AttachmentKey, Attachments, FrameTarget};
+use crate::target::{probe_sample_count, AttachmentKey, Attachments, FrameTarget};
 use crate::texture::{texture_format, SamplerDesc};
 use crate::uniforms::{FrameGlobals, FrameGlobalsInput, InstanceRecord, INSTANCE_STRIDE};
 use crate::upload::{MeshPart, UploadQueue};
@@ -30,8 +31,10 @@ const MAX_ERRORS: usize = 64;
 pub struct RenderSettings {
     /// Requested MSAA sample count (1 = off). Rounded down to a power of
     /// two and lowered further if the device rejects it; the count in use
-    /// is reported by [`Renderer::effective_sample_count`] and
-    /// [`FrameStats::sample_count`].
+    /// is reported by [`Renderer::sample_count`] (before the first frame,
+    /// once [`Renderer::resolve_sample_count`] ran),
+    /// [`Engine::sample_count`](crate::Engine::sample_count) and
+    /// [`RenderStats::sample_count`].
     pub sample_count: u32,
     /// Depth buffer format (`None` = no depth buffer).
     pub depth_format: Option<wgpu::TextureFormat>,
@@ -47,9 +50,13 @@ impl Default for RenderSettings {
     }
 }
 
-/// Counters describing one encoded frame.
+/// Counters and CPU timings describing one encoded frame.
+///
+/// Returned by [`Renderer::encode`] (in [`EncodedFrame::stats`]) and by the
+/// [`Engine`](crate::Engine) rendering calls. Not to be confused with
+/// [`engine_core::FrameStats`], the frame scheduler's statistics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FrameStats {
+pub struct RenderStats {
     /// Draw calls recorded in the main pass.
     pub draw_calls: u32,
     /// Instances drawn.
@@ -69,6 +76,19 @@ pub struct FrameStats {
     pub upload_bytes: u64,
     /// MSAA sample count in use.
     pub sample_count: u32,
+    /// CPU wall-clock time spent inside [`Renderer::encode`] for this frame:
+    /// syncing changed resources (buffer and texture creation, staging their
+    /// bytes), building and sorting the draw list, staging instance data and
+    /// frame globals, both frame hooks and recording the main pass, up to and
+    /// including `CommandEncoder::finish`. Measured with
+    /// [`std::time::Instant`].
+    pub encode_time: Duration,
+    /// CPU wall-clock time the [`Engine`](crate::Engine) spent flushing the
+    /// frame's [`UploadQueue`] (the queue writes of every staged upload) and
+    /// in `Queue::submit`. It does not include waiting for the GPU, surface
+    /// acquisition or presentation. Zero when the caller drives
+    /// [`Renderer::encode`] directly (it flushes and submits itself).
+    pub submit_time: Duration,
 }
 
 /// The result of [`Renderer::encode`]: an unsubmitted command buffer.
@@ -78,7 +98,7 @@ pub struct EncodedFrame {
     /// submit these.
     pub commands: wgpu::CommandBuffer,
     /// What was recorded.
-    pub stats: FrameStats,
+    pub stats: RenderStats,
 }
 
 /// Number of live GPU objects held by a renderer.
@@ -411,6 +431,19 @@ pub struct Renderer {
     /// `(queue id, flushes)` of the upload queue used by the last encode.
     last_upload_mark: Option<(u64, u64)>,
     scratch_growth: u64,
+    /// The sample count resolved by [`Renderer::resolve_sample_count`].
+    resolved_samples: Option<(SampleKey, u32)>,
+    /// Identity of the view behind [`FrameContext::scene_color`]; see
+    /// [`FrameContext::scene_color_generation`].
+    scene_color_generation: u64,
+}
+
+/// What a resolved sample count depends on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SampleKey {
+    color: wgpu::TextureFormat,
+    depth: Option<wgpu::TextureFormat>,
+    requested: u32,
 }
 
 impl std::fmt::Debug for Renderer {
@@ -446,6 +479,8 @@ impl Renderer {
             time_seconds: 0.0,
             last_upload_mark: None,
             scratch_growth: 0,
+            resolved_samples: None,
+            scene_color_generation: 0,
         }
     }
 
@@ -466,9 +501,59 @@ impl Renderer {
         self.time_seconds = seconds.rem_euclid(3600.0) as f32;
     }
 
-    /// The MSAA sample count used by the last frame (0 before the first).
-    pub fn effective_sample_count(&self) -> u32 {
-        self.attachments.samples
+    /// The MSAA sample count in use for the current settings: the count of
+    /// the attachments of the last encoded frame, or, before a frame was
+    /// encoded with these settings, the count found by
+    /// [`Renderer::resolve_sample_count`]. `None` if neither is known yet
+    /// (no frame encoded and nothing resolved since the settings or the
+    /// device last changed).
+    ///
+    /// [`Engine`](crate::Engine) resolves the count when it is created, so
+    /// [`Engine::sample_count`](crate::Engine::sample_count) is always
+    /// known.
+    pub fn sample_count(&self) -> Option<u32> {
+        self.resolved_samples
+            .filter(|(key, _)| {
+                key.requested == self.settings.sample_count
+                    && key.depth == self.settings.depth_format
+            })
+            .map(|(_, samples)| samples)
+    }
+
+    /// Resolves, without rendering, the MSAA sample count this renderer
+    /// will use for a target of `format` with the current settings: the
+    /// requested count rounded down to a power of two and stepped down
+    /// (8 → 4 → 2 → 1) while `device` rejects a multisampled colour or depth
+    /// attachment (probed with 1×1 textures). The result is cached and
+    /// reported by [`Renderer::sample_count`] until a frame is encoded; the
+    /// frame itself applies the same rule to its attachments, so the two
+    /// agree.
+    ///
+    /// Call it as soon as the device and the target format are known (for
+    /// example when a surface is configured). If [`FrameHooks`] render the
+    /// main pass into an intermediate texture, pass that format.
+    pub fn resolve_sample_count(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> u32 {
+        let key = SampleKey {
+            color: format,
+            depth: self.settings.depth_format,
+            requested: self.settings.sample_count,
+        };
+        if self.device.as_ref() != Some(device) {
+            self.invalidate_device();
+            self.device = Some(device.clone());
+        }
+        if let Some((cached, samples)) = self.resolved_samples {
+            if cached == key {
+                return samples;
+            }
+        }
+        let samples = probe_sample_count(device, format, key.depth, key.requested);
+        self.resolved_samples = Some((key, samples));
+        samples
     }
 
     /// Number of frames encoded so far.
@@ -537,6 +622,7 @@ impl Renderer {
         self.synced_revision = 0;
         self.synced_removal_epoch = 0;
         self.last_upload_mark = None;
+        self.resolved_samples = None;
     }
 
     /// Drops caches that are rebuilt on demand (pipelines, samplers not in
@@ -1109,7 +1195,7 @@ impl Renderer {
     /// resource so nothing references unwritten data.
     ///
     /// Nodes whose mesh, material, shader or pipeline is unavailable are
-    /// skipped (counted in [`FrameStats::nodes_skipped`], details via
+    /// skipped (counted in [`RenderStats::nodes_skipped`], details via
     /// [`Renderer::take_errors`]); the frame is still produced.
     pub fn encode(
         &mut self,
@@ -1126,6 +1212,7 @@ impl Renderer {
                 target.width, target.height
             )));
         }
+        let started = Instant::now();
         let mark = (uploads.id(), uploads.flush_count());
         if self.last_upload_mark == Some(mark) && !uploads.is_empty() {
             return Err(RenderError::PendingUploads);
@@ -1162,18 +1249,33 @@ impl Renderer {
             depth: self.settings.depth_format,
             intermediate,
         };
-        self.attachments
+        let reallocated = self
+            .attachments
             .ensure(device, attachment_key)
             .map_err(RenderError::InvalidTarget)?;
+        self.resolved_samples = Some((
+            SampleKey {
+                color: main_format,
+                depth: self.settings.depth_format,
+                requested: self.settings.sample_count,
+            },
+            self.attachments.samples,
+        ));
+        // A new intermediate view, or the caller's view (which can be a
+        // different one every frame), is a new scene colour.
+        if reallocated || self.attachments.intermediate.is_none() {
+            self.scene_color_generation += 1;
+        }
+        let scene_color_generation = self.scene_color_generation;
         let target_key = TargetKey {
             color: main_format,
             depth: self.settings.depth_format,
             samples: self.attachments.samples,
         };
 
-        let mut stats = FrameStats {
+        let mut stats = RenderStats {
             sample_count: self.attachments.samples,
-            ..FrameStats::default()
+            ..RenderStats::default()
         };
         self.build_draws(device, scene, target_key, &mut stats);
         draw_list::sort(&mut self.draws);
@@ -1256,6 +1358,7 @@ impl Renderer {
             height: target.height,
             scene_color,
             scene_color_format: main_format,
+            scene_color_generation,
             frame_globals: &core.frame_group,
             frame_globals_layout: &core.frame_layout,
             scene,
@@ -1364,6 +1467,7 @@ impl Renderer {
             height: target.height,
             scene_color,
             scene_color_format: main_format,
+            scene_color_generation,
             frame_globals: &core.frame_group,
             frame_globals_layout: &core.frame_layout,
             scene,
@@ -1378,10 +1482,9 @@ impl Renderer {
         }
         self.frame_index += 1;
         self.last_upload_mark = Some((uploads.id(), uploads.flush_count()));
-        Ok(EncodedFrame {
-            commands: encoder.finish(),
-            stats,
-        })
+        let commands = encoder.finish();
+        stats.encode_time = started.elapsed();
+        Ok(EncodedFrame { commands, stats })
     }
 
     /// Builds the unsorted draw list (one item per visible node).
@@ -1390,7 +1493,7 @@ impl Renderer {
         device: &wgpu::Device,
         scene: &Scene,
         target: TargetKey,
-        stats: &mut FrameStats,
+        stats: &mut RenderStats,
     ) {
         self.draws.clear();
         let view = scene.camera().view_matrix();
@@ -1504,7 +1607,7 @@ fn resolve_pipeline(
     shaders: &[Option<ShaderMirror>],
     pipelines: &mut Pipelines,
     key: PipelineKey,
-    stats: &mut FrameStats,
+    stats: &mut RenderStats,
     errors: &mut Vec<RenderError>,
 ) -> Option<u32> {
     if let Some(&index) = pipelines.map.get(&key) {

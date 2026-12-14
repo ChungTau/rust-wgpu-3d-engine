@@ -91,7 +91,7 @@ impl ScenePainter {
         self.deferred.pending_bytes()
     }
 
-    fn publish(&self, stats: &engine_render::FrameStats) {
+    fn publish(&self, stats: &engine_render::RenderStats) {
         let shared = self.inbox.shared();
         let store = |slot: &std::sync::atomic::AtomicU64, value: u64| {
             slot.store(value, Ordering::Relaxed);

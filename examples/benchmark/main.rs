@@ -14,9 +14,8 @@ use std::time::{Duration, Instant};
 
 use engine_core::ImageData;
 use engine_render::{
-    wgpu, Engine, EngineConfig, FrameOutcome, FrameStats, GpuConfig, GpuContext, NoHooks,
-    OffscreenTarget, RenderMode, RenderSettings, Renderer, ResourceCounts, Scene, TextureOptions,
-    UploadQueue,
+    wgpu, Engine, EngineConfig, FrameOutcome, GpuConfig, RenderMode, RenderSettings, RenderStats,
+    ResourceCounts, Scene, TextureOptions,
 };
 use examples_common::mem::{format_mib, resident_set_size};
 use examples_common::{Args, ExampleError, Size};
@@ -83,90 +82,63 @@ impl Row {
     }
 }
 
-/// A renderer driven directly (not through `Engine`), so encoding and
-/// submission can be timed separately.
+/// A headless engine in continuous mode, rendering one frame per call and
+/// waiting for it. Its frame statistics time the encode and the
+/// flush + submit separately.
 struct Bench {
-    context: GpuContext,
-    renderer: Renderer,
-    scene: Scene,
-    uploads: UploadQueue,
-    target: OffscreenTarget,
+    engine: Engine,
+    clock: Instant,
 }
 
 /// Timings of one frame.
 #[derive(Clone, Copy, Debug)]
 struct FrameTiming {
-    /// `Renderer::encode` (CPU: sync resources, build and record draws).
+    /// `Renderer::encode` (CPU: sync resources, build and record draws),
+    /// from `RenderStats::encode_time`.
     encode: Duration,
-    /// `UploadQueue::flush` + `Queue::submit` + `Device::poll(Wait)`.
+    /// `UploadQueue::flush` + `Queue::submit` (`RenderStats::submit_time`)
+    /// + `Device::poll(Wait)`.
     submit: Duration,
-    stats: FrameStats,
+    stats: RenderStats,
 }
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
-
 impl Bench {
-    /// Instance + adapter + device + renderer + target; returns the time
-    /// of instance + adapter + device + renderer.
+    /// Instance + adapter + device + engine (renderer and offscreen
+    /// target); returns the time of all of it.
     fn new(config: &Config) -> Result<(Self, Duration), ExampleError> {
         let started = Instant::now();
-        let context = GpuContext::new_headless(&GpuConfig::default())?;
-        let settings = RenderSettings {
-            sample_count: context
-                .clamp_sample_count(config.msaa, &[FORMAT, wgpu::TextureFormat::Depth32Float]),
-            ..RenderSettings::default()
-        };
-        let renderer = Renderer::new(context.device(), settings);
+        let engine = headless_engine(config, RenderMode::Continuous)?;
         let init = started.elapsed();
-        let target = OffscreenTarget::new(
-            context.device(),
-            config.size.width,
-            config.size.height,
-            FORMAT,
-        )?;
         Ok((
             Self {
-                context,
-                renderer,
-                scene: Scene::new(),
-                uploads: UploadQueue::new(),
-                target,
+                engine,
+                clock: Instant::now(),
             },
             init,
         ))
     }
 
+    fn scene(&mut self) -> &mut Scene {
+        self.engine.scene_mut()
+    }
+
     /// Encodes, flushes, submits and waits for one frame.
     fn frame(&mut self) -> Result<FrameTiming, ExampleError> {
-        let device = self.context.device();
-        let started = Instant::now();
-        let encoded = match self.renderer.encode(
-            device,
-            &mut self.scene,
-            &self.target.frame_target(),
-            &mut NoHooks,
-            &mut self.uploads,
-        ) {
-            Ok(encoded) => encoded,
-            Err(e) => {
-                self.uploads.discard();
-                return Err(e.into());
-            }
+        let outcome = self.engine.render_frame(self.clock.elapsed())?;
+        let FrameOutcome::Rendered(stats) = outcome else {
+            return Err(format!("no frame rendered: {outcome:?}").into());
         };
-        let encode = started.elapsed();
         let started = Instant::now();
-        self.uploads.flush(self.context.queue());
-        self.context.queue().submit([encoded.commands]);
-        self.context.wait_idle()?;
-        let submit = started.elapsed();
-        let errors = self.renderer.take_errors();
+        self.engine.context().wait_idle()?;
+        let wait = started.elapsed();
+        let errors = self.engine.take_errors();
         if let Some(error) = errors.first() {
             return Err(format!("render error: {error}").into());
         }
         Ok(FrameTiming {
-            encode,
-            submit,
-            stats: encoded.stats,
+            encode: stats.encode_time,
+            submit: stats.submit_time + wait,
+            stats,
         })
     }
 
@@ -185,10 +157,10 @@ fn steady_state(
     build: fn(&mut Scene) -> Result<(), ExampleError>,
     animate: bool,
     rows: &mut Vec<Row>,
-) -> Result<FrameStats, ExampleError> {
+) -> Result<RenderStats, ExampleError> {
     let (mut bench, _) = Bench::new(config)?;
-    build(&mut bench.scene)?;
-    let nodes: Vec<_> = bench.scene.nodes().map(|(h, _)| h).collect();
+    build(bench.scene())?;
+    let nodes: Vec<_> = bench.scene().nodes().map(|(h, _)| h).collect();
     let mut timings = Vec::new();
     for i in 0..config.warmup + config.samples {
         if animate {
@@ -196,7 +168,7 @@ fn steady_state(
             let t = i as f32 * 0.016;
             for (n, &node) in nodes.iter().enumerate() {
                 bench
-                    .scene
+                    .scene()
                     .set_node_transform(node, scenes::node_transform(n, t))?;
             }
         }
@@ -215,7 +187,7 @@ fn steady_state(
     rows.push(Row::ms(
         &format!("Steady-state frame encode, {label}"),
         &encode,
-        format!("`Renderer::encode` (CPU); {note}"),
+        format!("`Renderer::encode` (CPU, `RenderStats::encode_time`); {note}"),
     ));
     rows.push(Row::ms(
         &format!("GPU submission, {label}"),
@@ -234,7 +206,7 @@ fn cold_start(config: &Config, rows: &mut Vec<Row>) -> Result<(), ExampleError> 
         let (mut bench, init_time) = Bench::new(config)?;
         init.push(init_time);
         let started = Instant::now();
-        scenes::nodes(&mut bench.scene)?;
+        scenes::nodes(bench.scene())?;
         build.push(started.elapsed());
         let timing = bench.frame()?;
         first.push(timing.encode + timing.submit);
@@ -243,7 +215,7 @@ fn cold_start(config: &Config, rows: &mut Vec<Row>) -> Result<(), ExampleError> 
     rows.push(Row::ms(
         "Engine initialisation, repeated",
         &init,
-        "`GpuContext::new_headless` + `Renderer::new` (instance + adapter + device + renderer)",
+        "`Engine::new_headless` (instance + adapter + device + renderer + offscreen target)",
     ));
     rows.push(Row::ms(
         "Scene creation, 1 000 nodes (CPU)",
@@ -262,7 +234,7 @@ fn cold_start(config: &Config, rows: &mut Vec<Row>) -> Result<(), ExampleError> 
 
 fn uploads(config: &Config, rows: &mut Vec<Row>) -> Result<(), ExampleError> {
     let (mut bench, _) = Bench::new(config)?;
-    scenes::single(&mut bench.scene)?;
+    scenes::single(bench.scene())?;
     bench.sample(config.warmup, 1)?;
 
     let mesh = scenes::big_mesh();
@@ -271,10 +243,10 @@ fn uploads(config: &Config, rows: &mut Vec<Row>) -> Result<(), ExampleError> {
     for _ in 0..config.samples {
         let data = mesh.clone();
         let started = Instant::now();
-        let (handles, node) = scenes::add_shown(&mut bench.scene, data, None)?;
+        let (handles, node) = scenes::add_shown(bench.scene(), data, None)?;
         bench.frame()?;
         mesh_times.push(started.elapsed());
-        scenes::remove_shown(&mut bench.scene, handles, node)?;
+        scenes::remove_shown(bench.scene(), handles, node)?;
         bench.frame()?;
     }
     rows.push(Row::ms(
@@ -293,22 +265,22 @@ fn uploads(config: &Config, rows: &mut Vec<Row>) -> Result<(), ExampleError> {
     for _ in 0..config.samples {
         let data = image.clone();
         let started = Instant::now();
-        let texture = bench.scene.add_texture(data, TextureOptions::default())?;
+        let texture = bench.scene().add_texture(data, TextureOptions::default())?;
         cpu_times.push(started.elapsed());
         mips = bench
-            .scene
+            .scene()
             .texture_info(texture)
             .map_or(0, |i| i.mip_level_count);
         let started = Instant::now();
         let (handles, node) = scenes::add_shown(
-            &mut bench.scene,
+            bench.scene(),
             engine_core::primitives::cube(1.0),
             Some(texture),
         )?;
         bench.frame()?;
         gpu_times.push(started.elapsed());
-        scenes::remove_shown(&mut bench.scene, handles, node)?;
-        bench.scene.remove_texture(texture)?;
+        scenes::remove_shown(bench.scene(), handles, node)?;
+        bench.scene().remove_texture(texture)?;
         bench.frame()?;
     }
     rows.push(Row::ms(
@@ -326,7 +298,7 @@ fn uploads(config: &Config, rows: &mut Vec<Row>) -> Result<(), ExampleError> {
 
 fn resize(config: &Config, rows: &mut Vec<Row>) -> Result<(), ExampleError> {
     let (mut bench, _) = Bench::new(config)?;
-    scenes::single(&mut bench.scene)?;
+    scenes::single(bench.scene())?;
     bench.sample(config.warmup, 1)?;
     let sizes = [
         (config.size.width, config.size.height),
@@ -340,7 +312,7 @@ fn resize(config: &Config, rows: &mut Vec<Row>) -> Result<(), ExampleError> {
     for i in 0..config.samples as usize {
         let (w, h) = sizes[(i + 1) % 2];
         let started = Instant::now();
-        bench.target.resize(bench.context.device(), w, h)?;
+        bench.engine.resize(w, h)?;
         resize_times.push(started.elapsed());
         let timing = bench.frame()?;
         frame_times.push(started.elapsed());
@@ -353,7 +325,7 @@ fn resize(config: &Config, rows: &mut Vec<Row>) -> Result<(), ExampleError> {
     rows.push(Row::ms(
         "Offscreen target resize",
         &resize_times,
-        format!("`OffscreenTarget::resize` (texture re-creation); {note}"),
+        format!("`Engine::resize` (offscreen target re-creation); {note}"),
     ));
     rows.push(Row::ms(
         "Offscreen resize + next frame",
@@ -397,9 +369,8 @@ fn throughput(
                     .set_node_transform(node, scenes::node_transform(i, t))?;
             }
         }
+        // A headless engine polls the device after each submission itself.
         let outcome = engine.render_frame(clock.elapsed())?;
-        // Let wgpu reclaim finished frames without blocking.
-        let _ = engine.device().poll(wgpu::PollType::Poll);
         Ok(matches!(outcome, FrameOutcome::Rendered(_)))
     };
     for i in 0..config.warmup {
@@ -503,7 +474,7 @@ fn memory(config: &Config, start_rss: Option<u64>) -> Result<Memory, ExampleErro
         counts: engine.renderer().resource_counts(),
         first_init,
         adapter: engine.context().adapter_info(),
-        sample_count: engine.renderer().effective_sample_count(),
+        sample_count: engine.sample_count(),
     })
 }
 

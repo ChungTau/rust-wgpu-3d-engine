@@ -2,6 +2,8 @@
 //! encoder, before and after the main pass (compute passes, extra render
 //! passes, post-processing).
 
+use std::any::Any;
+
 use crate::handle::{BufferHandle, MeshHandle, TextureHandle};
 use crate::renderer::Mirrors;
 use crate::scene::Scene;
@@ -34,6 +36,19 @@ pub struct FrameContext<'a> {
     pub scene_color: &'a wgpu::TextureView,
     /// Format of `scene_color`.
     pub scene_color_format: wgpu::TextureFormat,
+    /// Identity of `scene_color`: equal values mean the same view, so a
+    /// bind group referencing `scene_color` can be cached and re-created
+    /// only when this changes (see
+    /// [`FullscreenPass::bind_group`](crate::FullscreenPass::bind_group)).
+    ///
+    /// It changes whenever the engine-owned intermediate texture is
+    /// re-created (first use, resize, intermediate format or sample-count
+    /// change, [`Renderer::trim`](crate::Renderer::trim), device loss) and
+    /// on every frame that renders the main pass straight into the
+    /// caller's target, whose view the renderer cannot track (a surface
+    /// hands out a new texture every frame). It never repeats a value for
+    /// a different view during the renderer's lifetime.
+    pub scene_color_generation: u64,
     /// The frame globals bind group (`@group(0)` of every material).
     pub frame_globals: &'a wgpu::BindGroup,
     /// Layout of `frame_globals`, for application pipelines that want to
@@ -69,7 +84,12 @@ impl FrameContext<'_> {
 
 /// Application callbacks invoked while a frame is encoded. All methods
 /// have no-op defaults.
-pub trait FrameHooks {
+///
+/// Hooks are `'static` ([`Any`]), so hooks installed in an
+/// [`Engine`](crate::Engine) stay reachable by their concrete type through
+/// [`Engine::hooks`](crate::Engine::hooks) and
+/// [`Engine::hooks_mut`](crate::Engine::hooks_mut).
+pub trait FrameHooks: Any {
     /// If `Some(format)`, the main pass renders into an engine-owned
     /// intermediate texture of that format (exposed as
     /// [`FrameContext::scene_color`]) and [`FrameHooks::after_main_pass`]

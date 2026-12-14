@@ -21,9 +21,11 @@ cargo run --release -p engine-examples --bin benchmark -- --warmup 50 --samples 
 | `--msaa S` | 4 | requested MSAA sample count |
 | `--json PATH` | | also write JSON |
 
-Measured: engine initialisation (first in process, and repeated), scene
-creation, first frame (including pipeline creation), steady-state encode
-time and GPU submission (`flush` + `submit` + `poll(Wait)`) for 1 000 static
+Every measurement drives a headless `Engine`. Measured: engine
+initialisation (first in process, and repeated), scene creation, first
+frame (including pipeline creation), steady-state encode time
+(`RenderStats::encode_time`) and GPU submission (`RenderStats::submit_time`,
+i.e. `flush` + `submit`, plus the blocking wait for the GPU) for 1 000 static
 nodes, 1 000 moving nodes and 10 000 instances, resource uploads (100k-vertex
 mesh, 1024² texture: CPU mip chain and first frame using it), offscreen
 target resize, continuous-rendering throughput, on-demand idle ticks per

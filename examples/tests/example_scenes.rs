@@ -177,9 +177,19 @@ fn custom_shader_reacts_to_buffer_compute_and_post_processing() {
     save("custom_shader_flat", &flat);
     assert!(diff_count(&base, &flat, 10) > 1000, "amplitude change");
     h.example.amplitude = 1.0;
+    // Three frames at one size: the post pass made its bind group once.
+    let hooks = h
+        .engine
+        .hooks::<custom_shader::FieldHooks>()
+        .expect("the example's hooks");
+    let pass = hooks.post_pass().expect("post pass created");
+    assert_eq!(pass.bind_groups_created(), 1);
 
     // Post-processing off: different image, brighter corners (no vignette).
-    h.example.toggles.post.set(false);
+    h.engine
+        .hooks_mut::<custom_shader::FieldHooks>()
+        .expect("the example's hooks")
+        .post = false;
     let plain = render_at(&mut h, 2.6);
     save("custom_shader_no_post", &plain);
     assert!(
@@ -200,7 +210,11 @@ fn custom_shader_reacts_to_buffer_compute_and_post_processing() {
     let Some(mut no_compute) = headless::<custom_shader::CustomShader>(W, H) else {
         return;
     };
-    no_compute.example.toggles.compute.set(false);
+    no_compute
+        .engine
+        .hooks_mut::<custom_shader::FieldHooks>()
+        .expect("the example's hooks")
+        .compute = false;
     let without = render_at(&mut no_compute, 2.6);
     save("custom_shader_no_compute", &without);
     assert!(

@@ -8,7 +8,7 @@ procedural meshes standing on a ground plane, rendered in
 |---|---|
 | `1`–`5` | sphere, torus, cylinder, cube, plane |
 | `0` | the model given with `--model` |
-| `F` | frame the bounds (`OrbitController::frame_aabb`) |
+| `F` | frame the bounds (`OrbitController::frame_aabb`; exact bounds of the placed meshes from `MeshData::bounds_transformed`) |
 | `O` | toggle perspective / orthographic |
 | left-drag / right-drag (shift + drag) / scroll | orbit / pan / zoom |
 

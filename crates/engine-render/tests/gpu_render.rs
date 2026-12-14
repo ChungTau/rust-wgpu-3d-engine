@@ -260,8 +260,14 @@ fn msaa_smooths_edges() {
             Material::unlit(Color::WHITE),
             Mat4::from_rotation_z(0.5),
         );
+        let before = engine.sample_count();
         let image = render(&mut engine);
-        Some((image, engine.renderer().effective_sample_count()))
+        assert_eq!(
+            engine.sample_count(),
+            before,
+            "known before the first frame"
+        );
+        Some((image, engine.sample_count()))
     };
     let Some((aliased, one)) = render_with(1) else {
         return;
