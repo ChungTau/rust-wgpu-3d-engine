@@ -1,0 +1,23 @@
+# Rust build output (Cargo.lock is intentionally committed)
+target/
+
+# macOS
+.DS_Store
+
+# Xcode / Swift
+.build/
+build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcframework
+.swiftpm/
+
+# Secrets and signing material
+.env
+.env.*
+*.p12
+*.mobileprovision
+
+# Generated output
+out/

@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["crates/engine-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ChungTau/rust-wgpu-3d-engine"
+
+[workspace.dependencies]
+glam = { version = "0.34.3", default-features = false, features = ["std", "bytemuck"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
