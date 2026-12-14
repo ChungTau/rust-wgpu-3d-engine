@@ -27,7 +27,7 @@ Platform-independent and GPU-free, with `#![forbid(unsafe_code)]`. It contains e
 
 ### Scene and renderer
 
-`Scene` is a CPU-only description of what to draw: meshes, textures, shaders, storage buffers, materials, nodes, a camera, two lights and a clear colour. It is `Send`, never touches a device, and can be built or edited on any thread before a device exists. Every resource is addressed by a generational handle (`MeshHandle`, `TextureHandle`, ...). Every mutation bumps `Scene::revision`, which drives on-demand rendering.
+`Scene` is a CPU-only description of what to draw: meshes, textures, shaders, storage buffers, materials, nodes, a camera, two lights and a clear colour. It is `Send`, never touches a device, and can be built or edited on any thread before a device exists. Every resource is addressed by a generational handle (`MeshHandle`, `TextureHandle`, ...). Every change bumps `Scene::revision`, which drives on-demand rendering; setters given a value equal to the current one change nothing and leave it alone (the `_mut` accessors always bump it).
 
 `Renderer` realises a scene on a device. It keeps GPU mirrors of scene resources keyed by slot and generation, creates them lazily on encode, and re-uploads only what changed (per-resource revisions and dirty byte ranges). Because the scene owns the CPU copies, the whole GPU state can be dropped and rebuilt on a new device. See [resource-lifecycle.md](resource-lifecycle.md).
 
@@ -80,7 +80,7 @@ Shader inputs that a mesh does not provide read constant defaults supplied by an
 
 1. Return `DeviceLost` if the device is lost. If the scene revision differs from the last rendered one, request a frame.
 2. Ask the `FrameScheduler`. On-demand with nothing pending, paused, or too soon for the pacing cap: skip, touching nothing on the GPU. A zero-sized target is skipped too.
-3. Set the shader time and, for a surface, acquire the next texture (an outdated or lost surface is reconfigured and retried; a timeout or an occluded window skips the frame and keeps the request).
+3. Set the scene time from `now` (which is what shaders see as the frame time) and, for a surface, acquire the next texture (an outdated or lost surface is reconfigured and retried; a timeout or an occluded window skips the frame and keeps the request).
 4. `Renderer::encode`:
    - validate the target size against the device limit;
    - create or update GPU mirrors of changed scene resources, staging their bytes;
@@ -89,9 +89,9 @@ Shader inputs that a mesh does not provide read constant defaults supplied by an
    - stage the instance records for all draws in one buffer, and the frame globals;
    - run `FrameHooks::before_main_pass`, the main render pass, then `FrameHooks::after_main_pass`.
 5. `UploadQueue::flush`, `queue.submit`, present. If encoding failed, discard the staged writes.
-6. Report `FrameOutcome::Rendered(FrameStats)` or `Skipped(SkipReason)`.
+6. Report `FrameOutcome::Rendered(RenderStats)` or `Skipped(SkipReason)`. `RenderStats` includes the CPU time of `encode` (`encode_time`) and of the flush and submit (`submit_time`). It is distinct from `engine_core::FrameStats`, the scheduler's statistics.
 
-Headless engines render into an internal `OffscreenTarget` instead of a surface. `Engine::render_to(&target)` and `render_to_image` render immediately, ignoring the scheduler.
+Headless engines render into an internal `OffscreenTarget` instead of a surface. `Engine::render_to(&target)` and `render_to_image` render immediately, ignoring the scheduler, at the engine's scene time (`Engine::time`, set with `set_time` or by the last rendered `render_frame`). `render_to_image` keeps its target and reuses it for later calls of the same size. Without a surface nothing presents frames, so every headless submission is followed by one non-blocking device poll; `Engine::maintain` does the same on request.
 
 ## engine-ios: the Apple host
 
@@ -144,8 +144,8 @@ Using the ABI directly, and the Swift package built on it, are described in [swi
 | `VertexSemantic::Custom` attributes | Per-vertex data the engine does not interpret (locations 5..=10). |
 | Application storage buffers (`Scene::add_buffer`, `Material::with_buffer`) | Read-only data tables in `@group(2)`, rewritten from the CPU or written by compute. |
 | `RawBindGroup` | A complete application-built `@group(2)`. |
-| `FrameHooks` | Code that runs inside the frame's encoder before and after the main pass. |
-| `FullscreenPass` | Post-processing: a fullscreen triangle with your fragment shader. |
+| `FrameHooks` | Code that runs inside the frame's encoder before and after the main pass. Installed hooks are reachable by type (`Engine::hooks`, `hooks_mut`, `take_hooks`). |
+| `FullscreenPass` | Post-processing: a fullscreen triangle with your fragment shader. The pass owns the sRGB output encoding and caches pipelines per output format. |
 | `ComputeTask` | Compute dispatches from hooks. |
 | `ModelLoader` trait | Loaders for other model formats; the output is plain `ModelData`. |
 | `Painter` trait (Apple host) | A different renderer behind the host's lifecycle machinery. |

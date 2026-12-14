@@ -6,7 +6,7 @@ Dated 2026-12-15. This is a record of what the maintainers ran, on the machines 
 
 | | |
 |---|---|
-| Mac | Apple M5 Pro, macOS 27.0.1, Xcode 27.2, Swift 6.4.2, Rust 1.98.1 |
+| Mac | Apple M5 Pro, macOS 27.0.1, Xcode 27.2, Swift 6.4.2, Rust 1.98.1 (and 1.87.0 for the MSRV checks) |
 | iOS simulator | iPhone 18 Pro, iOS 27.0 (arm64) |
 | Physical device | iPhone 18 Pro, iOS 27.2.1 |
 
@@ -36,16 +36,18 @@ Dated 2026-12-15. This is a record of what the maintainers ran, on the machines 
 | Intel Macs | NOT RUN |
 | Linux, Windows, Android, Web at run time | NOT RUN |
 | GitHub Actions workflow | PASS on the first push, except the advisory check (see below) |
-| MSRV 1.87 | NOT RUN (declared, untested) |
+| MSRV 1.87 | PASS: `cargo check` on 1.87.0 for macOS, `x86_64-unknown-linux-gnu`, `aarch64-apple-ios` and the `gltf` feature; tests on 1.87.0 were run before the renderer API change (see below) |
+
+The simulator, device and Swift results in this record predate the renderer API change of the same day (see [CHANGELOG.md](../CHANGELOG.md)). Their re-run is recorded under [Re-run after the API changes](#re-run-after-the-api-changes) when available.
 
 ## Evidence
 
 ### Rust, macOS (real Metal)
 
-`W3D_REQUIRE_GPU=1 cargo test --workspace`: all passed.
+`W3D_REQUIRE_GPU=1 cargo test --workspace`: 448 tests, all passed.
 
-- engine-core: 136 unit tests and 5 doc tests.
-- engine-render: 63 unit tests, 30 GPU integration tests (4 files) and 1 doc test.
+- engine-core: 137 unit tests and 5 doc tests.
+- engine-render: 64 unit tests, 39 GPU integration tests in 5 files (`gpu_api` 8, `gpu_custom` 8, `gpu_deferred_uploads` 1, `gpu_lifecycle` 10, `gpu_render` 12) and 1 doc test.
 - engine-ios: 175 unit tests and 1 real-Metal lifecycle scenario.
 - engine-ffi: 4 unit tests, 5 header-conformance tests and 1 real-Metal end-to-end test through the C ABI.
 - examples: 9 unit tests and 7 scene regression tests.
@@ -53,6 +55,17 @@ Dated 2026-12-15. This is a record of what the maintainers ran, on the machines 
 `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo build --workspace --release` passed.
 
 Header conformance: every function declared in the header has a definition and vice versa; struct layouts, enum values and constants were compared against a C compile of the header; the header compiles as C99 with `-Wall -Wextra -Wpedantic -Werror` and as C++.
+
+### MSRV (Rust 1.87.0)
+
+The workspace declares `rust-version = "1.87"`. It was checked with a Rust 1.87.0 toolchain and the committed `Cargo.lock`, in which `ordered-float` is pinned to 5.4.0 and `image` to 0.25.9 (their newer releases need Rust 1.90 and 1.88 respectively):
+
+- `cargo check --workspace --all-targets --locked` passed for macOS and for `x86_64-unknown-linux-gnu`;
+- `cargo check -p engine-examples --features gltf` passed;
+- `cargo check -p engine-ffi --target aarch64-apple-ios` passed;
+- the full test suite passed on macOS with real Metal on 1.87.0, before the renderer API change (437 tests at that point). After the API change the 1.87.0 runs were `cargo check` only; the 448-test run above used the pinned toolchain (1.98.1).
+
+Nothing was run on 1.87.0 on Linux. The CI workflow has an `msrv` job that runs the workspace check and the `gltf` check with `--locked` on macOS and Ubuntu; it was added after the first workflow run recorded below, and has not run yet.
 
 ### Cross-compilation
 
@@ -84,6 +97,10 @@ The built-in self-test passed (13 steps): reach running; 120 presented frames; o
 
 **Presentation.** In continuous mode in the demo scene (8 draw calls, 79 instances, 9 786 triangles, MSAA 4), presentation ran at 120 frames per second (ProMotion). In on-demand mode an idle scene committed nothing. 7 Metal command buffers were committed per presented frame, the same on macOS and the simulator; all seven are created by wgpu (see [performance.md](performance.md)).
 
+### Re-run after the API changes
+
+Pending.
+
 ## Continuous integration
 
 The workflow ran on the first push to `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, and the `cargo-deny` licence, ban and source checks all passed. The separate GPU job passed on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests ran there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.
@@ -103,4 +120,4 @@ Under `xcodebuild test` on the simulator, Xcode's Thread Performance Checker pri
 - The x86_64 simulator slice at run time.
 - Intel Macs.
 - Linux, Windows, Android and Web at run time.
-- MSRV 1.87 (declared, untested).
+- Tests on Rust 1.87.0 after the renderer API change (only `cargo check` was run on 1.87.0 after it), and Rust 1.87.0 on Linux beyond `cargo check`.

@@ -59,7 +59,7 @@ cd rust-wgpu-3d-engine
 cargo run -p engine-examples --bin triangle
 ```
 
-The toolchain is pinned by [`rust-toolchain.toml`](rust-toolchain.toml); rustup installs it on first use. A GPU with Metal, Vulkan or DirectX 12 support is required to run the examples.
+The toolchain is pinned by [`rust-toolchain.toml`](rust-toolchain.toml); rustup installs it on first use. The minimum supported Rust version is 1.87 (`rust-version` in the manifest), verified with the committed `Cargo.lock`: it pins `ordered-float` and `image`, whose newer releases need a newer compiler. A GPU with Metal, Vulkan or DirectX 12 support is required to run the examples.
 
 A headless program that renders a cube and reads the pixels back, using `engine-render` as a dependency:
 

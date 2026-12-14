@@ -23,7 +23,9 @@ let mut engine = Engine::with_surface(window, (width, height), &GpuConfig::defau
 
 `EngineConfig` holds `RenderSettings` (MSAA sample count, default 4; depth format, default `Depth32Float`), the `RenderMode`, `FramePacing`, the headless target size and format (default 640x480 `Rgba8UnormSrgb`) and `SurfaceConfig` (present mode, sRGB preference, frame latency). `GpuConfig` selects backends, power preference, limits and required features. The defaults use the primary backends and downlevel limits (portable across mobile and desktop GPUs).
 
-The main loop methods are `resize(w, h)`, `render_frame(now)`, `needs_frame()`, `request_frame()`, `pause()`/`resume()`, `scene()`/`scene_mut()`, `take_errors()`, `recover_device()` and `replace_surface(surface)`. `now` is a monotonic `Duration`; it is also what shaders see as the frame time.
+The main loop methods are `resize(w, h)`, `render_frame(now)`, `needs_frame()`, `request_frame()`, `pause()`/`resume()`, `scene()`/`scene_mut()`, `take_errors()`, `recover_device()` and `replace_surface(surface)`. `now` is a monotonic `Duration`; when `render_frame` actually renders, it also becomes the scene time that shaders see.
+
+Read-only state: `config()` returns the `EngineConfig` as changed by `set_render_mode` and `set_pacing` (its `render.sample_count` is the requested count), `render_mode()` the current mode, and `sample_count()` the MSAA sample count frames are rendered with. The count is resolved against the device when the engine is created, so it is known before the first frame and is never 0; it can change after `replace_surface`, `set_hooks` (a different intermediate format) or `recover_device`. The scene time is `time()` (seconds) and `set_time(seconds)`; see [Offscreen rendering](#offscreen-rendering).
 
 Engines are built from a context when you need to create the device yourself: `Engine::from_context`, `GpuContext::from_parts`.
 
@@ -48,7 +50,7 @@ assert!(scene.node(node).is_some());
 
 A stale handle never panics and never aliases a different resource. Handles can be converted to and from `u64` (`to_bits`, `from_bits`, never 0 for a live handle) for foreign interfaces. Details: [resource-lifecycle.md](resource-lifecycle.md).
 
-Every mutation bumps `Scene::revision()`, including the `*_mut` accessors (`camera_mut`, `node_mut`, `material_mut`), which assume you changed something.
+Mutations bump `Scene::revision()`, which drives on-demand rendering. The setters compare the new value with the current one: an equal value changes nothing and does not bump the revision, and they return whether anything changed. This holds for `set_camera`, `set_ambient`, `set_directional`, `set_clear_color`, `set_retention`, `set_node`, `set_node_transform`, `set_node_tint`, `set_node_visible`, `set_node_mesh`, `set_node_material`, `set_node_instances`, `set_material`, `set_material_color`, `set_material_params`, `set_material_texture`, `set_material_render_state`, `update_buffer` and `update_mesh_vertices`, so code that runs every tick can call them without defeating on-demand mode. The `*_mut` accessors (`camera_mut`, `node_mut`, `material_mut`) assume you changed something and always bump the revision. `mark_changed()` bumps it without changing anything.
 
 ## Meshes and vertex layouts
 
@@ -69,7 +71,7 @@ let quad = MeshBuilder::new()
 let handle = scene.add_mesh(quad)?;
 ```
 
-`build_standard()` produces the standard layout and fills missing attributes. `.custom(id, format, location, bytes)` adds an application-defined attribute (see [custom-rendering.md](custom-rendering.md#custom-vertex-attributes)). `MeshData` offers `bounds()`, `compute_flat_normals`, `compute_smooth_normals`, `compute_tangents`, `flip_winding` and `transform(&Mat4)`.
+`build_standard()` produces the standard layout and fills missing attributes. `.custom(id, format, location, bytes)` adds an application-defined attribute (see [custom-rendering.md](custom-rendering.md#custom-vertex-attributes)). `MeshData` offers `bounds()`, `bounds_transformed(&Mat4)`, `compute_flat_normals`, `compute_smooth_normals`, `compute_tangents`, `flip_winding` and `transform(&Mat4)`. `bounds_transformed` returns the exact box of the transformed vertices (`None` for a mesh without positions) and visits every vertex; `Aabb::transformed` is cheaper but conservative: it encloses the transformed box, which grows under rotation.
 
 `add_mesh` validates the mesh and rejects attributes at locations above 10 (11 to 15 carry instance data). For vertices that change often, add the mesh as dynamic and patch it:
 
@@ -107,10 +109,10 @@ let custom_state = scene.add_material(Material::lit(Color::WHITE).with_render_st
     ..RenderState::default()
 }))?;
 
-// Change a built-in material's colour later (this bumps the scene revision).
-if let Some(material) = scene.material_mut(glass) {
-    material.set_base_color(Color::rgb(1.0, 0.0, 0.0));
-}
+// Change a built-in material's colour later. Returns whether it changed;
+// an equal colour leaves the scene revision alone.
+let changed = scene.set_material_color(glass, Color::rgb(1.0, 0.0, 0.0))?;
+assert!(changed);
 ```
 
 Opaque materials create pipelines without a blend state. Blended materials (`AlphaBlend`, `Premultiplied`, `Additive`) are drawn after all opaque draws, sorted back to front, with depth writes off. `with_alpha_cutoff(c)` enables alpha testing on the built-in shaders. Colours are linear; `Color::from_srgb` converts from sRGB ([coordinate-systems.md](coordinate-systems.md#colour)).
@@ -162,10 +164,8 @@ let instances = (0..100)
     .collect();
 let node = scene.add_node(Node::new(mesh, material).with_instances(instances));
 
-scene.set_node_transform(node, Mat4::from_rotation_y(0.3))?;
-if let Some(node) = scene.node_mut(node) {
-    node.visible = false;
-}
+scene.set_node_transform(node, Mat4::from_rotation_y(0.3))?; // true: it changed
+scene.set_node_visible(node, false)?;
 ```
 
 Nodes are flat: there is no parent-child hierarchy. Compose transforms in application code. Nodes of the same mesh and material that sort next to each other are merged into one instanced draw automatically.
@@ -228,13 +228,22 @@ match engine.render_frame(now)? {
 }
 ```
 
-In `OnDemand` mode, any scene mutation, `resize`, `request_frame`, `resume` or `set_hooks` causes a frame; with none pending, `render_frame` returns `Skipped(SkipReason::Idle)` without touching the GPU. `Continuous` draws on every call. `Engine::submissions()` counts command-buffer submissions, which makes "idle means idle" testable. `FrameOutcome::Rendered` carries `FrameStats`: draw calls, instances, triangles, nodes drawn and skipped, pipeline switches and creations, bytes staged, and the MSAA sample count in use.
+In `OnDemand` mode, any scene mutation, `resize`, `request_frame`, `resume`, `set_hooks`, `take_hooks` or a successful `hooks_mut` causes a frame; with none pending, `render_frame` returns `Skipped(SkipReason::Idle)` without touching the GPU. `Continuous` draws on every call. `Engine::submissions()` counts command-buffer submissions, which makes "idle means idle" testable. `FrameOutcome::Rendered` carries `RenderStats`: draw calls, instances, triangles, nodes drawn and skipped, pipeline switches and creations, bytes staged, the MSAA sample count in use, and two CPU timings: `encode_time` (inside `Renderer::encode`, up to and including `CommandEncoder::finish`) and `submit_time` (the engine flushing the upload queue and calling `Queue::submit`). `submit_time` does not include waiting for the GPU, surface acquisition or presentation, and is zero when you call `Renderer::encode` yourself. `engine_render::RenderStats` is distinct from `engine_core::FrameStats`, the scheduler's statistics.
 
 `FrameScheduler` (in `engine-core`) is available on its own for hosts that drive their own loop; `Engine::scheduler()` exposes its statistics (idle, paused, paced and dropped ticks).
 
 ## Offscreen rendering
 
-`Engine::render_to_image(w, h)` renders the scene into a new target and reads it back. For repeated renders or custom formats, use an `OffscreenTarget`:
+`Engine::render_to_image(w, h)` renders the scene now, ignoring the scheduler, into a target of `EngineConfig::headless_format` and reads it back (blocking). The target is kept and reused by later calls of the same size (`image_target()` returns it); a different size replaces it, and `release_image_target()` or `trim()` frees it.
+
+Headless rendering (`render_to`, `render_to_image`) draws at the engine's scene time, `Engine::time()`: set it with `set_time(seconds)` before rendering to get a reproducible image of a time-dependent shader. `render_frame` sets the scene time from its `now` only when it renders a frame (a skipped tick leaves it alone). Headless submissions poll the device once without blocking, so a headless loop needs no polling of its own; `Engine::maintain()` does the same on request, for an idle engine with work in flight.
+
+```rust
+engine.set_time(1.5);
+let image = engine.render_to_image(256, 256)?;
+```
+
+For rendering into a target of your own or in a custom format, use an `OffscreenTarget`:
 
 ```rust
 use engine_render::{wgpu, OffscreenTarget};
@@ -261,7 +270,9 @@ uploads.flush(context.queue());
 context.queue().submit([encoded.commands]);
 ```
 
-`FrameTarget` describes the colour view. `Renderer::set_time` sets the time that shaders see. `Renderer::take_errors` returns per-frame problems that did not stop the frame (pipeline creation failures, unavailable resources, invalid materials); a failing node is skipped and counted in `FrameStats::nodes_skipped`.
+`FrameTarget` describes the colour view. `Renderer::set_time` sets the time that shaders see. `Renderer::take_errors` returns per-frame problems that did not stop the frame (pipeline creation failures, unavailable resources, invalid materials); a failing node is skipped and counted in `RenderStats::nodes_skipped`.
+
+`Renderer::sample_count()` returns the MSAA count of the last encoded frame, or the one found by `resolve_sample_count`, and `None` if neither is known yet. `Renderer::resolve_sample_count(&mut self, &Device, TextureFormat) -> u32` finds the count for a target format without rendering (the requested count stepped down while the device rejects the format). `Engine` calls it for you when it is created.
 
 ## Errors
 

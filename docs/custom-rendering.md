@@ -224,34 +224,51 @@ The layout is part of the pipeline layout, so the shader's `@group(2)` declarati
 `FrameHooks` run inside the frame's command encoder. Install them with `Engine::set_hooks(Box<dyn FrameHooks>)`, or pass them to `Renderer::encode`.
 
 ```rust
-pub trait FrameHooks {
+pub trait FrameHooks: Any {
     fn intermediate_format(&self) -> Option<wgpu::TextureFormat> { None }
     fn before_main_pass(&mut self, ctx: &mut FrameContext<'_>) {}
     fn after_main_pass(&mut self, ctx: &mut FrameContext<'_>) {}
 }
 ```
 
-`FrameContext` gives a hook the device, the command encoder, the `UploadQueue`, the output view and format, the size, the scene colour view and format, the frame-globals bind group and its layout (for application pipelines that want the same globals), the scene, the time and frame index, and accessors for scene buffers, textures and vertex buffers.
+`FrameContext` gives a hook the device, the command encoder, the `UploadQueue`, the output view and format, the size, the scene colour view and format, the frame-globals bind group and its layout (for application pipelines that want the same globals), the scene, the time and frame index, and accessors for scene buffers, textures and vertex buffers. `scene_color_generation` identifies the scene colour view: equal values mean the same view (see [Post-processing](#post-processing-with-a-fullscreen-pass)).
 
 Rules:
 
 - **Writes go through `ctx.uploads`**, never the queue. They are performed before the frame's command buffer executes.
 - **Create GPU objects lazily from `ctx.device`** on first use (as the example does), and recreate them if the device changes.
-- **Hook state is invisible to the scene.** Changing it does not bump the scene revision. In on-demand mode, call `engine.request_frame()` after changing state a hook depends on.
-- **Installed hooks cannot be accessed again.** `set_hooks` takes ownership and there is no getter. To change hook state from the application, share it (the example shares an `Rc<Toggles>` of `Cell<bool>` flags).
+- **Hook state is invisible to the scene.** Changing it does not bump the scene revision. In on-demand mode, call `engine.request_frame()` after changing state a hook depends on, or change it through `Engine::hooks_mut`, which requests the frame itself.
+- **Installed hooks stay reachable by their type.** `FrameHooks` requires `Any`, so `Engine::hooks::<T>()` and `Engine::hooks_mut::<T>()` return the installed hooks if they are a `T` (otherwise `None`), and `Engine::take_hooks()` removes them and installs `NoHooks`. There is no need to share state through `Rc`/`Cell`:
+
+  ```rust
+  struct Toggles {
+      enabled: bool,
+  }
+  impl FrameHooks for Toggles {}
+
+  fn toggle(engine: &mut Engine) {
+      engine.set_hooks(Box::new(Toggles { enabled: true }));
+      if let Some(hooks) = engine.hooks_mut::<Toggles>() {
+          hooks.enabled = false; // also requests a frame
+      }
+      assert!(engine.hooks::<Toggles>().is_some_and(|h| !h.enabled));
+  }
+  ```
+
 - **Device loss** drops the renderer's GPU objects but not yours; objects owned by hooks must be recreated by the application.
 
 ## Post-processing with a fullscreen pass
 
 If `intermediate_format` returns `Some(format)`, the main pass renders (and resolves MSAA) into an engine-owned single-sampled intermediate texture of that format, exposed as `ctx.scene_color`. The hook's `after_main_pass` is then responsible for writing `ctx.output_view`: if it does not, the target is left unwritten. Use a linear, filterable, MSAA-resolvable format such as `Rgba16Float`.
 
-`FullscreenPass` draws one triangle over the target with your fragment shader. The engine prepends `FULLSCREEN_VERTEX_WGSL`, which provides the vertex entry point `vs_fullscreen` and the input struct `FullscreenVertex { position, uv }`, with `uv` in 0..1 and its origin at the top-left.
+`FullscreenPass` draws one triangle over the target with your fragment shader. Before your source, the pass prepends `FULLSCREEN_VERTEX_WGSL` (the vertex entry point `vs_fullscreen` and the input struct `FullscreenVertex { position, uv }`, with `uv` in 0..1 and its origin at the top-left) and `FULLSCREEN_OUTPUT_WGSL` (the output helpers below).
 
 ```rust
 use engine_render::{wgpu, FullscreenPass, FullscreenPassDesc};
 
 struct Invert {
     pass: Option<FullscreenPass>,
+    sampler: Option<wgpu::Sampler>,
 }
 
 impl FrameHooks for Invert {
@@ -269,7 +286,7 @@ impl FrameHooks for Invert {
                     @fragment
                     fn fs_main(v: FullscreenVertex) -> @location(0) vec4<f32> {
                         let c = textureSample(scene_color, scene_sampler, v.uv);
-                        return vec4<f32>(1.0 - c.rgb, 1.0);
+                        return fullscreen_output(vec4<f32>(1.0 - c.rgb, 1.0));
                     }",
                 fragment_entry: None,
                 format: ctx.output_format,
@@ -278,28 +295,40 @@ impl FrameHooks for Invert {
             };
             self.pass = FullscreenPass::new(ctx.device, &desc).ok();
         }
-        let Some(pass) = &self.pass else { return };
-        let sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor::default());
-        let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("invert"),
-            layout: &pass.bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(ctx.scene_color) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
-            ],
+        let Some(pass) = &mut self.pass else { return };
+        let Some(layout) = pass.bind_group_layout(0).cloned() else { return };
+        let sampler = self
+            .sampler
+            .get_or_insert_with(|| ctx.device.create_sampler(&wgpu::SamplerDescriptor::default()));
+        // Re-created only when the scene colour view changes.
+        let group = pass.bind_group(ctx.scene_color_generation, |_| {
+            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("invert"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(ctx.scene_color) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+                ],
+            })
         });
-        pass.draw(ctx.encoder, ctx.output_view, &[&group], None);
+        if let Err(error) = pass.draw_to_output(ctx, &[&group], None) {
+            eprintln!("invert pass failed: {error}");
+        }
     }
 }
 
-engine.set_hooks(Box::new(Invert { pass: None }));
+engine.set_hooks(Box::new(Invert { pass: None, sampler: None }));
 ```
 
-(The snippet creates a sampler and bind group every frame for brevity. Cache them in a real hook.)
+**The pass owns sRGB output encoding.** The built-in material shaders call `encode_output`, which reads a frame-globals flag. A `FullscreenPass` has its own mechanism: it defines `const FULLSCREEN_ENCODE_SRGB: bool` per target format and provides `fullscreen_output(color: vec4<f32>) -> vec4<f32>` (and `fullscreen_linear_to_srgb`). The constant is `true` for `Rgba8Unorm`, `Bgra8Unorm` and `Rgb10a2Unorm` targets (the same rule as the built-in shaders, `engine_render::needs_manual_srgb`) and `false` for sRGB and float targets. A fragment shader that returns `fullscreen_output(linear_colour)` writes correct colours to every target, and the pass keeps one pipeline per output format, created the first time it draws into that format. The application generates no shader variants and does not rebuild the pass when the output format changes. A shader that returns its colour without `fullscreen_output` writes it unchanged, which is correct only for targets that need no encoding (sRGB or float formats). The scene colour read from the intermediate texture is linear.
 
-**sRGB is your responsibility in post passes.** The built-in shaders call `encode_output`, which looks at a frame-globals flag. A `FullscreenPass` reads linear data from the intermediate texture and writes to `ctx.output_format`: if that format is not sRGB (`!ctx.output_format.is_srgb()`), the fragment shader must apply the sRGB transfer function itself. The example does this by prepending `const ENCODE_SRGB: bool = ...;` to its fragment shader source; the invert snippet above does not encode and so would look wrong on a non-sRGB target.
+**Bind groups.** `FullscreenPass::bind_group(key, create)` caches one bind group under a `u64` key and calls `create` (which receives the pass) only when the key differs from the cached one; `bind_groups_created()` counts the creations. `FrameContext::scene_color_generation` is the key for groups that bind `ctx.scene_color`: it changes whenever the engine re-creates the intermediate texture (first use, resize, change of intermediate format or sample count, `Renderer::trim`, device loss), and it never repeats for a different view. When `intermediate_format` returns `None` the main pass renders straight into the caller's target, whose view the renderer cannot track (a surface hands out a new texture every frame), so the generation changes on every such frame and a cached group is re-created each time. A hook that wants a stable key should use an intermediate format.
 
-`FullscreenPass::new` validates the WGSL on the CPU and returns a `ShaderError` for invalid shaders or pipelines the device rejects. The pipeline is created for one output format; recreate it if the format changes (as the example does by comparing `FullscreenPass::format()`).
+**Drawing.** `FullscreenPass::draw_to_output(ctx, groups, clear)` draws into `ctx.output_view` in `ctx.output_format`. For another target use `draw(device, encoder, view, format, groups, clear)`, whose `format` is the target's format; `clear` is `Some(colour)` to clear first and `None` to load. Both return `Result<(), ShaderError>`: a pipeline the device rejects for a format is reported there, and not retried. `prepare(device, format)` creates a format's pipeline ahead of time; `formats()` and `pipeline(format)` inspect what exists. `bind_group_layout(index)` returns `None` past the last group.
+
+**Layouts.** With `bind_group_layouts: None`, the pass derives the layouts from the fragment shader (fragment visibility; a float texture that is sampled with a sampler is filterable, one that is only loaded is not). Derivation does not support storage textures or external textures: pass explicit layouts in `FullscreenPassDesc::bind_group_layouts` for those (for example one that includes `FrameContext::frame_globals_layout`).
+
+`FullscreenPass::new` validates the WGSL on the CPU and returns a `ShaderError` for invalid shaders or pipelines the device rejects for `desc.format`. A pass belongs to the device it was created on; create a new one after device loss.
 
 ## Compute tasks
 
@@ -348,6 +377,6 @@ Compute requires a device with compute support; `GpuContext::capabilities().comp
 2. **Custom vertex attributes.** The tiled mesh (8x8 flat tiles, 16x16 quads each) is built with `MeshBuilder` and two `.custom(...)` streams: `field` (`Float32x2`, location 5, the position inside the tile) and `tile` (`Uint32`, location 6, the tile index). The vertex shader declares `@location(5) field: vec2<f32>` and `@location(6) tile: u32`.
 3. **Application storage buffer.** The displacement table (time, wave directions, amplitudes and wavelengths, colour ramp) is a `Pod` struct mirrored in WGSL. Every frame, `update` calls `scene.update_buffer(table, 0, bytes_of(&table))`. The vertex shader reads it at `@group(2) @binding(0)` and displaces each vertex by the sum of the waves, deriving the normal analytically.
 4. **Compute pass.** `lift.wgsl` runs as a `ComputeTask` in `before_main_pass`. It reads the table and writes a second storage buffer (`@group(2) @binding(1)` in the material, one `vec4` per tile: lift and glow). The vertex shader reads it through the `tile` attribute, so the same frame's draw uses the compute result.
-5. **Post-processing.** `grade.wgsl` (colour grading and a vignette) runs as a `FullscreenPass` in `after_main_pass`. While post-processing is on, `intermediate_format` returns `Rgba16Float`, and the main pass renders into that engine-owned intermediate. The example prepends `ENCODE_SRGB` to the shader depending on the output format, because post passes do their own sRGB encoding.
+5. **Post-processing.** `grade.wgsl` (colour grading and a vignette) runs as a `FullscreenPass` in `after_main_pass`. While post-processing is on, `intermediate_format` returns `Rgba16Float`, and the main pass renders into that engine-owned intermediate. The shader returns `fullscreen_output(...)`, so the pass handles the sRGB encoding for whatever output format it draws into; its bind group is cached under `ctx.scene_color_generation`.
 
-The hooks hold the toggles in an `Rc<Toggles>` (`Cell<bool>` flags) shared with the example (installed hooks cannot be accessed again), create the compute task and fullscreen pass lazily from `ctx.device`, and fall back to doing nothing (after printing one error) if creation fails. Because the toggles are invisible to the scene, the key handler calls `engine.request_frame()`.
+The hooks (`FieldHooks`) own their toggles. The key handlers change them through `engine.hooks_mut::<FieldHooks>()`, which also requests the frame that shows the change. The hooks create the compute task and fullscreen pass lazily from `ctx.device`, re-create them if the device changes, and fall back to doing nothing (after printing one error) if creation fails.

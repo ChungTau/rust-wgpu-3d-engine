@@ -38,48 +38,51 @@ All numbers below were measured with `examples/benchmark` on this machine and co
 | Render target | 1920x1080, offscreen (no window, no display, no vsync) |
 | MSAA | 4 samples |
 | Build profile | release |
-| Method | Median of 150 samples after 20 warm-up frames. Cold-start rows (initialisation, scene creation, first frame) use 10 samples. Throughput rows are the median of 3 runs of 600 frames. Ranges are minimum-maximum. |
+| Method | Median of 150 samples after 20 warm-up frames. Cold-start rows (initialisation, first frame) use 10 samples. Throughput rows are the median of 3 runs of 600 frames. |
 
 ### macOS
 
-| Measurement | Median | Min-max | Samples | Note |
-|---|---:|---:|---:|---|
-| Engine initialisation, first in process | 23.30 ms | n/a | 1 | `Engine::new_headless`: instance, adapter, device, renderer, offscreen target |
-| Engine initialisation, repeated | 0.504 ms | 0.409-0.714 ms | 10 | `GpuContext::new_headless` + `Renderer::new` |
-| Scene creation, 1 000 nodes (CPU) | 0.021 ms | 0.020-0.027 ms | 10 | meshes, materials and nodes added to a `Scene` |
-| First frame, 1 000 nodes | 7.42 ms | 6.72-7.89 ms | 10 | encode + flush + submit + wait; includes uploads and 1 pipeline creation |
-| Frame encode, 1 000 static nodes | 0.043 ms | 0.035-0.050 ms | 150 | `Renderer::encode` (CPU); 24 draw calls, 1 000 instances, 435 576 triangles |
-| GPU submission, 1 000 static nodes | 0.363 ms | 0.331-1.274 ms | 150 | `flush` + `submit` + `poll(Wait)` |
-| Frame encode, 1 000 moving nodes | 0.042 ms | 0.035-0.059 ms | 150 | as above, every node transform updated each frame |
-| GPU submission, 1 000 moving nodes | 0.352 ms | 0.320-0.421 ms | 150 | |
-| Frame encode, 10 000 instances | 0.037 ms | 0.029-0.044 ms | 150 | 1 draw call, 10 000 instances, 120 000 triangles |
-| GPU submission, 10 000 instances | 0.325 ms | 0.297-0.405 ms | 150 | |
-| Upload: 100k-vertex mesh to first frame using it | 1.31 ms | 1.22-1.94 ms | 150 | `add_mesh` + encode + flush + submit + wait |
-| Upload: 1024x1024 texture, CPU mip chain | 17.77 ms | 17.57-18.13 ms | 150 | `add_texture` with 11 mip levels generated on the CPU |
-| Upload: 1024x1024 texture to first frame using it | 1.55 ms | 1.12-2.48 ms | 150 | texture and mips staged, encode + flush + submit + wait |
-| Offscreen target resize | 0.009 ms | 0.008-0.036 ms | 150 | `OffscreenTarget::resize`, alternating 1920x1080 and 1440x810 |
-| Offscreen resize and next frame | 0.402 ms | 0.298-0.731 ms | 150 | includes MSAA and depth re-allocation, 1 node |
-| Continuous throughput, 1 000 nodes | 5 003 frames/s | 4 965-5 037 | 3 runs | `Engine::render_frame` in continuous mode, 600 frames per run, every node transform updated each frame |
-| Continuous throughput, 10 000 instances | 7 452 frames/s | 7 427-7 627 | 3 runs | 600 frames per run, static scene |
-| On-demand idle ticks, 1 000 nodes | 57.6 million ticks/s | 56.7-58.0 million | 3 runs | `render_frame` on an unchanged scene; 0 submissions |
+This run was made after the renderer API changes recorded in [CHANGELOG.md](../CHANGELOG.md), with the same machine and method as the earlier run. Only medians were recorded for it; minimum and maximum values are not available, so the table has no range column.
+
+| Measurement | Median | Samples | Note |
+|---|---:|---:|---|
+| Engine initialisation, first in process | 23.95 ms | 1 | `Engine::new_headless`: instance, adapter, device, renderer, offscreen target |
+| Engine initialisation, repeated | 0.606 ms | 10 | `Engine::new_headless` again in the same process. This row used to time `GpuContext::new_headless` + `Renderer::new`; it now also creates the offscreen target and probes the sample count, so it is not comparable with earlier runs |
+| First frame, 1 000 nodes | 7.62 ms | 10 | encode + flush + submit + wait; includes uploads and 1 pipeline creation |
+| Frame encode, 1 000 static nodes | 0.041 ms | 150 | `RenderStats::encode_time` (CPU); 24 draw calls, 1 000 instances, 435 576 triangles |
+| GPU submission, 1 000 static nodes | 0.397 ms | 150 | `RenderStats::submit_time` (flush + submit) + a blocking `poll(Wait)` |
+| Frame encode, 1 000 moving nodes | 0.041 ms | 150 | as above, every node transform updated each frame |
+| GPU submission, 1 000 moving nodes | 0.353 ms | 150 | |
+| Frame encode, 10 000 instances | 0.037 ms | 150 | 1 draw call, 10 000 instances, 120 000 triangles |
+| GPU submission, 10 000 instances | 0.329 ms | 150 | |
+| Upload: 100k-vertex mesh to first frame using it | 1.30 ms | 150 | `add_mesh` + encode + flush + submit + wait |
+| Upload: 1024x1024 texture, CPU mip chain | 17.99 ms | 150 | `add_texture` with 11 mip levels generated on the CPU |
+| Upload: 1024x1024 texture to first frame using it | 1.58 ms | 150 | texture and mips staged, encode + flush + submit + wait |
+| Offscreen target resize | 0.010 ms | 150 | `OffscreenTarget::resize`, alternating 1920x1080 and 1440x810 |
+| Offscreen resize and next frame | 0.403 ms | 150 | includes MSAA and depth re-allocation, 1 node |
+| Continuous throughput, 1 000 nodes | 5 020 frames/s | 3 runs | `Engine::render_frame` in continuous mode, 600 frames per run, every node transform updated each frame |
+| Continuous throughput, 10 000 instances | 7 839 frames/s | 3 runs | 600 frames per run, static scene |
+| On-demand idle ticks, 1 000 nodes | 57.2 million ticks/s | 3 runs | `render_frame` on an unchanged scene; 0 submissions |
+
+The scene-creation row (1 000 nodes added to a `Scene`, CPU) of the earlier run was not recorded again and is not shown.
 
 Memory, as resident set size of the benchmark process:
 
 | Point | RSS |
 |---|---:|
 | Process start | 7.3 MiB |
-| After engine initialisation | 19.5 MiB |
-| After scene creation (1 000 nodes, 10 000 instances, 100k-vertex mesh, 1024x1024 texture) | 37.2 MiB |
-| After the first frame (GPU resources realised) | 54.4 MiB |
+| After engine initialisation | 19.6 MiB |
+| After scene creation (1 000 nodes, 10 000 instances, 100k-vertex mesh, 1024x1024 texture) | 37.4 MiB |
+| After the first frame (GPU resources realised) | 54.6 MiB |
 
 Example windows, run with `--frames 120` in a 1920x1280 window on a 120 Hz display, showed about 8.1-8.3 ms between presents. That is the display refresh interval: those runs are display-bound, and say nothing about the renderer's own cost.
 
 ### How to read the table
 
-- **"GPU submission" includes a blocking wait.** It measures `flush`, `submit` and a blocking `poll(Wait)`, so it contains the CPU-GPU round trip as well as GPU execution. It is the latency of one frame in isolation, not the GPU's busy time.
+- **"GPU submission" includes a blocking wait.** It is `RenderStats::submit_time` (`flush` and `submit`) plus a blocking `poll(Wait)`, so it contains the CPU-GPU round trip as well as GPU execution. It is the latency of one frame in isolation, not the GPU's busy time.
 - **Throughput rows overlap CPU and GPU work.** The frames/s rows do not wait per frame, so the CPU records the next frame while the GPU runs the previous one. Throughput therefore exceeds 1 / (encode + submission), and the two kinds of row must not be compared as if one derived from the other.
 - **Headless numbers do not transfer.** There is no window system, compositor or display in these runs, and one machine was measured. Nothing here predicts the frame time on a phone or on another GPU.
-- Encode times are CPU time on the calling thread; they exclude the GPU work and the wait.
+- Encode times are CPU time on the calling thread (`RenderStats::encode_time`); they exclude the GPU work and the wait.
 
 ### Reproducing
 

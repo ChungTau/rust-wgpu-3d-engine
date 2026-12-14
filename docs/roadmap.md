@@ -19,7 +19,6 @@ Not implemented today:
 - **iOS simulator and device:** the demo app and the Swift package were run on an iPhone 18 Pro simulator (iOS 27.0) and on a physical iPhone 18 Pro (iOS 27.2.1), including background/foreground cycles, lock/unlock and rotation. See [verification.md](verification.md) for exactly what ran. Not run: iOS versions below 27 (the binaries target iOS 15.0), iPad, the x86_64 simulator slice at run time, a system-generated memory warning (only the API path) and a real device loss (only simulated, on macOS, never observed on hardware).
 - **Linux, Windows, Android, Web:** other platforms are not runtime-tested. Linux compiles (`cargo check` of the library crates); nothing has been run there, and the build uses wgpu, which supports those backends, but this project has not exercised them. `engine-core` also checks for `wasm32-unknown-unknown`.
 - **Not on crates.io.** Use a git dependency ([getting-started.md](getting-started.md#using-the-crates-as-dependencies)).
-- **MSRV.** `rust-version = 1.87` is declared in the workspace manifest, but CI builds with the pinned toolchain only; the declared MSRV is not checked.
 
 ## Apple host
 
@@ -41,15 +40,10 @@ Not implemented today:
 
 These are behaviours that work as designed but are likely to surprise:
 
-- **The effective MSAA sample count is unknown before the first frame.** Requested samples are stepped down if the device rejects the format; `Renderer::effective_sample_count()` returns 0 until a frame has been encoded.
-- **`Engine::render_to_image` does not advance frame time.** It renders immediately and does not call `set_time`, so time-dependent shaders see the time of the last `render_frame`. It also allocates a new `OffscreenTarget` per call; hold your own target and use `render_to` for repeated renders.
-- **Installed frame hooks cannot be accessed again.** `set_hooks` takes ownership. Share state through `Rc`/`Arc` handles, and call `request_frame` after changing it in on-demand mode: hook state changes are not scene changes.
-- **Post passes handle sRGB themselves.** A `FullscreenPass` writing to a non-sRGB output must encode the colour in its shader; the built-in `encode_output` helper is not applied for you.
-- **No encode/submit timing split in `FrameStats`.** The statistics count draws, instances and resources; they do not time the CPU encode and the GPU submission. Measure around your own calls.
-- **Headless continuous loops must poll the device themselves.** Without a surface there is no presentation to pace the loop or to drive wgpu's completion callbacks; call `device.poll` yourself when rendering continuously without reading pixels back.
-- **`camera_mut`, `node_mut` and `material_mut` always bump the scene revision,** whether or not you change anything, so calling them every frame defeats on-demand rendering. Use the specific setters (`set_node_transform`, ...) or only call them when something changed.
-- **Two types called `FrameStats`.** `engine_core::FrameStats` (scheduler statistics) and `engine_render::FrameStats` (per-frame render statistics) share a name; the prelude exports the render one.
-- **`Aabb::transformed` is conservative.** It returns the axis-aligned box that encloses the transformed box, which can be larger than the tightest box for rotated content. Compute bounds from the vertices if you need a tight fit.
+- **`camera_mut`, `node_mut` and `material_mut` always bump the scene revision,** whether or not you change anything, so calling them every frame defeats on-demand rendering. The setters (`set_camera`, `set_node_transform`, `set_material_color`, ...) compare the new value with the current one and leave the revision alone when they are equal; use them in code that runs every tick.
+- **`FullscreenPass` cannot derive bind group layouts for storage textures or external textures.** With `bind_group_layouts: None`, a fragment shader that uses either is rejected; pass explicit layouts for it.
+- **A hook that renders without an intermediate texture gets a new scene-colour generation every frame.** When `FrameHooks::intermediate_format` returns `None`, the main pass renders into the caller's target, whose view the renderer cannot track (a surface hands out a new texture every frame). `FrameContext::scene_color_generation` then changes on every frame, so a bind group cached under it is re-created each frame. Use an intermediate format if the hook needs a stable key.
+- **The Apple host's scene client uses the always-marking accessors for some edits.** Material colour and parameter changes and node tint, visibility, material and instance changes are applied with `material_mut` and `node_mut`; only node transforms and the camera use the comparing setters. Frames in the host are driven by requests rather than by the scene revision, so this does not cause extra frames there. It matters only if you rely on `Scene::revision` after a host edit.
 
 ## Documentation and measurements
 

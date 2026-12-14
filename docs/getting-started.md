@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- **Rust.** The workspace pins its toolchain in [`rust-toolchain.toml`](../rust-toolchain.toml) (together with `rustfmt`, `clippy` and the iOS targets), and rustup installs it automatically the first time you run `cargo` in the repository. The workspace manifest declares a minimum supported Rust version (`rust-version`) of 1.87; builds and CI use the pinned toolchain, and the declared minimum is not checked separately.
+- **Rust.** The workspace pins its toolchain in [`rust-toolchain.toml`](../rust-toolchain.toml) (together with `rustfmt`, `clippy` and the iOS targets), and rustup installs it automatically the first time you run `cargo` in the repository. The workspace manifest declares a minimum supported Rust version (`rust-version`) of 1.87. It is verified with the committed `Cargo.lock`, which pins `ordered-float` to 5.4.0 and `image` to 0.25.9 (newer releases of these two crates need Rust 1.90 and 1.88 respectively, so a build that updates the lock file may need a newer compiler). CI checks the workspace on Rust 1.87.0 with `--locked`; development and the other CI jobs use the pinned toolchain.
 - **A GPU and driver** for a wgpu backend: Metal on macOS and iOS, Vulkan on Linux and Android, DirectX 12 on Windows. Only macOS/Metal has been run (see the [platform table](../README.md#platform-support)).
 - **Linux build dependencies.** The examples use winit. If the build fails on a Linux machine, install the usual windowing headers (for example `pkg-config libxkbcommon-dev libwayland-dev libx11-dev`). Linux builds have only been type-checked, not run.
 - For the Apple host, Xcode and the Rust iOS targets; see [swift-integration.md](swift-integration.md).
@@ -160,7 +160,7 @@ fn main() -> Result<(), RenderError> {
 }
 ```
 
-`render_to_image` returns an `ImageData` (`Rgba8UnormSrgb` with the default configuration). To save it as a PNG, encode `image.pixels` with an image crate; the `offscreen-rendering` example does this with the `png` crate (`examples/common/png_io.rs`). It writes to `out/offscreen.png`.
+`render_to_image` returns an `ImageData` (`Rgba8UnormSrgb` with the default configuration). It renders at the engine's scene time (`engine.set_time(seconds)`, 0 by default) and keeps its offscreen target for later calls of the same size, so a loop of renders does not allocate a target per call. To save it as a PNG, encode `image.pixels` with an image crate; the `offscreen-rendering` example does this with the `png` crate (`examples/common/png_io.rs`). It writes to `out/offscreen.png`.
 
 Without a GPU adapter, `Engine::new_headless` returns `RenderError::Gpu(GpuError::NoAdapter(_))` instead of panicking.
 

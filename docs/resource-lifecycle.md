@@ -20,14 +20,14 @@ Removal does not cascade. References are resolved when a frame is encoded:
 
 | Removed | Effect on what refers to it |
 |---|---|
-| mesh | Nodes using it are skipped (counted in `FrameStats::nodes_skipped`). |
+| mesh | Nodes using it are skipped (counted in `RenderStats::nodes_skipped`). |
 | material | Nodes using it are skipped. |
 | shader | Materials using it are skipped. The two built-in shaders cannot be removed (`SceneError::BuiltinShader`). |
 | texture | Materials bind the default 1x1 white texture instead. |
 | buffer | The material's group-2 binding is unavailable; the material is skipped and the problem is reported through `Renderer::take_errors`. |
 | node | It is no longer drawn. |
 
-Skipped nodes still exist in the scene; re-adding a resource does not revive an old handle, so replace the node's references (`Scene::node_mut`) or add a new node.
+Skipped nodes still exist in the scene; re-adding a resource does not revive an old handle, so replace the node's references (`Scene::set_node_mesh`, `Scene::set_node_material`) or add a new node.
 
 ### Threads
 
@@ -72,9 +72,9 @@ match engine.render_frame(now) {
 }
 ```
 
-`Engine::recover_device` creates a new adapter and device from the same instance, calls `Renderer::invalidate_device` (dropping all GPU mirrors, pipelines, samplers and attachments), discards staged uploads, recreates the surface configuration or the headless target, and requests a frame. The next frame rebuilds everything from the scene's CPU copies. What recovery does not cover:
+`Engine::recover_device` creates a new adapter and device from the same instance, calls `Renderer::invalidate_device` (dropping all GPU mirrors, pipelines, samplers and attachments), discards staged uploads, recreates the surface configuration or the headless target, frees the target kept by `render_to_image`, and requests a frame. The next frame rebuilds everything from the scene's CPU copies. What recovery does not cover:
 
-- GPU objects that you own: those created in `FrameHooks` and `RawBindGroup`s must be created again. `Engine::set_hooks` accepts a new hooks object, or the hook can detect the change.
+- GPU objects that you own: those created in `FrameHooks` and `RawBindGroup`s must be created again. `Engine::set_hooks` accepts a new hooks object, or the hook can detect the change (compare `ctx.device` with the device its objects were made with; a `FullscreenPass` belongs to one device).
 - Resources released with `ReleaseAfterUpload` (see above).
 
 If you own the loop, the pieces are `GpuContext::recreate_device`, `Renderer::invalidate_device` and `UploadQueue::discard`.
@@ -85,7 +85,7 @@ Errors that do not stop a frame are collected: `Engine::take_errors` returns the
 
 ## Memory trimming
 
-`Renderer::trim()` drops everything that is rebuilt on demand: cached pipelines and pipeline layouts, samplers, the transient attachments and the draw-list scratch capacity. Scene resources and their GPU mirrors are untouched. Call it on memory pressure; the next frame pays for re-creating what it needs (the first-frame cost in [performance.md](performance.md) includes pipeline creation).
+`Renderer::trim()` drops everything that is rebuilt on demand: cached pipelines and pipeline layouts, samplers, the transient attachments and the draw-list scratch capacity. Scene resources and their GPU mirrors are untouched. Call it on memory pressure; the next frame pays for re-creating what it needs (the first-frame cost in [performance.md](performance.md) includes pipeline creation). `Engine::trim()` does this and also frees the offscreen target that `render_to_image` keeps for reuse (`Engine::release_image_target()` frees only that target). A hook's engine-owned intermediate texture is among the transient attachments, so a trim changes `FrameContext::scene_color_generation`.
 
 To reduce resident memory further, use `ResourceRetention::ReleaseAfterUpload` and remove resources you no longer draw. On the Apple host, `memory_warning()` makes every painter trim on the render thread and draws one frame afterwards.
 
