@@ -4,11 +4,11 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, minor versions may contain breaking changes.
 
-## [Unreleased]
+## Unreleased
 
-## [0.1.0] - 2026-12-14
+## 0.1.0 - 2026-12-14
 
-Initial release.
+Initial version. Not published: no release tag, crates.io package or prebuilt binary exists.
 
 ### Added
 
@@ -26,6 +26,3 @@ Initial release.
 ### Known limitations
 
 See [docs/roadmap.md](docs/roadmap.md).
-
-[Unreleased]: https://github.com/ChungTau/rust-wgpu-3d-engine/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/ChungTau/rust-wgpu-3d-engine/releases/tag/v0.1.0
