@@ -1,0 +1,149 @@
+# rust-wgpu-3d-engine
+
+A lightweight, modular 3D rendering engine built with Rust and wgpu, with native platform integration and extensible rendering pipelines.
+
+The engine draws scenes and nothing else. A scene is plain data (meshes, textures, materials, nodes, a camera, lights) that is edited on any thread and realised on a GPU device by a renderer. The renderer records commands and stages every buffer and texture write without touching the GPU queue, so a host can gate all queue access. This is what makes the Apple-platform host (iOS and macOS, `CAMetalLayer`) possible.
+
+| | | |
+|:---:|:---:|:---:|
+| ![triangle](docs/images/triangle.png) | ![textured cube](docs/images/textured-cube.png) | ![mesh viewer](docs/images/mesh-viewer.png) |
+| `triangle` | `textured-cube` | `mesh-viewer` |
+| ![custom shader](docs/images/custom-shader.png) | ![offscreen rendering](docs/images/offscreen.png) | ![on-demand rendering](docs/images/on-demand.png) |
+| `custom-shader` | `offscreen-rendering` | `on-demand-rendering` |
+
+The images are output of the examples (960x640).
+
+## Features
+
+- **Scene model**: a device-free, `Send` `Scene` with generational handles. Stale handles are rejected, never reused for another resource.
+- **Geometry**: meshes with arbitrary interleaved vertex layouts, application-defined vertex attributes, procedural primitives (triangle, quad, plane, cube, cuboid, UV sphere, cylinder, torus), normal and tangent generation, instanced nodes. Static glTF 2.0 geometry through the optional `gltf` feature.
+- **Materials**: built-in unlit and Lambert-lit shaders (one directional light plus ambient), four texture slots per material, blend modes, cull and depth state, alpha test. Custom WGSL materials are validated on the CPU with naga before they reach a device. Application storage buffers or a raw bind group can be bound per material.
+- **Rendering**: MSAA and depth, draw-list sorting and batching, offscreen targets with pixel readback, surface presentation.
+- **Extension points**: frame hooks that run inside the frame's command encoder, a fullscreen-pass helper for post-processing, a compute-task helper.
+- **Scheduling**: continuous or on-demand rendering with optional frame-rate pacing. An unchanged scene in on-demand mode submits no GPU work.
+- **Resilience**: device-loss recovery from the scene's CPU copies, surface-loss handling, errors reported as values instead of panics.
+- **Math and camera**: transforms, bounds, rays, a perspective/orthographic camera with unprojection and picking rays, an orbit controller driven by plain deltas, coordinate-system conversion, linear colours with sRGB conversion.
+- **Apple host** (`engine-ios`): a threaded `CAMetalLayer` host with an admission gate for all GPU submission and an observed Metal command queue that proves GPU work completed before a surface is released.
+
+## Scope and non-goals
+
+The engine is rendering only. It has no entity-component system, scripting, physics or animation system, no skeletal or morph-target support, no audio, no asset pipeline and no editor. Applications decide what the geometry means and where it moves; the engine draws what it is given.
+
+Shadows, physically based shading, skinning and post-processing effects are not included. Post-processing and compute work are possible through the extension points (see [docs/custom-rendering.md](docs/custom-rendering.md)). See [docs/roadmap.md](docs/roadmap.md) for known limitations.
+
+## Crates
+
+| Crate | Role |
+|---|---|
+| [`engine-core`](crates/engine-core) | Platform-independent, GPU-free (`#![forbid(unsafe_code)]`): transforms, bounds, rays, coordinate conversion, `Camera` and `Projection`, `OrbitController`, colours, lights, `VertexLayout`, `MeshData`, `MeshBuilder`, primitives, `ImageData`, the `ModelLoader` trait, an optional glTF loader, `FrameScheduler`. |
+| [`engine-render`](crates/engine-render) | The wgpu renderer: `Scene`, `Renderer`, `UploadQueue`, `Material`, frame hooks, `FullscreenPass`, `ComputeTask`, `OffscreenTarget`, `GpuContext`, `RenderSurface` and the `Engine` facade. Shaders live in [`shaders/`](shaders). |
+| [`engine-ios`](crates/engine-ios) | Threaded surface host for Apple platforms: render thread, admission gate, observed Metal command queue, device-loss handling, the `Painter` trait and a painter that draws an `engine-render` scene. |
+| [`engine-ffi`](crates/engine-ffi) | C ABI (`w3d_*`) over the host, declared in [`include/w3d_engine.h`](include/w3d_engine.h). |
+| Swift package | Swift wrapper over the C ABI. |
+| [`examples`](examples) | Desktop examples and the benchmark tool (not published). |
+
+Dependency direction: `engine-core` <- `engine-render` <- `engine-ios` <- `engine-ffi` <- Swift package. Status of the C ABI and the Swift package, and the integration steps, are in [docs/swift-integration.md](docs/swift-integration.md). The layering is explained in [docs/architecture.md](docs/architecture.md).
+
+The crates are not published on crates.io; use them as git or path dependencies (see [docs/getting-started.md](docs/getting-started.md)).
+
+## Quick start
+
+```sh
+git clone https://github.com/ChungTau/rust-wgpu-3d-engine
+cd rust-wgpu-3d-engine
+cargo run -p engine-examples --bin triangle
+```
+
+The toolchain is pinned by [`rust-toolchain.toml`](rust-toolchain.toml); rustup installs it on first use. A GPU with Metal, Vulkan or DirectX 12 support is required to run the examples.
+
+A headless program that renders a cube and reads the pixels back, using `engine-render` as a dependency:
+
+```rust
+use engine_render::prelude::*;
+
+fn main() -> Result<(), RenderError> {
+    let mut engine = Engine::new_headless(&GpuConfig::default(), EngineConfig::default())?;
+
+    let scene = engine.scene_mut();
+    let mesh = scene.add_mesh(primitives::cube(1.0))?;
+    let material = scene.add_material(Material::lit(Color::rgb(0.8, 0.3, 0.2)))?;
+    scene.add_node(Node::new(mesh, material));
+    scene.set_camera(Camera::default().looking_at(Vec3::new(2.0, 2.0, 3.0), Vec3::ZERO, Vec3::Y));
+
+    let image = engine.render_to_image(256, 256)?;
+    println!("{}x{}, centre pixel {:?}", image.width, image.height, image.get_pixel(128, 128));
+    Ok(())
+}
+```
+
+A windowed program with winit is in [docs/getting-started.md](docs/getting-started.md).
+
+## Examples
+
+All examples are in [`examples/`](examples) and run with `cargo run -p engine-examples --bin <name>`. The windowed examples accept `--frames N` (present N frames, print a summary, exit), `--screenshot PATH`, `--size WxH` and `--help`; `offscreen-rendering` and `benchmark` have their own options. The per-example READMEs list the rest.
+
+| Example | Command | Shows |
+|---|---|---|
+| [`triangle`](examples/triangle) | `cargo run -p engine-examples --bin triangle` | Smallest scene: a vertex-coloured triangle, unlit material. |
+| [`textured-cube`](examples/textured-cube) | `cargo run -p engine-examples --bin textured-cube` | Procedural mipmapped texture, lit material, lights, per-frame transform updates. |
+| [`mesh-viewer`](examples/mesh-viewer) | `cargo run -p engine-examples --bin mesh-viewer` | Orbit/pan/zoom camera, perspective and orthographic projection, on-demand rendering. `--features gltf --model FILE.glb` loads a glTF file. |
+| [`custom-shader`](examples/custom-shader) | `cargo run -p engine-examples --bin custom-shader` | Custom WGSL material, custom vertex attributes, application storage buffers, a compute pass and a post-processing pass. |
+| [`offscreen-rendering`](examples/offscreen-rendering) | `cargo run -p engine-examples --bin offscreen-rendering` | No window: headless engine, instanced draw, PNG output (`out/offscreen.png`). |
+| [`on-demand-rendering`](examples/on-demand-rendering) | `cargo run -p engine-examples --bin on-demand-rendering -- --frames 120 --idle-check` | An idle scene submits no GPU work; one change submits exactly one frame. |
+| [`benchmark`](examples/benchmark) | `cargo run --release -p engine-examples --bin benchmark` | Headless measurements on the local GPU (see [docs/performance.md](docs/performance.md)). |
+
+## Platform support
+
+| Platform | Backend | Status |
+|---|---|---|
+| macOS | Metal | Verified by the automated tests (including the GPU tests) and by running every example. Run on Apple silicon; Intel Macs have not been tried. |
+| iOS simulator | Metal | See [docs/swift-integration.md](docs/swift-integration.md) |
+| iOS device | Metal | See [docs/swift-integration.md](docs/swift-integration.md) |
+| Linux | Vulkan | Compiles (`cargo check`); not runtime-tested |
+| Windows | DirectX 12 | Not tested |
+| Android | Vulkan | Not tested |
+| Web | WebGPU | Not tested |
+
+CI also runs `cargo check -p engine-core --target wasm32-unknown-unknown`, which covers only the GPU-free core crate.
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/getting-started.md](docs/getting-started.md) | Prerequisites, building, running examples, a windowed and a headless first program, the `gltf` feature, using the crates as dependencies. |
+| [docs/architecture.md](docs/architecture.md) | Crate layering, scene/renderer split, the encode/upload split, bind-group and vertex-buffer contract, frame flow, threading on Apple platforms, C ABI conventions, extension points. |
+| [docs/rust-api.md](docs/rust-api.md) | Guided tour of the main types with short snippets. |
+| [docs/custom-rendering.md](docs/custom-rendering.md) | Custom WGSL materials, vertex attributes, storage buffers, raw bind groups, post-processing, compute, frame hooks. |
+| [docs/resource-lifecycle.md](docs/resource-lifecycle.md) | Handles, CPU copies and GPU realisation, deferred uploads, device loss, trimming, and the Apple surface lifecycle guarantees. |
+| [docs/coordinate-systems.md](docs/coordinate-systems.md) | Handedness, axes, depth range, winding, matrices, colour spaces, conversion from other conventions. |
+| [docs/performance.md](docs/performance.md) | Performance-relevant design decisions and measured results. |
+| [docs/swift-integration.md](docs/swift-integration.md) | C ABI and Swift package integration. |
+| [docs/roadmap.md](docs/roadmap.md) | Known limitations and candidate next steps. |
+| [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) | Project policy files. |
+
+## Testing
+
+```sh
+cargo test --workspace
+```
+
+This runs, across the workspace:
+
+- unit and documentation tests of `engine-core`, `engine-render` and `engine-ios` (the platform-independent logic of the Apple host uses injected time and runs on every platform);
+- GPU integration tests of `engine-render` (`crates/engine-render/tests/gpu_*.rs`), which render headlessly and check pixels, scheduling, resource lifetime, deferred uploads and device-loss recovery;
+- `crates/engine-ios/tests/metal_lifecycle.rs` on Apple platforms: the whole host on the local GPU with a window-less `CAMetalLayer`. This is not evidence of how iOS behaves when an app resigns or enters the background;
+- `examples/tests/example_scenes.rs`, which builds every example scene with the same code the windowed binaries use, renders it headlessly and checks semantic properties (coverage, dominant colours, reactions to state changes).
+
+GPU tests need an adapter. Without one, they print `SKIPPED (no GPU adapter)` and return, so the test run still passes. Set `W3D_REQUIRE_GPU=1` to turn a missing adapter into a failure:
+
+```sh
+W3D_REQUIRE_GPU=1 cargo test --workspace
+```
+
+Only the exact value `1` enables this. A skipped test is not evidence that anything works; use the strict form to check a machine that is supposed to have a GPU.
+
+## Licence and contributions
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project, as defined in the Apache-2.0 licence, is dual licensed as above, without any additional terms or conditions. See [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).

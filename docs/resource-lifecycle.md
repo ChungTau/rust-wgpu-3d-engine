@@ -1,0 +1,160 @@
+# Resource lifecycle
+
+This document covers who owns what in the engine, when resources reach the GPU, what happens when the GPU or the surface goes away, and, for Apple platforms, what the host guarantees and what an application must do in return.
+
+## Scene resources and handles
+
+A `Scene` owns its resources: meshes, textures, shaders, storage buffers, materials and nodes. You refer to them with handles (`MeshHandle`, `TextureHandle`, `ShaderHandle`, `BufferHandle`, `MaterialHandle`, `NodeHandle`).
+
+A handle is an `(index, generation)` pair. Removing a resource bumps the generation of its slot, so every outstanding handle to it becomes stale. Stale handles are rejected everywhere:
+
+- lookups (`mesh`, `mesh_info`, `texture`, `material`, `node`, `buffer_data`, ...) return `None`;
+- mutations (`remove_*`, `update_*`, `replace_*`, `set_*`) return `SceneError::StaleHandle`;
+- nothing panics, and a stale handle never refers to a different resource that reused the slot.
+
+Slot indices are reused last-in-first-out, so a workload that keeps a bounded number of live resources keeps a bounded number of slots, and so do the renderer's GPU tables. A handle that never came from the scene (`from_raw_parts`, `from_bits` with arbitrary data) is simply stale. Handles are only meaningful for the scene that issued them.
+
+### What removal does to dependents
+
+Removal does not cascade. References are resolved when a frame is encoded:
+
+| Removed | Effect on what refers to it |
+|---|---|
+| mesh | Nodes using it are skipped (counted in `FrameStats::nodes_skipped`). |
+| material | Nodes using it are skipped. |
+| shader | Materials using it are skipped. The two built-in shaders cannot be removed (`SceneError::BuiltinShader`). |
+| texture | Materials bind the default 1x1 white texture instead. |
+| buffer | The material's group-2 binding is unavailable; the material is skipped and the problem is reported through `Renderer::take_errors`. |
+| node | It is no longer drawn. |
+
+Skipped nodes still exist in the scene; re-adding a resource does not revive an old handle, so replace the node's references (`Scene::node_mut`) or add a new node.
+
+### Threads
+
+A `Scene` is `Send`, device-free and not shared: build and edit it on any one thread at a time. Hosts that edit a scene from a UI thread while a render thread draws it do so through commands (`SceneClient`, below) rather than sharing the `Scene`.
+
+## CPU copies and GPU realisation
+
+The scene keeps the CPU copy of every mesh, texture and storage buffer. The renderer realises them on a device lazily, the first time a frame that needs them is encoded, and keeps a GPU mirror per resource keyed by slot and generation. After that, only changes are uploaded: each resource carries a revision, and meshes and storage buffers track a dirty byte range, so `update_buffer` or `update_mesh_vertices` writes just that range.
+
+Mirrors of removed resources are dropped when the scene reports a removal. The mirror tables are bounded by the scene's slot high-water marks and do not grow under create/destroy churn (`Renderer::resource_counts().mirror_slots`).
+
+Textures generate their mip chain on the CPU inside `Scene::add_texture`, on the calling thread. Shaders are validated and reflected inside `Scene::add_shader`, also on the calling thread, so errors surface at the call and the validated result can be moved to another thread (`ValidatedShader`, `Scene::add_validated_shader`).
+
+### Retention
+
+`ResourceRetention` decides whether the CPU copies survive the upload:
+
+| Policy | Memory | Device-loss recovery |
+|---|---|---|
+| `KeepCpuCopies` (default) | CPU and GPU copies | Everything is re-uploaded automatically. |
+| `ReleaseAfterUpload` | CPU bytes of mesh and texture freed after their first upload | Released resources cannot be re-realised. They are skipped and reported (`RenderError::ResourceUnavailable`) until you replace them with `replace_mesh` or `update_texture`. |
+
+`Scene::set_retention` affects resources uploaded from then on. After a release, `mesh_info` and `texture_info` still answer; `mesh` and `texture` return `None`. Partial vertex updates of a released mesh remain possible; they are staged as patches. Storage buffers are always kept.
+
+## Deferred uploads
+
+`Renderer::encode` never writes to the GPU. Every write is staged in an `UploadQueue`, and the caller flushes it right before submitting the frame ([architecture.md](architecture.md#the-encodeupload-split)). Consequences:
+
+- The queue holds reference-counted handles to the scene's CPU bytes rather than copies, so staging a large mesh costs no memcpy; small per-frame data (frame globals, instance records, hook writes) goes into one byte arena whose capacity is reused.
+- A queue must be flushed (or discarded) before it is used for another frame; encoding again first returns `RenderError::PendingUploads`.
+- **Abandoned frames.** If encoding fails or the host decides not to submit, call `UploadQueue::discard`. The renderer already counted the resources it created as uploaded, so after a discard the next encode re-creates every GPU resource from the CPU copies. This loses resources whose CPU copies were released.
+- **Keeping the writes instead.** `UploadQueue::defer_into(&mut later)` hands the staged writes of a dropped frame to a later queue, which is flushed before the next frame's own writes. Writes keep their order, so a newer write wins. The Apple scene painter uses this, with a cap of 256 MiB of deferred bytes; beyond that it gives them up and the renderer realises the scene again from its CPU copies.
+
+## Device loss
+
+wgpu reports a lost device through a callback. `GpuContext` installs a collector on every device it creates (replacing wgpu's default panicking handler); `Engine::render_frame` then returns `RenderError::DeviceLost`, and keeps returning it until you recover.
+
+```rust
+match engine.render_frame(now) {
+    Err(RenderError::DeviceLost) => engine.recover_device()?,
+    other => { /* ... */ }
+}
+```
+
+`Engine::recover_device` creates a new adapter and device from the same instance, calls `Renderer::invalidate_device` (dropping all GPU mirrors, pipelines, samplers and attachments), discards staged uploads, recreates the surface configuration or the headless target, and requests a frame. The next frame rebuilds everything from the scene's CPU copies. What recovery does not cover:
+
+- GPU objects that you own: those created in `FrameHooks` and `RawBindGroup`s must be created again. `Engine::set_hooks` accepts a new hooks object, or the hook can detect the change.
+- Resources released with `ReleaseAfterUpload` (see above).
+
+If you own the loop, the pieces are `GpuContext::recreate_device`, `Renderer::invalidate_device` and `UploadQueue::discard`.
+
+On a surface, `RenderError::SurfaceLost` means reconfiguring did not help (two consecutive `Lost` results). Create a new surface with `GpuContext::create_surface` and pass it to `Engine::replace_surface`. Outdated, timed-out and occluded surfaces are handled inside `render_frame` (reconfigure and retry, or skip the frame and keep the request).
+
+Errors that do not stop a frame are collected: `Engine::take_errors` returns the renderer's recorded errors (at most 64 are kept; `Renderer::dropped_errors` counts the rest) plus the device's uncaptured validation errors.
+
+## Memory trimming
+
+`Renderer::trim()` drops everything that is rebuilt on demand: cached pipelines and pipeline layouts, samplers, the transient attachments and the draw-list scratch capacity. Scene resources and their GPU mirrors are untouched. Call it on memory pressure; the next frame pays for re-creating what it needs (the first-frame cost in [performance.md](performance.md) includes pipeline creation).
+
+To reduce resident memory further, use `ResourceRetention::ReleaseAfterUpload` and remove resources you no longer draw. On the Apple host, `memory_warning()` makes every painter trim on the render thread and draws one frame afterwards.
+
+## Apple surface lifecycle
+
+This section describes `engine-ios`. The host is a process-wide singleton: one render thread and, at any time, one attached surface (a *generation*) per process. It exists to make two things safe on iOS: not submitting GPU work once the app is no longer allowed to, and not freeing a surface or its `CAMetalLayer` while the GPU may still use them.
+
+### What the host guarantees
+
+1. **All GPU work is admitted through one word.** Every commit-capable call (submit, present, staged writes, device creation) runs inside a section admitted by a gate. When the UI thread calls `close`, a single atomic operation closes admission. A section admitted just before may still finish its submit and the paired present; nothing else is committed afterwards.
+2. **No stale work.** Work begun before a close (for example, a drawable acquired before the app resigned) can never be admitted after a later reopening.
+3. **Closing out.** The render thread acknowledges a closed epoch only when no section is running, and closes it out only after every command buffer in flight at that moment has finished. No new epoch opens before that, and none opens until the app has been active without interruption for a debounce interval (`HostConfig::settle_ns`), which outlasts the brief spurious activations that locking a device can produce.
+4. **Release only on proof.** An observed Metal command queue records every command buffer and its completion. A detached generation's surface is dropped, and its layer released, only after every buffer it committed has completed or ended with an error. If any buffer may exist without a record, or a record can never learn its buffer's end, the surface and layer are kept for the rest of the process and no new generation starts. A timeout is never permission to free.
+5. **Bounded work.** At most a fixed number of frames are in flight. When the records are nearly full, admission is refused and frames are dropped rather than records of unfinished buffers given up.
+6. **Failures stop.** A lost device is rebuilt once per process; a second loss is a failure. A lost surface is recreated at most twice per activation, with backoff. A missing drawable is retried a bounded number of times. The halt level only gets worse, except for a quarantine that ends when its late buffers finish.
+7. **Panics are contained.** A panic on the UI side or in a painter does not unwind through GPU state: the host reports a halt and stops. The crate refuses to build with `panic = "abort"`.
+
+These are properties of the code and its tests with injected time and with a window-less `CAMetalLayer` on macOS. They are not evidence of how iOS behaves when a real app resigns or enters the background; see [swift-integration.md](swift-integration.md) for what has been verified on simulator and device.
+
+### States and halts
+
+A generation reports a `State`:
+
+| State | Meaning |
+|---|---|
+| `Opening` | Created by a tick; the render thread has not drawn yet. |
+| `Running` | Drawing. |
+| `ResizePending` | The view's size changed; the surface is reconfigured once the generation's GPU work has finished. |
+| `SurfaceLost` | The surface was lost. The host detaches the generation and attaches the view again, with backoff, at most twice per activation. |
+| `DeviceLost` | The device was lost. The host detaches the generation; the next one opens a new device, once per process. |
+| `Detaching` | A detach was requested; the surface is dropped once its GPU work is proven finished. |
+| `Dropped`, `DroppedWithError` | The render thread will not touch the layer again; `destroy` may release it. The second means some GPU work ended with an error. |
+| `Retained` | The end of some GPU work cannot be proven: surface and layer are kept to the end of the process. |
+
+The host's overall `Halt` level:
+
+| Halt | Meaning |
+|---|---|
+| `None` | Normal. Only this level renders. |
+| `Quarantined` | A section's buffers are unfinished past the configured finish timeout. Nothing new is admitted; ends by itself when they finish. |
+| `Retained` | A detached generation could not prove completion; its surface and layer are kept and no new generation starts. |
+| `Failed` | Unrecoverable: a GPU error, a second device loss, a failed creation, or a panic on the UI thread. |
+| `Poisoned` | The render thread panicked. Everything it held stays as it was, on purpose: unwinding through GPU state could free what the GPU still uses. |
+
+`tick` returns a `Ticked` (the epoch it opened, a `Refusal` if none opened, the generation's handle and state, the halt level, and `wants_tick`); `status()` returns a `Status` with `live` ("keep ticking"). `diagnostics()` returns a snapshot of the render thread's counters. A refusal is one of: gate already open, halted, a generation detaching, the last epoch not closed out, the app not active long enough, no view or one that shows nothing, a surface waiting for its retry backoff.
+
+### What the application must do
+
+The host relies on these and cannot check most of them:
+
+1. **The view's layer is a `CAMetalLayer`**, passed to every tick (`layerClass` returns `CAMetalLayer.self`). A tick with another object opens nothing.
+2. **No implicit animation of the layer.** The layer's delegate (normally the view) returns `NSNull()` from `action(for:forKey:)`, because the render thread changes the layer's properties.
+3. **Sizes are in pixels** (bounds times content scale). The host passes the size to the render thread, which sets the layer's `drawableSize` through wgpu. **Never set or read `drawableSize` from the UI side.**
+4. **`close` first.** Call `close` as the first statement of the will-resign-active, did-enter-background and view-left-window handlers, before anything that could take time or fail. Nothing in `close` before the gate's closing can panic. Also report phases with `app_phase` at launch and on every change.
+5. **Keep the view alive** until `destroy` returns `Retired` or `RetiredWithError` for its generation. After `detach(handle)`, keep ticking and call `destroy(handle)` until it answers one of those. A generation that is `Retained` keeps its layer to the end of the process.
+6. **UI-thread rule.** Every host function is called on the UI thread (on iOS, the main thread; elsewhere, the first thread that called the host). Calls from other threads are refused and change nothing. Only `register_painter`, `unregister_painter` and `now` may be called from any thread.
+7. **Unwinding panics.** Build the process with `panic = "unwind"`.
+8. **Tick while asked.** Call `tick` on every display-link tick while `Ticked::wants_tick` or `Status::live` says so; they say when the host is waiting for time to pass or for the GPU.
+9. **One surface per process.** The host has one render thread and at most one attached generation. A second view cannot be attached at the same time.
+10. **Call `configure` once**, before the first tick (a second call is refused and the first configuration stays).
+
+### Rules for painters
+
+A `Painter` is registered once from any thread and then lives on the render thread; every call to it is made there. The same painter continues across surface losses, re-attachments of a view and device rebuilds; it is told when a device becomes ready and when one is lost, and creates its GPU resources again.
+
+- It encodes **one command buffer per frame** and returns it. The render thread submits it inside an admitted section, or drops it unsubmitted if the app resigned meanwhile.
+- Its writes go through the `UploadSink` it receives in `upload`, which exists only inside the admitted section. It never sees submit, present or poll.
+- It must **not keep the device beyond a call, call anything on a queue, wait for the GPU, or map buffers.** In particular, no buffer may be created with `mapped_at_creation: true` (a source-scan test checks the host's own code): the render thread owns submission, and waiting would stall the lifecycle barrier.
+- It should not panic: a panic in a painter halts the render thread for good.
+- `frame_dropped` is called when the last encoded frame was not submitted; `trim` on memory pressure; `device_lost` must forget all GPU objects (dropping commits nothing).
+
+`ScenePainter` is the standard painter. A UI thread edits its scene through a `SceneClient`, which allocates ids locally and returns at once, validates meshes, images, materials and WGSL on the calling thread, and sends one command per change. The render thread applies commands in order, at most 4096 per call, so a burst delays a frame by a bounded amount of work. Failures that can only be found on the render thread are queued (at most 64) and read with `SceneClient::poll_error`. When a frame is dropped, `ScenePainter` keeps its writes for the next admitted frame, as described under [deferred uploads](#deferred-uploads). Resources of a lost device are rebuilt from the scene's CPU copies on the next device.

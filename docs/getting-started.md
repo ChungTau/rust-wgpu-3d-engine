@@ -1,0 +1,222 @@
+# Getting started
+
+## Prerequisites
+
+- **Rust.** The workspace pins its toolchain in [`rust-toolchain.toml`](../rust-toolchain.toml) (together with `rustfmt`, `clippy` and the iOS targets), and rustup installs it automatically the first time you run `cargo` in the repository. The workspace manifest declares a minimum supported Rust version (`rust-version`) of 1.87; builds and CI use the pinned toolchain, and the declared minimum is not checked separately.
+- **A GPU and driver** for a wgpu backend: Metal on macOS and iOS, Vulkan on Linux and Android, DirectX 12 on Windows. Only macOS/Metal has been run (see the [platform table](../README.md#platform-support)).
+- **Linux build dependencies.** The examples use winit. If the build fails on a Linux machine, install the usual windowing headers (for example `pkg-config libxkbcommon-dev libwayland-dev libx11-dev`). Linux builds have only been type-checked, not run.
+- For the Apple host, Xcode and the Rust iOS targets; see [swift-integration.md](swift-integration.md).
+
+## Building
+
+```sh
+git clone https://github.com/ChungTau/rust-wgpu-3d-engine
+cd rust-wgpu-3d-engine
+cargo build --workspace
+cargo test --workspace
+```
+
+Release builds (`cargo build --workspace --release`) are what the [performance numbers](performance.md) were measured with.
+
+## Running the examples
+
+```sh
+cargo run -p engine-examples --bin triangle
+cargo run -p engine-examples --bin textured-cube
+cargo run -p engine-examples --bin mesh-viewer
+cargo run -p engine-examples --bin custom-shader
+cargo run -p engine-examples --bin offscreen-rendering
+cargo run -p engine-examples --bin on-demand-rendering
+cargo run --release -p engine-examples --bin benchmark
+```
+
+Useful flags of the windowed examples:
+
+| Flag | Effect |
+|---|---|
+| `--frames N` | Present N frames, print a summary, exit. |
+| `--screenshot PATH` | Render one frame and write a PNG. |
+| `--size WxH` | Window or image size in pixels. |
+| `--help` | List the flags of the example. |
+
+`Esc` closes a window. Mouse-driven examples orbit with left-drag, pan with right-drag (or shift + left-drag) and zoom with the scroll wheel. See the README of each example in [`examples/`](../examples) for its own keys.
+
+## First program: windowed
+
+Add the dependencies (see [Using the crates](#using-the-crates-as-dependencies)) and winit 0.30. The program below draws the vertex-coloured triangle of the `triangle` example. `Engine` owns the GPU context, the renderer, the scene and the frame scheduler; `render_frame` draws only when the scheduler allows it, and `needs_frame` tells the event loop whether to ask for a redraw.
+
+```rust
+use std::sync::Arc;
+use std::time::Instant;
+
+use engine_render::prelude::*;
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Window, WindowId};
+
+struct App {
+    start: Instant,
+    window: Option<Arc<Window>>,
+    engine: Option<Engine>,
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.engine.is_some() {
+            return;
+        }
+        let window = Arc::new(
+            event_loop
+                .create_window(Window::default_attributes())
+                .expect("window"),
+        );
+        let size = window.inner_size();
+        let mut engine = Engine::with_surface(
+            Arc::clone(&window),
+            (size.width, size.height),
+            &GpuConfig::default(),
+            EngineConfig::default(),
+        )
+        .expect("engine");
+
+        let scene = engine.scene_mut();
+        let mesh = scene.add_mesh(primitives::triangle()).expect("mesh");
+        let material = scene
+            .add_material(Material::unlit(Color::WHITE).double_sided())
+            .expect("material");
+        scene.add_node(Node::new(mesh, material));
+        scene.set_camera(
+            Camera::perspective(45f32.to_radians(), 0.1, 10.0)
+                .looking_at(Vec3::new(0.0, 0.0, 1.6), Vec3::ZERO, Vec3::Y),
+        );
+
+        self.window = Some(window);
+        self.engine = Some(engine);
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                let _ = engine.resize(size.width, size.height);
+            }
+            WindowEvent::RedrawRequested => {
+                if let Err(error) = engine.render_frame(self.start.elapsed()) {
+                    eprintln!("render error: {error}");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+        if let (Some(engine), Some(window)) = (&self.engine, &self.window) {
+            if engine.needs_frame() {
+                window.request_redraw();
+            }
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    event_loop.run_app(&mut App {
+        start: Instant::now(),
+        window: None,
+        engine: None,
+    })?;
+    Ok(())
+}
+```
+
+The engine defaults to on-demand rendering: after the first frame, an unchanged scene submits nothing, and `about_to_wait` stops requesting redraws. For animation, switch to continuous mode with `engine.set_render_mode(RenderMode::Continuous)` and update the scene each frame. Errors such as `RenderError::DeviceLost` and `RenderError::SurfaceLost` need handling in a real application; see [resource-lifecycle.md](resource-lifecycle.md#device-loss).
+
+The `examples/common` crate contains a complete runner (resize handling, input, occlusion, scripted runs) that the examples share.
+
+## First program: headless
+
+No window and no surface are needed. This is the program from the README; it renders into an internal offscreen target and reads the pixels back.
+
+```rust
+use engine_render::prelude::*;
+
+fn main() -> Result<(), RenderError> {
+    let mut engine = Engine::new_headless(&GpuConfig::default(), EngineConfig::default())?;
+
+    let scene = engine.scene_mut();
+    let mesh = scene.add_mesh(primitives::cube(1.0))?;
+    let material = scene.add_material(Material::lit(Color::rgb(0.8, 0.3, 0.2)))?;
+    scene.add_node(Node::new(mesh, material));
+    scene.set_camera(Camera::default().looking_at(Vec3::new(2.0, 2.0, 3.0), Vec3::ZERO, Vec3::Y));
+
+    let image = engine.render_to_image(256, 256)?;
+    println!("{}x{}, centre pixel {:?}", image.width, image.height, image.get_pixel(128, 128));
+    Ok(())
+}
+```
+
+`render_to_image` returns an `ImageData` (`Rgba8UnormSrgb` with the default configuration). To save it as a PNG, encode `image.pixels` with an image crate; the `offscreen-rendering` example does this with the `png` crate (`examples/common/png_io.rs`). It writes to `out/offscreen.png`.
+
+Without a GPU adapter, `Engine::new_headless` returns `RenderError::Gpu(GpuError::NoAdapter(_))` instead of panicking.
+
+## Enabling glTF loading
+
+`engine-core` has an optional `gltf` feature that provides `GltfLoader`, a `ModelLoader` for binary `.glb` files and `.gltf` files with embedded (`data:`) buffers and images. It imports static geometry only: positions, normals, texture coordinates 0, vertex colours, indices, node transforms of the default scene, base colour factor and texture, `doubleSided` and the alpha mode. Skins, animations, morph targets, cameras, lights and every other material property are ignored. External file references are rejected, because the loader works on a byte slice and never touches the file system.
+
+```toml
+engine-core = { git = "https://github.com/ChungTau/rust-wgpu-3d-engine", features = ["gltf"] }
+```
+
+Loading a model into a scene (this mirrors the `mesh-viewer` example):
+
+```rust
+use engine_core::{GltfLoader, ModelLoader};
+use engine_render::prelude::*;
+
+fn load(scene: &mut Scene, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let model = GltfLoader::new().load(bytes)?;
+    let mut textures = Vec::new();
+    for image in model.images {
+        textures.push(scene.add_texture(image, TextureOptions::default())?);
+    }
+    for primitive in model.primitives {
+        let desc = primitive
+            .material
+            .and_then(|i| model.materials.get(i))
+            .cloned()
+            .unwrap_or_default();
+        let texture = desc.base_color_texture.and_then(|i| textures.get(i).copied());
+        let material = scene.add_material(Material::from_desc(&desc, texture))?;
+        let mesh = scene.add_mesh(primitive.mesh)?;
+        scene.add_node(Node::new(mesh, material).with_transform(primitive.transform));
+    }
+    Ok(())
+}
+```
+
+To run the viewer on a file: `cargo run -p engine-examples --features gltf --bin mesh-viewer -- --model path/to/model.glb`. glTF uses the same conventions as the engine (right-handed, +Y up, UV origin top-left), so no conversion is needed.
+
+## Using the crates as dependencies
+
+The crates are not on crates.io. Depend on them through git (or a local path):
+
+```toml
+[dependencies]
+engine-core = { git = "https://github.com/ChungTau/rust-wgpu-3d-engine" }
+engine-render = { git = "https://github.com/ChungTau/rust-wgpu-3d-engine" }
+```
+
+`engine-render` re-exports `engine_core` and `wgpu` (as `engine_render::wgpu`), so the pair above is only needed if you want `engine-core` features such as `gltf`. `engine_render::prelude::*` brings in the common types of both crates, including `Vec3`, `Mat4`, `Color`, `Camera` and `primitives`.
+
+`engine-core` depends only on glam and bytemuck and has no GPU code, so it can be used on its own, for example for camera math or mesh processing.
+
+## Next steps
+
+- [rust-api.md](rust-api.md): the main types, with snippets.
+- [custom-rendering.md](custom-rendering.md): your own shaders, passes and compute.
+- [architecture.md](architecture.md): how the pieces fit together.

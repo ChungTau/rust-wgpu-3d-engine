@@ -1,0 +1,160 @@
+# Architecture
+
+The engine is a stack of small layers. Each layer depends only on the ones below it, and each is usable without the ones above.
+
+```
+ Swift package            native Apple applications
+      |
+ engine-ffi               C ABI (w3d_*), header include/w3d_engine.h
+      |
+ engine-ios               threaded CAMetalLayer host: render thread, admission gate,
+      |                   observed Metal queue, Painter trait, scene painter
+      |
+ engine-render            Scene, Renderer, UploadQueue, Material, hooks, Engine
+      |
+ engine-core              math, camera, geometry data, images, frame scheduling
+```
+
+Dependencies in the manifests: `engine-render` depends on `engine-core`; `engine-ios` on `engine-core` and `engine-render` (plus wgpu, Metal and Objective-C bindings on Apple targets); `engine-ffi` on all three; the examples on `engine-core` and `engine-render`. The Swift package and the C ABI are covered in [swift-integration.md](swift-integration.md); this document only describes how they fit.
+
+## engine-core
+
+Platform-independent and GPU-free, with `#![forbid(unsafe_code)]`. It contains everything a renderer needs that does not touch a device: `Transform`, `Aabb`, `BoundingSphere`, `Ray`, the coordinate conventions and conversions, `Camera` and `Projection`, `OrbitController`, `Color`, lights, `VertexLayout`, `MeshData`, `MeshBuilder`, primitives, `ImageData`, the `ModelLoader` trait (and `GltfLoader` behind the `gltf` feature) and `FrameScheduler`.
+
+`FrameScheduler` is pure logic: given a mode (continuous or on-demand), optional pacing, a pause flag and requested frames, it answers "render now?" from a caller-supplied time. It has no clock. In on-demand mode an unchanged scene yields `SkipIdle` forever.
+
+## engine-render
+
+### Scene and renderer
+
+`Scene` is a CPU-only description of what to draw: meshes, textures, shaders, storage buffers, materials, nodes, a camera, two lights and a clear colour. It is `Send`, never touches a device, and can be built or edited on any thread before a device exists. Every resource is addressed by a generational handle (`MeshHandle`, `TextureHandle`, ...). Every mutation bumps `Scene::revision`, which drives on-demand rendering.
+
+`Renderer` realises a scene on a device. It keeps GPU mirrors of scene resources keyed by slot and generation, creates them lazily on encode, and re-uploads only what changed (per-resource revisions and dirty byte ranges). Because the scene owns the CPU copies, the whole GPU state can be dropped and rebuilt on a new device. See [resource-lifecycle.md](resource-lifecycle.md).
+
+`Engine` is the batteries-included owner of a `GpuContext`, a `Renderer`, a `Scene`, an `UploadQueue`, a `FrameScheduler` and either a `RenderSurface` or an internal offscreen target. Applications that must control submission themselves (a host with lifecycle rules, an existing render loop) use `Renderer` and `UploadQueue` directly.
+
+### The encode/upload split
+
+`Renderer::encode(device, scene, target, hooks, uploads)` records the frame into a command buffer and returns it, unsubmitted, as an `EncodedFrame`. It never touches a `wgpu::Queue`. Every buffer and texture write the frame needs (new or changed meshes and textures, material parameters, instance data, frame globals, writes made by hooks) is staged in an `UploadQueue`. The caller then performs, in this order:
+
+1. `uploads.flush(queue)`: perform all staged writes;
+2. `queue.submit([encoded.commands])`;
+3. present, if rendering to a surface.
+
+Why the split exists: on some platforms, submitting or presenting at the wrong time is not just a bug but a fault. iOS can terminate a process, or error its GPU work, if it submits after entering the background. A host therefore needs to put a single gate in front of every queue operation. If the renderer wrote to the queue while encoding, that gate would have to wrap the whole of the renderer. With the split, the host encodes freely (encoding touches only the device) and takes its admission only around `flush` and `submit`. `engine-ios` does exactly this.
+
+The rule is enforced by tests rather than by convention: a source-scan test in `engine-render` fails if any file other than `upload.rs`, `engine.rs`, `offscreen.rs` and `context.rs` contains a queue write, submit, present, buffer mapping or poll, and a second one fails if the renderer, hooks, pipeline, target or post-processing modules name `wgpu::Queue`. A third test forbids `unwrap`, `expect`, `panic!` and similar shortcuts in library code.
+
+Related rules:
+
+- Calling `encode` twice with the same `UploadQueue` without flushing it returns `RenderError::PendingUploads`.
+- If a frame is abandoned or `encode` fails, call `UploadQueue::discard`. The next encode then re-creates every GPU resource, so nothing references data that was never written.
+- `UploadQueue::defer_into` moves an unflushed frame's writes to a later queue, so a host that drops a frame (for example, because the app resigned) does not lose them.
+
+### Shaders are validated on the CPU
+
+`Scene::add_shader` parses and validates WGSL with naga on the calling thread, reflects the vertex inputs and bindings, and checks them against the engine's interface (below). Invalid WGSL becomes a `ShaderError` at registration. Nothing invalid reaches the driver, and the check works without a GPU.
+
+### Bind-group and vertex-buffer contract
+
+Every material shader sees the same interface. The built-in shaders (`shaders/unlit.wgsl`, `shaders/standard.wgsl`) and the custom-shader prelude (`shaders/prelude.wgsl`, exported as `engine_render::shader::SHADER_PRELUDE`) declare it identically.
+
+| Group | Binding | Content |
+|---|---|---|
+| 0 | 0 | `FrameGlobals` uniform, engine-owned, bound for every pass: view-projection, view and inverse view-projection matrices, camera position, viewport size, ambient and directional light, time, frame counter, and a flag telling the shader to sRGB-encode its output. |
+| 1 | 0 | Material parameter block (`Material::params`, a multiple of 16 bytes, at most 256). |
+| 1 | `1 + 2i` | `texture_2d<f32>` for slot `i` (0..=3); a 1x1 white texture when the slot is empty. |
+| 1 | `2 + 2i` | Filtering sampler for slot `i`. |
+| 2 | `i` | Application storage buffer `i` (read-only, up to four), or an application-built bind group. |
+
+| Vertex buffer | Step | Locations | Content |
+|---|---|---|---|
+| 0 | vertex | `0..=10` | The mesh. Standard locations: 0 position, 1 normal, 2 uv0, 3 colour0, 4 tangent. Locations 5..=10 are free for application attributes. |
+| 1 | instance | `11..=14`, `15` | Four `vec4<f32>` columns of the world-from-object matrix, then the linear RGBA tint. |
+
+Shader inputs that a mesh does not provide read constant defaults supplied by an engine-owned vertex buffer: normal `(0, 0, 1)`, colour `(1, 1, 1, 1)`, everything else 0. Mesh attributes using locations 11..=15 are rejected when the mesh is added (`SceneError::ReservedLocation`). The entry points are `vs_main` and `fs_main` (or the only entry point of that stage).
+
+### Frame flow
+
+`Engine::render_frame(now)` does the following:
+
+1. Return `DeviceLost` if the device is lost. If the scene revision differs from the last rendered one, request a frame.
+2. Ask the `FrameScheduler`. On-demand with nothing pending, paused, or too soon for the pacing cap: skip, touching nothing on the GPU. A zero-sized target is skipped too.
+3. Set the shader time and, for a surface, acquire the next texture (an outdated or lost surface is reconfigured and retried; a timeout or an occluded window skips the frame and keeps the request).
+4. `Renderer::encode`:
+   - validate the target size against the device limit;
+   - create or update GPU mirrors of changed scene resources, staging their bytes;
+   - (re)create the transient MSAA, depth and optional intermediate attachments if the size, format or sample count changed;
+   - build the draw list from visible nodes, resolving pipelines (cached; created on first use); sort and merge it (opaque by pipeline, material, mesh; blended back to front, after the opaque draws);
+   - stage the instance records for all draws in one buffer, and the frame globals;
+   - run `FrameHooks::before_main_pass`, the main render pass, then `FrameHooks::after_main_pass`.
+5. `UploadQueue::flush`, `queue.submit`, present. If encoding failed, discard the staged writes.
+6. Report `FrameOutcome::Rendered(FrameStats)` or `Skipped(SkipReason)`.
+
+Headless engines render into an internal `OffscreenTarget` instead of a surface. `Engine::render_to(&target)` and `render_to_image` render immediately, ignoring the scheduler.
+
+## engine-ios: the Apple host
+
+`engine-ios` exists because of two facts about Apple platforms. iOS may terminate a process, or error its GPU work, if it submits GPU commands after entering the background. And freeing a surface or its layer while the GPU still uses them is a use-after-free. The crate contains the logic that prevents both, and the parts that touch wgpu, Metal and the layer build on it. The platform-independent logic (gate, barrier, records, ledger, acquire policy) uses injected time and is tested on every platform; the host itself builds on Apple platforms (iOS, and macOS for testing).
+
+### Threading model
+
+- **UI thread** (on iOS, the main thread). Receives lifecycle events and display-link ticks. It never waits for the GPU, a drawable or the render thread, and holds no lock the render thread takes: it changes atomics and wakes the render thread.
+- **Render thread** (one per process, named `w3d-render`). Owns every wgpu object and makes every wgpu call, including every call into a `Painter`.
+- **Handler threads**, chosen by the GPU driver, run the scheduled and completed handlers of Metal command buffers. They write atomics of their own buffer's record and nothing else.
+
+The only shared state besides atomics is a diagnostics snapshot behind a mutex that the render thread only `try_lock`s.
+
+### The admission gate and the completion proof
+
+- **One word admits all GPU work.** Every commit-capable call runs inside a `Section` obtained from `Gate::admit` as the render thread's last step before the call. The UI thread's `close` is the first effect of every event that must stop GPU submission: a single atomic operation that cannot panic. Each opening raises an epoch, so work begun before a close can never be admitted after a later reopening.
+- **Only one place holds the queue.** The `queue` module is the only code that holds a wgpu queue, and every call there that may commit work takes the admitting `Section` as a witness. Without a section there is no way to reach the queue. Source-scan tests enforce this.
+- **Observed command queue.** The host puts an observing object in place of the Metal command queue that wgpu-hal uses. It sees every command buffer wgpu creates and when each is scheduled and completed.
+- **Release only on proof.** A detached generation's surface is dropped, and its layer released, only once every command buffer it committed has completed (or ended with an error, which is terminal). If any buffer may exist without a record, the surface and layer are kept for the rest of the process. A timeout is never permission to free.
+- **Bounded work.** A fixed number of frames may be in flight; when the records are nearly full, admission is refused and frames are dropped.
+- **Failures stop.** A lost device is rebuilt once per process; a second loss halts the host. A lost surface is recreated at most twice per activation, with backoff.
+
+The guarantees and what an application must do in return are in [resource-lifecycle.md](resource-lifecycle.md#apple-surface-lifecycle).
+
+### Painters and the scene painter
+
+What the host draws comes from a `Painter` registered from any thread. It encodes one command buffer per frame; the render thread submits it inside an admitted section. The painter's writes go through an `UploadSink` that exists only inside that section, and it never sees submit, present or poll. `ScenePainter` is the standard painter: it owns a `Scene` and a `Renderer` and draws them.
+
+Scenes are edited from the UI thread through a `SceneClient`. The client allocates the id of every resource itself (so a creation returns at once), validates meshes, images, materials and WGSL on the calling thread (so those errors are synchronous), and sends one command per change over an unbounded channel. The render thread applies the commands in order, a bounded number per call. Errors that can only be found there are queued for the UI thread.
+
+## C ABI conventions
+
+`engine-ffi` exposes the host and scene client as a C ABI declared in [`include/w3d_engine.h`](../include/w3d_engine.h) (ABI revision 1). Its conventions, in summary; the header is authoritative:
+
+- **Threads.** Unless stated otherwise, functions must be called on the UI thread; another thread gets `W3D_STATUS_WRONG_THREAD` and nothing changes. No function blocks on the GPU, a drawable or the render thread.
+- **Handles.** Opaque 64-bit values; 0 is never valid. A destroyed or unknown handle is rejected with `W3D_STATUS_INVALID_HANDLE`, never undefined behaviour.
+- **Ownership.** The library copies every buffer it is given before the call returns.
+- **Errors.** Every function returns a `W3DStatus`. `w3d_last_error_message` describes the last failure on the calling thread. A Rust panic never crosses the boundary; it is reported as `W3D_STATUS_PANIC`.
+- **Asynchrony.** Scene changes are applied by the render thread, in order, before the next frame. Problems found there are polled with `w3d_engine_poll_error`.
+- **Mathematics.** Column-major `float[16]` matrices, right-handed, +Y up, camera looking down -Z, radians, linear RGBA colours (unless a parameter says sRGB), screen positions in pixels with a top-left origin.
+- **Versioning.** `w3d_abi_version()` returns the revision of the linked library; compare it with `W3D_ABI_VERSION` before calling anything else.
+
+The status of the ABI implementation and of the Swift package is in [swift-integration.md](swift-integration.md).
+
+## Extension points
+
+| Mechanism | Use |
+|---|---|
+| Custom WGSL material (`Scene::add_shader`, `Material::custom`) | Your own vertex and fragment shaders on top of the frame-globals prelude. |
+| `VertexSemantic::Custom` attributes | Per-vertex data the engine does not interpret (locations 5..=10). |
+| Application storage buffers (`Scene::add_buffer`, `Material::with_buffer`) | Read-only data tables in `@group(2)`, rewritten from the CPU or written by compute. |
+| `RawBindGroup` | A complete application-built `@group(2)`. |
+| `FrameHooks` | Code that runs inside the frame's encoder before and after the main pass. |
+| `FullscreenPass` | Post-processing: a fullscreen triangle with your fragment shader. |
+| `ComputeTask` | Compute dispatches from hooks. |
+| `ModelLoader` trait | Loaders for other model formats; the output is plain `ModelData`. |
+| `Painter` trait (Apple host) | A different renderer behind the host's lifecycle machinery. |
+
+Details and examples: [custom-rendering.md](custom-rendering.md).
+
+## Design rules
+
+- **Rendering only.** No component system, scripting, physics or animation. Applications attach their own meaning to geometry.
+- **Errors are values.** Library code does not use `unwrap`, `expect` or `panic!` (checked by a test in `engine-render`). GPU validation errors are captured and reported through `RenderError` or `Engine::take_errors`, replacing wgpu's panicking default handler.
+- **No hidden queue access** in the renderer (see above).
+- **Unsafe is confined.** `engine-core` forbids it and `engine-render` denies it (the one `unsafe` constructor, `GpuContext::with_unsafe_surface_target`, is explicit). The Apple host and the C ABI use it where the platform requires.

@@ -1,0 +1,353 @@
+# Custom rendering
+
+The engine ships two materials (unlit and Lambert-lit). Anything else is application code built on generic plumbing, with no special support in the engine:
+
+| Mechanism | What it gives you |
+|---|---|
+| Custom WGSL materials | Your own vertex and fragment shaders, drawn by the engine's draw list. |
+| Custom vertex attributes | Per-vertex data of any layout, uploaded and bound for you. |
+| Application storage buffers | Read-only tables in `@group(2)`, written from the CPU or by compute. |
+| Raw bind groups | A complete `@group(2)` you build yourself. |
+| Frame hooks | Your own commands in the frame's encoder, before and after the main pass. |
+| `FullscreenPass` | Post-processing with a fullscreen triangle. |
+| `ComputeTask` | Compute dispatches. |
+
+The interface the shaders must follow is the [bind-group and vertex-buffer contract](architecture.md#bind-group-and-vertex-buffer-contract). All snippets are from, or checked against, the `custom-shader` example (see the [walkthrough](#walkthrough-the-custom-shader-example)).
+
+## Custom WGSL materials
+
+### The prelude
+
+`engine_render::shader::SHADER_PRELUDE` is WGSL source (`shaders/prelude.wgsl`) that you prepend to your shader. It declares the engine side of the contract identically to the built-in shaders:
+
+```wgsl
+struct FrameGlobals {
+    view_proj: mat4x4<f32>,        // clip-from-world
+    view: mat4x4<f32>,             // view-from-world
+    inv_view_proj: mat4x4<f32>,    // world-from-clip
+    camera_position: vec4<f32>,    // xyz = world position, w = 1
+    viewport: vec4<f32>,           // x = width, y = height (pixels), z = 1/width, w = 1/height
+    ambient: vec4<f32>,            // rgb = ambient colour x intensity (linear)
+    light_direction: vec4<f32>,    // xyz = unit vector from surfaces towards the directional light
+    light_color: vec4<f32>,        // rgb = directional light colour x intensity (linear)
+    params: vec4<f32>,             // x = time (s, wraps every hour), y = 1 if the shader must
+                                   // sRGB-encode its output, z = frame counter, w = 0
+};
+@group(0) @binding(0) var<uniform> frame: FrameGlobals;
+
+struct InstanceInput {             // vertex buffer 1, step mode instance
+    @location(11) model_0: vec4<f32>,
+    @location(12) model_1: vec4<f32>,
+    @location(13) model_2: vec4<f32>,
+    @location(14) model_3: vec4<f32>,
+    @location(15) tint: vec4<f32>, // linear RGBA
+};
+```
+
+and these helper functions:
+
+| Function | Purpose |
+|---|---|
+| `instance_model(instance) -> mat4x4<f32>` | The instance's world-from-object matrix. |
+| `normal_matrix(model) -> mat3x3<f32>` | Cofactor matrix; correct for non-uniform scale and mirroring. Normalise the result. |
+| `safe_normalize(n) -> vec3<f32>` | Normalises, falling back to +Z for degenerate vectors. |
+| `linear_to_srgb(c) -> vec3<f32>` | sRGB transfer function. |
+| `encode_output(color) -> vec4<f32>` | Leaves the colour unchanged for sRGB targets (the hardware encodes) and sRGB-encodes it otherwise. Call it on the final colour. |
+
+Because the prelude declares `frame` and `InstanceInput`, your shader must not declare them again.
+
+### A minimal material
+
+A pulsing, lit tint driven by a parameter block and the frame time:
+
+```rust
+use bytemuck::{Pod, Zeroable};
+use engine_render::prelude::*;
+use engine_render::shader::SHADER_PRELUDE;
+
+const PULSE_WGSL: &str = r#"
+struct Params {
+    tint: vec4<f32>,
+    speed: f32,
+};
+@group(1) @binding(0) var<uniform> params: Params;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_normal: vec3<f32>,
+};
+
+@vertex
+fn vs_main(vertex: VertexInput, instance: InstanceInput) -> VertexOutput {
+    let model = instance_model(instance);
+    var out: VertexOutput;
+    out.clip_position = frame.view_proj * model * vec4<f32>(vertex.position, 1.0);
+    out.world_normal = normal_matrix(model) * vertex.normal;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let n = safe_normalize(in.world_normal);
+    let pulse = 0.5 + 0.5 * sin(frame.params.x * params.speed);
+    let lit = max(dot(n, frame.light_direction.xyz), 0.0);
+    let rgb = params.tint.rgb * (0.25 + 0.75 * lit * pulse);
+    return encode_output(vec4<f32>(rgb, params.tint.a));
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PulseParams {
+    tint: [f32; 4],
+    speed: f32,
+    _pad: [f32; 3], // the block must be a multiple of 16 bytes
+}
+
+fn add_pulse(scene: &mut Scene) -> Result<(), Box<dyn std::error::Error>> {
+    let shader = scene.add_shader("pulse", &format!("{SHADER_PRELUDE}\n{PULSE_WGSL}"))?;
+    let params = PulseParams { tint: [0.9, 0.4, 0.2, 1.0], speed: 3.0, _pad: [0.0; 3] };
+    let material = scene.add_material(Material::custom(shader).with_params_pod(&params))?;
+    let mesh = scene.add_mesh(primitives::uv_sphere(1.0, 32, 16))?;
+    scene.add_node(Node::new(mesh, material));
+    Ok(())
+}
+```
+
+The shader is validated and reflected inside `add_shader`, on the calling thread and without a GPU. A returned `ShaderError` carries a formatted diagnostic with a source excerpt. Time only advances when frames are rendered; in on-demand mode an animated shader needs `RenderMode::Continuous` (or a frame request per tick).
+
+### What the engine checks
+
+`add_shader` rejects a shader that:
+
+- is not valid WGSL, or does not pass naga validation with the WebGPU-baseline capabilities (shaders that rely on optional device features are rejected);
+- has no unique vertex entry point (named `vs_main`, or the only vertex entry point), or more than one fragment entry point without one named `fs_main`;
+- uses a vertex input that is not a scalar or vector, or a location above 15, or an instance input at locations 11..=15 that is not `vec4<f32>`;
+- declares anything in `@group(0)` other than the `FrameGlobals` uniform at binding 0, or a larger block than the engine provides;
+- declares `@group(1) @binding(0)` as anything but a uniform of at most 256 bytes; odd bindings 1, 3, 5, 7 must be `texture_2d<f32>` and even bindings 2, 4, 6, 8 filtering samplers;
+- uses a bind group above 2. Group 2 is free-form from the engine's point of view.
+
+At render time, `Material::params` must be at least as large as the block the shader declares; otherwise the material's nodes are skipped and the reason is available from `Renderer::take_errors`. `Scene::add_material` checks the CPU-side invariants (a multiple of 16 bytes, at most 256; at most four storage buffers; storage buffers and a raw bind group are mutually exclusive).
+
+Avoid module-scope `var<private>` in shaders: some backends copy it per invocation, and the engine's own source records it as a measured hazard on Metal. Use `const` for lookup tables. `engine_render::shader::contains_private_var(source)` detects it.
+
+### Textures in custom materials
+
+Texture slots work the same as for the built-ins: `Material::custom(shader).with_texture(slot, handle)`, and the shader declares `@group(1) @binding(1 + 2*slot)` as `texture_2d<f32>` and `@group(1) @binding(2 + 2*slot)` as a sampler. Empty slots bind a 1x1 white texture. The sampler comes from the texture's `TextureOptions`.
+
+## Custom vertex attributes
+
+Meshes carry arbitrary attributes. The engine stores, validates and uploads the bytes; it attaches no meaning to them. Locations 0..=4 are the standard attributes, 5..=10 are free, and 11..=15 are reserved for instance data.
+
+```rust
+use engine_core::{MeshBuilder, VertexFormat};
+
+let weights: Vec<f32> = vec![0.0, 0.5, 1.0];
+let mesh = MeshBuilder::new()
+    .positions(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    // id 0, one f32 per vertex, shader location 5
+    .custom(0, VertexFormat::Float32, 5, bytemuck::cast_slice(&weights))
+    .indices_u16(&[0, 1, 2])
+    .build()?;
+```
+
+In WGSL the attribute is `@location(5) weight: f32`. `Uint*` and `Sint*` formats are read as `u32`/`i32`, and `Unorm`/`Snorm` formats as floats. Inputs a shader declares but the mesh lacks read constant defaults (normal `(0, 0, 1)`, colour `(1, 1, 1, 1)`, everything else 0), so one shader can serve meshes with different layouts. Pipelines are cached per mesh layout.
+
+## Application storage buffers
+
+A storage buffer is an opaque block of bytes owned by the scene:
+
+```rust
+let table = scene.add_buffer(vec![0u8; 256]);
+let material = scene.add_material(Material::custom(shader).with_buffer(table))?;
+// Later, from the CPU. Offset and length must be multiples of 4.
+scene.update_buffer(table, 0, bytemuck::bytes_of(&[1.0f32, 2.0, 3.0, 4.0]))?;
+```
+
+- Up to four buffers per material, bound read-only at `@group(2) @binding(i)` in the order added: `@group(2) @binding(0) var<storage, read> table: Table;`.
+- Buffers are zero-padded to a multiple of 4 bytes with a minimum of 16.
+- Only the changed byte range is uploaded. `replace_buffer` changes the contents and the size.
+- Several materials may share a buffer.
+- Inside hooks, `FrameContext::storage_buffer(handle)` returns the GPU buffer, created with `STORAGE | COPY_DST` usage so that compute passes can write it. Mesh vertex buffers (`vertex_buffer`) and textures (`texture_view`) are reachable the same way.
+
+The `custom-shader` example reads storage buffers in the vertex stage. That has only been run on Metal; the device limits on other backends (the engine requests downlevel limits by default, `LimitsPolicy::Downlevel`) have not been tested for it.
+
+## Raw bind groups
+
+When four read-only buffers are not enough (uniform buffers, textures of your own, write access), build `@group(2)` yourself:
+
+```rust
+use std::sync::Arc;
+use engine_render::{wgpu, RawBindGroup};
+
+fn add_raw_material(engine: &mut Engine, shader: ShaderHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let device = engine.device();
+    let layout = Arc::new(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("app group 2"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    }));
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("app uniforms"),
+        size: 64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let group = Arc::new(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("app group 2"),
+        layout: &layout,
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+    }));
+    let material = Material::custom(shader).with_raw_bind_group(RawBindGroup { layout, group });
+    engine.scene_mut().add_material(material)?;
+    Ok(())
+}
+```
+
+The layout is part of the pipeline layout, so the shader's `@group(2)` declarations must match it. A raw bind group belongs to the device it was created on: after a device loss ([resource-lifecycle.md](resource-lifecycle.md#device-loss)) you must build new ones and assign them. Write to your buffers through the `UploadQueue` when you run inside a host that gates queue access (hooks receive it as `ctx.uploads`); calling `queue.write_buffer` yourself is only appropriate when you own the queue, as with `Engine` on a desktop. A material uses either `buffers` or a raw bind group, not both.
+
+## Frame hooks
+
+`FrameHooks` run inside the frame's command encoder. Install them with `Engine::set_hooks(Box<dyn FrameHooks>)`, or pass them to `Renderer::encode`.
+
+```rust
+pub trait FrameHooks {
+    fn intermediate_format(&self) -> Option<wgpu::TextureFormat> { None }
+    fn before_main_pass(&mut self, ctx: &mut FrameContext<'_>) {}
+    fn after_main_pass(&mut self, ctx: &mut FrameContext<'_>) {}
+}
+```
+
+`FrameContext` gives a hook the device, the command encoder, the `UploadQueue`, the output view and format, the size, the scene colour view and format, the frame-globals bind group and its layout (for application pipelines that want the same globals), the scene, the time and frame index, and accessors for scene buffers, textures and vertex buffers.
+
+Rules:
+
+- **Writes go through `ctx.uploads`**, never the queue. They are performed before the frame's command buffer executes.
+- **Create GPU objects lazily from `ctx.device`** on first use (as the example does), and recreate them if the device changes.
+- **Hook state is invisible to the scene.** Changing it does not bump the scene revision. In on-demand mode, call `engine.request_frame()` after changing state a hook depends on.
+- **Installed hooks cannot be accessed again.** `set_hooks` takes ownership and there is no getter. To change hook state from the application, share it (the example shares an `Rc<Toggles>` of `Cell<bool>` flags).
+- **Device loss** drops the renderer's GPU objects but not yours; objects owned by hooks must be recreated by the application.
+
+## Post-processing with a fullscreen pass
+
+If `intermediate_format` returns `Some(format)`, the main pass renders (and resolves MSAA) into an engine-owned single-sampled intermediate texture of that format, exposed as `ctx.scene_color`. The hook's `after_main_pass` is then responsible for writing `ctx.output_view`: if it does not, the target is left unwritten. Use a linear, filterable, MSAA-resolvable format such as `Rgba16Float`.
+
+`FullscreenPass` draws one triangle over the target with your fragment shader. The engine prepends `FULLSCREEN_VERTEX_WGSL`, which provides the vertex entry point `vs_fullscreen` and the input struct `FullscreenVertex { position, uv }`, with `uv` in 0..1 and its origin at the top-left.
+
+```rust
+use engine_render::{wgpu, FullscreenPass, FullscreenPassDesc};
+
+struct Invert {
+    pass: Option<FullscreenPass>,
+}
+
+impl FrameHooks for Invert {
+    fn intermediate_format(&self) -> Option<wgpu::TextureFormat> {
+        Some(wgpu::TextureFormat::Rgba16Float)
+    }
+
+    fn after_main_pass(&mut self, ctx: &mut FrameContext<'_>) {
+        if self.pass.is_none() {
+            let desc = FullscreenPassDesc {
+                label: "invert",
+                fragment_wgsl: "
+                    @group(0) @binding(0) var scene_color: texture_2d<f32>;
+                    @group(0) @binding(1) var scene_sampler: sampler;
+                    @fragment
+                    fn fs_main(v: FullscreenVertex) -> @location(0) vec4<f32> {
+                        let c = textureSample(scene_color, scene_sampler, v.uv);
+                        return vec4<f32>(1.0 - c.rgb, 1.0);
+                    }",
+                fragment_entry: None,
+                format: ctx.output_format,
+                blend: None,
+                bind_group_layouts: None,
+            };
+            self.pass = FullscreenPass::new(ctx.device, &desc).ok();
+        }
+        let Some(pass) = &self.pass else { return };
+        let sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("invert"),
+            layout: &pass.bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(ctx.scene_color) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
+        pass.draw(ctx.encoder, ctx.output_view, &[&group], None);
+    }
+}
+
+engine.set_hooks(Box::new(Invert { pass: None }));
+```
+
+(The snippet creates a sampler and bind group every frame for brevity. Cache them in a real hook.)
+
+**sRGB is your responsibility in post passes.** The built-in shaders call `encode_output`, which looks at a frame-globals flag. A `FullscreenPass` reads linear data from the intermediate texture and writes to `ctx.output_format`: if that format is not sRGB (`!ctx.output_format.is_srgb()`), the fragment shader must apply the sRGB transfer function itself. The example does this by prepending `const ENCODE_SRGB: bool = ...;` to its fragment shader source; the invert snippet above does not encode and so would look wrong on a non-sRGB target.
+
+`FullscreenPass::new` validates the WGSL on the CPU and returns a `ShaderError` for invalid shaders or pipelines the device rejects. The pipeline is created for one output format; recreate it if the format changes (as the example does by comparing `FullscreenPass::format()`).
+
+## Compute tasks
+
+`ComputeTask::new(device, label, wgsl, entry_point, None)` validates the WGSL and creates a compute pipeline (`None` derives the bind group layouts from the shader). `dispatch(encoder, &[&bind_group], [x, y, z])` records one compute pass.
+
+Dispatching from `before_main_pass` puts the work in the same encoder, ahead of the main pass, so the main pass sees the results. This is the pattern of the example:
+
+```rust
+fn before_main_pass(&mut self, ctx: &mut FrameContext<'_>) {
+    let (Some(task), Some(table), Some(lift)) = (
+        &self.compute,
+        ctx.storage_buffer(self.table), // BufferHandle -> wgpu::Buffer
+        ctx.storage_buffer(self.lift),
+    ) else {
+        return;
+    };
+    let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("lift"),
+        layout: &task.bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: table.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: lift.as_entire_binding() },
+        ],
+    });
+    let tiles: u32 = 64; // one invocation per tile, 64 per workgroup (the example: TILES * TILES)
+    task.dispatch(ctx.encoder, &[&group], [tiles.div_ceil(64), 1, 1]);
+}
+```
+
+Compute requires a device with compute support; `GpuContext::capabilities().compute` reports it.
+
+## Walkthrough: the custom-shader example
+
+`examples/custom-shader` combines every mechanism above. Run it with `cargo run -p engine-examples --bin custom-shader`; `V` toggles post-processing, `C` the compute pass, `+`/`-` the wave amplitude. The files:
+
+| File | Role |
+|---|---|
+| [`scene.rs`](../examples/custom-shader/scene.rs) | Builds the scene, the hooks and the per-frame updates. |
+| [`field.wgsl`](../examples/custom-shader/field.wgsl) | The material: vertex and fragment stages. |
+| [`lift.wgsl`](../examples/custom-shader/lift.wgsl) | The compute shader. |
+| [`grade.wgsl`](../examples/custom-shader/grade.wgsl) | The post-processing fragment shader. |
+
+![custom shader](images/custom-shader.png)
+
+1. **Application WGSL.** The scene registers `field.wgsl` after the prelude: `scene.add_shader("field", &format!("{SHADER_PRELUDE}\n{FIELD_WGSL}"))`. The material is `Material::custom(shader).with_buffer(table).with_buffer(lift).double_sided()`. The engine knows nothing about waves or fields.
+2. **Custom vertex attributes.** The tiled mesh (8x8 flat tiles, 16x16 quads each) is built with `MeshBuilder` and two `.custom(...)` streams: `field` (`Float32x2`, location 5, the position inside the tile) and `tile` (`Uint32`, location 6, the tile index). The vertex shader declares `@location(5) field: vec2<f32>` and `@location(6) tile: u32`.
+3. **Application storage buffer.** The displacement table (time, wave directions, amplitudes and wavelengths, colour ramp) is a `Pod` struct mirrored in WGSL. Every frame, `update` calls `scene.update_buffer(table, 0, bytes_of(&table))`. The vertex shader reads it at `@group(2) @binding(0)` and displaces each vertex by the sum of the waves, deriving the normal analytically.
+4. **Compute pass.** `lift.wgsl` runs as a `ComputeTask` in `before_main_pass`. It reads the table and writes a second storage buffer (`@group(2) @binding(1)` in the material, one `vec4` per tile: lift and glow). The vertex shader reads it through the `tile` attribute, so the same frame's draw uses the compute result.
+5. **Post-processing.** `grade.wgsl` (colour grading and a vignette) runs as a `FullscreenPass` in `after_main_pass`. While post-processing is on, `intermediate_format` returns `Rgba16Float`, and the main pass renders into that engine-owned intermediate. The example prepends `ENCODE_SRGB` to the shader depending on the output format, because post passes do their own sRGB encoding.
+
+The hooks hold the toggles in an `Rc<Toggles>` (`Cell<bool>` flags) shared with the example (installed hooks cannot be accessed again), create the compute task and fullscreen pass lazily from `ctx.device`, and fall back to doing nothing (after printing one error) if creation fails. Because the toggles are invisible to the scene, the key handler calls `engine.request_frame()`.

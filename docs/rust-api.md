@@ -1,0 +1,294 @@
+# Rust API tour
+
+A guided tour of the main types of `engine-core` and `engine-render`. It is not a reference: run `cargo doc --workspace --no-deps --open` for that. All snippets assume
+
+```rust
+use engine_render::prelude::*;
+```
+
+which brings in the common types of both crates, `glam` math types (`Vec3`, `Mat4`, ...) and `primitives`. Types outside the prelude are named with their path. Snippets that use `?` return `Result<(), Box<dyn std::error::Error>>`; the engine's own error types are covered at the end.
+
+## Engine
+
+`Engine` owns everything needed to draw: GPU context, renderer, scene, upload queue, frame scheduler, and a surface or an internal offscreen target.
+
+```rust
+// Headless: renders into an internal offscreen target.
+let mut engine = Engine::new_headless(&GpuConfig::default(), EngineConfig::default())?;
+
+// Windowed: any window type that implements the raw-window-handle traits,
+// for example Arc<winit::window::Window>.
+let mut engine = Engine::with_surface(window, (width, height), &GpuConfig::default(), EngineConfig::default())?;
+```
+
+`EngineConfig` holds `RenderSettings` (MSAA sample count, default 4; depth format, default `Depth32Float`), the `RenderMode`, `FramePacing`, the headless target size and format (default 640x480 `Rgba8UnormSrgb`) and `SurfaceConfig` (present mode, sRGB preference, frame latency). `GpuConfig` selects backends, power preference, limits and required features. The defaults use the primary backends and downlevel limits (portable across mobile and desktop GPUs).
+
+The main loop methods are `resize(w, h)`, `render_frame(now)`, `needs_frame()`, `request_frame()`, `pause()`/`resume()`, `scene()`/`scene_mut()`, `take_errors()`, `recover_device()` and `replace_surface(surface)`. `now` is a monotonic `Duration`; it is also what shaders see as the frame time.
+
+Engines are built from a context when you need to create the device yourself: `Engine::from_context`, `GpuContext::from_parts`.
+
+## Scene and handles
+
+A `Scene` is a plain-data description of what to draw. It is device-free and `Send`, so you can build it on a worker thread and hand it over. `Scene::new()` contains the two built-in shaders, a default camera at the origin, default lights and a dark clear colour.
+
+Resources are added with `add_*` and return handles: `MeshHandle`, `TextureHandle`, `ShaderHandle`, `BufferHandle`, `MaterialHandle`, `NodeHandle`. Handles are `Copy`, hashable and generational:
+
+```rust
+let mesh = scene.add_mesh(primitives::cube(1.0))?;
+let material = scene.add_material(Material::lit(Color::WHITE))?;
+let node = scene.add_node(Node::new(mesh, material));
+
+scene.remove_mesh(mesh)?;
+// The handle is stale now: lookups return None, mutations return an error.
+assert!(scene.mesh_info(mesh).is_none());
+assert!(scene.remove_mesh(mesh).is_err()); // SceneError::StaleHandle
+// The node still exists but is skipped when drawing, because its mesh is gone.
+assert!(scene.node(node).is_some());
+```
+
+A stale handle never panics and never aliases a different resource. Handles can be converted to and from `u64` (`to_bits`, `from_bits`, never 0 for a live handle) for foreign interfaces. Details: [resource-lifecycle.md](resource-lifecycle.md).
+
+Every mutation bumps `Scene::revision()`, including the `*_mut` accessors (`camera_mut`, `node_mut`, `material_mut`), which assume you changed something.
+
+## Meshes and vertex layouts
+
+`MeshData` (in `engine-core`) is interleaved vertex bytes plus a `VertexLayout`, optional `Indices` (`u16` or `u32`) and a `PrimitiveTopology`. The layout is data, not a type. The standard layout (`VertexLayout::standard()`, matching `StandardVertex`, 48-byte stride) is position `Float32x3` at location 0, normal `Float32x3` at 1, uv0 `Float32x2` at 2 and colour0 `Float32x4` at 3; tangent uses location 4.
+
+Procedural primitives return standard-layout meshes: `triangle()`, `quad(size)`, `plane(size, subdivisions)`, `cube(size)`, `cuboid(size)`, `uv_sphere(radius, segments, rings)`, `cylinder(radius, height, segments)` and `torus(...)`.
+
+`MeshBuilder` interleaves separate attribute streams:
+
+```rust
+use engine_core::MeshBuilder;
+
+let quad = MeshBuilder::new()
+    .positions(&[[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]])
+    .uvs(&[[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]])
+    .indices_u16(&[0, 1, 2, 0, 2, 3])
+    .build()?;
+let handle = scene.add_mesh(quad)?;
+```
+
+`build_standard()` produces the standard layout and fills missing attributes. `.custom(id, format, location, bytes)` adds an application-defined attribute (see [custom-rendering.md](custom-rendering.md#custom-vertex-attributes)). `MeshData` offers `bounds()`, `compute_flat_normals`, `compute_smooth_normals`, `compute_tangents`, `flip_winding` and `transform(&Mat4)`.
+
+`add_mesh` validates the mesh and rejects attributes at locations above 10 (11 to 15 carry instance data). For vertices that change often, add the mesh as dynamic and patch it:
+
+```rust
+use engine_render::MeshUsage;
+
+let mesh = scene.add_mesh_with(primitives::plane(Vec2::new(2.0, 2.0), 8), MeshUsage::Dynamic)?;
+let one_vertex = [0u8; 48]; // whole vertices, in the mesh layout
+scene.update_mesh_vertices(mesh, 0, &one_vertex)?; // only the changed byte range is uploaded
+```
+
+`replace_mesh` swaps a mesh wholesale; `mesh_info` returns metadata (`layout`, counts, `bounds`, triangle count) even after the CPU copy was released.
+
+## Materials
+
+A `Material` is a shader, `RenderState`, a parameter block, up to four texture slots, up to four storage buffers (or a raw bind group). Constructors:
+
+| Constructor | Shader |
+|---|---|
+| `Material::unlit(color)`, `unlit_textured(color, texture)` | colour x texture x vertex colour x tint |
+| `Material::lit(color)`, `lit_textured(color, texture)` | Lambert: one directional light plus ambient |
+| `Material::from_desc(&MaterialDesc, texture)` | lit, from a loader's description (alpha mode, double-sided) |
+| `Material::custom(shader)` | your own shader ([custom-rendering.md](custom-rendering.md)) |
+
+A colour with alpha below 1 selects `BlendMode::AlphaBlend` automatically. Builder methods adjust the state:
+
+```rust
+use engine_render::{BlendMode, CullMode, RenderState};
+
+let glass = scene.add_material(Material::lit(Color::new(0.2, 0.5, 1.0, 0.4)).double_sided())?;
+let glow = scene.add_material(Material::unlit(Color::WHITE).with_blend(BlendMode::Additive))?;
+let custom_state = scene.add_material(Material::lit(Color::WHITE).with_render_state(RenderState {
+    cull: CullMode::None,
+    depth_write: false,
+    ..RenderState::default()
+}))?;
+
+// Change a built-in material's colour later (this bumps the scene revision).
+if let Some(material) = scene.material_mut(glass) {
+    material.set_base_color(Color::rgb(1.0, 0.0, 0.0));
+}
+```
+
+Opaque materials create pipelines without a blend state. Blended materials (`AlphaBlend`, `Premultiplied`, `Additive`) are drawn after all opaque draws, sorted back to front, with depth writes off. `with_alpha_cutoff(c)` enables alpha testing on the built-in shaders. Colours are linear; `Color::from_srgb` converts from sRGB ([coordinate-systems.md](coordinate-systems.md#colour)).
+
+`Scene::add_material` validates the material (parameter block size, slot counts, buffers vs raw bind group). References to resources are resolved at render time: a node whose material, mesh or shader is gone is skipped, and a missing texture binds the default white texture.
+
+## Textures
+
+`ImageData` is a CPU image (`Rgba8UnormSrgb`, `Rgba8Unorm` or `R8Unorm`, rows top first). Constructors: `ImageData::new`, `from_fn`, `solid`, `checkerboard`, `gradient`. Use an sRGB format for colour images and `Rgba8Unorm` for data.
+
+```rust
+use engine_core::ImageData;
+use engine_render::{AddressMode, FilterMode, SamplerDesc};
+
+let image = ImageData::checkerboard(256, 256, 32, Color::WHITE, Color::from_srgb(0.2, 0.2, 0.2, 1.0))?;
+// Default options: full mip chain generated on the CPU, trilinear, repeating.
+let texture = scene.add_texture(image.clone(), TextureOptions::default())?;
+let material = scene.add_material(Material::lit_textured(Color::WHITE, texture))?;
+
+// Pixel-art look: no mipmaps, nearest filtering, clamped edges.
+let sharp = scene.add_texture(
+    image,
+    TextureOptions {
+        mipmaps: false,
+        sampler: SamplerDesc {
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            ..SamplerDesc::NEAREST
+        },
+    },
+)?;
+```
+
+Mipmaps are generated inside `add_texture`, on the calling thread (a box filter; sRGB images are filtered in linear space). `update_texture` replaces the pixels; the size and format may change. A material has four texture slots (`with_texture(slot, handle)`); the built-in shaders sample slot 0.
+
+## Nodes and instancing
+
+A `Node` draws a mesh with a material at a transform, with a tint and a visibility flag. `with_instances` turns it into an instanced draw: one draw call per run of identical pipeline, material and mesh, each instance with its own transform and tint (`world = node.transform * instance.transform`).
+
+```rust
+use engine_render::InstanceTransform;
+
+let instances = (0..100)
+    .map(|i| {
+        let (x, z) = ((i % 10) as f32, (i / 10) as f32);
+        InstanceTransform::new(Mat4::from_translation(Vec3::new(x, 0.0, z)))
+            .with_tint(Color::from_srgb(x / 10.0, 0.5, z / 10.0, 1.0))
+    })
+    .collect();
+let node = scene.add_node(Node::new(mesh, material).with_instances(instances));
+
+scene.set_node_transform(node, Mat4::from_rotation_y(0.3))?;
+if let Some(node) = scene.node_mut(node) {
+    node.visible = false;
+}
+```
+
+Nodes are flat: there is no parent-child hierarchy. Compose transforms in application code. Nodes of the same mesh and material that sort next to each other are merged into one instanced draw automatically.
+
+## Camera and orbit controller
+
+`Camera` is a `Transform` plus a `Projection` (`Perspective { fov_y, near, far }` or `Orthographic { height, near, far }`). It looks down its local -Z axis.
+
+```rust
+scene.set_camera(
+    Camera::perspective(40f32.to_radians(), 0.1, 100.0)
+        .looking_at(Vec3::new(4.0, 3.0, 5.0), Vec3::ZERO, Vec3::Y),
+);
+```
+
+Beyond the matrices (`view_matrix`, `projection_matrix(aspect)`, `view_projection(aspect)`), a camera projects and unprojects: `world_to_ndc`, `world_to_screen`, `screen_to_world`, and `screen_to_ray` for picking, with a `Viewport` that defines the pixel rectangle. `Ray` has intersection tests against planes, boxes, spheres and triangles.
+
+`OrbitController` keeps a camera on a sphere around a target. It is driven by plain deltas, so any input source can feed it; the examples map the mouse to it.
+
+```rust
+use engine_core::{OrbitController, Viewport};
+
+let mut orbit = OrbitController::new(Vec3::ZERO, 4.0);
+orbit.yaw = 0.5;
+orbit.pitch = 0.4;
+orbit.orbit(0.1, -0.05); // delta yaw, delta pitch (radians)
+orbit.zoom(1.1);         // factor > 1 moves closer
+let viewport = Viewport::from_size(960.0, 640.0);
+orbit.pan(Vec2::new(10.0, 0.0), &viewport, &scene.camera().projection); // pixels
+orbit.apply(scene.camera_mut());
+```
+
+`frame_sphere` and `frame_aabb` fit bounds into the view. Use `zoom_camera` instead of `zoom` for orthographic cameras.
+
+## Lights and clear colour
+
+The shading model has one directional light and one ambient light, both stored in the scene:
+
+```rust
+use engine_core::{AmbientLight, DirectionalLight};
+
+// `direction` is the direction the light travels in.
+scene.set_directional(DirectionalLight::new(Vec3::new(-0.4, -1.0, -0.6), Color::WHITE, 1.0));
+scene.set_ambient(AmbientLight::new(Color::WHITE, 0.15));
+scene.set_clear_color(Color::from_srgb(0.05, 0.05, 0.07, 1.0));
+```
+
+Custom shaders read the same values from the frame globals (`frame.ambient`, `frame.light_direction`, `frame.light_color`).
+
+## Render modes and frame scheduling
+
+```rust
+use engine_render::{FramePacing, RenderMode};
+
+engine.set_render_mode(RenderMode::OnDemand);   // the default: draw only when something changed
+engine.set_pacing(FramePacing::MaxFps(60));
+match engine.render_frame(now)? {
+    FrameOutcome::Rendered(stats) => println!("{} draw calls", stats.draw_calls),
+    FrameOutcome::Skipped(reason) => println!("skipped: {reason:?}"),
+}
+```
+
+In `OnDemand` mode, any scene mutation, `resize`, `request_frame`, `resume` or `set_hooks` causes a frame; with none pending, `render_frame` returns `Skipped(SkipReason::Idle)` without touching the GPU. `Continuous` draws on every call. `Engine::submissions()` counts command-buffer submissions, which makes "idle means idle" testable. `FrameOutcome::Rendered` carries `FrameStats`: draw calls, instances, triangles, nodes drawn and skipped, pipeline switches and creations, bytes staged, and the MSAA sample count in use.
+
+`FrameScheduler` (in `engine-core`) is available on its own for hosts that drive their own loop; `Engine::scheduler()` exposes its statistics (idle, paused, paced and dropped ticks).
+
+## Offscreen rendering
+
+`Engine::render_to_image(w, h)` renders the scene into a new target and reads it back. For repeated renders or custom formats, use an `OffscreenTarget`:
+
+```rust
+use engine_render::{wgpu, OffscreenTarget};
+
+let target = OffscreenTarget::new(engine.device(), 512, 512, wgpu::TextureFormat::Rgba8UnormSrgb)?;
+engine.render_to(&target)?;
+let image = target.read_pixels(engine.device(), engine.queue())?; // blocks until the GPU is done
+```
+
+`read_pixels` supports `Rgba8Unorm[Srgb]` and `Bgra8Unorm[Srgb]`. Any renderable format can be rendered into and sampled (`target.view()`), for example by a hook. `OffscreenTarget::resize` recreates the texture. Rendering to your own texture works through `FrameTarget { color_view, format, width, height }` and `Renderer::encode`.
+
+## Using the renderer directly
+
+`Engine` is a thin composition. To own the loop, use the parts:
+
+```rust
+use engine_render::NoHooks;
+
+let mut renderer = Renderer::new(context.device(), RenderSettings::default());
+let mut uploads = UploadQueue::new();
+// per frame:
+let encoded = renderer.encode(context.device(), &mut scene, &target, &mut NoHooks, &mut uploads)?;
+uploads.flush(context.queue());
+context.queue().submit([encoded.commands]);
+```
+
+`FrameTarget` describes the colour view. `Renderer::set_time` sets the time that shaders see. `Renderer::take_errors` returns per-frame problems that did not stop the frame (pipeline creation failures, unavailable resources, invalid materials); a failing node is skipped and counted in `FrameStats::nodes_skipped`.
+
+## Errors
+
+| Type | Raised by |
+|---|---|
+| `GpuError` | Adapter, device and surface creation (`NoAdapter`, `RequestDevice`, `CreateSurface`, `SurfaceUnsupported`). |
+| `SceneError` | Scene mutations: `StaleHandle`, `InvalidMesh`, `InvalidImage`, `ReservedLocation`, `NotDynamic`, `OutOfRange`, `Unaligned`, `InvalidMaterial`, `BuiltinShader`. |
+| `ShaderError` | WGSL validation: `Parse`, `Validation`, `MissingEntryPoint`, `Interface`, `Device`. |
+| `RenderError` | Encoding, submission and readback; wraps the three above (`Gpu`, `Scene`, `Shader`) and adds `InvalidTarget`, `PendingUploads`, `Unaligned`, `DeviceLost`, `SurfaceLost`, `SurfaceFatal`, `Validation`, `ResourceUnavailable`, `Readback`. |
+| `MeshError`, `ImageError`, `AssetError` | `engine-core`: invalid geometry, images and model data. |
+
+All implement `std::error::Error`. `?` converts `GpuError`, `SceneError` and `ShaderError` into `RenderError`, and `MeshError` and `ImageError` into `SceneError`, but there is no direct conversion from `MeshError` or `ImageError` to `RenderError`. A function that calls `MeshBuilder::build` or `ImageData::checkerboard` and also returns `RenderError` needs a `map_err`; returning `Box<dyn std::error::Error>` is simpler.
+
+`engine.take_errors()` returns the renderer's recorded errors plus the device's uncaptured errors as `RenderError::Validation`. GPU validation errors never panic: the engine replaces wgpu's default handler with one that collects them.
+
+## Device-loss recovery
+
+```rust
+match engine.render_frame(now) {
+    Err(RenderError::DeviceLost) => engine.recover_device()?, // new device; scene re-realised next frame
+    Err(RenderError::SurfaceLost) => {
+        let surface = engine.context().create_surface(window.clone())?;
+        engine.replace_surface(surface)?;
+    }
+    Err(other) => return Err(other.into()),
+    Ok(_) => {}
+}
+```
+
+`recover_device` requests a new adapter and device, drops every GPU object of the renderer (re-created from the scene's CPU copies on the next frame), reconfigures the surface and requests a frame. GPU objects that your hooks or raw bind groups own must be re-created by the application. With `ResourceRetention::ReleaseAfterUpload` (`scene.set_retention(...)`, which frees CPU copies after their first upload), released resources cannot be re-realised and are reported as `ResourceUnavailable` until you replace them. See [resource-lifecycle.md](resource-lifecycle.md#device-loss).
