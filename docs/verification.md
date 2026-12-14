@@ -35,7 +35,7 @@ Dated 2026-12-15. This is a record of what the maintainers ran, on the machines 
 | x86_64 simulator slice at run time | NOT RUN (built only) |
 | Intel Macs | NOT RUN |
 | Linux, Windows, Android, Web at run time | NOT RUN |
-| GitHub Actions workflow | NOT RUN (not executed before publication) |
+| GitHub Actions workflow | PASS on the first push, except the advisory check (see below) |
 | MSRV 1.87 | NOT RUN (declared, untested) |
 
 ## Evidence
@@ -84,6 +84,12 @@ The built-in self-test passed (13 steps): reach running; 120 presented frames; o
 
 **Presentation.** In continuous mode in the demo scene (8 draw calls, 79 instances, 9 786 triangles, MSAA 4), presentation ran at 120 frames per second (ProMotion). In on-demand mode an idle scene committed nothing. 7 Metal command buffers were committed per presented frame, the same on macOS and the simulator; all seven are created by wgpu (see [performance.md](performance.md)).
 
+## Continuous integration
+
+The workflow ran on the first push to `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, and the `cargo-deny` licence, ban and source checks all passed. The separate GPU job passed on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests ran there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.
+
+The `cargo-deny` advisory check failed, as expected: `ttf-parser` 0.25.1 is flagged as unmaintained (RUSTSEC-2026-0192). It is a transitive dependency of `winit`, which only the desktop examples use; the engine crates do not depend on it. The check is kept visible and does not block the workflow.
+
 ## Known warning
 
 Under `xcodebuild test` on the simulator, Xcode's Thread Performance Checker prints one priority-inversion warning for the render thread while it is idle. The render thread runs at user-interactive quality of service and parks on a semaphore between frames; the checker cannot see which thread will signal a semaphore and reports the wait. The only thread that wakes the render thread is the UI thread, and the UI thread never waits on the render thread, so no inversion exists. The warning is left visible rather than suppressed.
@@ -97,5 +103,4 @@ Under `xcodebuild test` on the simulator, Xcode's Thread Performance Checker pri
 - The x86_64 simulator slice at run time.
 - Intel Macs.
 - Linux, Windows, Android and Web at run time.
-- The GitHub Actions workflow (not executed before publication).
 - MSRV 1.87 (declared, untested).

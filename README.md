@@ -125,7 +125,7 @@ All examples are in [`examples/`](examples) and run with `cargo run -p engine-ex
 | macOS | Metal | Verified by the automated tests (including the GPU tests) and by running every example. Run on Apple silicon; Intel Macs have not been tried. |
 | iOS simulator | Metal | Demo app and Swift package tests run on an iPhone 18 Pro simulator (iOS 27.0, arm64). The x86_64 simulator slice is built but not run. See [docs/verification.md](docs/verification.md). |
 | iOS device | Metal | Demo app self-test, background/foreground cycles, lock/unlock and rotation run on an iPhone 18 Pro (iOS 27.2.1); the binaries target iOS 15.0, but iOS versions below 27 and iPad have not been run. See [docs/verification.md](docs/verification.md). |
-| Linux | Vulkan | Compiles (`cargo check`); not runtime-tested |
+| Linux | Vulkan | Builds and passes the test suite in CI on Ubuntu, where GPU tests skip themselves if the runner has no adapter. Rendering on Linux has not been checked |
 | Windows | DirectX 12 | Not tested |
 | Android | Vulkan | Not tested |
 | Web | WebGPU | Not tested |
