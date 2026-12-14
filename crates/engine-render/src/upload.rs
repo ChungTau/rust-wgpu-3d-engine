@@ -424,6 +424,45 @@ impl UploadQueue {
         stats
     }
 
+    /// Hands every staged write over to `later`, after the writes it holds
+    /// already, and counts as a flush of this queue.
+    ///
+    /// For hosts that may drop an encoded frame without submitting it (for
+    /// example because GPU work stopped being allowed between encoding and
+    /// submitting). [`Renderer::encode`](crate::Renderer::encode) assumes
+    /// the writes of the frame it encoded reach the GPU before anything that
+    /// reads them; after a [`discard`](Self::discard) it re-creates every
+    /// GPU resource instead, which loses resources whose CPU copies were
+    /// released. Deferring keeps those writes instead: flush `later` first,
+    /// then this queue, before submitting the next frame. Writes keep their
+    /// order, so a newer write to the same bytes wins.
+    pub fn defer_into(&mut self, later: &mut UploadQueue) {
+        let base = later.arena.len();
+        later.arena.extend_from_slice(&self.arena);
+        let rebase = |bytes: Bytes| match bytes {
+            Bytes::Arena { start, len } => Bytes::Arena {
+                start: start + base,
+                len,
+            },
+            other => other,
+        };
+        for write in self.buffer_writes.drain(..) {
+            later.buffer_writes.push(BufferWrite {
+                bytes: rebase(write.bytes),
+                ..write
+            });
+        }
+        for write in self.texture_writes.drain(..) {
+            later.texture_writes.push(TextureWrite {
+                bytes: rebase(write.bytes),
+                ..write
+            });
+        }
+        later.pending_bytes += self.pending_bytes;
+        self.discard();
+        self.flushes += 1;
+    }
+
     /// Drops every staged write without performing it (e.g. when a frame
     /// is abandoned). Allocations are kept.
     pub fn discard(&mut self) {

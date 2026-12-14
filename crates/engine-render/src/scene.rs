@@ -408,6 +408,15 @@ impl Scene {
 
     // ---------------------------------------------------------------- meshes
 
+    /// Checks a mesh exactly as [`Scene::add_mesh_with`] and
+    /// [`Scene::replace_mesh`] do, without adding it: it must
+    /// [validate](MeshData::validate) and use shader locations 0..=10 only.
+    /// Lets a host that edits its scene on another thread report the error
+    /// on the calling thread.
+    pub fn validate_mesh(mesh: &MeshData) -> Result<(), SceneError> {
+        Self::check_mesh(mesh)
+    }
+
     fn check_mesh(mesh: &MeshData) -> Result<(), SceneError> {
         mesh.validate()?;
         if let Some(a) = mesh
@@ -642,13 +651,20 @@ impl Scene {
     /// interface (see `shaders/standard.wgsl`), so invalid WGSL is an
     /// error here and never reaches a device.
     pub fn add_shader(&mut self, name: &str, wgsl: &str) -> Result<ShaderHandle, ShaderError> {
-        let info = shader::reflect_material_shader(name, wgsl)?;
+        Ok(self.add_validated_shader(shader::ValidatedShader::new(name, wgsl)?))
+    }
+
+    /// Registers a material shader that was validated already, possibly on
+    /// another thread (see [`ValidatedShader`](shader::ValidatedShader)).
+    /// Cannot fail.
+    pub fn add_validated_shader(&mut self, shader: shader::ValidatedShader) -> ShaderHandle {
+        let (source, info) = shader.into_parts();
         self.bump_resource();
         let (index, generation) = self.shaders.insert(ShaderEntry {
-            source: Arc::from(wgsl),
+            source,
             info: Arc::new(info),
         });
-        Ok(ShaderHandle::from_raw_parts(index, generation))
+        ShaderHandle::from_raw_parts(index, generation)
     }
 
     /// Removes a registered shader (built-ins cannot be removed).

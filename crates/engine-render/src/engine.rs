@@ -227,6 +227,15 @@ impl Engine {
         &self.scheduler
     }
 
+    /// Whether the next [`Engine::render_frame`] would render (pacing
+    /// aside): not paused, and continuous mode, a pending frame request or
+    /// a scene changed since the last rendered frame. Event-driven hosts
+    /// use this to decide whether to schedule a redraw at all.
+    pub fn needs_frame(&self) -> bool {
+        let scene_changed = self.rendered_revision != Some(self.scene.revision());
+        !self.scheduler.is_paused() && (self.scheduler.needs_frame() || scene_changed)
+    }
+
     /// The surface, if presenting to a window.
     pub fn surface(&self) -> Option<&RenderSurface> {
         self.surface.as_ref()

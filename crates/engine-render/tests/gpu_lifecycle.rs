@@ -87,6 +87,42 @@ fn on_demand_submits_only_when_something_changed() {
 }
 
 #[test]
+fn needs_frame_tracks_requests_scene_changes_and_pause() {
+    let Some(mut engine) = engine(32, 32) else {
+        return;
+    };
+    let node = simple_scene(&mut engine);
+    assert!(engine.needs_frame(), "the first frame is always needed");
+    assert!(matches!(
+        engine.render_frame(ms(0)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    assert!(!engine.needs_frame(), "a rendered, unchanged scene is idle");
+    engine
+        .scene_mut()
+        .set_node_transform(node, Mat4::from_translation(Vec3::X * 0.1))
+        .expect("node");
+    assert!(engine.needs_frame(), "a scene change needs a frame");
+    engine.pause();
+    assert!(!engine.needs_frame(), "nothing is needed while paused");
+    engine.resume();
+    assert!(engine.needs_frame());
+    assert!(matches!(
+        engine.render_frame(ms(16)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    assert!(!engine.needs_frame());
+    engine.request_frame();
+    assert!(engine.needs_frame());
+    engine.set_render_mode(RenderMode::Continuous);
+    assert!(matches!(
+        engine.render_frame(ms(32)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    assert!(engine.needs_frame(), "continuous mode always needs frames");
+}
+
+#[test]
 fn pause_and_resume() {
     let Some(mut engine) = engine(32, 32) else {
         return;

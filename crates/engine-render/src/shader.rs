@@ -306,6 +306,46 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
     })
 }
 
+/// A material shader whose source passed [`reflect_material_shader`], kept
+/// with its reflection.
+///
+/// Validation is the expensive part of registering a shader. A host that
+/// edits its scene on another thread can validate on the calling thread,
+/// report errors there, and move the result to the scene with
+/// [`Scene::add_validated_shader`](crate::Scene::add_validated_shader),
+/// which does not validate again. The only way to make one is
+/// [`ValidatedShader::new`].
+#[derive(Clone, Debug)]
+pub struct ValidatedShader {
+    source: std::sync::Arc<str>,
+    info: ShaderInfo,
+}
+
+impl ValidatedShader {
+    /// Validates `source` as a material shader named `name`.
+    pub fn new(name: &str, source: &str) -> Result<Self, ShaderError> {
+        let info = reflect_material_shader(name, source)?;
+        Ok(Self {
+            source: std::sync::Arc::from(source),
+            info,
+        })
+    }
+
+    /// What reflection found.
+    pub fn info(&self) -> &ShaderInfo {
+        &self.info
+    }
+
+    /// The WGSL source.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub(crate) fn into_parts(self) -> (std::sync::Arc<str>, ShaderInfo) {
+        (self.source, self.info)
+    }
+}
+
 /// Reflection of the built-in shaders, computed once per process.
 pub(crate) fn builtin_info(unlit: bool) -> Result<&'static ShaderInfo, &'static ShaderError> {
     static UNLIT: OnceLock<Result<ShaderInfo, ShaderError>> = OnceLock::new();
