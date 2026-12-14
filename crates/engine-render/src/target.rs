@@ -78,6 +78,7 @@ fn create_view(
             format,
             usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         texture.create_view(&wgpu::TextureViewDescriptor::default())
     })

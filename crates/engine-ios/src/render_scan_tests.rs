@@ -36,7 +36,7 @@ const RENDER_THREAD_MODULES: [&str; 16] = [
 /// calls with the upload sink's queue inside the admitted section.
 const FLUSH: &str = "    pub fn flush(&mut self, queue: &wgpu::Queue) -> UploadStats {";
 
-/// Allowed in `scope.rs`: popping an error scope. In wgpu 30.0.2 (`backend/wgpu_core.rs`,
+/// Allowed in `scope.rs`: popping an error scope. In wgpu 31.0.1 (`backend/wgpu_core.rs`,
 /// `CoreDevice::pop_error_scope`) the pop takes the scope from the device's per-thread scope
 /// stack and returns a future that is already ready; no queue, command buffer or GPU wait is
 /// involved, so blocking on it returns at once.

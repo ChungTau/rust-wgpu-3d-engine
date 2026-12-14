@@ -15,8 +15,8 @@ bytemuck = { version = "1.25", features = ["derive"] }
 engine-core = { path = "crates/engine-core", version = "0.1.0" }
 engine-render = { path = "crates/engine-render", version = "0.1.0" }
 engine-ios = { path = "crates/engine-ios", version = "0.1.0" }
-wgpu = { version = "30.0.2", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"] }
-naga = { version = "30.0.2", features = ["wgsl-in"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"] }
+naga = { version = "31.0.1", features = ["wgsl-in"] }
 pollster = "1.0.1"
 png = "0.18.1"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }

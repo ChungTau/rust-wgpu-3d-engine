@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, minor versions may contain breaking changes.
 
+## Unreleased
+
+### Changed
+
+- Upgraded `wgpu` and `naga` from `30.0.2` to `31.0.1` (`engine-ios` exact pin updated to `=31.0.1`; `Cargo.lock` retains `ordered-float` 5.4.0 and `image` 0.25.9 so the declared MSRV of 1.87 holds; `engine-ios` ledger updated to keep queue-owned `PendingWrites` command buffers activated by `wgpu` 31 buffer tail zero-initialisation across dropped frames; the Apple host now commits 8 Metal command buffers per presented frame due to `wgpu-core`'s hoisted-barrier `PendingWrites Transit` buffer).
+- Switched `winit` in `examples` to `default-features = false` with `wayland-csd-adwaita-notitle`, removing `ab_glyph`/`ttf-parser` and resolving `RUSTSEC-2026-0192`.
+
+### Known limitations
+
+- On `wgpu` 31.0.1, iOS simulator execution aborts at Metal device creation inside `wgpu-hal`'s render-ICB probe (`-[MTLSimDevice newIndirectCommandBufferWithDescriptor:maxCommandCount:options:]`, "not supported in the simulator"); macOS and physical iOS devices are unaffected.
+
 ## 0.1.0 - 2026-12-15
 
 Initial release. Tagged `v0.1.0` with a prebuilt `WGPU3DEngineFFI` XCFramework (C ABI revision 1) and `THIRD-PARTY-LICENSES.txt` for Swift Package Manager consumers; the Rust crates are not published on crates.io.

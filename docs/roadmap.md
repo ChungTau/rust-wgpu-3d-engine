@@ -16,14 +16,14 @@ Not implemented today:
 ## Platform status
 
 - **macOS (Apple silicon):** verified by the automated tests, including the GPU tests, and by running every example. Intel Macs have not been tried.
-- **iOS simulator and device:** the demo app and the Swift package were run on an iPhone 18 Pro simulator (iOS 27.0) and on a physical iPhone 18 Pro (iOS 27.2.1), including background/foreground cycles, lock/unlock and rotation. See [verification.md](verification.md) for exactly what ran. Not run: iOS versions below 27 (the binaries target iOS 15.0), iPad, the x86_64 simulator slice at run time, a system-generated memory warning (only the API path) and a real device loss (only simulated, on macOS, never observed on hardware).
+- **iOS simulator and device:** the demo app and the Swift package were run on an iPhone 18 Pro simulator (iOS 27.0 on `wgpu` 30.0.2) and on a physical iPhone 18 Pro (iOS 27.2.1), including background/foreground cycles, lock/unlock and rotation. See [verification.md](verification.md) for exactly what ran. On `wgpu` 31.0.1, iOS simulator binaries compile and link, but simulator execution aborts during Metal device creation inside `wgpu-hal`'s render-ICB probe (`-[MTLSimDevice newIndirectCommandBufferWithDescriptor:maxCommandCount:options:]`, "not supported in the simulator"); macOS and physical iOS hardware are unaffected. Also not run: iOS versions below 27 (the binaries target iOS 15.0), iPad, the x86_64 simulator slice at run time, a system-generated memory warning (only the API path) and a real device loss (only simulated, on macOS, never observed on hardware).
 - **Linux, Windows, Android, Web:** other platforms are not runtime-tested. Linux compiles (`cargo check` of the library crates); nothing has been run there, and the build uses wgpu, which supports those backends, but this project has not exercised them. `engine-core` also checks for `wasm32-unknown-unknown`.
 - **Not on crates.io.** Use a git dependency ([getting-started.md](getting-started.md#using-the-crates-as-dependencies)).
 
 ## Apple host
 
 - **One attached surface per process.** The host has a single render thread and one attached generation. Two views cannot be shown at the same time.
-- **wgpu is pinned to an exact version (`=30.0.2`) in the Apple host.** The host depends on wgpu-hal internals: it substitutes an observing object for the Metal command queue that wgpu-hal uses, in order to prove GPU completion. Upgrading wgpu means redoing that integration. A checklist is at the top of `crates/engine-ios/src/observer.rs`, and a test fails unless the resolved wgpu version is the pinned one, so an accidental upgrade cannot pass CI unnoticed.
+- **wgpu is pinned to an exact version (`=31.0.1`) in the Apple host.** The host depends on wgpu-hal internals: it substitutes an observing object for the Metal command queue that wgpu-hal uses, in order to prove GPU completion. Upgrading wgpu means redoing that integration. A checklist is at the top of `crates/engine-ios/src/observer.rs`, and a test fails unless the resolved wgpu version is the pinned one, so an accidental upgrade cannot pass CI unnoticed.
 - `panic = "unwind"` is required in the application's profile; the crate refuses `abort`.
 
 ## Swift package and C ABI
@@ -34,7 +34,7 @@ Not implemented today:
 - **Device loss on hardware never observed.** Recovery has been exercised by simulation only.
 - **No AppKit view.** On macOS the package builds and its tests run, but `EngineView` and `EngineUIView` are UIKit-only; a macOS app must drive `Engine.tick(layer:view:)` itself.
 - **One live surface per process.** A second engine view waits until the first has left its window and retired its surface.
-- **7 command buffers per presented frame** are committed by the Apple host. All of them come from wgpu's submit and present paths ([performance.md](performance.md)); reducing the count needs a change in wgpu.
+- **8 command buffers per presented frame** are committed by the Apple host. All of them come from wgpu's submit and present paths ([performance.md](performance.md)); reducing the count needs a change in wgpu.
 
 ## Rough edges
 

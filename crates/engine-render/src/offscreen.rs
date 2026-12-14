@@ -78,6 +78,7 @@ impl OffscreenTarget {
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         });
         if let Some(message) = error {
@@ -181,7 +182,7 @@ impl OffscreenTarget {
             });
         device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(index),
+                submission_index: index,
                 timeout: None,
             })
             .map_err(|e| RenderError::Readback(e.to_string()))?;

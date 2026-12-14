@@ -189,6 +189,7 @@ async fn open_device(
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: config.memory_hints.clone(),
             trace: wgpu::Trace::Off,
+            default_queue: wgpu::QueueDescriptor::default(),
         })
         .await
         .map_err(|e| GpuError::RequestDevice(e.to_string()))?;

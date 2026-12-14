@@ -1242,3 +1242,75 @@ fn each_epoch_is_tallied_by_where_its_buffers_were_committed() {
     assert_eq!(diagnostics.tally(1), None);
     assert_eq!(diagnostics.tally(6).unwrap().committed, 5);
 }
+
+#[test]
+fn a_dropped_frame_keeps_pending_writes_created_during_encode() {
+    let mut rig = Rig::open();
+    rig.frame(1, 1, 1);
+    rig.finish(1.0);
+    rig.set(2.0);
+    assert_eq!(rig.records.finished(1), Finished::Completed);
+    assert_eq!(rig.listed(), 0);
+
+    // Frame 2 encodes, activates PendingWrites via buffer tail init, and is then dropped.
+    rig.records.frame_begin(2, 1, 1);
+    let pending = rig.create(PENDING_WRITES_LABEL);
+    let frame_cb = rig.create("");
+    rig.records.drop_frame(2);
+    assert!(!rig.held(frame_cb), "frame's own command buffer is let go");
+    assert!(rig.held(pending), "queue PendingWrites stays tracked");
+    assert_eq!(rig.listed(), 1);
+    assert_eq!(rig.records.finished(1), Finished::Completed);
+    assert_eq!(rig.records.missing(), None);
+
+    // The next admitted Frame section commits PendingWrites cleanly.
+    rig.records.section_begin(SectionKind::Frame, 1, 1);
+    let present = rig.create(PRESENT_LABEL);
+    rig.commit(pending);
+    rig.commit(present);
+    let swept = rig.records.section_end(Present::Ok);
+    assert_eq!((swept.committed, swept.presents_seen), (2, 1));
+    rig.finish(3.0);
+    rig.set(4.0);
+    assert_eq!(rig.records.finished(1), Finished::Completed);
+    assert_eq!(rig.listed(), 0);
+    let diagnostics = rig.records.diagnostics();
+    assert_eq!(diagnostics.handlers_after_let_go, 0);
+    assert_eq!(diagnostics.commits_outside_sections, 0);
+    assert_eq!(diagnostics.commits_after_close, 0);
+    assert_eq!(diagnostics.missing, None);
+
+    // If PendingWrites stayed tracked after drop_frame and were committed outside a section after
+    // a snapshot, it would still be caught.
+    let mut rig = Rig::open();
+    rig.frame(1, 1, 1);
+    rig.finish(1.0);
+    rig.records.frame_begin(2, 1, 1);
+    let pending = rig.create(PENDING_WRITES_LABEL);
+    let frame_cb = rig.create("");
+    rig.records.drop_frame(2);
+    assert!(!rig.held(frame_cb));
+    assert!(rig.held(pending));
+    assert_eq!(rig.snapshot(2.0, 1).uncommitted, 1);
+    rig.commit(pending);
+    let diagnostics = rig.records.diagnostics();
+    assert_eq!(diagnostics.commits_after_close, 1);
+    assert_eq!(diagnostics.commits_outside_sections, 1);
+}
+
+#[test]
+fn pending_writes_created_outside_sections_is_exempt_until_relabeled() {
+    let mut rig = Rig::open();
+    rig.frame(1, 1, 1);
+    rig.finish(1.0);
+    rig.set(2.0);
+    assert_eq!(rig.records.finished(1), Finished::Completed);
+
+    // Simulates device_ready() creating a vertex/index buffer after frame 1.
+    let pending = rig.create(PENDING_WRITES_LABEL);
+    assert_eq!(rig.listed(), 1);
+    assert_eq!(rig.records.finished(1), Finished::Completed);
+
+    *rig.made[pending].0.label.borrow_mut() = "another";
+    assert_eq!(rig.records.finished(1), Finished::Missing(M::Uncommitted));
+}

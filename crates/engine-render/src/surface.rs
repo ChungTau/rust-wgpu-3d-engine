@@ -166,7 +166,7 @@ impl RenderSurface {
             .formats
             .iter()
             .copied()
-            .find(|f| f.is_srgb() == options.prefer_srgb)
+            .find(|f| f.has_srgb_suffix() == options.prefer_srgb)
             .or_else(|| caps.formats.first().copied())
             .ok_or(GpuError::SurfaceUnsupported)?;
         let present_mode = if caps.present_modes.contains(&options.present_mode)

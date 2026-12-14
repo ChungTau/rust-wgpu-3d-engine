@@ -482,8 +482,8 @@ fn the_resolved_wgpu_is_the_pinned_one() {
     for name in ["wgpu", "wgpu-hal", "wgpu-core"] {
         assert_eq!(
             locked(name),
-            ["30.0.2"],
-            "{name}: the observer is checked against wgpu 30.0.2 only; follow the upgrade \
+            ["31.0.1"],
+            "{name}: the observer is checked against wgpu 31.0.1 only; follow the upgrade \
              checklist at the top of src/observer.rs before changing the pin"
         );
     }

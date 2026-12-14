@@ -44,7 +44,8 @@ use status::{COMMITTED, COMPLETED, ERROR, NOT_ENQUEUED, SCHEDULED};
 /// to the wgpu version in use: re-check at every wgpu upgrade.
 pub const PRESENT_LABEL: &str = "(wgpu internal) Present";
 /// The label wgpu-hal gives the command buffer that carries staged writes, which device creation
-/// makes and the first submit commits. Pinned like [`PRESENT_LABEL`].
+/// (and in wgpu 31+, `Device::create_buffer` tail zero-initialisation) activates and the next
+/// submit commits. Pinned like [`PRESENT_LABEL`].
 pub const PENDING_WRITES_LABEL: &str = "(wgpu internal) PendingWrites";
 /// The most records kept at once. No record is ever given up before its buffer finished or was
 /// let go: admission is refused instead (see [`Records::nearly_full`]).
@@ -327,15 +328,22 @@ impl<B: Buffer> Record<B> {
             .is_some_and(|commit| commit.place.generation == generation)
     }
 
-    /// Device creation's own staged writes, which the first submit commits. A staged write of the
-    /// first upload may be among them, but no surface, texture or drawable.
+    fn is_pending_writes(&self) -> bool {
+        self.buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.has_label(PENDING_WRITES_LABEL))
+    }
+
+    /// Queue-owned staged writes begun without queue-upload access: device creation
+    /// (`Open` / `Rebuild`) or buffer tail zero-initialisation during `device_ready` /
+    /// `encode` (wgpu 31+). They carry no surface, texture or drawable, and the next
+    /// admitted submit commits them.
     fn is_exempt(&self) -> bool {
-        let opening = matches!(
+        let outside_upload = matches!(
             self.origin.section,
-            Some((_, SectionKind::Open | SectionKind::Rebuild))
+            None | Some((_, SectionKind::Open | SectionKind::Rebuild))
         );
-        let pending = |buffer: &B| buffer.has_label(PENDING_WRITES_LABEL);
-        opening && self.buffer.as_ref().is_some_and(pending)
+        outside_upload && self.is_pending_writes()
     }
 
     fn errored(&self) -> bool {
@@ -594,8 +602,8 @@ impl<B: Buffer> Records<B> {
 
     /// Of what is not committed. The record's reference may be the last; then the handlers run
     /// here, on this thread, after the outcome was told, and they touch only that.
-    fn let_go(&mut self, of: impl Fn(&Place) -> bool) {
-        let goes = |record: &mut Record<B>| record.buffer.is_some() && of(&record.origin);
+    fn let_go(&mut self, of: impl Fn(&Record<B>) -> bool) {
+        let goes = |record: &mut Record<B>| record.buffer.is_some() && of(record);
         for record in self.list.extract_if(.., goes) {
             record.outcome.let_go();
             drop(record);
@@ -640,7 +648,9 @@ impl<B: Buffer> Ledger for Records<B> {
         // After an error or a loss nothing can commit what the section or its frame left.
         if matches!(present, Present::Error | Present::Lost) {
             let same_frame = |of: &Place| of.frame.is_some() && of.frame == place.frame;
-            self.let_go(|of| of.section == place.section || same_frame(of));
+            self.let_go(|record| {
+                record.origin.section == place.section || same_frame(&record.origin)
+            });
         }
         self.place.section = None;
         self.place.frame = None;
@@ -668,7 +678,9 @@ impl<B: Buffer> Ledger for Records<B> {
 
     fn drop_frame(&mut self, frame: u64) {
         self.settle();
-        self.let_go(|origin| origin.frame == Some(frame));
+        // A dropped frame releases only its own command buffers, never wgpu::Queue's
+        // `PendingWrites` buffer (which `Device::create_buffer` can activate during `encode`).
+        self.let_go(|record| record.origin.frame == Some(frame) && !record.is_pending_writes());
         self.place.frame = None;
         self.totals.frames_dropped += 1;
     }

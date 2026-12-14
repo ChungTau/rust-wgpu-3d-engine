@@ -16,7 +16,7 @@
 //! # Upgrade checklist
 //!
 //! The observer is sound for exactly the wgpu version pinned in `Cargo.toml` (wgpu and wgpu-hal
-//! 30.0.2); a test fails if another version is resolved. Before changing the pin, check in the
+//! 31.0.1); a test fails if another version is resolved. Before changing the pin, check in the
 //! new wgpu-hal Metal backend and wgpu-core, and update this list:
 //!
 //! 1. **Selectors sent to the queue.** Only `commandBuffer` and
@@ -25,10 +25,17 @@
 //!    example `description` for `Debug`, and the retain and release of the queue's owner). Any
 //!    other selector, such as residency-set or event methods, is forwarded and makes every
 //!    record of the process incomplete ([`MissingReason::Forwarded`](crate::MissingReason)).
+//!    (In `wgpu-hal` 31.0.1, `Adapter::open` also runs `icb_probe` on a short-lived local
+//!    `MTLCommandQueue` and synchronously waits for completion with `waitUntilCompleted()` before
+//!    returning; that runs inside the admitted `Open`/`Rebuild` section before any surface exists.)
 //! 2. **Internal labels.** The hidden buffer of a present is labelled
 //!    [`PRESENT_LABEL`](crate::records::PRESENT_LABEL), and the staged writes that device creation
-//!    begins are labelled [`PENDING_WRITES_LABEL`](crate::records::PENDING_WRITES_LABEL).
-//!    `InstanceFlags::DISCARD_HAL_LABELS` must stay off, or every present looks missing.
+//!    or `Device::create_buffer` tail zero-initialisation (in `wgpu 31.0.1`) begin are labelled
+//!    [`PENDING_WRITES_LABEL`](crate::records::PENDING_WRITES_LABEL). When `PendingWrites::pre_submit`
+//!    hoists staging/buffer barriers in `wgpu-core 31.0.1`, it also emits a
+//!    `"(wgpu internal) PendingWrites Transit"` buffer ahead of `PendingWrites` (+1 Metal buffer
+//!    per presented frame). `InstanceFlags::DISCARD_HAL_LABELS` must stay off, or every present
+//!    and pending-writes buffer looks missing.
 //! 3. **One present buffer per frame.** Each `Queue::present` commits exactly one new buffer with
 //!    that label, on the queue it was given, from the calling thread.
 //! 4. **`create_device_from_hal` checks.** It skips wgpu-core's own request checks, so
@@ -197,7 +204,7 @@ impl ObservedQueue {
 
     /// Gives wgpu-hal the observer in the place of a queue.
     fn into_queue(this: Retained<Self>) -> Retained<RawQueue> {
-        // SAFETY: wgpu-hal 30.0.2 sends a queue only `commandBuffer` and
+        // SAFETY: wgpu-hal 31.0.1 sends a queue only `commandBuffer` and
         // `commandBufferWithUnretainedReferences` (see the upgrade checklist), and messages that
         // NSObject answers; the class defines both with the protocol's types and forwards
         // anything else to the real queue. The protocol object's Send and Sync are sound: the
