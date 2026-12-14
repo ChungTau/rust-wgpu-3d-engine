@@ -1,0 +1,201 @@
+//! Render targets and the renderer's transient attachments.
+
+use crate::scope;
+
+/// Where a frame is rendered: a colour view (a surface texture, an
+/// [`OffscreenTarget`](crate::OffscreenTarget), or any application texture
+/// with `RENDER_ATTACHMENT` usage) plus its format and size.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameTarget<'a> {
+    /// The colour view rendered into (single-sampled).
+    pub color_view: &'a wgpu::TextureView,
+    /// Format of `color_view`. For non-sRGB formats the built-in shaders
+    /// encode sRGB themselves.
+    pub format: wgpu::TextureFormat,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+}
+
+/// Rounds a requested MSAA sample count down to a power of two in 1..=16.
+pub fn normalize_sample_count(requested: u32) -> u32 {
+    match requested {
+        0 | 1 => 1,
+        2..=3 => 2,
+        4..=7 => 4,
+        8..=15 => 8,
+        _ => 16,
+    }
+}
+
+/// Size/format configuration of the transient attachments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AttachmentKey {
+    pub width: u32,
+    pub height: u32,
+    /// Format of the main pass colour attachment.
+    pub color: wgpu::TextureFormat,
+    pub requested_samples: u32,
+    pub depth: Option<wgpu::TextureFormat>,
+    /// Format of the engine-owned intermediate colour texture, if used.
+    pub intermediate: Option<wgpu::TextureFormat>,
+}
+
+/// The per-size textures the main pass needs besides the caller's target:
+/// MSAA colour, depth and (optionally) an intermediate colour texture.
+/// Reallocated only when the key changes.
+#[derive(Default)]
+pub(crate) struct Attachments {
+    pub key: Option<AttachmentKey>,
+    /// Sample count actually in use (≤ requested).
+    pub samples: u32,
+    pub msaa: Option<wgpu::TextureView>,
+    pub depth: Option<wgpu::TextureView>,
+    pub intermediate: Option<wgpu::TextureView>,
+}
+
+fn create_view(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    samples: u32,
+    usage: wgpu::TextureUsages,
+) -> (wgpu::TextureView, Option<String>) {
+    scope::capture(device, || {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: samples,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        });
+        texture.create_view(&wgpu::TextureViewDescriptor::default())
+    })
+}
+
+/// Usage of attachments that are never sampled, copied or stored:
+/// memoryless on tile-based GPUs.
+const TRANSIENT: wgpu::TextureUsages =
+    wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::TRANSIENT_ATTACHMENT);
+
+impl Attachments {
+    /// Makes the attachments match `key`, stepping the sample count down
+    /// (8 → 4 → 2 → 1) when the device rejects a multisampled texture.
+    /// Returns `true` if anything was (re)allocated.
+    pub(crate) fn ensure(
+        &mut self,
+        device: &wgpu::Device,
+        key: AttachmentKey,
+    ) -> Result<bool, String> {
+        if self.key == Some(key) {
+            return Ok(false);
+        }
+        self.msaa = None;
+        self.depth = None;
+        self.intermediate = None;
+        self.key = None;
+
+        let mut samples = normalize_sample_count(key.requested_samples);
+        loop {
+            let mut failed = false;
+            let mut msaa = None;
+            let mut depth = None;
+            if samples > 1 {
+                let (view, err) = create_view(
+                    device,
+                    "engine msaa colour",
+                    key.width,
+                    key.height,
+                    key.color,
+                    samples,
+                    TRANSIENT,
+                );
+                failed |= err.is_some();
+                msaa = Some(view);
+            }
+            if let (false, Some(format)) = (failed, key.depth) {
+                let (view, err) = create_view(
+                    device,
+                    "engine depth",
+                    key.width,
+                    key.height,
+                    format,
+                    samples,
+                    TRANSIENT,
+                );
+                failed |= err.is_some();
+                depth = Some(view);
+            }
+            if !failed {
+                self.msaa = msaa;
+                self.depth = depth;
+                break;
+            }
+            if samples == 1 {
+                return Err(format!(
+                    "cannot create {}x{} attachments for {:?}",
+                    key.width, key.height, key.color
+                ));
+            }
+            samples /= 2;
+        }
+        if let Some(format) = key.intermediate {
+            let (view, err) = create_view(
+                device,
+                "engine intermediate colour",
+                key.width,
+                key.height,
+                format,
+                1,
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+            );
+            if let Some(err) = err {
+                return Err(err);
+            }
+            self.intermediate = Some(view);
+        }
+        self.samples = samples;
+        self.key = Some(key);
+        Ok(true)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_counts_round_down_to_powers_of_two() {
+        let pairs = [
+            (0, 1),
+            (1, 1),
+            (2, 2),
+            (3, 2),
+            (4, 4),
+            (5, 4),
+            (8, 8),
+            (12, 8),
+            (16, 16),
+            (64, 16),
+        ];
+        for (requested, expected) in pairs {
+            assert_eq!(normalize_sample_count(requested), expected, "{requested}");
+        }
+    }
+}

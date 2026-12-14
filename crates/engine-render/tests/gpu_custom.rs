@@ -1,0 +1,517 @@
+//! GPU tests of the extension points: custom shaders and vertex attributes,
+//! storage buffers, compute hooks, post-processing, dynamic meshes and
+//! error handling.
+
+mod common;
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+use common::*;
+use engine_render::prelude::*;
+use engine_render::{
+    ComputeTask, FullscreenPass, FullscreenPassDesc, RenderSettings, SceneError, ShaderError,
+};
+
+/// Reads a palette colour from a storage buffer, indexed by a custom `u32`
+/// vertex attribute at location 5.
+const PALETTE_WGSL: &str = r#"
+struct Frame {
+    view_proj: mat4x4<f32>,
+};
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(2) @binding(0) var<storage, read> palette: array<vec4<f32>>;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(5) slot: u32,
+};
+
+struct VertexOutput {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) slot: u32,
+};
+
+@vertex
+fn vs_main(
+    vertex: VertexInput,
+    @location(11) m0: vec4<f32>,
+    @location(12) m1: vec4<f32>,
+    @location(13) m2: vec4<f32>,
+    @location(14) m3: vec4<f32>,
+) -> VertexOutput {
+    var out: VertexOutput;
+    out.clip = frame.view_proj * mat4x4<f32>(m0, m1, m2, m3) * vec4<f32>(vertex.position, 1.0);
+    out.slot = vertex.slot;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return palette[in.slot];
+}
+"#;
+
+/// Two quads (left: slot 0, right: slot 1) with a custom `u32` attribute.
+fn two_slot_quads() -> MeshData {
+    let quad = |x0: f32, x1: f32| {
+        [
+            [x0, -0.4, 0.0],
+            [x1, -0.4, 0.0],
+            [x1, 0.4, 0.0],
+            [x0, 0.4, 0.0],
+        ]
+    };
+    let positions: Vec<[f32; 3]> = quad(-0.9, -0.1).into_iter().chain(quad(0.1, 0.9)).collect();
+    let slots: [u32; 8] = [0, 0, 0, 0, 1, 1, 1, 1];
+    MeshBuilder::new()
+        .positions(&positions)
+        .custom(0, VertexFormat::Uint32, 5, bytemuck::cast_slice(&slots))
+        .indices_u16(&[0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7])
+        .build()
+        .expect("mesh")
+}
+
+fn colors(list: &[[f32; 4]]) -> Vec<u8> {
+    bytemuck::cast_slice(list).to_vec()
+}
+
+/// Builds the palette scene; returns the palette buffer.
+fn palette_scene(engine: &mut Engine) -> BufferHandle {
+    let scene = engine.scene_mut();
+    scene.set_camera(ortho_camera());
+    scene.set_clear_color(Color::BLACK);
+    let shader = scene
+        .add_shader("palette", PALETTE_WGSL)
+        .expect("valid shader");
+    let palette = scene.add_buffer(colors(&[[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]]));
+    let mesh = scene.add_mesh(two_slot_quads()).expect("mesh");
+    let material = scene
+        .add_material(Material::custom(shader).with_buffer(palette))
+        .expect("material");
+    scene.add_node(Node::new(mesh, material));
+    palette
+}
+
+#[test]
+fn custom_shader_reads_custom_attribute_and_storage_buffer() {
+    let Some(mut engine) = engine(64, 64) else {
+        return;
+    };
+    let palette = palette_scene(&mut engine);
+    let image = render(&mut engine);
+    save_png("custom_palette", &image);
+    assert_px(&image, 16, 32, [255, 0, 0], 1);
+    assert_px(&image, 48, 32, [0, 255, 0], 1);
+    assert_px(&image, 32, 32, [0, 0, 0], 1);
+    assert_px(&image, 16, 4, [0, 0, 0], 1);
+    assert!(engine.take_errors().is_empty());
+
+    // Partial storage buffer update.
+    engine
+        .scene_mut()
+        .update_buffer(palette, 16, &colors(&[[0.0, 0.0, 1.0, 1.0]]))
+        .expect("update");
+    let image = render(&mut engine);
+    assert_px(&image, 16, 32, [255, 0, 0], 1);
+    assert_px(&image, 48, 32, [0, 0, 255], 1);
+    assert!(matches!(
+        engine.scene_mut().update_buffer(palette, 2, &[0; 4]),
+        Err(SceneError::Unaligned { .. })
+    ));
+    assert!(matches!(
+        engine.scene_mut().update_buffer(palette, 32, &[0; 4]),
+        Err(SceneError::OutOfRange { .. })
+    ));
+}
+
+/// Overwrites `palette[1]` with blue in a compute pass before the main
+/// pass.
+struct ComputeHook {
+    palette: BufferHandle,
+    task: Option<ComputeTask>,
+    runs: Arc<AtomicU32>,
+}
+
+const RECOLOR_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read_write> palette: array<vec4<f32>>;
+
+@compute @workgroup_size(1)
+fn recolor() {
+    palette[1] = vec4<f32>(0.0, 0.0, 1.0, 1.0);
+}
+"#;
+
+impl FrameHooks for ComputeHook {
+    fn before_main_pass(&mut self, ctx: &mut FrameContext<'_>) {
+        if self.task.is_none() {
+            self.task = Some(
+                ComputeTask::new(ctx.device, "recolor", RECOLOR_WGSL, "recolor", None)
+                    .expect("compute"),
+            );
+        }
+        let (Some(task), Some(buffer)) = (&self.task, ctx.storage_buffer(self.palette)) else {
+            return;
+        };
+        let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("recolor"),
+            layout: &task.bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        task.dispatch(ctx.encoder, &[&group], [1, 1, 1]);
+        self.runs.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn compute_hook_writes_a_buffer_consumed_by_the_main_pass() {
+    let Some(mut engine) = engine(64, 64) else {
+        return;
+    };
+    let palette = palette_scene(&mut engine);
+    let runs = Arc::new(AtomicU32::new(0));
+    engine.set_hooks(Box::new(ComputeHook {
+        palette,
+        task: None,
+        runs: Arc::clone(&runs),
+    }));
+    let image = render(&mut engine);
+    save_png("compute_hook", &image);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    // The CPU copy still says green; the GPU copy was recoloured.
+    assert_px(&image, 16, 32, [255, 0, 0], 1);
+    assert_px(&image, 48, 32, [0, 0, 255], 1);
+    assert!(engine.take_errors().is_empty());
+}
+
+/// Renders the main pass into an intermediate texture and inverts it into
+/// the output.
+struct InvertHook {
+    pass: Option<FullscreenPass>,
+    sampler: Option<wgpu::Sampler>,
+}
+
+const INVERT_WGSL: &str = r#"
+@group(0) @binding(0) var scene_color: texture_2d<f32>;
+@group(0) @binding(1) var scene_sampler: sampler;
+
+@fragment
+fn fs_main(v: FullscreenVertex) -> @location(0) vec4<f32> {
+    let c = textureSample(scene_color, scene_sampler, v.uv);
+    return vec4<f32>(1.0 - c.rgb, 1.0);
+}
+"#;
+
+impl FrameHooks for InvertHook {
+    fn intermediate_format(&self) -> Option<wgpu::TextureFormat> {
+        Some(wgpu::TextureFormat::Rgba8Unorm)
+    }
+
+    fn after_main_pass(&mut self, ctx: &mut FrameContext<'_>) {
+        let pass = self.pass.get_or_insert_with(|| {
+            FullscreenPass::new(
+                ctx.device,
+                &FullscreenPassDesc {
+                    label: "invert",
+                    fragment_wgsl: INVERT_WGSL,
+                    fragment_entry: None,
+                    format: ctx.output_format,
+                    blend: None,
+                    bind_group_layouts: None,
+                },
+            )
+            .expect("fullscreen pass")
+        });
+        let sampler = self.sampler.get_or_insert_with(|| {
+            ctx.device
+                .create_sampler(&wgpu::SamplerDescriptor::default())
+        });
+        let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("invert"),
+            layout: &pass.bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(ctx.scene_color),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        pass.draw(ctx.encoder, ctx.output_view, &[&group], None);
+    }
+}
+
+#[test]
+fn fullscreen_post_process_through_an_intermediate_target() {
+    let Some(mut engine) = engine(64, 64) else {
+        return;
+    };
+    let scene = engine.scene_mut();
+    scene.set_camera(ortho_camera());
+    scene.set_clear_color(Color::BLACK);
+    let mesh = scene
+        .add_mesh(primitives::quad(Vec2::splat(1.0)))
+        .expect("mesh");
+    let material = scene
+        .add_material(Material::unlit(Color::RED))
+        .expect("material");
+    scene.add_node(Node::new(mesh, material));
+    engine.set_hooks(Box::new(InvertHook {
+        pass: None,
+        sampler: None,
+    }));
+    let image = render(&mut engine);
+    save_png("post_invert", &image);
+    // Red on black becomes cyan on white (the intermediate is non-sRGB, so
+    // the built-in shader stores encoded values and inversion is exact).
+    assert_px(&image, 32, 32, [0, 255, 255], 2);
+    assert_px(&image, 2, 2, [255, 255, 255], 2);
+}
+
+#[test]
+fn dynamic_meshes_update_in_place() {
+    let Some(mut engine) = engine(64, 64) else {
+        return;
+    };
+    let scene = engine.scene_mut();
+    scene.set_camera(ortho_camera());
+    scene.set_clear_color(Color::BLACK);
+    let quad = primitives::quad(Vec2::splat(0.5));
+    let stride = quad.layout.stride as usize;
+    let mesh = scene
+        .add_mesh_with(quad.clone(), MeshUsage::Dynamic)
+        .expect("mesh");
+    let material = scene
+        .add_material(Material::unlit(Color::WHITE))
+        .expect("material");
+    scene.add_node(Node::new(mesh, material));
+    let before = render(&mut engine);
+    assert_px(&before, 32, 32, [255, 255, 255], 1);
+
+    // Move every vertex 0.6 units right by rewriting the position bytes.
+    let mut data = quad.vertex_data.clone();
+    for v in 0..quad.vertex_count as usize {
+        let x = bytemuck::pod_read_unaligned::<f32>(&data[v * stride..v * stride + 4]) + 0.6;
+        data[v * stride..v * stride + 4].copy_from_slice(&x.to_ne_bytes());
+    }
+    engine
+        .scene_mut()
+        .update_mesh_vertices(mesh, 0, &data)
+        .expect("update");
+    let after = render(&mut engine);
+    save_png("dynamic_mesh", &after);
+    assert_px(&after, 32, 32, [0, 0, 0], 1);
+    assert_px(&after, 51, 32, [255, 255, 255], 1);
+
+    // Partial update: only vertex 2 (top right) moves back left.
+    let v2 = &quad.vertex_data[2 * stride..3 * stride];
+    engine
+        .scene_mut()
+        .update_mesh_vertices(mesh, 2, v2)
+        .expect("partial update");
+    let partial = render(&mut engine);
+    assert!(count(&partial, |p| p[0] > 128) < count(&after, |p| p[0] > 128));
+
+    let static_mesh = engine
+        .scene_mut()
+        .add_mesh(primitives::cube(1.0))
+        .expect("mesh");
+    assert!(matches!(
+        engine
+            .scene_mut()
+            .update_mesh_vertices(static_mesh, 0, &[0; 48]),
+        Err(SceneError::NotDynamic)
+    ));
+    assert!(matches!(
+        engine
+            .scene_mut()
+            .update_mesh_vertices(mesh, 3, &data[..2 * stride]),
+        Err(SceneError::OutOfRange { .. })
+    ));
+}
+
+#[test]
+fn invalid_wgsl_is_reported_not_panicked() {
+    let mut scene = Scene::new();
+    assert!(matches!(
+        scene.add_shader("broken", "fn ("),
+        Err(ShaderError::Parse { .. })
+    ));
+    assert!(matches!(
+        scene.add_shader(
+            "no vertex",
+            "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"
+        ),
+        Err(ShaderError::MissingEntryPoint { .. })
+    ));
+    assert!(matches!(
+        scene.add_shader(
+            "bad group",
+            "@group(3) @binding(0) var<uniform> x: vec4<f32>;
+             @vertex fn vs_main() -> @builtin(position) vec4<f32> { return x; }"
+        ),
+        Err(ShaderError::Interface { .. })
+    ));
+
+    let Some(context) = context() else { return };
+    let device = context.device();
+    assert!(ComputeTask::new(device, "broken", "fn (", "main", None).is_err());
+    assert!(matches!(
+        ComputeTask::new(
+            device,
+            "missing",
+            "@compute @workgroup_size(1) fn other() {}",
+            "main",
+            None
+        ),
+        Err(ShaderError::MissingEntryPoint { .. })
+    ));
+    let desc = FullscreenPassDesc {
+        label: "broken",
+        fragment_wgsl: "@fragment fn fs_main( -> {",
+        fragment_entry: None,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        blend: None,
+        bind_group_layouts: None,
+    };
+    assert!(matches!(
+        FullscreenPass::new(device, &desc),
+        Err(ShaderError::Parse { .. })
+    ));
+    assert!(context.errors().take().is_empty());
+}
+
+/// Declares `@group(2)` as a uniform while the material binds a storage
+/// buffer: naga accepts it, pipeline creation does not.
+const MISMATCHED_WGSL: &str = r#"
+struct Frame { view_proj: mat4x4<f32> };
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(2) @binding(0) var<uniform> tint: vec4<f32>;
+
+@vertex
+fn vs_main(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return frame.view_proj * vec4<f32>(position, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return tint;
+}
+"#;
+
+#[test]
+fn device_validation_errors_are_captured() {
+    let Some(mut engine) = engine(32, 32) else {
+        return;
+    };
+    let scene = engine.scene_mut();
+    scene.set_camera(ortho_camera());
+    scene.set_clear_color(Color::BLACK);
+    let shader = scene
+        .add_shader("mismatched", MISMATCHED_WGSL)
+        .expect("naga accepts it");
+    let buffer = scene.add_buffer(vec![0; 16]);
+    let mesh = scene
+        .add_mesh(primitives::quad(Vec2::splat(1.0)))
+        .expect("mesh");
+    let bad = scene
+        .add_material(Material::custom(shader).with_buffer(buffer))
+        .expect("material");
+    let good = scene
+        .add_material(Material::unlit(Color::GREEN))
+        .expect("material");
+    scene.add_node(Node::new(mesh, bad));
+    scene.add_node(
+        Node::new(mesh, good).with_transform(Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5))),
+    );
+
+    let target = OffscreenTarget::new(engine.device(), 32, 32, wgpu::TextureFormat::Rgba8UnormSrgb)
+        .expect("target");
+    let stats = engine
+        .render_to(&target)
+        .expect("the frame is still produced");
+    assert_eq!(stats.nodes_skipped, 1);
+    assert_eq!(stats.nodes_drawn, 1);
+    let image = target
+        .read_pixels(engine.device(), engine.queue())
+        .expect("readback");
+    assert_px(&image, 16, 16, [0, 255, 0], 1);
+    let errors = engine.take_errors();
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, RenderError::Shader(ShaderError::Device { .. }))),
+        "{errors:?}"
+    );
+    assert!(
+        !errors
+            .iter()
+            .any(|e| matches!(e, RenderError::Validation(_))),
+        "nothing escaped the error scopes: {errors:?}"
+    );
+    // The failure is cached: the next frame neither retries nor re-reports.
+    let stats = engine.render_to(&target).expect("render");
+    assert_eq!(stats.pipelines_created, 0);
+    assert!(engine.take_errors().is_empty());
+
+    // Explicit layouts that do not match the shader.
+    let layout = engine
+        .device()
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+    let result = ComputeTask::new(
+        engine.device(),
+        "recolor",
+        RECOLOR_WGSL,
+        "recolor",
+        Some(&[&layout]),
+    );
+    assert!(matches!(result, Err(ShaderError::Device { .. })));
+
+    // Unaligned staging is rejected before it reaches the queue.
+    let mut uploads = UploadQueue::new();
+    let buffer = engine.device().create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    assert!(matches!(
+        uploads.stage_buffer(&buffer, 1, &[0; 4]),
+        Err(RenderError::Unaligned { .. })
+    ));
+    assert!(engine.context().errors().take().is_empty());
+}
+
+#[test]
+fn msaa_requests_are_clamped_and_reported() {
+    let Some(engine) = engine_with(
+        16,
+        16,
+        RenderSettings {
+            sample_count: 64,
+            ..RenderSettings::default()
+        },
+    ) else {
+        return;
+    };
+    let samples = engine.renderer().settings().sample_count;
+    assert!(samples.is_power_of_two() && samples <= 16, "{samples}");
+}

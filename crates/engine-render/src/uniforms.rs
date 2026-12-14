@@ -1,0 +1,212 @@
+//! GPU data blocks shared with WGSL.
+//!
+//! Each struct here mirrors a WGSL struct in `shaders/*.wgsl` byte for
+//! byte. Unit tests parse the shipped shaders with naga and compare member
+//! offsets and sizes, so the two sides cannot drift apart.
+
+use bytemuck::{Pod, Zeroable};
+use engine_core::glam::{Mat4, Vec4};
+use engine_core::{Camera, Color};
+
+#[cfg(test)]
+use engine_core::glam as glam_types;
+
+/// Size of [`FrameGlobals`] in bytes.
+pub const FRAME_GLOBALS_SIZE: u64 = std::mem::size_of::<FrameGlobals>() as u64;
+/// Size of one [`InstanceRecord`] in bytes (the instance vertex stride).
+pub const INSTANCE_STRIDE: u64 = std::mem::size_of::<InstanceRecord>() as u64;
+/// Shader location of the first instance attribute (model matrix column 0).
+pub const INSTANCE_FIRST_LOCATION: u32 = 11;
+/// Highest shader location available to mesh attributes.
+pub const MAX_MESH_LOCATION: u32 = 10;
+
+/// The engine-owned per-frame uniform block at `@group(0) @binding(0)`
+/// (`FrameGlobals` in WGSL). All colours are linear.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct FrameGlobals {
+    /// Clip-from-world matrix.
+    pub view_proj: [[f32; 4]; 4],
+    /// View-from-world matrix.
+    pub view: [[f32; 4]; 4],
+    /// World-from-clip matrix.
+    pub inv_view_proj: [[f32; 4]; 4],
+    /// Camera position (xyz), w = 1.
+    pub camera_position: [f32; 4],
+    /// `[width, height, 1 / width, 1 / height]` in pixels.
+    pub viewport: [f32; 4],
+    /// Ambient colour × intensity (rgb).
+    pub ambient: [f32; 4],
+    /// Unit vector from surfaces towards the directional light (xyz).
+    pub light_direction: [f32; 4],
+    /// Directional light colour × intensity (rgb).
+    pub light_color: [f32; 4],
+    /// x = time in seconds (wraps hourly), y = 1 when shaders must encode
+    /// sRGB themselves, z = frame counter (wraps at 2^24), w = 0.
+    pub params: [f32; 4],
+}
+
+/// Inputs of [`FrameGlobals::new`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameGlobalsInput<'a> {
+    pub camera: &'a Camera,
+    pub ambient: &'a engine_core::AmbientLight,
+    pub directional: &'a engine_core::DirectionalLight,
+    pub width: u32,
+    pub height: u32,
+    pub time_seconds: f32,
+    pub encode_srgb: bool,
+    pub frame_index: u64,
+}
+
+impl FrameGlobals {
+    pub(crate) fn new(input: &FrameGlobalsInput<'_>) -> Self {
+        let width = input.width.max(1) as f32;
+        let height = input.height.max(1) as f32;
+        let aspect = width / height;
+        let view = input.camera.view_matrix();
+        let proj = input.camera.projection_matrix(aspect);
+        let view_proj = proj * view;
+        let inv = view_proj.inverse();
+        let inv_view_proj = if inv.is_finite() { inv } else { Mat4::IDENTITY };
+        let position = input.camera.position();
+        let ambient = input.ambient.scaled_color();
+        let light_dir = input.directional.direction_to_light();
+        let light = input.directional.scaled_color();
+        Self {
+            view_proj: view_proj.to_cols_array_2d(),
+            view: view.to_cols_array_2d(),
+            inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            camera_position: [position.x, position.y, position.z, 1.0],
+            viewport: [width, height, 1.0 / width, 1.0 / height],
+            ambient: [ambient.x, ambient.y, ambient.z, 0.0],
+            light_direction: [light_dir.x, light_dir.y, light_dir.z, 0.0],
+            light_color: [light.x, light.y, light.z, 0.0],
+            params: [
+                input.time_seconds,
+                if input.encode_srgb { 1.0 } else { 0.0 },
+                (input.frame_index % (1 << 24)) as f32,
+                0.0,
+            ],
+        }
+    }
+}
+
+/// One per-instance vertex record (vertex buffer slot 1, step mode
+/// Instance): the world-from-object matrix at locations 11..=14 and the
+/// linear RGBA tint at location 15.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct InstanceRecord {
+    /// World-from-object matrix columns.
+    pub model: [[f32; 4]; 4],
+    /// Linear RGBA tint (multiplied with the vertex colour).
+    pub tint: [f32; 4],
+}
+
+impl InstanceRecord {
+    /// Creates a record.
+    #[inline]
+    pub fn new(model: &Mat4, tint: Color) -> Self {
+        Self {
+            model: model.to_cols_array_2d(),
+            tint: tint.to_array(),
+        }
+    }
+}
+
+/// Vertex attributes of [`InstanceRecord`].
+pub(crate) const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+    11 => Float32x4,
+    12 => Float32x4,
+    13 => Float32x4,
+    14 => Float32x4,
+    15 => Float32x4,
+];
+
+/// The parameter block of the built-in shaders (`StandardParams` in WGSL),
+/// stored in [`Material::params`](crate::Material::params).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct StandardParams {
+    /// Linear RGBA base colour.
+    pub base_color: [f32; 4],
+    /// Alpha-test threshold; 0 disables the test.
+    pub alpha_cutoff: f32,
+    /// Padding to the WGSL struct size.
+    pub _pad: [f32; 3],
+}
+
+impl StandardParams {
+    /// Parameters with the given base colour and no alpha test.
+    #[inline]
+    pub fn new(base_color: Color) -> Self {
+        Self {
+            base_color: Vec4::from(base_color).to_array(),
+            alpha_cutoff: 0.0,
+            _pad: [0.0; 3],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn sizes_are_fixed() {
+        assert_eq!(size_of::<FrameGlobals>(), 288);
+        assert_eq!(size_of::<InstanceRecord>(), 80);
+        assert_eq!(size_of::<StandardParams>(), 32);
+        assert_eq!(FRAME_GLOBALS_SIZE % 16, 0);
+        assert_eq!(offset_of!(InstanceRecord, tint), 64);
+    }
+
+    #[test]
+    fn instance_attributes_cover_locations_11_to_15() {
+        let locations: Vec<u32> = INSTANCE_ATTRIBUTES
+            .iter()
+            .map(|a| a.shader_location)
+            .collect();
+        assert_eq!(locations, vec![11, 12, 13, 14, 15]);
+        let last = INSTANCE_ATTRIBUTES[4];
+        assert_eq!(last.offset + last.format.size(), INSTANCE_STRIDE);
+        assert_eq!(INSTANCE_FIRST_LOCATION, MAX_MESH_LOCATION + 1);
+    }
+
+    #[test]
+    fn frame_globals_encode_inputs() {
+        let camera = Camera::perspective(1.0, 0.1, 100.0).looking_at(
+            glam_types::Vec3::new(0.0, 0.0, 5.0),
+            glam_types::Vec3::ZERO,
+            glam_types::Vec3::Y,
+        );
+        let ambient = engine_core::AmbientLight::new(Color::WHITE, 0.25);
+        let sun = engine_core::DirectionalLight::new(-glam_types::Vec3::Y, Color::RED, 2.0);
+        let g = FrameGlobals::new(&FrameGlobalsInput {
+            camera: &camera,
+            ambient: &ambient,
+            directional: &sun,
+            width: 200,
+            height: 100,
+            time_seconds: 1.5,
+            encode_srgb: true,
+            frame_index: 7,
+        });
+        assert_eq!(g.viewport, [200.0, 100.0, 0.005, 0.01]);
+        assert_eq!(g.ambient[..3], [0.25, 0.25, 0.25]);
+        assert_eq!(g.light_direction[..3], [0.0, 1.0, 0.0]);
+        assert_eq!(g.light_color[..3], [2.0, 0.0, 0.0]);
+        assert_eq!(g.params, [1.5, 1.0, 7.0, 0.0]);
+        assert_eq!(g.camera_position, [0.0, 0.0, 5.0, 1.0]);
+        let vp = Mat4::from_cols_array_2d(&g.view_proj);
+        let inv = Mat4::from_cols_array_2d(&g.inv_view_proj);
+        assert!((vp * inv).abs_diff_eq(Mat4::IDENTITY, 1e-4));
+        // The origin projects to the centre of the screen, depth in 0..1.
+        let clip = vp * glam_types::Vec4::new(0.0, 0.0, 0.0, 1.0);
+        let ndc = clip / clip.w;
+        assert!(ndc.x.abs() < 1e-5 && ndc.y.abs() < 1e-5);
+        assert!(ndc.z > 0.0 && ndc.z < 1.0);
+    }
+}

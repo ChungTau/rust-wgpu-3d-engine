@@ -1,0 +1,251 @@
+//! Offscreen render targets and pixel readback.
+
+use engine_core::{ImageData, PixelFormat};
+
+use crate::error::RenderError;
+use crate::target::FrameTarget;
+
+/// Bytes per row of a texture-to-buffer copy: `width * bytes_per_pixel`
+/// rounded up to wgpu's 256-byte row alignment.
+pub fn padded_bytes_per_row(width: u32, bytes_per_pixel: u32) -> u32 {
+    (width * bytes_per_pixel).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+/// Removes the row padding of a readback buffer.
+pub(crate) fn unpad_rows(
+    padded: &[u8],
+    height: u32,
+    unpadded_row: usize,
+    padded_row: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(unpadded_row * height as usize);
+    for row in padded.chunks(padded_row).take(height as usize) {
+        out.extend_from_slice(&row[..unpadded_row.min(row.len())]);
+    }
+    out
+}
+
+/// The image format and channel order a texture format reads back as.
+fn readback_format(format: wgpu::TextureFormat) -> Option<(PixelFormat, bool)> {
+    match format {
+        wgpu::TextureFormat::Rgba8Unorm => Some((PixelFormat::Rgba8Unorm, false)),
+        wgpu::TextureFormat::Rgba8UnormSrgb => Some((PixelFormat::Rgba8UnormSrgb, false)),
+        wgpu::TextureFormat::Bgra8Unorm => Some((PixelFormat::Rgba8Unorm, true)),
+        wgpu::TextureFormat::Bgra8UnormSrgb => Some((PixelFormat::Rgba8UnormSrgb, true)),
+        _ => None,
+    }
+}
+
+/// A texture to render into without a window, readable back to the CPU.
+#[derive(Debug)]
+pub struct OffscreenTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+}
+
+impl OffscreenTarget {
+    /// Creates a `width`×`height` target. [`OffscreenTarget::read_pixels`]
+    /// supports `Rgba8Unorm[Srgb]` and `Bgra8Unorm[Srgb]`; any renderable
+    /// format can be rendered into and sampled.
+    pub fn new(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Result<Self, RenderError> {
+        let max = device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > max || height > max {
+            return Err(RenderError::InvalidTarget(format!(
+                "offscreen size {width}x{height} (allowed 1..={max})"
+            )));
+        }
+        let (texture, error) = crate::scope::capture(device, || {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("offscreen target"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        });
+        if let Some(message) = error {
+            return Err(RenderError::InvalidTarget(message));
+        }
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Ok(Self {
+            texture,
+            view,
+            format,
+            width,
+            height,
+        })
+    }
+
+    /// Re-creates the texture at a new size (no-op if unchanged).
+    pub fn resize(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RenderError> {
+        if (width, height) != (self.width, self.height) {
+            *self = Self::new(device, width, height, self.format)?;
+        }
+        Ok(())
+    }
+
+    /// The target as a [`FrameTarget`].
+    pub fn frame_target(&self) -> FrameTarget<'_> {
+        FrameTarget {
+            color_view: &self.view,
+            format: self.format,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    /// The texture.
+    pub fn texture(&self) -> &wgpu::Texture {
+        &self.texture
+    }
+
+    /// The texture view.
+    pub fn view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+
+    /// The format.
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    /// The size in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Copies the texture to the CPU, blocking until the GPU is done.
+    /// Submits its own copy command; call after submitting the frame.
+    pub fn read_pixels(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<ImageData, RenderError> {
+        let (pixel_format, swizzle) = readback_format(self.format)
+            .ok_or_else(|| RenderError::Readback(format!("cannot read back {:?}", self.format)))?;
+        let unpadded = self.width as usize * 4;
+        let padded = padded_bytes_per_row(self.width, 4);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("offscreen readback"),
+            size: u64::from(padded) * u64::from(self.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("offscreen readback"),
+        });
+        encoder.copy_texture_to_buffer(
+            self.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let index = queue.submit([encoder.finish()]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            })
+            .map_err(|e| RenderError::Readback(e.to_string()))?;
+        receiver
+            .recv()
+            .map_err(|e| RenderError::Readback(e.to_string()))?
+            .map_err(|e| RenderError::Readback(e.to_string()))?;
+        let mut pixels = {
+            let mapped = buffer
+                .get_mapped_range(..)
+                .map_err(|e| RenderError::Readback(e.to_string()))?;
+            unpad_rows(&mapped, self.height, unpadded, padded as usize)
+        };
+        buffer.unmap();
+        if swizzle {
+            for texel in pixels.chunks_exact_mut(4) {
+                texel.swap(0, 2);
+            }
+        }
+        ImageData::new(self.width, self.height, pixel_format, pixels)
+            .map_err(|e| RenderError::Readback(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_are_padded_to_256_bytes() {
+        assert_eq!(padded_bytes_per_row(1, 4), 256);
+        assert_eq!(padded_bytes_per_row(64, 4), 256);
+        assert_eq!(padded_bytes_per_row(65, 4), 512);
+        assert_eq!(padded_bytes_per_row(100, 4), 512);
+        assert_eq!(padded_bytes_per_row(256, 4), 1024);
+    }
+
+    #[test]
+    fn unpadding_keeps_only_image_bytes() {
+        let (width, height) = (3u32, 2u32);
+        let padded_row = padded_bytes_per_row(width, 4) as usize;
+        let mut padded = vec![0xEEu8; padded_row * height as usize];
+        for y in 0..height as usize {
+            for x in 0..width as usize * 4 {
+                padded[y * padded_row + x] = (y * 100 + x) as u8;
+            }
+        }
+        let out = unpad_rows(&padded, height, width as usize * 4, padded_row);
+        assert_eq!(out.len(), 24);
+        assert_eq!(&out[..3], &[0, 1, 2]);
+        assert_eq!(out[12], 100);
+        assert!(!out.contains(&0xEE));
+    }
+
+    #[test]
+    fn readback_formats() {
+        assert_eq!(
+            readback_format(wgpu::TextureFormat::Bgra8UnormSrgb),
+            Some((PixelFormat::Rgba8UnormSrgb, true))
+        );
+        assert_eq!(
+            readback_format(wgpu::TextureFormat::Rgba8Unorm),
+            Some((PixelFormat::Rgba8Unorm, false))
+        );
+        assert_eq!(readback_format(wgpu::TextureFormat::Rgba16Float), None);
+    }
+}

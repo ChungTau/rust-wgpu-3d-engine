@@ -1,0 +1,426 @@
+//! GPU tests of scheduling, resource lifetime and device-loss recovery.
+
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use engine_render::prelude::*;
+use engine_render::{FramePacing, NoHooks, RenderMode, ResourceRetention};
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// A unlit red quad in front of an orthographic camera.
+fn simple_scene(engine: &mut Engine) -> NodeHandle {
+    let scene = engine.scene_mut();
+    scene.set_camera(ortho_camera());
+    scene.set_clear_color(Color::BLACK);
+    let mesh = scene
+        .add_mesh(primitives::quad(Vec2::splat(1.0)))
+        .expect("mesh");
+    let material = scene
+        .add_material(Material::unlit(Color::RED))
+        .expect("material");
+    scene.add_node(Node::new(mesh, material))
+}
+
+#[test]
+fn on_demand_submits_only_when_something_changed() {
+    let Some(mut engine) = engine(32, 32) else {
+        return;
+    };
+    let node = simple_scene(&mut engine);
+    assert_eq!(engine.submissions(), 0);
+    assert!(matches!(
+        engine.render_frame(ms(0)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    assert_eq!(engine.submissions(), 1);
+    for t in 1..10 {
+        assert_eq!(
+            engine.render_frame(ms(t * 16)).expect("frame"),
+            FrameOutcome::Skipped(SkipReason::Idle)
+        );
+    }
+    assert_eq!(engine.submissions(), 1, "a static scene submits nothing");
+
+    engine
+        .scene_mut()
+        .set_node_transform(node, Mat4::from_translation(Vec3::X * 0.1))
+        .expect("node");
+    assert!(matches!(
+        engine.render_frame(ms(200)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    assert_eq!(engine.submissions(), 2, "one mutation, one more submission");
+    assert_eq!(
+        engine.render_frame(ms(216)).expect("frame"),
+        FrameOutcome::Skipped(SkipReason::Idle)
+    );
+    assert_eq!(engine.submissions(), 2);
+
+    engine.request_frame();
+    assert!(matches!(
+        engine.render_frame(ms(232)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    assert_eq!(engine.submissions(), 3);
+
+    // Continuous mode renders every tick, pacing permitting.
+    engine.set_render_mode(RenderMode::Continuous);
+    engine.set_pacing(FramePacing::MaxFps(30));
+    assert!(matches!(
+        engine.render_frame(ms(300)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    assert_eq!(
+        engine.render_frame(ms(301)).expect("frame"),
+        FrameOutcome::Skipped(SkipReason::Paced)
+    );
+    assert!(matches!(
+        engine.render_frame(ms(340)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    assert_eq!(engine.submissions(), 5);
+}
+
+#[test]
+fn pause_and_resume() {
+    let Some(mut engine) = engine(32, 32) else {
+        return;
+    };
+    let node = simple_scene(&mut engine);
+    engine.pause();
+    assert_eq!(
+        engine.render_frame(ms(0)).expect("frame"),
+        FrameOutcome::Skipped(SkipReason::Paused)
+    );
+    engine.scene_mut().node_mut(node).expect("node").tint = Color::GREEN;
+    assert_eq!(
+        engine.render_frame(ms(16)).expect("frame"),
+        FrameOutcome::Skipped(SkipReason::Paused)
+    );
+    assert_eq!(engine.submissions(), 0, "nothing is submitted while paused");
+    engine.resume();
+    assert!(matches!(
+        engine.render_frame(ms(32)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    assert_eq!(engine.submissions(), 1);
+    assert_eq!(
+        engine.render_frame(ms(48)).expect("frame"),
+        FrameOutcome::Skipped(SkipReason::Idle)
+    );
+    let image = engine.read_headless_pixels().expect("readback");
+    assert_px(&image, 16, 16, [0, 0, 0], 1); // red × green tint
+}
+
+#[test]
+fn resource_churn_does_not_grow_mirror_tables() {
+    let Some(mut engine) = engine_with(
+        16,
+        16,
+        RenderSettings {
+            sample_count: 1,
+            ..RenderSettings::default()
+        },
+    ) else {
+        return;
+    };
+    engine.scene_mut().set_camera(ortho_camera());
+    let mut peak_slots = 0;
+    for round in 0..100u32 {
+        let mut created = Vec::new();
+        for i in 0..10u32 {
+            let scene = engine.scene_mut();
+            let mesh = scene
+                .add_mesh(primitives::quad(Vec2::splat(0.1 + 0.01 * i as f32)))
+                .expect("mesh");
+            let color = Color::rgb((round % 7) as f32 / 7.0, i as f32 / 10.0, 0.5);
+            let image = ImageData::solid(color, 4, 4).expect("image");
+            let texture = scene
+                .add_texture(image, TextureOptions::NEAREST)
+                .expect("texture");
+            let material = scene
+                .add_material(Material::unlit_textured(Color::WHITE, texture))
+                .expect("material");
+            let node = scene.add_node(Node::new(mesh, material));
+            created.push((mesh, texture, material, node));
+        }
+        assert!(matches!(
+            engine.render_frame(ms(u64::from(round) * 16)),
+            Ok(FrameOutcome::Rendered(_))
+        ));
+        let counts = engine.renderer().resource_counts();
+        assert_eq!(
+            (counts.meshes, counts.textures, counts.materials),
+            (10, 10, 10)
+        );
+        peak_slots = peak_slots.max(counts.mirror_slots);
+        let scene = engine.scene_mut();
+        for (mesh, texture, material, node) in created {
+            scene.remove_node(node).expect("node");
+            scene.remove_material(material).expect("material");
+            scene.remove_texture(texture).expect("texture");
+            scene.remove_mesh(mesh).expect("mesh");
+        }
+    }
+    assert!(matches!(
+        engine.render_frame(ms(5000)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    let counts = engine.renderer().resource_counts();
+    assert_eq!(
+        (counts.meshes, counts.textures, counts.materials),
+        (0, 0, 0)
+    );
+    // 10 meshes + 10 textures + 10 materials + 2 built-in shaders.
+    assert!(peak_slots <= 32, "mirror tables grew to {peak_slots} slots");
+    assert!(counts.mirror_slots <= 2, "{counts:?}");
+    assert_eq!(engine.scene().mesh_count(), 0);
+    assert!(engine.take_errors().is_empty());
+}
+
+#[test]
+fn steady_state_encoding_does_not_grow_scratch_buffers() {
+    let Some(mut engine) = engine(32, 32) else {
+        return;
+    };
+    let node = simple_scene(&mut engine);
+    engine.set_render_mode(RenderMode::Continuous);
+    for t in 0..3 {
+        engine.render_frame(ms(t * 16)).expect("frame");
+    }
+    let growth = engine.renderer().scratch_growth_events();
+    for t in 3..103u64 {
+        engine
+            .scene_mut()
+            .set_node_transform(node, Mat4::from_rotation_z(t as f32 * 0.01))
+            .expect("node");
+        match engine.render_frame(ms(t * 16)).expect("frame") {
+            FrameOutcome::Rendered(stats) => {
+                assert_eq!(stats.pipelines_created, 0);
+                assert_eq!(stats.draw_calls, 1);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(
+        engine.renderer().scratch_growth_events(),
+        growth,
+        "scratch buffers grew in the steady state"
+    );
+    assert_eq!(engine.submissions(), 103);
+}
+
+fn reference_scene(engine: &mut Engine) {
+    let scene = engine.scene_mut();
+    scene.set_camera(Camera::default().looking_at(Vec3::new(2.0, 1.5, 2.5), Vec3::ZERO, Vec3::Y));
+    let checker =
+        ImageData::checkerboard(32, 32, 8, Color::WHITE, Color::rgb(0.8, 0.2, 0.1)).expect("image");
+    let texture = scene
+        .add_texture(checker, TextureOptions::default())
+        .expect("texture");
+    let mesh = scene.add_mesh(primitives::cube(1.0)).expect("mesh");
+    let material = scene
+        .add_material(Material::lit_textured(Color::WHITE, texture))
+        .expect("material");
+    scene.add_node(Node::new(mesh, material));
+    let sphere = scene
+        .add_mesh(primitives::uv_sphere(0.4, 32, 16))
+        .expect("mesh");
+    let glass = scene
+        .add_material(Material::lit(Color::new(0.2, 0.5, 1.0, 0.5)))
+        .expect("material");
+    scene.add_node(
+        Node::new(sphere, glass).with_transform(Mat4::from_translation(Vec3::new(0.6, 0.6, 0.6))),
+    );
+}
+
+#[test]
+fn invalidate_device_then_reencode_reproduces_the_image() {
+    let Some(mut engine) = engine(96, 96) else {
+        return;
+    };
+    reference_scene(&mut engine);
+    let first = render(&mut engine);
+    engine.renderer_mut().invalidate_device();
+    assert_eq!(engine.renderer().resource_counts().meshes, 0);
+    let second = render(&mut engine);
+    assert_eq!(first.pixels, second.pixels);
+    engine.renderer_mut().trim();
+    let third = render(&mut engine);
+    assert_eq!(first.pixels, third.pixels);
+    assert!(engine.take_errors().is_empty());
+}
+
+#[test]
+fn recover_device_after_loss() {
+    let Some(mut engine) = engine(64, 64) else {
+        return;
+    };
+    reference_scene(&mut engine);
+    assert!(matches!(
+        engine.render_frame(ms(0)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    let before = engine.read_headless_pixels().expect("readback");
+    engine.device().destroy();
+    // Some backends report the loss only once the device is polled.
+    let _ = engine.render_frame(ms(16));
+    let _ = engine.context().wait_idle();
+    assert!(
+        engine.context().is_device_lost(),
+        "destroy() reports device loss"
+    );
+    assert!(matches!(
+        engine.render_frame(ms(32)),
+        Err(RenderError::DeviceLost)
+    ));
+
+    engine.recover_device().expect("recover");
+    assert!(!engine.context().is_device_lost());
+    assert!(matches!(
+        engine.render_frame(ms(48)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    let after = engine.read_headless_pixels().expect("readback");
+    assert_eq!(before.pixels, after.pixels);
+}
+
+#[test]
+fn released_cpu_copies_cannot_be_re_realised() {
+    let Some(mut engine) = engine(32, 32) else {
+        return;
+    };
+    engine
+        .scene_mut()
+        .set_retention(ResourceRetention::ReleaseAfterUpload);
+    simple_scene(&mut engine);
+    let image = render(&mut engine);
+    assert_px(&image, 16, 16, [255, 0, 0], 1);
+    let mesh = engine.scene().nodes().next().expect("node").1.mesh;
+    assert!(engine.scene().mesh(mesh).is_none(), "CPU copy released");
+    assert!(engine.scene().mesh_info(mesh).is_some(), "metadata kept");
+
+    engine.renderer_mut().invalidate_device();
+    let image = render(&mut engine);
+    assert_px(&image, 16, 16, [0, 0, 0], 1);
+    let errors = engine.take_errors();
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, RenderError::ResourceUnavailable(_))),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn renderer_requires_uploads_to_be_flushed() {
+    let Some(context) = context() else { return };
+    let device = context.device();
+    let mut renderer = Renderer::new(device, RenderSettings::default());
+    let mut scene = Scene::new();
+    scene.set_camera(front_camera());
+    let mesh = scene.add_mesh(primitives::cube(1.0)).expect("mesh");
+    let material = scene
+        .add_material(Material::lit(Color::WHITE))
+        .expect("material");
+    scene.add_node(Node::new(mesh, material));
+    let target =
+        OffscreenTarget::new(device, 32, 32, wgpu::TextureFormat::Bgra8Unorm).expect("target");
+    let mut uploads = UploadQueue::new();
+    let frame = renderer
+        .encode(
+            device,
+            &mut scene,
+            &target.frame_target(),
+            &mut NoHooks,
+            &mut uploads,
+        )
+        .expect("encode");
+    assert!(!uploads.is_empty());
+    assert!(matches!(
+        renderer.encode(
+            device,
+            &mut scene,
+            &target.frame_target(),
+            &mut NoHooks,
+            &mut uploads
+        ),
+        Err(RenderError::PendingUploads)
+    ));
+    let stats = uploads.flush(context.queue());
+    assert!(stats.bytes > 0 && stats.texture_writes >= 1);
+    context.queue().submit([frame.commands]);
+
+    // A discarded frame forces a full re-upload instead of drawing from
+    // unwritten buffers.
+    let _abandoned = renderer
+        .encode(
+            device,
+            &mut scene,
+            &target.frame_target(),
+            &mut NoHooks,
+            &mut uploads,
+        )
+        .expect("encode");
+    uploads.discard();
+    let frame = renderer
+        .encode(
+            device,
+            &mut scene,
+            &target.frame_target(),
+            &mut NoHooks,
+            &mut uploads,
+        )
+        .expect("encode");
+    assert!(uploads.pending_bytes() > 1000, "mesh data staged again");
+    uploads.flush(context.queue());
+    context.queue().submit([frame.commands]);
+    let image = target
+        .read_pixels(device, context.queue())
+        .expect("readback");
+    assert!(count(&image, |p| brightness(p) > 100.0) > 50);
+    assert!(renderer.take_errors().is_empty());
+    assert!(context.errors().take().is_empty());
+    assert!(matches!(
+        renderer.encode(
+            device,
+            &mut scene,
+            &engine_render::FrameTarget {
+                width: 0,
+                ..target.frame_target()
+            },
+            &mut NoHooks,
+            &mut uploads
+        ),
+        Err(RenderError::InvalidTarget(_))
+    ));
+}
+
+#[test]
+fn reports_adapter_capabilities() {
+    let Some(context) = context() else { return };
+    let caps = context.capabilities();
+    eprintln!(
+        "adapter: {} ({:?}, {:?}), max texture {}, compute {}",
+        caps.adapter_name,
+        caps.backend,
+        caps.device_type,
+        caps.max_texture_dimension_2d,
+        caps.compute
+    );
+    assert!(caps.max_texture_dimension_2d >= 2048);
+    let samples = context.clamp_sample_count(
+        8,
+        &[
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Depth32Float,
+        ],
+    );
+    eprintln!("max MSAA (<= 8) for Rgba8UnormSrgb + Depth32Float: {samples}");
+    assert!(samples >= 4);
+}

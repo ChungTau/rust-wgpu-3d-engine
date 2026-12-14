@@ -1,0 +1,274 @@
+//! Texture options, sampler descriptions and CPU mipmap generation.
+
+use engine_core::color::{linear_to_srgb, srgb_to_linear};
+use engine_core::{ImageData, PixelFormat};
+
+/// Texel filtering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum FilterMode {
+    /// Nearest texel (pixel-art look).
+    Nearest,
+    /// Bilinear interpolation (the default).
+    #[default]
+    Linear,
+}
+
+/// Behaviour outside the 0..1 texture coordinate range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum AddressMode {
+    /// Clamp to the edge texel.
+    ClampToEdge,
+    /// Tile (the default).
+    #[default]
+    Repeat,
+    /// Tile, mirroring every other repetition.
+    MirrorRepeat,
+}
+
+/// A sampler description. Samplers are cached per description, so equal
+/// descriptions share one GPU sampler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SamplerDesc {
+    /// Magnification filter.
+    pub mag_filter: FilterMode,
+    /// Minification filter.
+    pub min_filter: FilterMode,
+    /// Filter between mip levels.
+    pub mipmap_filter: FilterMode,
+    /// U (horizontal) address mode.
+    pub address_u: AddressMode,
+    /// V (vertical) address mode.
+    pub address_v: AddressMode,
+    /// Maximum anisotropy, 1–16. Values above 1 require all filters to be
+    /// `Linear` and are clamped to 1 otherwise.
+    pub anisotropy: u16,
+}
+
+impl Default for SamplerDesc {
+    /// Trilinear, repeating, no anisotropy.
+    fn default() -> Self {
+        Self::LINEAR
+    }
+}
+
+impl SamplerDesc {
+    /// Trilinear filtering, repeat addressing.
+    pub const LINEAR: Self = Self {
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        mipmap_filter: FilterMode::Linear,
+        address_u: AddressMode::Repeat,
+        address_v: AddressMode::Repeat,
+        anisotropy: 1,
+    };
+    /// Nearest filtering, repeat addressing.
+    pub const NEAREST: Self = Self {
+        mag_filter: FilterMode::Nearest,
+        min_filter: FilterMode::Nearest,
+        mipmap_filter: FilterMode::Nearest,
+        address_u: AddressMode::Repeat,
+        address_v: AddressMode::Repeat,
+        anisotropy: 1,
+    };
+    /// Trilinear filtering, clamped to the edges.
+    pub const LINEAR_CLAMP: Self = Self {
+        address_u: AddressMode::ClampToEdge,
+        address_v: AddressMode::ClampToEdge,
+        ..Self::LINEAR
+    };
+
+    /// The description with an anisotropy the GPU accepts (1..=16, and 1
+    /// unless every filter is linear).
+    pub fn normalized(mut self) -> Self {
+        let all_linear = self.mag_filter == FilterMode::Linear
+            && self.min_filter == FilterMode::Linear
+            && self.mipmap_filter == FilterMode::Linear;
+        self.anisotropy = if all_linear {
+            self.anisotropy.clamp(1, 16)
+        } else {
+            1
+        };
+        self
+    }
+
+    pub(crate) fn to_wgpu(self) -> wgpu::SamplerDescriptor<'static> {
+        let s = self.normalized();
+        let filter = |f: FilterMode| match f {
+            FilterMode::Nearest => wgpu::FilterMode::Nearest,
+            FilterMode::Linear => wgpu::FilterMode::Linear,
+        };
+        let address = |a: AddressMode| match a {
+            AddressMode::ClampToEdge => wgpu::AddressMode::ClampToEdge,
+            AddressMode::Repeat => wgpu::AddressMode::Repeat,
+            AddressMode::MirrorRepeat => wgpu::AddressMode::MirrorRepeat,
+        };
+        wgpu::SamplerDescriptor {
+            label: Some("engine sampler"),
+            address_mode_u: address(s.address_u),
+            address_mode_v: address(s.address_v),
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: filter(s.mag_filter),
+            min_filter: filter(s.min_filter),
+            mipmap_filter: match s.mipmap_filter {
+                FilterMode::Nearest => wgpu::MipmapFilterMode::Nearest,
+                FilterMode::Linear => wgpu::MipmapFilterMode::Linear,
+            },
+            anisotropy_clamp: s.anisotropy,
+            ..Default::default()
+        }
+    }
+}
+
+/// Options for [`Scene::add_texture`](crate::Scene::add_texture).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextureOptions {
+    /// Generate a full mip chain on the CPU (box filter; sRGB images are
+    /// filtered in linear space).
+    pub mipmaps: bool,
+    /// How the texture is sampled.
+    pub sampler: SamplerDesc,
+}
+
+impl Default for TextureOptions {
+    /// Mipmapped, trilinear, repeating.
+    fn default() -> Self {
+        Self {
+            mipmaps: true,
+            sampler: SamplerDesc::LINEAR,
+        }
+    }
+}
+
+impl TextureOptions {
+    /// No mipmaps, nearest filtering (exact texels; good for tests and
+    /// pixel art).
+    pub const NEAREST: Self = Self {
+        mipmaps: false,
+        sampler: SamplerDesc::NEAREST,
+    };
+}
+
+/// The wgpu format for an image pixel format.
+pub fn texture_format(format: PixelFormat) -> wgpu::TextureFormat {
+    match format {
+        PixelFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+        PixelFormat::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+        PixelFormat::R8Unorm => wgpu::TextureFormat::R8Unorm,
+    }
+}
+
+/// Number of mip levels of a full chain for a `width × height` image.
+pub fn mip_level_count(width: u32, height: u32) -> u32 {
+    32 - width.max(height).max(1).leading_zeros()
+}
+
+/// All mip levels of a texture, level 0 first.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TextureLevels {
+    pub levels: Vec<ImageData>,
+}
+
+impl TextureLevels {
+    pub(crate) fn new(image: ImageData, mipmaps: bool) -> Self {
+        let mut levels = vec![image];
+        if mipmaps {
+            while let Some(next) = levels.last().and_then(downsample) {
+                levels.push(next);
+            }
+        }
+        Self { levels }
+    }
+}
+
+/// Halves an image with a 2×2 box filter (odd edges clamp). Returns `None`
+/// for a 1×1 image.
+pub(crate) fn downsample(image: &ImageData) -> Option<ImageData> {
+    if image.width <= 1 && image.height <= 1 {
+        return None;
+    }
+    let (w, h) = (image.width, image.height);
+    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    let bpp = image.format.bytes_per_pixel() as usize;
+    let srgb = image.format.is_srgb();
+    let mut pixels = Vec::with_capacity(nw as usize * nh as usize * bpp);
+    let texel = |x: u32, y: u32, c: usize| -> f32 {
+        let x = x.min(w - 1) as usize;
+        let y = y.min(h - 1) as usize;
+        let v = f32::from(image.pixels[(y * w as usize + x) * bpp + c]) / 255.0;
+        // Colour channels of sRGB images are averaged in linear space.
+        if srgb && c < 3 {
+            srgb_to_linear(v)
+        } else {
+            v
+        }
+    };
+    for y in 0..nh {
+        for x in 0..nw {
+            for c in 0..bpp {
+                let sum = texel(2 * x, 2 * y, c)
+                    + texel(2 * x + 1, 2 * y, c)
+                    + texel(2 * x, 2 * y + 1, c)
+                    + texel(2 * x + 1, 2 * y + 1, c);
+                let mut v = sum * 0.25;
+                if srgb && c < 3 {
+                    v = linear_to_srgb(v);
+                }
+                pixels.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+        }
+    }
+    ImageData::new(nw, nh, image.format, pixels).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_core::Color;
+
+    #[test]
+    fn mip_counts() {
+        assert_eq!(mip_level_count(1, 1), 1);
+        assert_eq!(mip_level_count(2, 1), 2);
+        assert_eq!(mip_level_count(256, 256), 9);
+        assert_eq!(mip_level_count(300, 20), 9);
+    }
+
+    #[test]
+    fn mip_chain_reaches_1x1_and_averages() {
+        let img = ImageData::checkerboard(8, 4, 1, Color::WHITE, Color::BLACK).unwrap();
+        let levels = TextureLevels::new(img, true).levels;
+        assert_eq!(levels.len(), mip_level_count(8, 4) as usize);
+        let sizes: Vec<_> = levels.iter().map(|l| (l.width, l.height)).collect();
+        assert_eq!(sizes, vec![(8, 4), (4, 2), (2, 1), (1, 1)]);
+        // A black/white checkerboard averages to linear 0.5 = sRGB ~188.
+        let p = levels[1].get_pixel(0, 0).unwrap();
+        assert!((186..=189).contains(&p[0]), "{p:?}");
+        assert_eq!(p[3], 255);
+        assert_eq!(TextureLevels::new(levels[3].clone(), true).levels.len(), 1);
+    }
+
+    #[test]
+    fn linear_formats_average_raw_values() {
+        let img = ImageData::new(2, 1, PixelFormat::R8Unorm, vec![0, 200]).unwrap();
+        let next = downsample(&img).unwrap();
+        assert_eq!(next.pixels, vec![100]);
+    }
+
+    #[test]
+    fn sampler_normalization() {
+        let s = SamplerDesc {
+            anisotropy: 64,
+            ..SamplerDesc::LINEAR
+        };
+        assert_eq!(s.normalized().anisotropy, 16);
+        let n = SamplerDesc {
+            anisotropy: 8,
+            ..SamplerDesc::NEAREST
+        };
+        assert_eq!(n.normalized().anisotropy, 1);
+        assert_eq!(
+            SamplerDesc::LINEAR_CLAMP.to_wgpu().address_mode_u,
+            wgpu::AddressMode::ClampToEdge
+        );
+    }
+}

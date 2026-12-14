@@ -1,0 +1,598 @@
+//! WGSL sources, CPU-side validation and reflection.
+//!
+//! Every shader is parsed and validated with [naga](https://docs.rs/naga)
+//! on the CPU before it reaches a device: invalid WGSL becomes a
+//! [`ShaderError`] instead of a driver panic, and this works without a GPU
+//! (and on any thread). Material shaders are additionally checked against
+//! the engine interface (bind groups 0–2 and vertex locations 0–15, see
+//! the header of `shaders/standard.wgsl`), and their vertex inputs are
+//! reflected so the renderer can supply defaults for attributes a mesh
+//! lacks.
+
+use std::sync::OnceLock;
+
+use crate::error::ShaderError;
+use crate::uniforms::{FRAME_GLOBALS_SIZE, INSTANCE_FIRST_LOCATION};
+
+/// Source of the built-in unlit shader (`shaders/unlit.wgsl`).
+pub const UNLIT_WGSL: &str = include_str!("../../../shaders/unlit.wgsl");
+/// Source of the built-in Lambert-lit shader (`shaders/standard.wgsl`).
+pub const STANDARD_WGSL: &str = include_str!("../../../shaders/standard.wgsl");
+/// WGSL prelude for custom material shaders (`shaders/prelude.wgsl`):
+/// the `FrameGlobals` uniform at `@group(0) @binding(0)`, the
+/// `InstanceInput` struct (locations 11–15) and the helpers
+/// `instance_model`, `normal_matrix`, `safe_normalize`, `linear_to_srgb`
+/// and `encode_output`. Prepend it to a custom shader's source.
+pub const SHADER_PRELUDE: &str = include_str!("../../../shaders/prelude.wgsl");
+
+/// Maximum size in bytes of a material parameter block.
+pub const MAX_PARAMS_SIZE: u32 = 256;
+/// Number of texture/sampler pairs in the material bind group.
+pub const MATERIAL_TEXTURE_SLOTS: usize = 4;
+/// Maximum number of application storage buffers per material.
+pub const MATERIAL_BUFFER_SLOTS: usize = 4;
+
+/// Scalar type of a shader vertex input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InputKind {
+    /// `f32` (also fed by normalised integer formats).
+    Float,
+    /// `u32`.
+    Uint,
+    /// `i32`.
+    Sint,
+}
+
+/// One `@location` input of a vertex entry point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShaderVertexInput {
+    /// The `@location(n)`.
+    pub location: u32,
+    /// Scalar type.
+    pub kind: InputKind,
+    /// Number of components (1–4).
+    pub components: u32,
+}
+
+/// What the engine learned about a material shader by reflection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShaderInfo {
+    /// Shader name given at registration.
+    pub name: String,
+    /// Name of the vertex entry point.
+    pub vertex_entry: String,
+    /// Name of the fragment entry point, if any.
+    pub fragment_entry: Option<String>,
+    /// The vertex entry point's `@location` inputs, sorted by location.
+    pub vertex_inputs: Vec<ShaderVertexInput>,
+    /// Size of the material parameter block (`@group(1) @binding(0)`), if
+    /// the shader declares one.
+    pub params_size: Option<u32>,
+    /// `true` if the shader declares any `@group(2)` binding.
+    pub uses_group2: bool,
+}
+
+impl ShaderInfo {
+    /// The declared input at `location`, if any.
+    pub fn input(&self, location: u32) -> Option<&ShaderVertexInput> {
+        self.vertex_inputs.iter().find(|i| i.location == location)
+    }
+}
+
+fn parse_error(name: &str, source: &str, e: &naga::front::wgsl::ParseError) -> ShaderError {
+    ShaderError::Parse {
+        name: name.to_owned(),
+        message: e.emit_to_string(source),
+    }
+}
+
+/// Parses and validates WGSL, returning the naga module.
+///
+/// Uses naga's default capabilities (the WebGPU baseline); shaders relying
+/// on optional device features are rejected here.
+pub fn validate_wgsl(name: &str, source: &str) -> Result<naga::Module, ShaderError> {
+    let module = naga::front::wgsl::parse_str(source).map_err(|e| parse_error(name, source, &e))?;
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    );
+    validator
+        .validate(&module)
+        .map_err(|e| ShaderError::Validation {
+            name: name.to_owned(),
+            message: e.emit_to_string(source),
+        })?;
+    Ok(module)
+}
+
+/// Finds the entry point of `stage`: the one named `preferred` if it
+/// exists, otherwise the only one of that stage.
+pub(crate) fn find_entry<'m>(
+    module: &'m naga::Module,
+    stage: naga::ShaderStage,
+    preferred: &str,
+) -> Result<Option<&'m naga::EntryPoint>, ()> {
+    let mut of_stage = module.entry_points.iter().filter(|e| e.stage == stage);
+    if let Some(named) = module
+        .entry_points
+        .iter()
+        .find(|e| e.stage == stage && e.name == preferred)
+    {
+        return Ok(Some(named));
+    }
+    let first = of_stage.next();
+    if of_stage.next().is_some() {
+        return Err(());
+    }
+    Ok(first)
+}
+
+fn interface(name: &str, message: String) -> ShaderError {
+    ShaderError::Interface {
+        name: name.to_owned(),
+        message,
+    }
+}
+
+fn collect_inputs(
+    module: &naga::Module,
+    ty: naga::Handle<naga::Type>,
+    binding: Option<&naga::Binding>,
+    out: &mut Vec<(u32, naga::Handle<naga::Type>)>,
+) {
+    match binding {
+        Some(naga::Binding::Location { location, .. }) => out.push((*location, ty)),
+        Some(naga::Binding::BuiltIn(_)) => {}
+        None => {
+            if let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner {
+                for member in members {
+                    collect_inputs(module, member.ty, member.binding.as_ref(), out);
+                }
+            }
+        }
+    }
+}
+
+fn input_kind(inner: &naga::TypeInner) -> Option<(InputKind, u32)> {
+    let (scalar, components) = match inner {
+        naga::TypeInner::Scalar(s) => (*s, 1),
+        naga::TypeInner::Vector { size, scalar } => (*scalar, *size as u32),
+        _ => return None,
+    };
+    let kind = match scalar.kind {
+        naga::ScalarKind::Float => InputKind::Float,
+        naga::ScalarKind::Uint => InputKind::Uint,
+        naga::ScalarKind::Sint => InputKind::Sint,
+        _ => return None,
+    };
+    Some((kind, components))
+}
+
+/// Validates a material shader and checks it against the engine interface.
+pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, ShaderError> {
+    let module = validate_wgsl(name, source)?;
+    let missing = |stage: &str| ShaderError::MissingEntryPoint {
+        name: name.to_owned(),
+        stage: stage.to_owned(),
+    };
+    let vertex = find_entry(&module, naga::ShaderStage::Vertex, "vs_main")
+        .map_err(|()| missing("vertex"))?
+        .ok_or_else(|| missing("vertex"))?;
+    let fragment = find_entry(&module, naga::ShaderStage::Fragment, "fs_main")
+        .map_err(|()| missing("fragment"))?;
+
+    // Vertex inputs.
+    let mut raw_inputs = Vec::new();
+    for arg in &vertex.function.arguments {
+        collect_inputs(&module, arg.ty, arg.binding.as_ref(), &mut raw_inputs);
+    }
+    let mut vertex_inputs = Vec::with_capacity(raw_inputs.len());
+    for (location, ty) in raw_inputs {
+        let (kind, components) = input_kind(&module.types[ty].inner).ok_or_else(|| {
+            interface(
+                name,
+                format!("vertex input @location({location}) must be a scalar or vector"),
+            )
+        })?;
+        if location > 15 {
+            return Err(interface(
+                name,
+                format!("vertex input @location({location}) exceeds the maximum location 15"),
+            ));
+        }
+        if location >= INSTANCE_FIRST_LOCATION && (kind != InputKind::Float || components != 4) {
+            return Err(interface(
+                name,
+                format!("instance input @location({location}) must be vec4<f32>"),
+            ));
+        }
+        vertex_inputs.push(ShaderVertexInput {
+            location,
+            kind,
+            components,
+        });
+    }
+    vertex_inputs.sort_by_key(|i| i.location);
+
+    // Resource bindings.
+    let gctx = module.to_ctx();
+    let mut params_size = None;
+    let mut uses_group2 = false;
+    for (_, var) in module.global_variables.iter() {
+        let Some(binding) = &var.binding else {
+            continue;
+        };
+        let inner = &module.types[var.ty].inner;
+        let (group, index) = (binding.group, binding.binding);
+        let at = format!("@group({group}) @binding({index})");
+        match group {
+            0 => {
+                if index != 0 || var.space != naga::AddressSpace::Uniform {
+                    return Err(interface(
+                        name,
+                        format!("{at}: group 0 only has the FrameGlobals uniform at binding 0"),
+                    ));
+                }
+                if u64::from(inner.size(gctx)) > FRAME_GLOBALS_SIZE {
+                    return Err(interface(
+                        name,
+                        format!(
+                            "{at}: frame globals block is larger than {FRAME_GLOBALS_SIZE} bytes"
+                        ),
+                    ));
+                }
+            }
+            1 => match index {
+                0 => {
+                    if var.space != naga::AddressSpace::Uniform {
+                        return Err(interface(name, format!("{at} must be var<uniform>")));
+                    }
+                    let size = inner.size(gctx);
+                    if size > MAX_PARAMS_SIZE {
+                        return Err(interface(
+                            name,
+                            format!(
+                                "{at}: parameter block is {size} bytes (max {MAX_PARAMS_SIZE})"
+                            ),
+                        ));
+                    }
+                    params_size = Some(size);
+                }
+                1..=8 if index % 2 == 1 => {
+                    let ok = matches!(
+                        inner,
+                        naga::TypeInner::Image {
+                            dim: naga::ImageDimension::D2,
+                            arrayed: false,
+                            class: naga::ImageClass::Sampled {
+                                kind: naga::ScalarKind::Float,
+                                multi: false
+                            },
+                        }
+                    );
+                    if !ok {
+                        return Err(interface(name, format!("{at} must be texture_2d<f32>")));
+                    }
+                }
+                2..=8 => {
+                    if !matches!(inner, naga::TypeInner::Sampler { comparison: false }) {
+                        return Err(interface(name, format!("{at} must be a filtering sampler")));
+                    }
+                }
+                _ => {
+                    return Err(interface(
+                        name,
+                        format!("{at}: material bindings are 0..=8"),
+                    ))
+                }
+            },
+            2 => uses_group2 = true,
+            _ => {
+                return Err(interface(
+                    name,
+                    format!("{at}: only bind groups 0, 1 and 2 are available"),
+                ))
+            }
+        }
+    }
+
+    Ok(ShaderInfo {
+        name: name.to_owned(),
+        vertex_entry: vertex.name.clone(),
+        fragment_entry: fragment.map(|f| f.name.clone()),
+        vertex_inputs,
+        params_size,
+        uses_group2,
+    })
+}
+
+/// Reflection of the built-in shaders, computed once per process.
+pub(crate) fn builtin_info(unlit: bool) -> Result<&'static ShaderInfo, &'static ShaderError> {
+    static UNLIT: OnceLock<Result<ShaderInfo, ShaderError>> = OnceLock::new();
+    static STANDARD: OnceLock<Result<ShaderInfo, ShaderError>> = OnceLock::new();
+    let cell = if unlit { &UNLIT } else { &STANDARD };
+    cell.get_or_init(|| {
+        if unlit {
+            reflect_material_shader("unlit", UNLIT_WGSL)
+        } else {
+            reflect_material_shader("standard", STANDARD_WGSL)
+        }
+    })
+    .as_ref()
+}
+
+/// Removes `//` line comments and (nested) `/* */` block comments.
+pub(crate) fn strip_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut start = 0;
+    while i < bytes.len() {
+        if depth == 0 && bytes[i..].starts_with(b"//") {
+            out.push_str(&source[start..i]);
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            start = i;
+        } else if bytes[i..].starts_with(b"/*") {
+            if depth == 0 {
+                out.push_str(&source[start..i]);
+            }
+            depth += 1;
+            i += 2;
+        } else if depth > 0 && bytes[i..].starts_with(b"*/") {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                start = i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if depth == 0 && start < source.len() {
+        out.push_str(&source[start..]);
+    }
+    out
+}
+
+/// Returns `true` if the WGSL source declares a `var<private>` (ignoring
+/// comments and whitespace). Module-scope private variables are copied per
+/// invocation by some backends and are a measured performance hazard on
+/// Metal; lookup tables belong in `const` declarations instead.
+pub fn contains_private_var(source: &str) -> bool {
+    let code: String = strip_comments(source)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    code.contains("var<private>") || code.contains("var<private,")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uniforms::{FrameGlobals, InstanceRecord, StandardParams};
+    use std::mem::{offset_of, size_of};
+
+    const SHIPPED: [(&str, &str); 3] = [
+        ("unlit", UNLIT_WGSL),
+        ("standard", STANDARD_WGSL),
+        ("prelude", SHADER_PRELUDE),
+    ];
+
+    #[test]
+    fn every_shipped_shader_validates() {
+        for (name, src) in SHIPPED {
+            validate_wgsl(name, src).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let unlit = builtin_info(true).unwrap();
+        let standard = builtin_info(false).unwrap();
+        assert_eq!(unlit.vertex_entry, "vs_main");
+        assert_eq!(standard.fragment_entry.as_deref(), Some("fs_main"));
+        assert_eq!(standard.params_size, Some(32));
+        let locs: Vec<u32> = standard.vertex_inputs.iter().map(|i| i.location).collect();
+        assert_eq!(locs, vec![0, 1, 2, 3, 11, 12, 13, 14, 15]);
+        let locs: Vec<u32> = unlit.vertex_inputs.iter().map(|i| i.location).collect();
+        assert_eq!(locs, vec![0, 2, 3, 11, 12, 13, 14, 15]);
+        assert!(!standard.uses_group2);
+    }
+
+    #[test]
+    fn no_shipped_shader_uses_private_vars() {
+        for (name, src) in SHIPPED {
+            assert!(!contains_private_var(src), "{name} declares var<private>");
+        }
+    }
+
+    #[test]
+    fn private_var_lint_detects_and_ignores_comments() {
+        assert!(contains_private_var("var<private> x: f32;"));
+        assert!(contains_private_var(
+            "var < private > table: array<f32, 4>;"
+        ));
+        assert!(!contains_private_var(
+            "// var<private> in a comment\nconst T = 1.0;"
+        ));
+        assert!(!contains_private_var(
+            "/* var<private> /* nested */ */ const T = 1.0;"
+        ));
+        assert!(!contains_private_var("var<uniform> u: f32;"));
+    }
+
+    fn interface_section(src: &str) -> &str {
+        let begin = src
+            .find("// ---- begin engine interface")
+            .expect("begin marker");
+        let end = src
+            .find("// ---- end engine interface ----")
+            .expect("end marker");
+        &src[begin..end]
+    }
+
+    #[test]
+    fn builtin_shaders_share_the_prelude_interface_verbatim() {
+        let prelude = interface_section(SHADER_PRELUDE);
+        assert_eq!(interface_section(UNLIT_WGSL), prelude);
+        assert_eq!(interface_section(STANDARD_WGSL), prelude);
+    }
+
+    /// Returns `(span, [(member name, offset)])` of the named WGSL struct.
+    fn wgsl_struct(module: &naga::Module, name: &str) -> (u32, Vec<(String, u32)>) {
+        for (_, ty) in module.types.iter() {
+            if ty.name.as_deref() == Some(name) {
+                if let naga::TypeInner::Struct { members, span } = &ty.inner {
+                    let m = members
+                        .iter()
+                        .map(|m| (m.name.clone().unwrap_or_default(), m.offset))
+                        .collect();
+                    return (*span, m);
+                }
+            }
+        }
+        panic!("struct {name} not found");
+    }
+
+    #[test]
+    fn wgsl_structs_mirror_rust_structs() {
+        let frame_rust = [
+            ("view_proj", offset_of!(FrameGlobals, view_proj)),
+            ("view", offset_of!(FrameGlobals, view)),
+            ("inv_view_proj", offset_of!(FrameGlobals, inv_view_proj)),
+            ("camera_position", offset_of!(FrameGlobals, camera_position)),
+            ("viewport", offset_of!(FrameGlobals, viewport)),
+            ("ambient", offset_of!(FrameGlobals, ambient)),
+            ("light_direction", offset_of!(FrameGlobals, light_direction)),
+            ("light_color", offset_of!(FrameGlobals, light_color)),
+            ("params", offset_of!(FrameGlobals, params)),
+        ];
+        for (name, src) in SHIPPED {
+            let module = validate_wgsl(name, src).unwrap();
+            let (span, members) = wgsl_struct(&module, "FrameGlobals");
+            assert_eq!(
+                span as usize,
+                size_of::<FrameGlobals>(),
+                "{name}: FrameGlobals size"
+            );
+            let expected: Vec<(String, u32)> = frame_rust
+                .iter()
+                .map(|(n, o)| (n.to_string(), *o as u32))
+                .collect();
+            assert_eq!(members, expected, "{name}: FrameGlobals layout");
+        }
+        for (name, src) in [("unlit", UNLIT_WGSL), ("standard", STANDARD_WGSL)] {
+            let module = validate_wgsl(name, src).unwrap();
+            let (span, members) = wgsl_struct(&module, "StandardParams");
+            assert_eq!(span as usize, size_of::<StandardParams>());
+            assert_eq!(
+                members,
+                vec![
+                    (
+                        "base_color".to_string(),
+                        offset_of!(StandardParams, base_color) as u32
+                    ),
+                    (
+                        "alpha_cutoff".to_string(),
+                        offset_of!(StandardParams, alpha_cutoff) as u32
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn instance_input_mirrors_instance_record() {
+        let info = builtin_info(false).unwrap();
+        let instance: Vec<_> = info
+            .vertex_inputs
+            .iter()
+            .filter(|i| i.location >= INSTANCE_FIRST_LOCATION)
+            .collect();
+        assert_eq!(instance.len(), 5);
+        // 5 vec4<f32> = the 80-byte record.
+        let bytes: u32 = instance.iter().map(|i| i.components * 4).sum();
+        assert_eq!(bytes as usize, size_of::<InstanceRecord>());
+    }
+
+    #[test]
+    fn invalid_wgsl_is_an_error() {
+        let err = reflect_material_shader("bad", "fn oops( {").unwrap_err();
+        assert!(matches!(err, ShaderError::Parse { .. }), "{err}");
+        let err = reflect_material_shader(
+            "types",
+            "@vertex fn vs_main() -> @builtin(position) vec4<f32> { return 1.0; }",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShaderError::Parse { .. } | ShaderError::Validation { .. }
+            ),
+            "{err}"
+        );
+        let err = reflect_material_shader(
+            "noentry",
+            "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ShaderError::MissingEntryPoint { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn interface_violations_are_reported() {
+        let big_params = format!(
+            "{SHADER_PRELUDE}
+            struct P {{ data: array<vec4<f32>, 17> }};
+            @group(1) @binding(0) var<uniform> p: P;
+            @vertex fn vs_main(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {{
+                return vec4<f32>(pos, 1.0) + p.data[0];
+            }}"
+        );
+        let err = reflect_material_shader("big", &big_params).unwrap_err();
+        assert!(matches!(err, ShaderError::Interface { .. }), "{err}");
+
+        let group3 = "@group(3) @binding(0) var<uniform> u: vec4<f32>;
+            @vertex fn vs_main() -> @builtin(position) vec4<f32> { return u; }";
+        assert!(matches!(
+            reflect_material_shader("g3", group3),
+            Err(ShaderError::Interface { .. })
+        ));
+
+        let bad_instance = "@vertex fn vs_main(@location(12) m: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(m, 1.0); }";
+        assert!(matches!(
+            reflect_material_shader("inst", bad_instance),
+            Err(ShaderError::Interface { .. })
+        ));
+
+        let custom = format!(
+            "{SHADER_PRELUDE}
+            @group(2) @binding(0) var<storage, read> data: array<vec4<f32>>;
+            @vertex fn main_v(@location(0) pos: vec3<f32>, @location(7) w: u32, inst: InstanceInput)
+                -> @builtin(position) vec4<f32> {{
+                return frame.view_proj * instance_model(inst) * vec4<f32>(pos, 1.0) + data[w];
+            }}
+            @fragment fn main_f() -> @location(0) vec4<f32> {{ return encode_output(vec4<f32>(1.0)); }}"
+        );
+        let info = reflect_material_shader("custom", &custom).unwrap();
+        assert_eq!(info.vertex_entry, "main_v");
+        assert_eq!(info.fragment_entry.as_deref(), Some("main_f"));
+        assert!(info.uses_group2);
+        assert_eq!(
+            info.input(7),
+            Some(&ShaderVertexInput {
+                location: 7,
+                kind: InputKind::Uint,
+                components: 1
+            })
+        );
+    }
+
+    #[test]
+    fn strip_comments_keeps_code() {
+        assert_eq!(strip_comments("a // b\nc"), "a \nc");
+        assert_eq!(strip_comments("a /* b */ c"), "a  c");
+    }
+}

@@ -1,0 +1,208 @@
+//! Draw-list sorting and batching (pure CPU logic).
+//!
+//! Opaque draws come first, sorted by pipeline → material → mesh so state
+//! changes are minimised; blended draws follow, sorted back to front.
+//! After sorting, neighbours with the same pipeline, material and mesh are
+//! merged into one instanced draw (their instance records are written
+//! contiguously in sorted order).
+
+/// One drawable before batching.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DrawItem {
+    /// Sort key (see [`opaque_key`] / [`blended_key`]).
+    pub key: u64,
+    /// Tie-breaker for a deterministic order (the node's position in the
+    /// scene).
+    pub seq: u32,
+    /// Index into the renderer's pipeline table.
+    pub pipeline: u32,
+    /// Material slot index.
+    pub material: u32,
+    /// Mesh slot index.
+    pub mesh: u32,
+    /// Node slot index (source of the instance data).
+    pub node: u32,
+    /// Number of instances this item draws.
+    pub instances: u32,
+    /// Whether the item is alpha blended.
+    pub blended: bool,
+}
+
+/// One draw call after batching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Batch {
+    pub pipeline: u32,
+    pub material: u32,
+    pub mesh: u32,
+    pub first_instance: u32,
+    pub instance_count: u32,
+}
+
+const FIELD_BITS: u32 = 21;
+const FIELD_MAX: u64 = (1 << FIELD_BITS) - 1;
+const BLENDED_BIT: u64 = 1 << 63;
+
+/// Key of an opaque draw: `0 | pipeline | material | mesh` (21 bits each,
+/// saturating).
+pub(crate) fn opaque_key(pipeline: u32, material: u32, mesh: u32) -> u64 {
+    let f = |v: u32| u64::from(v).min(FIELD_MAX);
+    (f(pipeline) << (2 * FIELD_BITS)) | (f(material) << FIELD_BITS) | f(mesh)
+}
+
+/// Maps an `f32` to a `u32` with the same ordering.
+fn ordered_bits(v: f32) -> u32 {
+    let bits = if v.is_nan() { f32::INFINITY } else { v }.to_bits();
+    if bits & 0x8000_0000 != 0 {
+        !bits
+    } else {
+        bits | 0x8000_0000
+    }
+}
+
+/// Key of a blended draw: `1 | far-to-near distance | pipeline`, so blended
+/// draws follow every opaque draw and the farthest is drawn first.
+pub(crate) fn blended_key(distance: f32, pipeline: u32) -> u64 {
+    let far_first = !ordered_bits(distance);
+    BLENDED_BIT | (u64::from(far_first) << 21) | u64::from(pipeline).min(FIELD_MAX)
+}
+
+/// Sorts in place (no allocation).
+pub(crate) fn sort(items: &mut [DrawItem]) {
+    items.sort_unstable_by_key(|d| (d.key, d.seq));
+}
+
+/// Iterates over the batches of a sorted list. Instance ranges are assigned
+/// in list order starting at 0.
+pub(crate) fn batches(items: &[DrawItem]) -> impl Iterator<Item = Batch> + '_ {
+    let mut i = 0;
+    let mut next_instance = 0u32;
+    std::iter::from_fn(move || {
+        let first = items.get(i)?;
+        let mut batch = Batch {
+            pipeline: first.pipeline,
+            material: first.material,
+            mesh: first.mesh,
+            first_instance: next_instance,
+            instance_count: first.instances,
+        };
+        i += 1;
+        while let Some(next) = items.get(i) {
+            if next.pipeline != batch.pipeline
+                || next.material != batch.material
+                || next.mesh != batch.mesh
+                || next.blended != first.blended
+            {
+                break;
+            }
+            batch.instance_count += next.instances;
+            i += 1;
+        }
+        next_instance += batch.instance_count;
+        Some(batch)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opaque(seq: u32, pipeline: u32, material: u32, mesh: u32) -> DrawItem {
+        DrawItem {
+            key: opaque_key(pipeline, material, mesh),
+            seq,
+            pipeline,
+            material,
+            mesh,
+            node: seq,
+            instances: 1,
+            blended: false,
+        }
+    }
+
+    fn blended(seq: u32, distance: f32) -> DrawItem {
+        DrawItem {
+            key: blended_key(distance, 0),
+            seq,
+            pipeline: 0,
+            material: 9,
+            mesh: 9,
+            node: seq,
+            instances: 1,
+            blended: true,
+        }
+    }
+
+    #[test]
+    fn ordered_bits_preserve_order() {
+        let values = [-1e9f32, -2.0, -0.5, 0.0, 0.25, 3.0, 1e9];
+        for pair in values.windows(2) {
+            assert!(ordered_bits(pair[0]) < ordered_bits(pair[1]), "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn opaque_first_sorted_by_state_then_blended_back_to_front() {
+        let mut items = vec![
+            blended(0, 1.0),
+            opaque(1, 2, 0, 0),
+            blended(2, 10.0),
+            opaque(3, 1, 5, 3),
+            opaque(4, 1, 2, 7),
+            blended(3, 5.0),
+            opaque(5, 1, 2, 1),
+        ];
+        sort(&mut items);
+        let order: Vec<u32> = items.iter().map(|d| d.seq).collect();
+        // Opaque by (pipeline, material, mesh), then blended far → near.
+        assert_eq!(order, vec![5, 4, 3, 1, 2, 3, 0]);
+        assert!(items[..4].iter().all(|d| !d.blended));
+        assert!(items[4..].iter().all(|d| d.blended));
+    }
+
+    #[test]
+    fn equal_neighbours_merge_into_instanced_batches() {
+        let mut items = vec![
+            opaque(0, 0, 1, 1),
+            opaque(1, 0, 1, 1),
+            DrawItem {
+                instances: 5,
+                ..opaque(2, 0, 1, 1)
+            },
+            opaque(3, 0, 1, 2),
+            opaque(4, 1, 1, 2),
+        ];
+        sort(&mut items);
+        let batches: Vec<Batch> = batches(&items).collect();
+        assert_eq!(batches.len(), 3);
+        assert_eq!(
+            (batches[0].first_instance, batches[0].instance_count),
+            (0, 7)
+        );
+        assert_eq!(
+            (batches[1].first_instance, batches[1].instance_count),
+            (7, 1)
+        );
+        assert_eq!(
+            (batches[2].first_instance, batches[2].instance_count),
+            (8, 1)
+        );
+        assert_eq!(batches[2].pipeline, 1);
+    }
+
+    #[test]
+    fn blended_and_opaque_never_merge() {
+        let mut a = opaque(0, 0, 9, 9);
+        a.key = opaque_key(0, 9, 9);
+        let b = blended(1, 1.0);
+        let items = vec![a, b];
+        assert_eq!(batches(&items).count(), 2);
+        assert_eq!(batches(&[]).count(), 0);
+    }
+
+    #[test]
+    fn keys_saturate_instead_of_overflowing() {
+        assert_eq!(opaque_key(u32::MAX, 0, 0) >> 42, FIELD_MAX);
+        assert!(opaque_key(u32::MAX, u32::MAX, u32::MAX) < BLENDED_BIT);
+        assert!(blended_key(f32::NAN, 0) & BLENDED_BIT != 0);
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "engine-render"
+description = "Lightweight, rendering-only wgpu renderer: CPU-side scene description, encode/upload split, offscreen and surface targets."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["3d", "rendering", "wgpu", "graphics"]
+categories = ["graphics", "rendering"]
+
+[lib]
+name = "engine_render"
+
+[dependencies]
+engine-core = { workspace = true }
+wgpu = { workspace = true }
+naga = { workspace = true }
+pollster = { workspace = true }
+bytemuck = { workspace = true }
+
+[dev-dependencies]
+png = { workspace = true }
+
+[lints]
+workspace = true
