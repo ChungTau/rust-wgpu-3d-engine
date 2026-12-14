@@ -1,9 +1,11 @@
 [workspace]
 resolver = "2"
 members = ["crates/engine-core", "crates/engine-render", "crates/engine-ios", "crates/engine-ffi", "examples"]
+# Vendored third-party crates are dependencies, not members; see vendor/README.md.
+exclude = ["vendor"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT OR Apache-2.0"
@@ -12,9 +14,9 @@ repository = "https://github.com/ChungTau/rust-wgpu-3d-engine"
 [workspace.dependencies]
 glam = { version = "0.34.3", default-features = false, features = ["std", "bytemuck"] }
 bytemuck = { version = "1.25", features = ["derive"] }
-engine-core = { path = "crates/engine-core", version = "0.1.0" }
-engine-render = { path = "crates/engine-render", version = "0.1.0" }
-engine-ios = { path = "crates/engine-ios", version = "0.1.0" }
+engine-core = { path = "crates/engine-core", version = "0.1.1" }
+engine-render = { path = "crates/engine-render", version = "0.1.1" }
+engine-ios = { path = "crates/engine-ios", version = "0.1.1" }
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"] }
 naga = { version = "31.0.1", features = ["wgsl-in"] }
 pollster = "1.0.1"
@@ -28,3 +30,8 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Temporary: wgpu-hal 31.0.1 with the upstream iOS simulator fix (gfx-rs/wgpu#11209).
+# Remove once a crates.io release contains it; see vendor/README.md.
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }

@@ -389,7 +389,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "engine-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "glam",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "engine-examples"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "engine-core",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "engine-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "engine-core",
  "engine-ios",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "engine-ios"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "block2 0.6.2",
  "engine-core",
@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "engine-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "engine-core",
@@ -2244,8 +2244,6 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "31.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97ba5a341557bbb85a670e1f710ea500d069013d4add5b23eea7548a3755e2db"
 dependencies = [
  "android_system_properties",
  "arrayvec",

@@ -1,6 +1,6 @@
 # Roadmap and known limitations
 
-The engine is at version 0.1.0 and pre-1.0: APIs may change between minor versions. This page lists what is known to be missing or rough. It is a list of limitations, not a schedule; nothing here is promised.
+The engine is at version 0.1.1 and pre-1.0: APIs may change between minor versions. This page lists what is known to be missing or rough. It is a list of limitations, not a schedule; nothing here is promised.
 
 ## Scope
 
@@ -16,7 +16,7 @@ Not implemented today:
 ## Platform status
 
 - **macOS (Apple silicon):** verified by the automated tests, including the GPU tests, and by running every example. Intel Macs have not been tried.
-- **iOS simulator and device:** the demo app and the Swift package were run on an iPhone 18 Pro simulator (iOS 27.0 on `wgpu` 30.0.2) and on a physical iPhone 18 Pro (iOS 27.2.1), including background/foreground cycles, lock/unlock and rotation. See [verification.md](verification.md) for exactly what ran. On `wgpu` 31.0.1, iOS simulator binaries compile and link, but simulator execution aborts during Metal device creation inside `wgpu-hal`'s render-ICB probe (`-[MTLSimDevice newIndirectCommandBufferWithDescriptor:maxCommandCount:options:]`, "not supported in the simulator"); macOS and physical iOS hardware are unaffected. Also not run: iOS versions below 27 (the binaries target iOS 15.0), iPad, the x86_64 simulator slice at run time, a system-generated memory warning (only the API path) and a real device loss (only simulated, on macOS, never observed on hardware).
+- **iOS simulator and device:** the demo app and the Swift package were run on an iPhone 18 Pro simulator (iOS 27.0 on `wgpu` 30.0.2; iOS 27.2 on `wgpu` 31.0.1) and on a physical iPhone 18 Pro (iOS 27.2.1), including background/foreground cycles, lock/unlock and rotation. See [verification.md](verification.md) for exactly what ran. On `wgpu` 31.0.1 the simulator runs only with the vendored `wgpu-hal` fix described below. Also not run: iOS versions below 27 (the binaries target iOS 15.0), iPad, the x86_64 simulator slice at run time, a system-generated memory warning (only the API path) and a real device loss (only simulated, on macOS, never observed on hardware).
 - **Linux, Windows, Android, Web:** other platforms are not runtime-tested. Linux compiles (`cargo check` of the library crates); nothing has been run there, and the build uses wgpu, which supports those backends, but this project has not exercised them. `engine-core` also checks for `wasm32-unknown-unknown`.
 - **Not on crates.io.** Use a git dependency ([getting-started.md](getting-started.md#using-the-crates-as-dependencies)).
 
@@ -24,6 +24,7 @@ Not implemented today:
 
 - **One attached surface per process.** The host has a single render thread and one attached generation. Two views cannot be shown at the same time.
 - **wgpu is pinned to an exact version (`=31.0.1`) in the Apple host.** The host depends on wgpu-hal internals: it substitutes an observing object for the Metal command queue that wgpu-hal uses, in order to prove GPU completion. Upgrading wgpu means redoing that integration. A checklist is at the top of `crates/engine-ios/src/observer.rs`, and a test fails unless the resolved wgpu version is the pinned one, so an accidental upgrade cannot pass CI unnoticed.
+- **`wgpu-hal` is vendored, temporarily.** `wgpu-hal` 31.0.1 aborts the process in the iOS simulator when the Metal device is created. The workspace builds it from `vendor/wgpu-hal` with the upstream fix ([gfx-rs/wgpu#11209](https://github.com/gfx-rs/wgpu/pull/11209)) applied through `[patch.crates-io]`. A Rust project that depends on these crates by git does not inherit that patch (Cargo applies `[patch]` only in the root workspace), so it must add the same `[patch.crates-io]` entry to run in the simulator. The copy goes away when a crates.io release contains the fix; see [vendor/README.md](../vendor/README.md).
 - `panic = "unwind"` is required in the application's profile; the crate refuses `abort`.
 
 ## Swift package and C ABI

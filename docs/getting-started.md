@@ -215,6 +215,15 @@ engine-render = { git = "https://github.com/ChungTau/rust-wgpu-3d-engine" }
 
 `engine-core` depends only on glam and bytemuck and has no GPU code, so it can be used on its own, for example for camera math or mesh processing.
 
+To run in the iOS simulator, also patch `wgpu-hal` the way this repository does. Cargo applies `[patch]` only in the root workspace, so the repository's own entry does not reach your project, and `wgpu-hal` 31.0.1 from crates.io aborts the simulator when the Metal device is created ([vendor/README.md](../vendor/README.md)):
+
+```toml
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/ChungTau/rust-wgpu-3d-engine" }
+```
+
+Remove the entry once a `wgpu-hal` 31.x release on crates.io contains the fix. macOS and iOS devices do not need it.
+
 ## Next steps
 
 - [rust-api.md](rust-api.md): the main types, with snippets.

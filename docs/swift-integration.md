@@ -59,7 +59,7 @@ In Xcode: *File > Add Package Dependencies...*, enter `https://github.com/ChungT
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/ChungTau/rust-wgpu-3d-engine", .upToNextMinor(from: "0.1.0")),
+    .package(url: "https://github.com/ChungTau/rust-wgpu-3d-engine", .upToNextMinor(from: "0.1.1")),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [

@@ -6,14 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## Unreleased
 
+## 0.1.1 - 2026-12-15
+
+Tagged `v0.1.1` with a prebuilt `WGPU3DEngineFFI` XCFramework (C ABI revision 1, unchanged; the Swift API is unchanged). The Rust crates' public API changes with the `wgpu` 31 upgrade, because `wgpu` types appear in it.
+
 ### Changed
 
 - Upgraded `wgpu` and `naga` from `30.0.2` to `31.0.1` (`engine-ios` exact pin updated to `=31.0.1`; `Cargo.lock` retains `ordered-float` 5.4.0 and `image` 0.25.9 so the declared MSRV of 1.87 holds; `engine-ios` ledger updated to keep queue-owned `PendingWrites` command buffers activated by `wgpu` 31 buffer tail zero-initialisation across dropped frames; the Apple host now commits 8 Metal command buffers per presented frame due to `wgpu-core`'s hoisted-barrier `PendingWrites Transit` buffer).
 - Switched `winit` in `examples` to `default-features = false` with `wayland-csd-adwaita-notitle`, removing `ab_glyph`/`ttf-parser` and resolving `RUSTSEC-2026-0192`.
 
-### Known limitations
+### Fixed
 
-- On `wgpu` 31.0.1, iOS simulator execution aborts at Metal device creation inside `wgpu-hal`'s render-ICB probe (`-[MTLSimDevice newIndirectCommandBufferWithDescriptor:maxCommandCount:options:]`, "not supported in the simulator"); macOS and physical iOS devices are unaffected.
+- iOS simulator: creating the Metal device no longer aborts the process. `wgpu-hal` 31.0.1 runs a render indirect-command-buffer probe that the simulator's Metal rejects with a failed assertion (`-[MTLSimDevice newIndirectCommandBufferWithDescriptor:maxCommandCount:options:]`, "not supported in the simulator"). The workspace now builds `wgpu-hal` from `vendor/wgpu-hal`: the published 31.0.1 crate plus the two-line upstream fix [gfx-rs/wgpu#11209](https://github.com/gfx-rs/wgpu/pull/11209), which skips the probe on simulator targets only. The copy is temporary and will be removed once a crates.io release contains the fix; see [vendor/README.md](vendor/README.md). macOS and iOS device builds are unaffected.
 
 ## 0.1.0 - 2026-12-15
 

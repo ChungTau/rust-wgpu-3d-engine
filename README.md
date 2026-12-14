@@ -87,7 +87,7 @@ A windowed program with winit is in [docs/getting-started.md](docs/getting-start
 
 The engine is available to Swift apps through the `WGPU3DEngine` package, which wraps the C ABI:
 
-- **App consumers (prebuilt XCFramework, no Rust toolchain needed):** add the repository by URL in Xcode or `Package.swift` pinned to a release version (for example `.upToNextMinor(from: "0.1.0")`). Tagged releases download the checksummed `WGPU3DEngineFFI` XCFramework from the GitHub release.
+- **App consumers (prebuilt XCFramework, no Rust toolchain needed):** add the repository by URL in Xcode or `Package.swift` pinned to a release version (for example `.upToNextMinor(from: "0.1.1")`). Tagged releases download the checksummed `WGPU3DEngineFFI` XCFramework from the GitHub release.
 - **Contributors (`main`):** on `main`, `Package.swift` uses a local XCFramework path so Rust changes take effect immediately. Build it locally and add the checkout as a local package:
 
 ```sh

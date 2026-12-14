@@ -8,7 +8,7 @@ The engine draws. It does not provide an entity-component system, scripting, phy
 
 ## Development setup
 
-The repository pins its toolchain in `rust-toolchain.toml` (rustup installs it on first use, including the Apple targets). The minimum supported Rust version is 1.87, checked in CI with `cargo +1.87.0 check --workspace --all-targets --locked`; it holds with the committed `Cargo.lock`, which pins `ordered-float` and `image` because their newer releases need a newer compiler. A change that needs a newer compiler fails that job; either avoid the newer feature or raise `rust-version` deliberately. Clone, then run the checks below. Metal on macOS is the platform the tests are routinely run on; see [docs/getting-started.md](docs/getting-started.md).
+The repository pins its toolchain in `rust-toolchain.toml` (rustup installs it on first use, including the Apple targets). The minimum supported Rust version is 1.87, checked in CI with `cargo +1.87.0 check --workspace --all-targets --locked`; it holds with the committed `Cargo.lock`, which pins `ordered-float` and `image` because their newer releases need a newer compiler. A change that needs a newer compiler fails that job; either avoid the newer feature or raise `rust-version` deliberately. `vendor/` holds third-party crates patched in through `[patch.crates-io]` until an upstream release contains the fix; do not edit them beyond the documented change, and do not format or lint them as part of the workspace (they are excluded from it). See [vendor/README.md](vendor/README.md). Clone, then run the checks below. Metal on macOS is the platform the tests are routinely run on; see [docs/getting-started.md](docs/getting-started.md).
 
 ## Checks
 

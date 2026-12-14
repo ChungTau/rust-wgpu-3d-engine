@@ -6,8 +6,8 @@ Dated 2026-12-15. This is a record of what the maintainers ran, on the machines 
 
 | | |
 |---|---|
-| Mac | Apple M5 Pro, macOS 27.0.1, Xcode 27.2, Swift 6.4.2, Rust 1.98.1 (and 1.87.0 for the MSRV checks) |
-| iOS simulator | iPhone 18 Pro, iOS 27.0 (arm64) |
+| Mac | Apple M5 Pro, macOS 27.0.1 (27.3 for the 0.1.1 re-run), Xcode 27.2, Swift 6.4.2, Rust 1.98.1 (and 1.87.0 for the MSRV checks) |
+| iOS simulator | iPhone 18 Pro, iOS 27.0 (arm64); iOS 27.2 and an iPhone 17 Pro on iOS 26.5 for the 0.1.1 re-run |
 | Physical device | iPhone 18 Pro, iOS 27.2.1 |
 
 ## Summary
@@ -36,7 +36,7 @@ Dated 2026-12-15. This is a record of what the maintainers ran, on the machines 
 | Intel Macs | NOT RUN |
 | Linux, Windows, Android, Web at run time | NOT RUN |
 | GitHub Actions workflow | PASS on `main` (all jobs including `MSRV (Rust 1.87)` on macOS and Ubuntu and `cargo-deny` advisories) |
-| MSRV 1.87 | PASS: `cargo check` (`--locked`) on 1.87.0 for macOS, `x86_64-unknown-linux-gnu`, `aarch64-apple-ios` and the `gltf` feature, plus `W3D_REQUIRE_GPU=1 cargo +1.87.0 test --workspace --locked` (453 tests, 0 failures) |
+| MSRV 1.87 | PASS: `cargo check` (`--locked`) on 1.87.0 for macOS, `x86_64-unknown-linux-gnu`, `aarch64-apple-ios` and the `gltf` feature, plus `W3D_REQUIRE_GPU=1 cargo +1.87.0 test --workspace --locked` (455 tests, 0 failures) |
 | `v0.1.0` release consumption (URL) | PASS: asset checksum, clean SwiftPM URL consumer (`macOS` run + `iOS Simulator` build) and anonymous tag clone |
 
 The simulator, device and Swift results in the sections below were initially recorded before the renderer API change of the same day (see [CHANGELOG.md](../CHANGELOG.md)); the Rust, MSRV, Swift, XCFramework, simulator self-test and physical device self-test suites were re-run after the API changes and submodule split under [Re-run after the API changes](#re-run-after-the-api-changes).
@@ -126,8 +126,21 @@ Re-run on 2026-12-15 after upgrading `wgpu` and `naga` to `31.0.1` and updating 
 - **Supply chain (`cargo deny check`):** `advisories`, `bans`, `licenses` and `sources` all passed (`ordered-float` remains 5.4.0 and `image` remains 0.25.9).
 - **XCFramework (`tools/build/build-xcframework.sh --release`):** produced `ios-arm64` (19.7 MiB), `ios-arm64_x86_64-simulator` (38.8 MiB) and `macos-arm64` (19.7 MiB), total 79 MiB, with 56 exported `_w3d_` symbols and 0 local home-path strings across all three slices and `THIRD-PARTY-LICENSES.txt` (68 crates: 4 workspace, 64 third-party).
 - **Swift package on macOS:** `swift build && swift test` passed (19 tests, 0 failures).
-- **iOS simulator (`xcodebuild test` & demo):** Simulator Debug and generic iOS Release demo builds (`CODE_SIGNING_ALLOWED=NO`) compile and link cleanly. At run time on `wgpu` 31.0.1 (reproduced across iOS 26.5, 27.0 and 27.2 simulator runtimes on macOS 27.0.1 and 27.3), `EngineTests` (11/11) and `TypesTests` (7/7) pass, while `HostLifecycleTests` fails because `wgpu-hal` 31.0.1's `icb_probe` calls `-[MTLSimDevice newIndirectCommandBufferWithDescriptor:maxCommandCount:options:]`, which aborts in simulator Metal (`not supported in the simulator`). The iOS demo simulator `--self-test` was therefore not run on `wgpu` 31.0.1.
+- **iOS simulator (`xcodebuild test` & demo):** Simulator Debug and generic iOS Release demo builds (`CODE_SIGNING_ALLOWED=NO`) compile and link cleanly. At run time on `wgpu` 31.0.1 (reproduced across iOS 26.5, 27.0 and 27.2 simulator runtimes on macOS 27.0.1 and 27.3), `EngineTests` (11/11) and `TypesTests` (7/7) pass, while `HostLifecycleTests` fails because `wgpu-hal` 31.0.1's `icb_probe` calls `-[MTLSimDevice newIndirectCommandBufferWithDescriptor:maxCommandCount:options:]`, which aborts in simulator Metal (`not supported in the simulator`). The iOS demo simulator `--self-test` was therefore not run on `wgpu` 31.0.1. Fixed in 0.1.1; see [Re-run with the vendored `wgpu-hal` fix (0.1.1)](#re-run-with-the-vendored-wgpu-hal-fix-011).
 - **Physical iPhone 18 Pro (iOS 27.2.1, Debug build):** `--self-test` passed (`W3D-SELFTEST PASS`, 13 steps in 9.52 s), followed by 49.00 s of steady continuous rendering at 119.98 fps and 8.00 command buffers per frame across 5 879 steady frames (totals across the run: 6 185 presented frames, 52 024 committed command buffers, `commitsAfterClose` 0, `commitsOutsideSections` 0, `createdAfterClose` 0, `unseen` 0, `forwarded` 0, `handlerFailures` 0, `handlersAfterLetGo` 0, `surfacesRetained` 0, `deviceLosses` 0, `buffersErrored` 0, `surfacesDropped` 5, `halt` none). Manual background/foreground, lock/unlock and rotation sessions were not re-run.
+
+### Re-run with the vendored `wgpu-hal` fix (0.1.1)
+
+Re-run on 2026-12-15 on macOS 27.3 after vendoring `wgpu-hal` 31.0.1 with the upstream iOS simulator fix ([gfx-rs/wgpu#11209](https://github.com/gfx-rs/wgpu/pull/11209); see [vendor/README.md](../vendor/README.md)) and bumping the version to 0.1.1:
+
+- **Before the fix (reproduction):** with `wgpu-hal` 31.0.1 from crates.io, `xcodebuild test` of the Swift package on the iPhone 18 Pro simulator (iOS 27.2) aborted with `-[MTLSimDevice newIndirectCommandBufferWithDescriptor:maxCommandCount:options:]: failed assertion 'not supported in the simulator'` and exited with status 65.
+- **Rust (1.98.1, `--locked`):** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p engine-examples --all-targets --features gltf -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, `cargo build --workspace --release` and `cargo check --workspace --all-targets --target x86_64-unknown-linux-gnu` passed with no warnings; the vendored crate is not a workspace member and is not formatted or linted. `W3D_REQUIRE_GPU=1 cargo test --workspace --locked` passed all 455 tests and `cargo test -p engine-core --features gltf` passed 142 unit tests and 5 doc tests.
+- **MSRV (1.87.0, `--locked`):** `cargo check` passed for macOS, `x86_64-unknown-linux-gnu`, `engine-examples --features gltf` and `engine-ffi --target aarch64-apple-ios` with no warnings, and `W3D_REQUIRE_GPU=1 cargo +1.87.0 test --workspace --locked` passed all 455 tests.
+- **Supply chain (`cargo deny check`):** `advisories`, `bans`, `licenses` and `sources` passed. `tools/release/third-party-licenses.sh` lists `wgpu-hal` 31.0.1 with its own `LICENSE.APACHE` and `LICENSE.MIT`.
+- **XCFramework (`tools/build/build-xcframework.sh --release`):** `ios-arm64`, `ios-arm64_x86_64-simulator` (38.8 MiB) and `macos-arm64` (19.7 MiB) built, total 79 MiB, each with 56 exported `_w3d_` symbols and 0 local home-path strings.
+- **Swift package:** `swift build && swift test` on macOS passed (19 tests, 0 failures). `xcodebuild test` passed on the iPhone 18 Pro simulator (iOS 27.2) and on an iPhone 17 Pro simulator (iOS 26.5): 19 tests, 0 failures on each.
+- **iOS demo:** the simulator Debug build and the generic iOS Release build (`CODE_SIGNING_ALLOWED=NO`) succeeded. On the iPhone 18 Pro simulator (iOS 27.2), `--self-test` passed (`W3D-SELFTEST PASS`, 13 steps in 9.11 s, 253 presented frames, 4 568 committed command buffers; `commitsAfterClose` 0, `commitsOutsideSections` 0, `createdAfterClose` 0, `unseen` 0, `forwarded` 0, `surfacesRetained` 0, `deviceLosses` 0, `buffersErrored` 0).
+- **Physical device:** not re-run; the iPhone was not connected. The change is compiled only for simulator targets (`target_abi = "sim"`), so device binaries differ from the 31.0.1 device run above only in the version string.
 
 ## Continuous integration
 
@@ -150,3 +163,4 @@ Under `xcodebuild test` on the simulator, Xcode's Thread Performance Checker pri
 - Linux, Windows, Android and Web at run time.
 - Rust 1.87.0 on Linux beyond `cargo check`.
 - Manual background/foreground, lock/unlock and rotation sessions on the physical device after the API changes (the automated self-test and continuous run were re-run).
+- The physical device with the 0.1.1 binaries (the 31.0.1 device self-test above was run before the simulator fix, which does not change device code).

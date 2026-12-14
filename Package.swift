@@ -11,7 +11,7 @@
 // - At a release tag `vX.Y.Z` (consumers): the prebuilt XCFramework attached to the GitHub
 //   release, downloaded by SwiftPM and checked against its checksum. Depend on a version,
 //   for example `.package(url: "https://github.com/ChungTau/rust-wgpu-3d-engine",
-//   from: "0.1.0")`; no Rust toolchain is needed. The tag's commit differs from `main` only
+//   from: "0.1.1")`; no Rust toolchain is needed. The tag's commit differs from `main` only
 //   in the block between the BEGIN/END markers below, written by
 //   `tools/release/prepare-release.sh`.
 import PackageDescription
