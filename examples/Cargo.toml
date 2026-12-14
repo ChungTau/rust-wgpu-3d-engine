@@ -1,0 +1,67 @@
+[package]
+name = "engine-examples"
+description = "Standalone desktop examples and the benchmark tool of the wgpu 3D engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+autobins = false
+autotests = false
+autoexamples = false
+autobenches = false
+
+[lib]
+name = "examples_common"
+path = "common/lib.rs"
+
+[[bin]]
+name = "triangle"
+path = "triangle/main.rs"
+
+[[bin]]
+name = "textured-cube"
+path = "textured-cube/main.rs"
+
+[[bin]]
+name = "mesh-viewer"
+path = "mesh-viewer/main.rs"
+
+[[bin]]
+name = "custom-shader"
+path = "custom-shader/main.rs"
+
+[[bin]]
+name = "offscreen-rendering"
+path = "offscreen-rendering/main.rs"
+
+[[bin]]
+name = "on-demand-rendering"
+path = "on-demand-rendering/main.rs"
+
+[[bin]]
+name = "benchmark"
+path = "benchmark/main.rs"
+
+[[test]]
+name = "example_scenes"
+path = "tests/example_scenes.rs"
+
+[features]
+default = []
+# Enables `mesh-viewer --model PATH.glb` (glTF 2.0 loading in engine-core).
+gltf = ["engine-core/gltf"]
+
+[dependencies]
+engine-core = { workspace = true }
+engine-render = { workspace = true }
+winit = { workspace = true }
+png = { workspace = true }
+bytemuck = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true

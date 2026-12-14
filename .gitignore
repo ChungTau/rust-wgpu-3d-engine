@@ -21,3 +21,6 @@ xcuserdata/
 
 # Generated output
 out/
+
+# Generated Xcode project of the iOS demo (run xcodegen)
+examples/ios-demo/*.xcodeproj/
