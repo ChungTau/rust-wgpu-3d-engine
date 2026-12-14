@@ -2,7 +2,8 @@
 #
 # Builds build/WGPU3DEngineFFI.xcframework: the engine-ffi static library for iOS devices, the
 # iOS simulator (arm64 + x86_64) and, unless --ios-only, macOS (arm64), with the C header and
-# its module map. The Swift package (Package.swift) uses it as a binary target.
+# its module map. The Swift package (Package.swift) uses it as a binary target. The licences
+# of the library and of every crate it links go into its LICENSES/ directory.
 #
 # Run from anywhere; paths are resolved from this script's location.
 
@@ -21,12 +22,25 @@ Options:
                             IPHONEOS_DEPLOYMENT_TARGET).
   --no-strip                Keep debug symbols in release builds.
   --zip                     Also write build/WGPU3DEngineFFI.xcframework.zip and print its
-                            SwiftPM checksum.
+                            SwiftPM checksum. The archive holds the one .xcframework
+                            directory, with fixed file order, times and permissions.
   -h, --help                Show this help.
+
+Output:
+  build/WGPU3DEngineFFI.xcframework           The XCFramework. Its LICENSES/ directory holds
+                                              LICENSE-MIT, LICENSE-APACHE and
+                                              THIRD-PARTY-LICENSES.txt.
+  build/THIRD-PARTY-LICENSES.txt              The same third-party notices, written by
+                                              tools/release/third-party-licenses.sh.
+  build/WGPU3DEngineFFI.xcframework.zip       With --zip.
 
 Environment:
   CARGO_TARGET_DIR          Cargo's target directory (default: <repo>/target).
   MACOSX_DEPLOYMENT_TARGET  Minimum macOS version of the macOS slice (default 12.0).
+  RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS
+                            Kept. Release builds add --remap-path-prefix options so that no
+                            absolute path of this machine (the repository, the target
+                            directory, Cargo's home) is embedded in the library.
 
 The macOS slice is arm64 only: it exists so that `swift build` / `swift test` work on Apple
 silicon Macs, not for shipping macOS apps.
@@ -88,7 +102,11 @@ fi
 # Tools
 
 missing_tools=()
-for tool in cargo rustup xcodebuild xcrun lipo strip; do
+required_tools=(cargo rustup xcodebuild xcrun lipo strip python3)
+if [[ $zip -eq 1 ]]; then
+    required_tools+=(zip swift)
+fi
+for tool in "${required_tools[@]}"; do
     command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
 done
 if [[ ${#missing_tools[@]} -gt 0 ]]; then
@@ -117,6 +135,26 @@ profile_dir="debug"
 if [[ "$profile" == "release" ]]; then
     cargo_profile_args=(--release)
     profile_dir="release"
+
+    # Panic locations and similar strings carry the absolute paths of the sources: those of
+    # the dependencies point into Cargo's home, which names the user. Remap them, appending to
+    # the caller's flags (CARGO_ENCODED_RUSTFLAGS takes precedence over RUSTFLAGS in Cargo).
+    # When several prefixes match, rustc applies the last one given. Debug builds keep the
+    # real paths, which debuggers need to find the sources.
+    sep=$'\x1f'
+    cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+    remap="--remap-path-prefix=$root=.${sep}--remap-path-prefix=$target_dir=target"
+    remap+="${sep}--remap-path-prefix=$cargo_home=cargo-home"
+    if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+        CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS}${sep}${remap}"
+    elif [[ -n "${RUSTFLAGS:-}" ]]; then
+        read -r -a rustflags_words <<<"$RUSTFLAGS"
+        joined="$(IFS="$sep"; echo "${rustflags_words[*]}")"
+        CARGO_ENCODED_RUSTFLAGS="${joined}${sep}${remap}"
+    else
+        CARGO_ENCODED_RUSTFLAGS="$remap"
+    fi
+    export CARGO_ENCODED_RUSTFLAGS
 fi
 
 echo "==> Building engine-ffi ($profile; iOS $ios_deployment; macOS $macos_deployment)"
@@ -153,6 +191,11 @@ lib_of() {
 # XCFramework's headers are copied into the same include directory of an app's build; a
 # module.modulemap at the top of that directory would collide with another package's. Clang
 # finds `<include dir>/WGPU3DEngineFFI/module.modulemap` when Swift imports WGPU3DEngineFFI.
+
+# Archive tools (strip, lipo, libtool) write the current time and the user's ids into the
+# archives' symbol table headers unless ZERO_AR_DATE is set; with it the output depends only on
+# the input.
+export ZERO_AR_DATE=1
 
 rm -rf "$stage"
 mkdir -p "$stage/headers/$name" "$stage/ios" "$stage/ios-simulator"
@@ -197,6 +240,26 @@ for lib in "${staged[@]}"; do
     create_args+=(-library "$lib" -headers "$stage/headers")
 done
 xcodebuild -create-xcframework "${create_args[@]}" -output "$xcframework" >/dev/null
+# xcodebuild lists the libraries in no fixed order; sort them so the file is reproducible.
+python3 -I - "$xcframework/Info.plist" <<'PYTHON'
+import plistlib
+import sys
+
+path = sys.argv[1]
+with open(path, "rb") as handle:
+    info = plistlib.load(handle)
+info["AvailableLibraries"].sort(key=lambda library: library["LibraryIdentifier"])
+with open(path, "wb") as handle:
+    plistlib.dump(info, handle, fmt=plistlib.FMT_XML, sort_keys=True)
+PYTHON
+
+# The licences travel with the binary: the project's own and those of every linked crate.
+echo "==> Licences"
+"$root/tools/release/third-party-licenses.sh" --output "$out_dir/THIRD-PARTY-LICENSES.txt" 2>&1 |
+    sed 's/^==> /    /'
+mkdir -p "$xcframework/LICENSES"
+cp "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$out_dir/THIRD-PARTY-LICENSES.txt" \
+    "$xcframework/LICENSES/"
 
 echo "==> Slices"
 for slice in "$xcframework"/*/; do
@@ -213,7 +276,19 @@ echo "    total: $(du -sh "$xcframework" | awk '{ print $1 }')"
 if [[ $zip -eq 1 ]]; then
     archive="$out_dir/${name}.xcframework.zip"
     rm -f "$archive"
-    (cd "$out_dir" && ditto -c -k --keepParent "${name}.xcframework" "${name}.xcframework.zip")
+    # A copy with fixed permissions and times, archived in a fixed order and without extra
+    # attributes (zip -X: no owner ids or extended timestamps), so the archive depends only on
+    # the contents. The zip root holds exactly the .xcframework directory, as SwiftPM requires.
+    zip_stage="$out_dir/zip-staging"
+    rm -rf "$zip_stage"
+    mkdir -p "$zip_stage"
+    cp -R "$xcframework" "$zip_stage/"
+    find "$zip_stage" -type d -exec chmod 755 {} +
+    find "$zip_stage" -type f -exec chmod 644 {} +
+    find "$zip_stage" -exec touch -h -t 200001010000.00 {} +
+    (cd "$zip_stage" && find "${name}.xcframework" -print | LC_ALL=C sort |
+        zip -X -q "$archive" -@)
+    rm -rf "$zip_stage"
     echo "==> $archive ($(human "$(size_of "$archive")"))"
     echo "    checksum: $(swift package compute-checksum "$archive")"
 fi

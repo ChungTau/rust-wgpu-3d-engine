@@ -2,9 +2,18 @@
 //
 // Swift package of rust-wgpu-3d-engine.
 //
-// The binary target is built locally by `tools/build/build-xcframework.sh`; it is never
-// committed. Run the script once before `swift build`, `swift test` or opening an app that
-// depends on this package.
+// The Rust library reaches Swift as the binary target WGPU3DEngineFFI, in one of two forms:
+//
+// - On `main` (contributors): the XCFramework built locally by
+//   `tools/build/build-xcframework.sh`, which is never committed. Run the script once before
+//   `swift build`, `swift test` or opening an app that depends on a checkout of this
+//   package, and again after changing the Rust code.
+// - At a release tag `vX.Y.Z` (consumers): the prebuilt XCFramework attached to the GitHub
+//   release, downloaded by SwiftPM and checked against its checksum. Depend on a version,
+//   for example `.package(url: "https://github.com/ChungTau/rust-wgpu-3d-engine",
+//   from: "0.1.0")`; no Rust toolchain is needed. The tag's commit differs from `main` only
+//   in the block between the BEGIN/END markers below, written by
+//   `tools/release/prepare-release.sh`.
 import PackageDescription
 
 let package = Package(
@@ -18,10 +27,10 @@ let package = Package(
     ],
     targets: [
         // The C ABI (`include/w3d_engine.h`) and the Rust static library, one slice per platform.
-        .binaryTarget(
-            name: "WGPU3DEngineFFI",
-            path: "build/WGPU3DEngineFFI.xcframework"
-        ),
+        // BEGIN binary-target: on `main` this is the locally built XCFramework; tagged
+        // releases replace this block with the release download (tools/release/prepare-release.sh).
+        .binaryTarget(name: "WGPU3DEngineFFI", path: "build/WGPU3DEngineFFI.xcframework"),
+        // END binary-target
         .target(
             name: "WGPU3DEngine",
             dependencies: ["WGPU3DEngineFFI"],
