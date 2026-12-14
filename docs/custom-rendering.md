@@ -125,7 +125,7 @@ The shader is validated and reflected inside `add_shader`, on the calling thread
 
 `add_shader` rejects a shader that:
 
-- is not valid WGSL, or does not pass naga validation with the WebGPU-baseline capabilities (shaders that rely on optional device features are rejected);
+- is not valid WGSL, or does not pass naga validation with the WebGPU-baseline capabilities plus immediate data (shaders that rely on other optional device features are rejected; see [per-node immediate data](#per-node-immediate-data) for what the device must allow);
 - has no unique vertex entry point (named `vs_main`, or the only vertex entry point), or more than one fragment entry point without one named `fs_main`;
 - uses a vertex input that is not a scalar or vector, or a location above 15, or an instance input at locations 11..=15 that is not `vec4<f32>`;
 - declares anything in `@group(0)` other than the `FrameGlobals` uniform at binding 0, or a larger block than the engine provides;
@@ -176,6 +176,59 @@ scene.update_buffer(table, 0, bytemuck::bytes_of(&[1.0f32, 2.0, 3.0, 4.0]))?;
 - Inside hooks, `FrameContext::storage_buffer(handle)` returns the GPU buffer, created with `STORAGE | COPY_DST` usage so that compute passes can write it. Mesh vertex buffers (`vertex_buffer`) and textures (`texture_view`) are reachable the same way.
 
 The `custom-shader` example reads storage buffers in the vertex stage. That has only been run on Metal; the device limits on other backends (the engine requests downlevel limits by default, `LimitsPolicy::Downlevel`) have not been tested for it.
+
+## Per-node immediate data
+
+Immediate data is a small block of bytes set for one draw call, without a buffer or a bind group: wgpu's `Features::IMMEDIATES`, which Metal implements with `setVertexBytes`/`setFragmentBytes`. It suits a few values that differ from node to node and change often, such as an index, a colour or animation parameters, where a storage buffer would need an update and an index.
+
+Enable it when the device is created, then declare one `var<immediate>` block in the shader:
+
+```rust
+use engine_render::{GpuConfig, ImmediateData};
+
+let gpu = GpuConfig {
+    immediate_size: 32, // bytes; 0 (the default) leaves immediate data off
+    ..GpuConfig::default()
+};
+let mut engine = Engine::new_headless(&gpu, EngineConfig::default())?;
+```
+
+```wgsl
+struct Immediates {
+    color: vec4<f32>,
+    offset: vec4<f32>,
+};
+var<immediate> imm: Immediates;
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return imm.color;
+}
+```
+
+```rust
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Immediates {
+    color: [f32; 4],
+    offset: [f32; 4],
+}
+
+let data = ImmediateData::from_pod(&Immediates { color: [1.0, 0.0, 0.0, 1.0], offset: [0.0; 4] })?;
+let node = scene.add_node(Node::new(mesh, material).with_immediates(data));
+// Later; equal data is no change. `None` clears it.
+scene.set_node_immediates(node, Some(ImmediateData::new(vec![0u8; 16])?))?;
+```
+
+- `GpuConfig::immediate_size` must be 0 or a multiple of 4 up to 256 (`shader::MAX_IMMEDIATE_SIZE`). Device creation fails with `GpuError::RequestDevice` if the adapter does not support that much. `GpuCapabilities::max_immediate_size` reports what the device allows.
+- `ImmediateData` is 4 to 256 bytes, a multiple of 4. It fills the shader's block from its start; bytes it does not cover read as zero, and a node without data reads zeros everywhere.
+- naga does not allow arrays in the immediate address space; use scalars, vectors, matrices and structs of them. `ShaderInfo::immediate_size` is the block's size.
+- A shader whose block is larger than the device allows (including any block on a device created without `immediate_size`) is reported once as `ShaderError::Interface` naming `GpuConfig::immediate_size`, and nodes using it are skipped.
+- A node whose data is longer than its shader's block is skipped and counted in `RenderStats::nodes_skipped`.
+- Nodes with immediate data are never merged with other nodes into one instanced draw; a node's own instances still draw in one call, all with the node's data. `RenderStats::immediate_writes` counts the writes; a draw that needs the same bytes as the previous one writes nothing.
+- On iOS, set `HostConfiguration(immediateSize:)` in Swift (`W3DHostConfig.immediate_size` in C), and `Engine.setImmediates(_:of:)` (`w3d_node_set_immediates`) per node.
+
+Immediate data has been run on Metal (macOS, the iOS simulator and an iPhone). Other backends that wgpu supports it on have not been tested with the engine.
 
 ## Raw bind groups
 

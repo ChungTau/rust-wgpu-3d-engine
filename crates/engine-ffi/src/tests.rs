@@ -452,6 +452,24 @@ fn every_entry_point_checks_ownership_input_and_thread() {
         );
         expect(w3d_node_set_instances(a, node, null(), 0), W3D_STATUS_OK);
 
+        // Immediate data: 4 to 256 bytes, a multiple of 4; 0 clears.
+        let immediates = [0u8; 260];
+        expect(
+            w3d_node_set_immediates(a, node, immediates.as_ptr().cast(), 16),
+            W3D_STATUS_OK,
+        );
+        for len in [6, 260] {
+            expect(
+                w3d_node_set_immediates(a, node, immediates.as_ptr().cast(), len),
+                W3D_STATUS_INVALID_ARGUMENT,
+            );
+        }
+        expect(
+            w3d_node_set_immediates(a, node, null(), 8),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(w3d_node_set_immediates(a, node, null(), 0), W3D_STATUS_OK);
+
         // Camera: projections are checked; screen-space calls need a tick's view size.
         expect(
             w3d_camera_set_perspective(a, 0.0, 0.1, 10.0),

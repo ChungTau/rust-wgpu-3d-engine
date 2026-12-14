@@ -388,6 +388,28 @@ extension Engine {
         }
     }
 
+    /// Sets the bytes the node's shader reads from its `var<immediate>` block when the node is
+    /// drawn: 4 to 256 bytes, a multiple of 4; bytes past them read as zero. An empty buffer
+    /// clears them. A node whose bytes are longer than its shader's block is not drawn. Needs
+    /// ``HostConfiguration/immediateSize``.
+    public func setImmediates(bytes: UnsafeRawBufferPointer, of node: Node) throws {
+        try mutate {
+            w3d_node_set_immediates(rawHandle, node.rawValue, bytes.baseAddress, bytes.count)
+        }
+    }
+
+    /// Sets a node's immediate data from a trivial value (for example `SIMD4<Float>` or a struct
+    /// that mirrors the shader's `var<immediate>` struct with its padding).
+    public func setImmediates<Value>(_ value: Value, of node: Node) throws {
+        precondition(_isPOD(Value.self), "\(Value.self) must be a trivial type")
+        try withUnsafeBytes(of: value) { try setImmediates(bytes: $0, of: node) }
+    }
+
+    /// Clears a node's immediate data: its shader's `var<immediate>` block reads as zeros.
+    public func clearImmediates(of node: Node) throws {
+        try setImmediates(bytes: UnsafeRawBufferPointer(start: nil, count: 0), of: node)
+    }
+
     /// Destroys a node.
     public func destroy(_ node: Node) throws {
         try mutate { w3d_node_destroy(rawHandle, node.rawValue) }

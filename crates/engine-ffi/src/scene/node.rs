@@ -2,11 +2,14 @@
 //! and removing them.
 use engine_core::glam::Mat4;
 use engine_ios::{MaterialId, MeshId, NodeId};
-use engine_render::InstanceTransform;
+use std::ffi::c_void;
+
+use engine_render::shader::MAX_IMMEDIATE_SIZE;
+use engine_render::{ImmediateData, InstanceTransform};
 
 use super::{engine_handle, nonzero, rgba, MAX_INSTANCES};
 use crate::guard::{guard, invalid, ui_thread, Outcome};
-use crate::read::{flag, floats, out_ptr, values, write};
+use crate::read::{bytes, flag, floats, out_ptr, values, write};
 use crate::registry::with_engine;
 use crate::types::*;
 
@@ -183,6 +186,40 @@ pub unsafe extern "C" fn w3d_node_set_instances(
         };
         node_change(engine, node, |client, node| {
             client.set_node_instances(node, instances)
+        })
+    })
+}
+
+/// Sets the bytes the node's shader reads from its `var<immediate>` block when the node is
+/// drawn; `len` 0 (with any `bytes`) clears them, so the block reads as zeros.
+///
+/// # Safety
+///
+/// `bytes` is null or holds `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn w3d_node_set_immediates(
+    engine: W3DEngine,
+    node: W3DNode,
+    bytes: *const c_void,
+    len: usize,
+) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        nonzero(node, "node")?;
+        let immediates = if len == 0 {
+            None
+        } else {
+            if len > MAX_IMMEDIATE_SIZE as usize {
+                return Err(invalid(format!(
+                    "{len} bytes of immediate data (at most {MAX_IMMEDIATE_SIZE})"
+                )));
+            }
+            // SAFETY: null or `len` bytes by the caller's contract.
+            let data = unsafe { self::bytes(bytes, len, "bytes") }?;
+            Some(ImmediateData::new(data).map_err(|error| invalid(error.to_string()))?)
+        };
+        node_change(engine, node, |client, node| {
+            client.set_node_immediates(node, immediates)
         })
     })
 }

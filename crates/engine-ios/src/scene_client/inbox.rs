@@ -326,6 +326,9 @@ impl SceneInbox {
             SceneCommand::SetNodeInstances { id, instances } => {
                 self.edit_node(node(self, id), |node| node.instances = instances)
             }
+            SceneCommand::SetNodeImmediates { id, immediates } => {
+                self.edit_node(node(self, id), |node| node.immediates = immediates)
+            }
             SceneCommand::DestroyNode(id) => {
                 let handle = self.nodes.remove(&id);
                 self.scene

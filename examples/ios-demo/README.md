@@ -6,6 +6,9 @@ A SwiftUI app that shows the engine through the `WGPU3DEngine` Swift package:
   checker texture;
 * a "field" drawn by an application WGSL shader that reads an application storage buffer and a
   custom vertex attribute, both rewritten from the view's frame callback every frame;
+* a row of five beacons that share one mesh and one material, each coloured by its own
+  per-node immediate data (`var<immediate>`, set with `setImmediates(_:of:)` every frame; the
+  app configures the host with `HostConfiguration(immediateSize: 16)`);
 * orbit (one finger), pan (two fingers) and zoom (pinch);
 * an overlay with the surface state, presented frames, draw statistics and the host's lifecycle
   counters, and buttons for the render mode (continuous / on demand), the animation and

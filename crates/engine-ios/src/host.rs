@@ -115,6 +115,10 @@ pub struct HostConfig {
     pub render_mode: RenderMode,
     /// See [`BarrierConfig::finish_timeout_ns`](crate::BarrierConfig::finish_timeout_ns).
     pub finish_timeout_ns: Option<u64>,
+    /// Bytes of per-draw immediate data the device enables, as
+    /// [`GpuConfig::immediate_size`](engine_render::GpuConfig::immediate_size). 0 (the
+    /// default) leaves it off.
+    pub immediate_size: u32,
 }
 
 impl Default for HostConfig {
@@ -123,6 +127,7 @@ impl Default for HostConfig {
             settle_ns: DEFAULT_SETTLE_NS,
             render_mode: RenderMode::Continuous,
             finish_timeout_ns: None,
+            immediate_size: 0,
         }
     }
 }

@@ -61,11 +61,29 @@ const _: fn(&Device) -> (&ManuallyDrop<wgpu::Device>, &ManuallyDrop<wgpu::Queue>
 
 impl Device {
     /// Opens the device through the observer, inside the admitted Open or Rebuild section:
-    /// creating a device makes the command buffer of its staged writes.
-    pub(crate) fn open(adapter: &wgpu::Adapter, _: &Section<'_>) -> Result<Self, String> {
+    /// creating a device makes the command buffer of its staged writes. `immediate_size` bytes
+    /// of immediate data are enabled (0: none).
+    pub(crate) fn open(
+        adapter: &wgpu::Adapter,
+        immediate_size: u32,
+        _: &Section<'_>,
+    ) -> Result<Self, String> {
+        let adapter_limits = adapter.limits();
+        let mut required_limits =
+            wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
+        let mut required_features = wgpu::Features::empty();
+        engine_render::require_immediates(
+            immediate_size,
+            adapter.features(),
+            &adapter_limits,
+            &mut required_features,
+            &mut required_limits,
+        )
+        .map_err(|error| error.to_string())?;
         let desc = wgpu::DeviceDescriptor {
             label: Some("engine-ios device"),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_features,
+            required_limits,
             ..Default::default()
         };
         let opened = crate::observer::open_observed(adapter, &desc)?;

@@ -4,7 +4,8 @@
 //! changes are minimised; blended draws follow, sorted back to front.
 //! After sorting, neighbours with the same pipeline, material and mesh are
 //! merged into one instanced draw (their instance records are written
-//! contiguously in sorted order).
+//! contiguously in sorted order). A node with its own immediate data is
+//! never merged with other nodes, since the data is set once per draw.
 
 /// One drawable before batching.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,6 +27,8 @@ pub(crate) struct DrawItem {
     pub instances: u32,
     /// Whether the item is alpha blended.
     pub blended: bool,
+    /// Whether the node has its own immediate data.
+    pub immediates: bool,
 }
 
 /// One draw call after batching.
@@ -36,6 +39,8 @@ pub(crate) struct Batch {
     pub mesh: u32,
     pub first_instance: u32,
     pub instance_count: u32,
+    /// Node slot index whose immediate data this draw uses, if any.
+    pub immediates: Option<u32>,
 }
 
 const FIELD_BITS: u32 = 21;
@@ -66,9 +71,10 @@ pub(crate) fn blended_key(distance: f32, pipeline: u32) -> u64 {
     BLENDED_BIT | (u64::from(far_first) << 21) | u64::from(pipeline).min(FIELD_MAX)
 }
 
-/// Sorts in place (no allocation).
+/// Sorts in place (no allocation). Among draws with equal keys, nodes
+/// without immediate data come first so they can merge.
 pub(crate) fn sort(items: &mut [DrawItem]) {
-    items.sort_unstable_by_key(|d| (d.key, d.seq));
+    items.sort_unstable_by_key(|d| (d.key, d.immediates, d.seq));
 }
 
 /// Iterates over the batches of a sorted list. Instance ranges are assigned
@@ -84,6 +90,7 @@ pub(crate) fn batches(items: &[DrawItem]) -> impl Iterator<Item = Batch> + '_ {
             mesh: first.mesh,
             first_instance: next_instance,
             instance_count: first.instances,
+            immediates: first.immediates.then_some(first.node),
         };
         i += 1;
         while let Some(next) = items.get(i) {
@@ -91,6 +98,8 @@ pub(crate) fn batches(items: &[DrawItem]) -> impl Iterator<Item = Batch> + '_ {
                 || next.material != batch.material
                 || next.mesh != batch.mesh
                 || next.blended != first.blended
+                || first.immediates
+                || next.immediates
             {
                 break;
             }
@@ -116,6 +125,7 @@ mod tests {
             node: seq,
             instances: 1,
             blended: false,
+            immediates: false,
         }
     }
 
@@ -129,6 +139,7 @@ mod tests {
             node: seq,
             instances: 1,
             blended: true,
+            immediates: false,
         }
     }
 
@@ -187,6 +198,34 @@ mod tests {
             (8, 1)
         );
         assert_eq!(batches[2].pipeline, 1);
+    }
+
+    #[test]
+    fn nodes_with_immediates_draw_alone() {
+        let with = |seq: u32, instances: u32| DrawItem {
+            immediates: true,
+            instances,
+            ..opaque(seq, 0, 1, 1)
+        };
+        let mut items = vec![
+            opaque(0, 0, 1, 1),
+            with(1, 3),
+            opaque(2, 0, 1, 1),
+            with(3, 1),
+            opaque(4, 0, 1, 1),
+        ];
+        sort(&mut items);
+        let batches: Vec<Batch> = batches(&items).collect();
+        let shape: Vec<(u32, u32, Option<u32>)> = batches
+            .iter()
+            .map(|b| (b.first_instance, b.instance_count, b.immediates))
+            .collect();
+        // Same state everywhere: the plain nodes sort first and merge,
+        // every node with immediates is its own draw, and its three
+        // instances stay in one.
+        assert_eq!(shape, vec![(0, 3, None), (3, 3, Some(1)), (6, 1, Some(3))]);
+        let plain: Vec<DrawItem> = (0..4).map(|s| opaque(s, 0, 1, 1)).collect();
+        assert_eq!(super::batches(&plain).count(), 1);
     }
 
     #[test]

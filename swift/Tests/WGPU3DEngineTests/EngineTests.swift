@@ -72,6 +72,9 @@ final class EngineTests: XCTestCase {
         try engine.setMaterial(unlit, of: node)
         try engine.setInstances((0..<8).map { _ in Instance() }, of: node)
         try engine.setInstances([], of: node)
+        try engine.setImmediates(SIMD4<Float>(1, 0, 0, 1), of: node)
+        assertEngineError(.invalidArgument) { try engine.setImmediates(UInt16(1), of: node) }
+        try engine.clearImmediates(of: node)
         let customNode = try engine.makeNode(mesh: custom, material: customMaterial)
 
         try engine.destroy(customNode)

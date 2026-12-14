@@ -9,10 +9,15 @@ public struct HostConfiguration: Equatable, Sendable {
     public var settleInterval: TimeInterval?
     /// The initial render mode.
     public var renderMode: RenderMode
+    /// Bytes of per-draw immediate data (`var<immediate>` in WGSL) the device enables: 0 (off,
+    /// the default) or a multiple of 4 up to 256. See ``Engine/setImmediates(_:of:)``.
+    public var immediateSize: Int
 
-    public init(settleInterval: TimeInterval? = nil, renderMode: RenderMode = .continuous) {
+    public init(settleInterval: TimeInterval? = nil, renderMode: RenderMode = .continuous,
+                immediateSize: Int = 0) {
         self.settleInterval = settleInterval
         self.renderMode = renderMode
+        self.immediateSize = immediateSize
     }
 }
 
@@ -125,6 +130,7 @@ public enum EngineHost {
             config.settle_ns = UInt64(max(interval, 0) * 1e9)
         }
         config.render_mode = configuration.renderMode.cValue.rawValue
+        config.immediate_size = UInt32(clamping: configuration.immediateSize)
         try check(w3d_host_configure(&config))
         configured = true
         currentRenderMode = configuration.renderMode

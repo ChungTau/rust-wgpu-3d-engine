@@ -317,7 +317,7 @@ fn an_application_drives_the_engine_through_the_c_abi_on_metal() {
     let config = W3DHostConfig {
         settle_ns: 50_000_000,
         render_mode: W3D_RENDER_MODE_CONTINUOUS,
-        reserved: 0,
+        immediate_size: 16,
     };
     // SAFETY: a valid configuration.
     ok(unsafe { w3d_host_configure(&config) });
@@ -477,6 +477,13 @@ fn an_application_drives_the_engine_through_the_c_abi_on_metal() {
         .collect();
     // SAFETY: three instances.
     ok(unsafe { w3d_node_set_instances(engine, instanced, instances.as_ptr(), 3) });
+    // The built-in shaders have no immediate block: 16 bytes are more than it holds, so the
+    // node is skipped until they are cleared again.
+    let immediates = [0u8; 16];
+    // SAFETY: 16 bytes.
+    ok(unsafe { w3d_node_set_immediates(engine, instanced, immediates.as_ptr().cast(), 16) });
+    // SAFETY: `len` 0 with null bytes.
+    ok(unsafe { w3d_node_set_immediates(engine, instanced, std::ptr::null(), 0) });
 
     ok(w3d_camera_set_perspective(engine, 1.0, 0.1, 100.0));
     // SAFETY: 3 floats each.

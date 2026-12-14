@@ -140,7 +140,7 @@ fn run(mail: &'static Mailbox, config: HostConfig, receiver: Receiver<Mail>) -> 
     let mut owner = Owner::new(
         mail,
         barrier,
-        Wgpu::default(),
+        Wgpu::new(config.immediate_size),
         ledger,
         Painters::new(receiver),
     );

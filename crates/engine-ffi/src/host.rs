@@ -3,6 +3,7 @@
 //! On platforms without `CAMetalLayer` there is no host: these functions check their arguments
 //! and the thread, then return `W3D_STATUS_UNSUPPORTED`.
 use engine_ios::{CloseReason, Diagnostics, Halt, MissingReason, Phase, RenderMode, State};
+use engine_render::shader::MAX_IMMEDIATE_SIZE;
 
 #[cfg(target_vendor = "apple")]
 use crate::guard::fail;
@@ -160,6 +161,12 @@ pub unsafe extern "C" fn w3d_host_configure(config: *const W3DHostConfig) -> W3D
             0 => engine_ios::gate::DEFAULT_SETTLE_NS,
             ns => ns,
         };
+        let immediate_size = config.immediate_size;
+        if !immediate_size.is_multiple_of(4) || immediate_size > MAX_IMMEDIATE_SIZE {
+            return Err(invalid(format!(
+                "immediate_size {immediate_size} (a multiple of 4, at most {MAX_IMMEDIATE_SIZE})"
+            )));
+        }
         ui_thread()?;
         #[cfg(target_vendor = "apple")]
         {
@@ -168,6 +175,7 @@ pub unsafe extern "C" fn w3d_host_configure(config: *const W3DHostConfig) -> W3D
                     settle_ns,
                     render_mode: mode,
                     finish_timeout_ns: None,
+                    immediate_size,
                 };
                 if registry.configured || !engine_ios::configure(host) {
                     registry.configured = true;
@@ -180,7 +188,7 @@ pub unsafe extern "C" fn w3d_host_configure(config: *const W3DHostConfig) -> W3D
         }
         #[cfg(not(target_vendor = "apple"))]
         {
-            let _ = (mode, settle_ns);
+            let _ = (mode, settle_ns, immediate_size);
             no_host()
         }
     })

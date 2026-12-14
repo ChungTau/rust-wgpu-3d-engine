@@ -3,7 +3,7 @@
 use engine_core::glam::Mat4;
 use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, MeshData};
 use engine_render::shader::ValidatedShader;
-use engine_render::{InstanceTransform, MeshUsage, TextureOptions};
+use engine_render::{ImmediateData, InstanceTransform, MeshUsage, TextureOptions};
 
 use super::{BufferId, MaterialId, MaterialSpec, MeshId, NodeId, ShaderId, TextureId};
 #[cfg(doc)]
@@ -139,6 +139,13 @@ pub enum SceneCommand {
         id: NodeId,
         /// The instances.
         instances: Option<Vec<InstanceTransform>>,
+    },
+    /// Sets or (`None`) clears a node's immediate data.
+    SetNodeImmediates {
+        /// The node.
+        id: NodeId,
+        /// The bytes.
+        immediates: Option<ImmediateData>,
     },
     /// Removes a node.
     DestroyNode(NodeId),

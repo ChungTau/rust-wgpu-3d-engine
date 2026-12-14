@@ -14,13 +14,17 @@ use crate::scope;
 pub(super) struct PipelineEntry {
     pub(super) pipeline: Option<wgpu::RenderPipeline>,
     pub(super) needs_defaults: bool,
+    /// Bytes of immediate data the pipeline's layout holds (the shader's
+    /// `var<immediate>` block; 0 without one).
+    pub(super) immediate_size: u32,
 }
 
 #[derive(Default)]
 pub(super) struct Pipelines {
     map: HashMap<PipelineKey, u32>,
     pub(super) entries: Vec<PipelineEntry>,
-    pub(super) layouts: HashMap<Group2Key, wgpu::PipelineLayout>,
+    /// Pipeline layouts by group-2 layout and immediate data size.
+    pub(super) layouts: HashMap<(Group2Key, u32), wgpu::PipelineLayout>,
     mesh_layouts: HashMap<MeshLayoutKey, u32>,
     mesh_layout_list: Vec<MeshLayoutKey>,
     pub(super) buffer_layouts: [Option<wgpu::BindGroupLayout>; 5],
@@ -76,6 +80,7 @@ pub(super) fn resolve_pipeline(
     let mut entry = PipelineEntry {
         pipeline: None,
         needs_defaults: false,
+        immediate_size: 0,
     };
     let shader = lookup(shaders, key.shader.index(), key.shader.generation(), |m| {
         m.generation
@@ -87,6 +92,9 @@ pub(super) fn resolve_pipeline(
     if let (Some(shader), Some(module), Some(mesh)) =
         (shader, shader.and_then(|s| s.module.as_ref()), mesh)
     {
+        // Shaders whose block the device cannot hold have no module (see
+        // `sync_shaders`), so this fits.
+        let immediate_size = shader.info.immediate_size.unwrap_or(0);
         match pipeline::plan_vertex_inputs(&mesh.layout, &shader.info) {
             Err(message) => errors.push(RenderError::Shader(ShaderError::Interface {
                 name: shader.info.name.clone(),
@@ -100,7 +108,7 @@ pub(super) fn resolve_pipeline(
                 };
                 let layout = pipelines
                     .layouts
-                    .entry(key.group2.clone())
+                    .entry((key.group2.clone(), immediate_size))
                     .or_insert_with(|| {
                         device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                             label: Some("engine material pipeline"),
@@ -109,7 +117,7 @@ pub(super) fn resolve_pipeline(
                                 Some(&core.material_layout),
                                 group2_layout.as_ref(),
                             ],
-                            immediate_size: 0,
+                            immediate_size,
                         })
                     })
                     .clone();
@@ -132,6 +140,7 @@ pub(super) fn resolve_pipeline(
                     None => {
                         entry.pipeline = Some(pipeline);
                         entry.needs_defaults = !plan.defaults.is_empty();
+                        entry.immediate_size = immediate_size;
                         stats.pipelines_created += 1;
                     }
                     Some(message) => errors.push(RenderError::Shader(ShaderError::Device {

@@ -4,7 +4,7 @@
 use engine_core::glam::Mat4;
 use engine_core::Color;
 
-use super::Scene;
+use super::{ImmediateData, Scene};
 use crate::error::SceneError;
 use crate::handle::{MaterialHandle, MeshHandle, NodeHandle};
 
@@ -54,6 +54,9 @@ pub struct Node {
     /// With `Some`, the mesh is drawn once per instance (one instanced
     /// draw call); `Some(vec![])` draws nothing.
     pub instances: Option<Vec<InstanceTransform>>,
+    /// Bytes for the shader's immediate data block (`var<immediate>`),
+    /// set before this node is drawn. `None` fills the block with zeros.
+    pub immediates: Option<ImmediateData>,
 }
 
 impl Node {
@@ -66,7 +69,15 @@ impl Node {
             tint: Color::WHITE,
             visible: true,
             instances: None,
+            immediates: None,
         }
+    }
+
+    /// Sets the immediate data.
+    #[must_use]
+    pub fn with_immediates(mut self, immediates: ImmediateData) -> Self {
+        self.immediates = Some(immediates);
+        self
     }
 
     /// Sets the transform.
@@ -165,6 +176,15 @@ impl Scene {
     /// Sets a node's tint. Returns whether it changed.
     pub fn set_node_tint(&mut self, handle: NodeHandle, tint: Color) -> Result<bool, SceneError> {
         self.set_node_field(handle, tint, |n| &mut n.tint)
+    }
+
+    /// Sets or clears a node's immediate data. Returns whether it changed.
+    pub fn set_node_immediates(
+        &mut self,
+        handle: NodeHandle,
+        immediates: Option<ImmediateData>,
+    ) -> Result<bool, SceneError> {
+        self.set_node_field(handle, immediates, |n| &mut n.immediates)
     }
 
     /// Shows or hides a node. Returns whether it changed.

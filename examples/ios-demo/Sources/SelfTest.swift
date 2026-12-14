@@ -162,6 +162,12 @@ struct SelfTest {
                     throw Failure(step: "invariants",
                                   reason: "violations \(violations), halt \(d.halt)")
                 }
+                // Render-thread errors (a shader or pipeline the device rejected, for example
+                // the beacons' immediate data) are polled by the model, which keeps the last.
+                model.refreshFigures()
+                if let error = model.setupError {
+                    throw Failure(step: "invariants", reason: "error: \(error)")
+                }
                 return [:]
             }
 

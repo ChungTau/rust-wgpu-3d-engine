@@ -46,6 +46,8 @@ pub(crate) struct Wgpu {
     stamp: u64,
     texture: Option<wgpu::SurfaceTexture>,
     commands: Option<wgpu::CommandBuffer>,
+    /// Bytes of immediate data every device is opened with.
+    immediate_size: u32,
 }
 
 /// The devices kept, current and parked.
@@ -79,6 +81,14 @@ fn in_transaction<R>(body: impl FnOnce() -> R) -> R {
 }
 
 impl Wgpu {
+    /// A backend whose devices enable `immediate_size` bytes of immediate data.
+    pub(crate) fn new(immediate_size: u32) -> Self {
+        Self {
+            immediate_size,
+            ..Self::default()
+        }
+    }
+
     fn instance() -> wgpu::Instance {
         let defaults = wgpu::InstanceDescriptor::new_without_display_handle();
         // The observer recognizes wgpu's hidden present buffer by its label.
@@ -141,7 +151,7 @@ impl Gpu for Wgpu {
 
     fn open_device(&mut self, section: &Section<'_>) -> Result<(), String> {
         let adapter = self.adapter.as_ref().ok_or("no adapter")?;
-        let device = Device::open(adapter, section)?;
+        let device = Device::open(adapter, self.immediate_size, section)?;
         self.device = Some(ManuallyDrop::new(device));
         self.stamp += 1;
         Ok(())
