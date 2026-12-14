@@ -1,0 +1,131 @@
+import Foundation
+import QuartzCore
+import simd
+import WGPU3DEngineFFI
+import XCTest
+@testable import WGPU3DEngine
+
+/// Drives the process-wide host with a window-less `CAMetalLayer`: open, present, idle in
+/// on-demand mode, one requested frame, detach, retire. The only test that opens a surface
+/// through `Engine.tick` directly.
+@MainActor
+final class HostLifecycleTests: XCTestCase {
+    func testWindowlessLayerOpensPresentsIdlesAndRetires() throws {
+        // The application is active (the lifecycle observer may have reported another phase).
+        EngineHost.setAppPhase(.active)
+        EngineHost.renderMode = .continuous
+
+        let engine = try Engine(configuration: EngineConfiguration(sampleCount: 1))
+        let mesh = try engine.makeMesh(.box())
+        let material = try engine.makeMaterial(.lit(color: [0.8, 0.3, 0.2, 1]))
+        _ = try engine.makeNode(mesh: mesh, material: material)
+        try engine.setPerspective(fovY: .pi / 3, near: 0.1, far: 100)
+        try engine.setOrbit(target: .zero, distance: 5, yaw: 0, pitch: 0)
+        try engine.setClearColor([0.1, 0.1, 0.1, 1])
+
+        let layer = CAMetalLayer()
+        layer.frame = CGRect(x: 0, y: 0, width: 256, height: 256)
+        let shown = ViewState(widthPixels: 256, heightPixels: 256, scale: 1, inWindow: true,
+                              hidden: false)
+        var surface: SurfaceHandle?
+        var last: TickResult?
+
+        // Opens (after the settle interval) and presents.
+        let running = try pump(timeout: 15) {
+            let result = try engine.tick(layer: layer, view: shown)
+            last = result
+            if let opened = result.opened { surface = opened }
+            let status = EngineHost.status
+            return status.state == .running && status.presented >= 60
+        }
+        XCTAssertTrue(running, "never presented 60 frames: \(String(describing: last)), \(EngineHost.status)")
+        let opened = try XCTUnwrap(surface)
+        XCTAssertEqual(EngineHost.status.surface, opened)
+        XCTAssertEqual(EngineHost.status.halt, .none)
+        XCTAssertGreaterThan(engine.stats.framesEncoded, 0)
+        XCTAssertGreaterThan(engine.stats.drawCalls, 0)
+
+        try engine.frameSphere(center: .zero, radius: 1)
+        try engine.orbitPan(dxPixels: 10, dyPixels: -5)
+        try engine.setOrbit(target: .zero, distance: 5, yaw: 0, pitch: 0)
+
+        // Picking through the centre of the view hits the orbit target.
+        let ray = try engine.screenRay(atPixel: [128, 128])
+        XCTAssertEqual(simd_length(ray.direction), 1, accuracy: 1e-3)
+        XCTAssertLessThan(ray.direction.z, -0.99)
+        let toTarget = -ray.origin
+        let along = simd_dot(toTarget, ray.direction)
+        XCTAssertLessThan(simd_length(toTarget - ray.direction * along), 1e-2)
+
+        // On demand: the tick stops asking for ticks once the scene is idle.
+        EngineHost.renderMode = .onDemand
+        let idle = try pump(timeout: 5) {
+            let result = try engine.tick(layer: layer, view: shown)
+            return !result.wantsTick
+        }
+        XCTAssertTrue(idle, "on-demand mode never went idle")
+        // A frame already encoded when the tick stopped asking may still be presented: wait
+        // until the counts have been still for a while.
+        var lastCounts = (EngineHost.status.presented, EngineHost.diagnostics?.buffersCommitted)
+        var stillSince = Date()
+        let settled = try pump(timeout: 5) {
+            _ = try engine.tick(layer: layer, view: shown)
+            let counts = (EngineHost.status.presented, EngineHost.diagnostics?.buffersCommitted)
+            if counts != lastCounts {
+                lastCounts = counts
+                stillSince = Date()
+            }
+            return Date().timeIntervalSince(stillSince) > 0.3
+        }
+        XCTAssertTrue(settled, "frames kept coming in on-demand mode")
+        // Idle: nothing is presented or committed, even while ticking.
+        let presentedIdle = EngineHost.status.presented
+        let committedIdle = EngineHost.diagnostics?.buffersCommitted ?? 0
+        pump(timeout: 0.5) {
+            _ = try? engine.tick(layer: layer, view: shown)
+            return false
+        }
+        XCTAssertEqual(EngineHost.status.presented, presentedIdle)
+        XCTAssertEqual(EngineHost.diagnostics?.buffersCommitted ?? 0, committedIdle)
+
+        // One request, one frame.
+        engine.requestFrame()
+        let drew = try pump(timeout: 3) {
+            _ = try engine.tick(layer: layer, view: shown)
+            return EngineHost.status.presented > presentedIdle
+        }
+        XCTAssertTrue(drew, "the requested frame was not presented")
+        pump(timeout: 0.5) {
+            _ = try? engine.tick(layer: layer, view: shown)
+            return false
+        }
+        XCTAssertEqual(EngineHost.status.presented, presentedIdle + 1)
+        EngineHost.renderMode = .continuous
+
+        // Detach, then retire on later ticks.
+        EngineHost.detach(opened)
+        var retired = RetireResult.refused
+        let done = try pump(timeout: 10) {
+            engine.tickWithoutLayer()
+            retired = try EngineHost.destroy(opened)
+            return retired != .refused
+        }
+        XCTAssertTrue(done, "the surface never retired: \(EngineHost.status)")
+        XCTAssertEqual(retired, .retired)
+        XCTAssertNil(EngineHost.status.surface)
+
+        let diagnostics = try XCTUnwrap(EngineHost.diagnostics)
+        XCTAssertEqual(diagnostics.commitsAfterClose, 0)
+        XCTAssertEqual(diagnostics.commitsOutsideSections, 0)
+        XCTAssertEqual(diagnostics.unseen, 0)
+        XCTAssertEqual(diagnostics.forwarded, 0)
+        XCTAssertEqual(diagnostics.surfacesRetained, 0)
+        XCTAssertGreaterThanOrEqual(diagnostics.surfacesDropped, 1)
+        XCTAssertEqual(diagnostics.halt, .none)
+        XCTAssertEqual(engine.drainErrors(), [])
+
+        // With no surface left, the engine is destroyed at once.
+        let raw = engine.rawHandle
+        XCTAssertEqual(w3d_engine_destroy(raw), W3D_STATUS_OK)
+    }
+}

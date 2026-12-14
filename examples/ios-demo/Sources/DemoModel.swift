@@ -1,0 +1,154 @@
+import Combine
+import Foundation
+import UIKit
+import WGPU3DEngine
+
+/// The demo's state: the engine and its scene, the overlay's figures, the toggles, the
+/// diagnostics log and the self-test.
+@MainActor
+final class DemoModel: ObservableObject {
+    let options: LaunchOptions
+    let engine: Engine?
+    private(set) var scene: DemoScene?
+    private(set) var log: DiagnosticsLog?
+
+    /// The engine view is in the hierarchy.
+    @Published var attached = true
+    /// The scene animates (from the view's frame callback).
+    @Published var animate = true
+    /// Shrinks the engine view (forces a drawable resize).
+    @Published var shrunk = false
+    @Published private(set) var renderMode = EngineHost.renderMode
+    @Published private(set) var viewState = EngineUIView.State()
+    @Published private(set) var status = EngineHost.status
+    @Published private(set) var diagnostics = Diagnostics.zero
+    @Published private(set) var stats = EngineStats.zero
+    @Published private(set) var setupError: String?
+    @Published private(set) var selfTestLine: String?
+
+    /// Surfaces retired so far (by any path), for the self-test.
+    private(set) var retiredSurfaces = 0
+    private var startTime: CFTimeInterval?
+    private var refresh: AnyCancellable?
+    private var periodic: AnyCancellable?
+
+    init(options: LaunchOptions) {
+        self.options = options
+        if options.logDiagnostics {
+            log = DiagnosticsLog()
+        }
+        var created: Engine?
+        do {
+            let engine = try Engine(configuration: EngineConfiguration(sampleCount: 4))
+            created = engine
+            scene = try DemoScene(engine: engine)
+        } catch {
+            setupError = "\(error)"
+        }
+        engine = created
+        log?.write("launch", [
+            "library": EngineHost.version, "abi": EngineHost.abiVersion,
+            "options": ["logDiagnostics": options.logDiagnostics, "selfTest": options.selfTest],
+            "setupError": setupError ?? NSNull(),
+            "documents": log?.url.lastPathComponent ?? "",
+        ])
+        installHooks()
+        refresh = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
+            .sink { [weak self] _ in self?.refreshFigures() }
+        if options.logDiagnostics {
+            periodic = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+                .sink { [weak self] _ in self?.logPeriodic() }
+        }
+        if options.selfTest {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await SelfTest(model: self).run()
+            }
+        }
+    }
+
+    private func installHooks() {
+        EngineHost.onLifecycleEvent = { [weak self] event in
+            self?.log?.lifecycle(event)
+        }
+        EngineHost.onSurfaceEvent = { [weak self] event in
+            guard let self else { return }
+            if event.kind == .retired || event.kind == .retiredWithError
+                || event.kind == .retiredByHost {
+                retiredSurfaces += 1
+            }
+            log?.surface(event)
+        }
+    }
+
+    // MARK: View callbacks
+
+    func onFrame(_ frame: FrameInfo) {
+        guard animate, let scene else { return }
+        let start = startTime ?? frame.timestamp
+        startTime = start
+        do {
+            try scene.update(time: frame.timestamp - start)
+        } catch {
+            setupError = "update failed: \(error)"
+            animate = false
+        }
+    }
+
+    func onStateChange(_ state: EngineUIView.State) {
+        let changed = state.surfaceState != viewState.surfaceState || state.halt != viewState.halt
+            || state.refusal != viewState.refusal
+            || state.isWaitingForAnotherView != viewState.isWaitingForAnotherView
+            || state.lastError != viewState.lastError
+        viewState = state
+        if changed {
+            log?.state(state)
+        }
+    }
+
+    // MARK: Controls
+
+    func setRenderMode(_ mode: RenderMode) {
+        EngineHost.renderMode = mode
+        renderMode = EngineHost.renderMode
+    }
+
+    func toggleAttached() {
+        attached.toggle()
+    }
+
+    func sendMemoryWarning() {
+        EngineHost.memoryWarning()
+        log?.memoryWarning(source: "api")
+    }
+
+    /// One visible scene change, for the self-test.
+    func mutateScene() throws {
+        try scene?.mutateOnce()
+    }
+
+    func finishSelfTest(_ line: String) {
+        selfTestLine = line
+    }
+
+    // MARK: Figures
+
+    func refreshFigures() {
+        status = EngineHost.status
+        if let current = EngineHost.diagnostics {
+            diagnostics = current
+        }
+        if let engine {
+            stats = engine.stats
+            for message in engine.drainErrors() {
+                log?.write("render-error", ["message": message])
+                setupError = message
+            }
+        }
+    }
+
+    private func logPeriodic() {
+        guard UIApplication.shared.applicationState == .active else { return }
+        log?.periodic(stats: engine?.stats ?? .zero)
+    }
+}

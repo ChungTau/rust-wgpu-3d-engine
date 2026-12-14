@@ -1,0 +1,250 @@
+import Foundation
+import WGPU3DEngine
+
+/// The automated sequence run with `--self-test`, on the main thread, each step with a timeout.
+/// Every step is logged as a `selftest-step` record; the run ends with one line
+/// `W3D-SELFTEST PASS {json}` or `W3D-SELFTEST FAIL {json}` (stdout and the log file). The app
+/// keeps running afterwards.
+@MainActor
+struct SelfTest {
+    let model: DemoModel
+
+    private struct Failure: Error {
+        var step: String
+        var reason: String
+    }
+
+    func run() async {
+        let started = EngineHost.now
+        var steps: [[String: Any]] = []
+        var current = "start"
+        do {
+            func step(_ name: String, _ body: () async throws -> [String: Any]) async throws {
+                current = name
+                let begin = EngineHost.now
+                let details = try await body()
+                var record = details
+                record["step"] = name
+                record["result"] = "pass"
+                record["durationMs"] = Double(EngineHost.now &- begin) / 1e6
+                steps.append(["step": name, "durationMs": record["durationMs"] ?? 0])
+                log("selftest-step", record)
+            }
+
+            try await step("wait-running") {
+                try await waitUntil("wait-running", timeout: 20) {
+                    EngineHost.status.state == .running
+                }
+                return ["surface": EngineHost.status.surface?.rawValue ?? 0]
+            }
+
+            try await step("present-120") {
+                try await waitUntil("present-120", timeout: 20) {
+                    EngineHost.status.presented >= 120
+                }
+                return ["presented": EngineHost.status.presented]
+            }
+
+            var idlePresented: UInt64 = 0
+            try await step("on-demand-idle") {
+                model.animate = false
+                model.setRenderMode(.onDemand)
+                try await waitStable("on-demand-idle", timeout: 8, interval: 0.5)
+                idlePresented = EngineHost.status.presented
+                let committed = committedBuffers()
+                try await sleep(2)
+                let presentedAfter = EngineHost.status.presented
+                let committedAfter = committedBuffers()
+                let details: [String: Any] = [
+                    "presentedBefore": idlePresented, "presentedAfter": presentedAfter,
+                    "committedBefore": committed, "committedAfter": committedAfter,
+                ]
+                guard presentedAfter == idlePresented, committedAfter == committed else {
+                    throw Failure(step: "on-demand-idle",
+                                  reason: "frames while idle: \(DiagnosticsLog.json(details))")
+                }
+                return details
+            }
+
+            try await step("mutation-frame") {
+                let committed = committedBuffers()
+                try model.mutateScene()
+                try await waitUntil("mutation-frame", timeout: 3) {
+                    EngineHost.status.presented > idlePresented
+                }
+                try await sleep(1)
+                let extra = EngineHost.status.presented - idlePresented
+                let details: [String: Any] = [
+                    "extraFrames": extra, "expected": 1,
+                    "committedDelta": committedBuffers() - committed,
+                ]
+                guard extra == 1 else {
+                    throw Failure(step: "mutation-frame",
+                                  reason: "expected 1 extra frame: \(DiagnosticsLog.json(details))")
+                }
+                return details
+            }
+
+            try await step("continuous") {
+                model.setRenderMode(.continuous)
+                model.animate = true
+                let before = EngineHost.status.presented
+                try await waitUntil("continuous", timeout: 5) {
+                    EngineHost.status.presented >= before + 60
+                }
+                return ["presented": EngineHost.status.presented]
+            }
+
+            for cycle in 1...5 {
+                try await step("reattach-\(cycle)") {
+                    let retired = model.retiredSurfaces
+                    let old = EngineHost.status.surface?.rawValue ?? 0
+                    model.attached = false
+                    try await waitUntil("reattach-\(cycle) retire", timeout: 10) {
+                        model.retiredSurfaces > retired && EngineHost.status.surface == nil
+                    }
+                    model.attached = true
+                    try await waitUntil("reattach-\(cycle) reopen", timeout: 15) {
+                        let status = EngineHost.status
+                        return status.state == .running && status.presented >= 30
+                            && (status.surface?.rawValue ?? 0) != old
+                    }
+                    return ["oldSurface": old,
+                            "newSurface": EngineHost.status.surface?.rawValue ?? 0]
+                }
+            }
+
+            try await step("resize") {
+                let surface = EngineHost.status.surface
+                var details: [String: Any] = [:]
+                for shrunk in [true, false] {
+                    let before = EngineHost.status.presented
+                    model.shrunk = shrunk
+                    try await waitUntil("resize", timeout: 8) {
+                        let status = EngineHost.status
+                        return status.state == .running && status.presented >= before + 60
+                    }
+                    details[shrunk ? "presentedShrunk" : "presentedRestored"] =
+                        EngineHost.status.presented
+                }
+                guard EngineHost.status.surface == surface else {
+                    throw Failure(step: "resize", reason: "the resize reopened the surface")
+                }
+                return details
+            }
+
+            try await step("memory-warning") {
+                let before = EngineHost.status.presented
+                model.sendMemoryWarning()
+                try await waitUntil("memory-warning", timeout: 5) {
+                    EngineHost.status.presented >= before + 30
+                }
+                let errors = model.engine?.drainErrors() ?? []
+                guard errors.isEmpty, EngineHost.status.halt == .none else {
+                    throw Failure(step: "memory-warning",
+                                  reason: "errors \(errors), halt \(EngineHost.status.halt)")
+                }
+                return ["presented": EngineHost.status.presented]
+            }
+
+            try await step("invariants") {
+                try await sleep(0.5)
+                guard let d = EngineHost.diagnostics else {
+                    throw Failure(step: "invariants", reason: "no diagnostics")
+                }
+                let violations = [
+                    ("commitsAfterClose", d.commitsAfterClose),
+                    ("commitsOutsideSections", d.commitsOutsideSections),
+                    ("unseen", d.unseen), ("forwarded", d.forwarded),
+                    ("surfacesRetained", d.surfacesRetained),
+                ].filter { $0.1 != 0 }
+                guard violations.isEmpty, d.halt == .none, EngineHost.status.halt == .none else {
+                    throw Failure(step: "invariants",
+                                  reason: "violations \(violations), halt \(d.halt)")
+                }
+                return [:]
+            }
+
+            finish(pass: true, [
+                "steps": steps, "durationMs": Double(EngineHost.now &- started) / 1e6,
+                "snapshot": snapshot(),
+            ])
+        } catch let failure as Failure {
+            finish(pass: false, ["step": failure.step, "reason": failure.reason,
+                                 "steps": steps, "snapshot": snapshot()])
+        } catch {
+            finish(pass: false, ["step": current, "reason": "\(error)", "steps": steps,
+                                 "snapshot": snapshot()])
+        }
+    }
+
+    // MARK: Helpers
+
+    private func committedBuffers() -> UInt64 {
+        EngineHost.diagnostics?.buffersCommitted ?? 0
+    }
+
+    private func snapshot() -> [String: Any] {
+        var value: [String: Any] = ["status": DiagnosticsLog.object(EngineHost.status)]
+        value["diagnostics"] = EngineHost.diagnostics.map { DiagnosticsLog.object($0) } ?? NSNull()
+        if let engine = model.engine {
+            value["stats"] = DiagnosticsLog.object(engine.stats)
+        }
+        return value
+    }
+
+    private func log(_ type: String, _ fields: [String: Any]) {
+        if let log = model.log {
+            log.write(type, fields)
+        } else {
+            var record = fields
+            record["type"] = type
+            print("W3D-DIAG " + DiagnosticsLog.json(record))
+        }
+    }
+
+    private func finish(pass: Bool, _ fields: [String: Any]) {
+        let line = DiagnosticsLog.json(fields)
+        let prefix = pass ? "W3D-SELFTEST PASS " : "W3D-SELFTEST FAIL "
+        if let log = model.log {
+            log.writeLine(prefix: prefix, line)
+        } else {
+            FileHandle.standardOutput.write(Data((prefix + line + "\n").utf8))
+        }
+        model.finishSelfTest(pass ? "SELF-TEST PASS" : "SELF-TEST FAIL: \(fields["step"] ?? "")")
+    }
+
+    private func sleep(_ seconds: Double) async throws {
+        try await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
+    }
+
+    private func waitUntil(_ name: String, timeout: Double,
+                           _ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() > deadline {
+                throw Failure(step: name, reason: "timed out after \(timeout) s: "
+                              + DiagnosticsLog.json(snapshot()))
+            }
+            try await sleep(0.05)
+        }
+    }
+
+    /// Waits until the presented count stays unchanged for `interval` seconds.
+    private func waitStable(_ name: String, timeout: Double, interval: Double) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        var last = EngineHost.status.presented
+        var since = Date()
+        while Date().timeIntervalSince(since) < interval {
+            if Date() > deadline {
+                throw Failure(step: name, reason: "frames never stopped")
+            }
+            try await sleep(0.05)
+            let now = EngineHost.status.presented
+            if now != last {
+                last = now
+                since = Date()
+            }
+        }
+    }
+}

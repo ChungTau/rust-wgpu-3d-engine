@@ -1,0 +1,51 @@
+# xcodegen spec of the iOS demo. Generate the project with `xcodegen generate` in this
+# directory; the generated WGPU3DDemo.xcodeproj is not committed.
+#
+# The bundle identifier is a placeholder and no development team is set: choose your own in
+# Xcode (Signing & Capabilities) or pass DEVELOPMENT_TEAM=... and
+# PRODUCT_BUNDLE_IDENTIFIER=... to xcodebuild.
+name: WGPU3DDemo
+options:
+  bundleIdPrefix: org.example.wgpu3d
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+packages:
+  WGPU3DEngine:
+    path: ../..
+settings:
+  base:
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+targets:
+  WGPU3DDemo:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    dependencies:
+      - package: WGPU3DEngine
+        product: WGPU3DEngine
+    settings:
+      base:
+        PRODUCT_NAME: WGPU3DDemo
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.wgpu3d.demo
+        INFOPLIST_FILE: Info.plist
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: WGPU3D Demo
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        ENABLE_PREVIEWS: NO
+schemes:
+  WGPU3DDemo:
+    build:
+      targets:
+        WGPU3DDemo: all
+    run:
+      config: Debug
+    archive:
+      config: Release

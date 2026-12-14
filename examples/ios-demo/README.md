@@ -1,0 +1,102 @@
+# iOS demo
+
+A SwiftUI app that shows the engine through the `WGPU3DEngine` Swift package:
+
+* a ground plane, lit primitives, an instanced ring of 72 boxes and a cube with a procedural
+  checker texture;
+* a "field" drawn by an application WGSL shader that reads an application storage buffer and a
+  custom vertex attribute, both rewritten from the view's frame callback every frame;
+* orbit (one finger), pan (two fingers) and zoom (pinch);
+* an overlay with the surface state, presented frames, draw statistics and the host's lifecycle
+  counters, and buttons for the render mode (continuous / on demand), the animation and
+  detaching / re-attaching the engine view.
+
+![iOS demo in the simulator](../../docs/images/ios-demo-simulator.png)
+
+## Build
+
+Requirements: Xcode with the iOS SDK, [xcodegen](https://github.com/yonaskolb/XcodeGen), and
+rustup with the iOS targets (`rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+x86_64-apple-ios`).
+
+```sh
+# 1. Build the static library and the XCFramework (from the repository root).
+tools/build/build-xcframework.sh
+
+# 2. Generate the Xcode project.
+cd examples/ios-demo
+xcodegen generate
+
+# 3. Open it.
+open WGPU3DDemo.xcodeproj
+```
+
+### Simulator
+
+Pick an iPhone simulator and run. From the command line:
+
+```sh
+xcodebuild -project WGPU3DDemo.xcodeproj -scheme WGPU3DDemo \
+    -destination 'platform=iOS Simulator,name=<simulator name>' -derivedDataPath build build
+xcrun simctl install booted build/Build/Products/Debug-iphonesimulator/WGPU3DDemo.app
+xcrun simctl launch --console-pty booted org.example.wgpu3d.demo --self-test
+```
+
+### Device
+
+The bundle identifier `org.example.wgpu3d.demo` is a placeholder and no development team is
+set. In Xcode, select the `WGPU3DDemo` target, then *Signing & Capabilities*: choose your team
+and a bundle identifier of your own. Or pass both on the command line:
+
+```sh
+xcodebuild -project WGPU3DDemo.xcodeproj -scheme WGPU3DDemo \
+    -destination 'platform=iOS,id=<device id>' -derivedDataPath build \
+    -allowProvisioningUpdates DEVELOPMENT_TEAM=<team id> \
+    PRODUCT_BUNDLE_IDENTIFIER=<your.bundle.id> build
+xcrun devicectl device install app --device <device id> \
+    build/Build/Products/Debug-iphoneos/WGPU3DDemo.app
+xcrun devicectl device process launch --console --device <device id> <your.bundle.id> \
+    --self-test --log-diagnostics
+```
+
+## Launch arguments
+
+| Argument | Effect |
+|---|---|
+| `--log-diagnostics` | Append one JSON record per line to `Documents/w3d-diagnostics.jsonl` and print it to stdout prefixed with `W3D-DIAG `. On by default in Debug builds. |
+| `--no-log-diagnostics` | Turn the log off. |
+| `--self-test` | Run the automated self-test (below) after launch. |
+
+The log records every lifecycle notification (with diagnostics and host status before and after
+the handler's host calls), every state or halt change, every surface opened, detached and
+retired, memory warnings, and one snapshot per second while the app is active. When the app
+becomes active after a background entry it writes a `resume-summary` record with the figures of
+the last closed epoch, so a background entry can be audited afterwards. Every line is
+synchronised to disk before the next statement runs. The file is visible in the Files app and
+in Finder (the app enables file sharing), or can be copied with
+`xcrun devicectl device copy from --domain-type appDataContainer ...`.
+
+For the two notifications that close GPU submission (will-resign-active, did-enter-background)
+nothing may run before the close, so their `before` snapshot is the latest one taken earlier
+(`beforeSource: "cached"`, with `beforeAgeNs`), followed by an `afterClose` snapshot.
+
+## Self-test
+
+`--self-test` runs, on the main thread, each step with a timeout:
+
+1. wait until the surface is running, then until 120 frames are presented;
+2. switch to on-demand rendering with the animation off and check that for 2 s nothing is
+   presented and no command buffer is committed;
+3. change the scene once and check that exactly one frame follows;
+4. back to continuous rendering;
+5. five times: remove the engine view, wait until its surface is retired, put a new view back,
+   wait until it runs and presents;
+6. shrink and restore the view (drawable resizes) and check that frames continue on the same
+   surface;
+7. send a memory warning through `EngineHost.memoryWarning()` and check that frames continue;
+8. check the invariants: `commitsAfterClose`, `commitsOutsideSections`, `unseen`, `forwarded`
+   and `surfacesRetained` are 0 and the host is not halted.
+
+Each step is logged as a `selftest-step` record. The run ends with a single line,
+`W3D-SELFTEST PASS {...}` or `W3D-SELFTEST FAIL {"step": ..., "reason": ...}`, on stdout and in
+the log file. The app keeps running afterwards.

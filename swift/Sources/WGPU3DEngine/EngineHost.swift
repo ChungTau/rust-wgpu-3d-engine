@@ -1,0 +1,243 @@
+import Foundation
+import WGPU3DEngineFFI
+
+/// Process-wide host settings. See ``EngineHost/configure(_:)``.
+public struct HostConfiguration: Equatable, Sendable {
+    /// How long the application must stay active before rendering (re)starts, in seconds.
+    /// nil uses the library's default (50 ms). The interval outlasts the brief spurious
+    /// activation that locking a device can produce.
+    public var settleInterval: TimeInterval?
+    /// The initial render mode.
+    public var renderMode: RenderMode
+
+    public init(settleInterval: TimeInterval? = nil, renderMode: RenderMode = .continuous) {
+        self.settleInterval = settleInterval
+        self.renderMode = renderMode
+    }
+}
+
+/// A lifecycle notification handled by the package's lifecycle observer, reported to
+/// ``EngineHost/onLifecycleEvent``.
+public struct LifecycleEvent: Equatable, Sendable, Codable {
+    /// Which notification.
+    public enum Kind: String, Sendable, Codable, CaseIterable {
+        case willResignActive
+        case didEnterBackground
+        case willEnterForeground
+        case didBecomeActive
+        case memoryWarning
+
+        /// Whether the handler must close GPU submission as its very first statement. For these
+        /// kinds the observer reports no ``Stage/before`` stage: nothing may run before the close.
+        public var closesSubmission: Bool {
+            self == .willResignActive || self == .didEnterBackground
+        }
+    }
+
+    /// When, relative to the handler's own host calls, the event is reported.
+    public enum Stage: String, Sendable, Codable, CaseIterable {
+        /// Before the handler's host calls. Not reported for kinds that close submission.
+        case before
+        /// Right after `w3d_host_close`, before the phase is reported. Only for kinds that close
+        /// submission.
+        case afterClose
+        /// After all of the handler's host calls.
+        case after
+    }
+
+    public var kind: Kind
+    public var stage: Stage
+    /// Host clock time (``EngineHost/now``) when the stage was reached.
+    public var hostTime: UInt64
+}
+
+/// A change of a surface's ownership, reported to ``EngineHost/onSurfaceEvent``.
+public struct SurfaceEvent: Equatable, Sendable, Codable {
+    public enum Kind: String, Sendable, Codable, CaseIterable {
+        /// A tick opened the surface on a layer.
+        case opened
+        /// The application asked for the surface to be detached.
+        case detached
+        /// The surface was retired and its layer released.
+        case retired
+        /// As ``retired``; some of its GPU work had ended with an error.
+        case retiredWithError
+        /// The host retired the surface by itself (after a lost surface or device).
+        case retiredByHost
+        /// The host keeps the surface and its layer for the rest of the process.
+        case keptForProcess
+    }
+
+    public var kind: Kind
+    public var surface: SurfaceHandle
+    /// Host clock time (``EngineHost/now``) of the event.
+    public var hostTime: UInt64
+}
+
+/// The process-wide host: configuration, lifecycle, status and diagnostics.
+///
+/// One surface can be live per process. Every member that calls the library is isolated to the
+/// main actor, because the C ABI requires the UI thread for them. The version queries and the
+/// clock may be used from any thread.
+@MainActor
+public enum EngineHost {
+    // MARK: Library
+
+    /// The ABI revision of the linked library (`w3d_abi_version`). Any thread.
+    public nonisolated static var abiVersion: UInt32 { w3d_abi_version() }
+
+    /// The ABI revision of the header this package was compiled against (`W3D_ABI_VERSION`).
+    public nonisolated static var headerABIVersion: UInt32 { UInt32(W3D_ABI_VERSION) }
+
+    /// The library's version string, for example "0.1.0". Any thread.
+    public nonisolated static var version: String {
+        readCString { buffer, capacity in w3d_version_string(buffer, capacity) } ?? ""
+    }
+
+    /// The host clock in nanoseconds: monotonic, and the time base of every `*Nanoseconds`
+    /// field. Any thread.
+    public nonisolated static var now: UInt64 { w3d_host_now_ns() }
+
+    /// Throws ``EngineError/Code-swift.enum/unsupported`` if the linked library does not
+    /// implement the ABI revision of the header. ``Engine/init(configuration:)`` checks this
+    /// before anything else. Any thread.
+    public nonisolated static func verifyABI() throws {
+        let linked = abiVersion
+        let expected = headerABIVersion
+        guard linked == expected else {
+            throw EngineError(.unsupported,
+                              "the linked library implements ABI \(linked), the header \(expected)")
+        }
+    }
+
+    // MARK: Configuration
+
+    private static var configured = false
+    private static var currentRenderMode = RenderMode.continuous
+
+    /// Sets the host's configuration, once per process. Optional; call it before creating the
+    /// first ``Engine`` and before reporting any phase: the package configures the defaults at
+    /// that point otherwise. Throws ``EngineError/Code-swift.enum/refused`` if the host is
+    /// already configured.
+    public static func configure(_ configuration: HostConfiguration) throws {
+        var config = W3DHostConfig()
+        if let interval = configuration.settleInterval {
+            config.settle_ns = UInt64(max(interval, 0) * 1e9)
+        }
+        config.render_mode = configuration.renderMode.cValue.rawValue
+        try check(w3d_host_configure(&config))
+        configured = true
+        currentRenderMode = configuration.renderMode
+    }
+
+    /// Configures the defaults unless the application configured the host already.
+    ///
+    /// Called before the first phase report and before every tick. The library resets its
+    /// activation debounce when it is configured, so a configuration that followed an ACTIVE
+    /// phase report would leave the host unsettled until the next activation.
+    static func ensureConfigured() {
+        guard !configured else { return }
+        configured = true
+        var config = W3DHostConfig()
+        config.render_mode = currentRenderMode.cValue.rawValue
+        // REFUSED means someone configured the host through the C ABI directly: keep theirs.
+        _ = w3d_host_configure(&config)
+    }
+
+    /// When frames are drawn, for every view. Setting it resumes every view's display link.
+    public static var renderMode: RenderMode {
+        get { currentRenderMode }
+        set {
+            if w3d_host_set_render_mode(newValue.cValue) == W3D_STATUS_OK {
+                currentRenderMode = newValue
+            }
+            SurfaceArbiter.shared.wakeAll()
+        }
+    }
+
+    // MARK: Status
+
+    /// The host's status.
+    public static var status: HostStatus {
+        var out = W3DHostStatus()
+        guard w3d_host_status(&out) == W3D_STATUS_OK else { return .unavailable }
+        return HostStatus(out)
+    }
+
+    /// The lifecycle counters, or nil if the render thread has not published any yet.
+    public static var diagnostics: Diagnostics? {
+        var out = W3DDiagnostics()
+        guard w3d_host_diagnostics(&out) == W3D_STATUS_OK else { return nil }
+        return Diagnostics(out)
+    }
+
+    // MARK: Lifecycle
+
+    /// Closes GPU submission. On iOS the package's lifecycle observer calls this as the first
+    /// statement of its will-resign-active and did-enter-background handlers; call it yourself
+    /// only if you drive the lifecycle without that observer (for example on macOS).
+    public static func close(_ reason: CloseReason) {
+        _ = w3d_host_close(reason.cValue)
+    }
+
+    /// Reports the application phase. On iOS the package's lifecycle observer does this; call it
+    /// yourself only if you drive the lifecycle without that observer (for example on macOS,
+    /// where nothing renders until the phase is ``AppPhase/active``).
+    public static func setAppPhase(_ phase: AppPhase) {
+        ensureConfigured()
+        _ = w3d_host_app_phase(phase.cValue)
+        SurfaceArbiter.shared.wakeAll()
+    }
+
+    /// Reports a memory warning: rebuildable caches are dropped on the render thread and one
+    /// frame follows. On iOS the lifecycle observer forwards the system's memory warnings.
+    public static func memoryWarning() {
+        _ = w3d_host_memory_warning()
+        SurfaceArbiter.shared.wakeAll()
+    }
+
+    /// Called for every stage of every lifecycle notification that the package's observer
+    /// handles (iOS). Use it to log or audit; it must not call ``close(_:)`` or
+    /// ``setAppPhase(_:)`` itself.
+    public static var onLifecycleEvent: ((LifecycleEvent) -> Void)?
+
+    /// Called whenever a surface is opened, detached or retired, by any view.
+    public static var onSurfaceEvent: ((SurfaceEvent) -> Void)?
+
+    static func report(_ kind: LifecycleEvent.Kind, _ stage: LifecycleEvent.Stage) {
+        onLifecycleEvent?(LifecycleEvent(kind: kind, stage: stage, hostTime: now))
+    }
+
+    static func report(_ kind: SurfaceEvent.Kind, _ surface: SurfaceHandle) {
+        onSurfaceEvent?(SurfaceEvent(kind: kind, surface: surface, hostTime: now))
+    }
+
+    // MARK: Surfaces (for custom hosts)
+
+    /// Starts detaching a surface: closes GPU submission first, then lets the render thread drop
+    /// the surface once all of its GPU work has completed. Returns at once. Make this the first
+    /// statement of the code that learns the hosting view left its window. Then keep the view
+    /// (and its layer) alive and call ``destroy(_:)`` on later ticks until it retires.
+    ///
+    /// ``EngineUIView`` does all of this by itself. A stale handle is ignored.
+    public static func detach(_ surface: SurfaceHandle) {
+        let status = w3d_surface_detach(surface.rawValue)
+        if status == W3D_STATUS_OK {
+            report(.detached, surface)
+        }
+    }
+
+    /// Retires a detached surface and releases its layer. Returns ``RetireResult/refused`` until
+    /// the render thread has dropped the surface: keep ticking and call again.
+    public static func destroy(_ surface: SurfaceHandle) throws -> RetireResult {
+        var out = W3DDestroyResult(0)
+        try check(w3d_surface_destroy(surface.rawValue, &out))
+        let result = RetireResult(cValue: out.rawValue)
+        switch result {
+        case .retired: report(.retired, surface)
+        case .retiredWithError: report(.retiredWithError, surface)
+        case .refused: break
+        }
+        return result
+    }
+}

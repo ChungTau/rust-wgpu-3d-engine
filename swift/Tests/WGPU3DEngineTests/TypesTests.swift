@@ -1,0 +1,117 @@
+import CoreGraphics
+import Foundation
+import simd
+import WGPU3DEngineFFI
+import XCTest
+@testable import WGPU3DEngine
+
+final class TypesTests: XCTestCase {
+    func testStatusCodesMirrorTheHeader() {
+        let pairs: [(W3DStatus, EngineError.Code)] = [
+            (W3D_STATUS_INVALID_HANDLE, .invalidHandle),
+            (W3D_STATUS_INVALID_ARGUMENT, .invalidArgument),
+            (W3D_STATUS_WRONG_THREAD, .wrongThread),
+            (W3D_STATUS_UNSUPPORTED, .unsupported),
+            (W3D_STATUS_REFUSED, .refused),
+            (W3D_STATUS_SHADER_ERROR, .shaderError),
+            (W3D_STATUS_INVALID_DATA, .invalidData),
+            (W3D_STATUS_PANIC, .panic),
+            (W3D_STATUS_INTERNAL, .internal),
+        ]
+        for (status, code) in pairs {
+            XCTAssertEqual(EngineError.Code(status: status), code)
+        }
+        XCTAssertEqual(EngineError.Code(status: W3DStatus(rawValue: 1234)), .internal)
+    }
+
+    func testLifecycleEnumsMirrorTheHeader() {
+        XCTAssertEqual(SurfaceState(cValue: W3D_SURFACE_STATE_RUNNING.rawValue), .running)
+        XCTAssertEqual(SurfaceState(cValue: W3D_SURFACE_STATE_RETAINED.rawValue), .retained)
+        XCTAssertEqual(SurfaceState(cValue: 99), .none)
+        XCTAssertEqual(Halt(cValue: W3D_HALT_NONE.rawValue), .none)
+        XCTAssertEqual(Halt(cValue: W3D_HALT_POISONED.rawValue), .poisoned)
+        XCTAssertEqual(Halt(cValue: 99), .failed)
+        XCTAssertLessThan(Halt.quarantined, Halt.retained)
+        XCTAssertEqual(Refusal(cValue: W3D_REFUSAL_UNSETTLED.rawValue), .unsettled)
+        XCTAssertEqual(Refusal(cValue: W3D_REFUSAL_SURFACE_RETRY.rawValue), .surfaceRetry)
+        XCTAssertEqual(RetireResult(cValue: W3D_DESTROY_RETIRED_WITH_ERROR.rawValue),
+                       .retiredWithError)
+        XCTAssertEqual(EpochCloseReason(diagnosticsValue: 0), nil)
+        XCTAssertEqual(EpochCloseReason(diagnosticsValue: 2), .background)
+        XCTAssertEqual(EpochCloseReason(diagnosticsValue: 3), .detach)
+        XCTAssertEqual(RenderMode.onDemand.cValue, W3D_RENDER_MODE_ON_DEMAND)
+        XCTAssertEqual(MeshUsage.dynamic.cValue, W3D_MESH_USAGE_DYNAMIC)
+        XCTAssertEqual(VertexFormat.float16x4.rawValue, W3D_VERTEX_FORMAT_FLOAT16X4.rawValue)
+        XCTAssertEqual(Topology.triangleStrip.rawValue, W3D_TOPOLOGY_TRIANGLE_STRIP.rawValue)
+        XCTAssertEqual(CullMode.front.rawValue, W3D_CULL_MODE_FRONT.rawValue)
+        XCTAssertEqual(BlendMode.additive.rawValue, W3D_BLEND_MODE_ADDITIVE.rawValue)
+        XCTAssertEqual(AddressMode.mirrorRepeat.rawValue, W3D_ADDRESS_MODE_MIRROR_REPEAT.rawValue)
+        XCTAssertEqual(TextureFilter.nearest.rawValue, W3D_FILTER_NEAREST.rawValue)
+    }
+
+    func testStructLayoutsMatchTheHeader() {
+        XCTAssertEqual(MemoryLayout<W3DStandardVertex>.size, 48)
+        XCTAssertEqual(MemoryLayout<W3DInstance>.size, 80)
+        XCTAssertEqual(MemoryLayout<W3DVertexAttribute>.size, 20)
+        let instance = Instance(transform: simd_float4x4(diagonal: [1, 2, 3, 4]), tint: [5, 6, 7, 8])
+            .cValue
+        XCTAssertEqual(instance.transform.0, 1)
+        XCTAssertEqual(instance.transform.5, 2)
+        XCTAssertEqual(instance.transform.15, 4)
+        XCTAssertEqual(instance.tint.3, 8)
+    }
+
+    func testDiagnosticsRoundTripThroughJSON() throws {
+        var diagnostics = Diagnostics.zero
+        diagnostics.buffersCommitted = 42
+        diagnostics.lastCloseReason = .background
+        diagnostics.lastScheduledAfterBackground = true
+        let json = diagnostics.jsonString
+        XCTAssertFalse(json.contains("\n"))
+        XCTAssertTrue(json.contains("\"buffersCommitted\":42"))
+        let decoded = try JSONDecoder().decode(Diagnostics.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded, diagnostics)
+        XCTAssertEqual(Diagnostics.zero.halt, .none)
+    }
+
+    func testImageConversionIsRGBA8TopToBottomStraightAlpha() throws {
+        let image = try XCTUnwrap(makeImage(width: 3, height: 2))
+        let pixels = try XCTUnwrap(rgba8Pixels(of: image))
+        XCTAssertEqual(pixels.count, 3 * 2 * 4)
+        let bytes = [UInt8](pixels)
+        XCTAssertEqual(Array(bytes[0..<4]), [255, 0, 0, 255], "the first row is the top row")
+        XCTAssertEqual(Array(bytes[12..<16]), [0, 0, 255, 255])
+
+        // A half-transparent pixel keeps its straight colour.
+        let translucent: [UInt8] = [200, 100, 50, 128]
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(translucent) as CFData))
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let single = try XCTUnwrap(CGImage(
+            width: 1, height: 1, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 4,
+            space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        let converted = [UInt8](try XCTUnwrap(rgba8Pixels(of: single)))
+        XCTAssertEqual(converted[3], 128)
+        for channel in 0..<3 {
+            XCTAssertEqual(Int(converted[channel]), Int(translucent[channel]), accuracy: 2)
+        }
+    }
+
+    func testPreludeIsACopyOfTheRepositoryFile() throws {
+        guard let root = repositoryRoot() else {
+            throw XCTSkip("the repository is not readable from this process")
+        }
+        let url = root.appendingPathComponent("shaders/prelude.wgsl")
+        guard let file = try? String(contentsOf: url, encoding: .utf8) else {
+            throw XCTSkip("shaders/prelude.wgsl is not readable from this process")
+        }
+        XCTAssertEqual(ShaderSource.prelude, file.hasSuffix("\n") ? String(file.dropLast()) : file)
+    }
+
+    func testPrimitiveParameters() {
+        XCTAssertEqual(Primitive.triangle.parameters, [])
+        XCTAssertEqual(Primitive.torus(majorRadius: 2, minorRadius: 0.5, majorSegments: 48,
+                                       minorSegments: 12).parameters, [2, 0.5, 48, 12])
+        XCTAssertEqual(Primitive.box(width: 1, height: 2, depth: 3).cKind, W3D_PRIMITIVE_CUBOID)
+    }
+}

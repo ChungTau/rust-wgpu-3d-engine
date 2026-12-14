@@ -1,0 +1,421 @@
+import CoreGraphics
+import Foundation
+import simd
+import WGPU3DEngineFFI
+
+// Scene resources. The library copies every buffer it is given exactly once, before the call
+// returns; nothing passed in needs to outlive the call.
+
+extension Engine {
+    // MARK: Meshes
+
+    /// Creates a procedural mesh in the standard vertex layout.
+    public func makeMesh(_ primitive: Primitive) throws -> Mesh {
+        let parameters = primitive.parameters
+        var handle: W3DMesh = 0
+        try mutate {
+            parameters.withUnsafeBufferPointer {
+                w3d_mesh_create_primitive(rawHandle, primitive.cKind, $0.baseAddress,
+                                          UInt32($0.count), &handle)
+            }
+        }
+        return Mesh(rawValue: handle)
+    }
+
+    /// Creates a triangle-list mesh in the standard layout (locations 0 position, 1 normal,
+    /// 2 uv, 3 colour), with optional 32-bit indices.
+    public func makeMesh(vertices: [StandardVertex], indices: [UInt32]? = nil,
+                         usage: MeshUsage = .static) throws -> Mesh {
+        let converted = vertices.map(\.cValue)
+        var handle: W3DMesh = 0
+        try mutate {
+            converted.withUnsafeBufferPointer { vertexPointer in
+                withOptionalBuffer(indices) { indexPointer, indexCount in
+                    w3d_mesh_create_standard(
+                        rawHandle, vertexPointer.baseAddress, UInt32(clamping: vertexPointer.count),
+                        indexPointer, UInt32(clamping: indexCount), usage.cValue, &handle)
+                }
+            }
+        }
+        return Mesh(rawValue: handle)
+    }
+
+    /// Creates a mesh from interleaved vertices with an arbitrary layout.
+    ///
+    /// - Parameters:
+    ///   - vertices: The vertex bytes: a whole number of vertices of `stride` bytes.
+    ///   - stride: Bytes per vertex: a multiple of 4.
+    ///   - attributes: The layout. A `.float32x3` position at location 0 is required; locations
+    ///     0...10 are available, 11...15 belong to instance data.
+    ///   - indices: Optional 16- or 32-bit indices.
+    ///   - topology: How vertices form primitives.
+    ///   - usage: `.dynamic` if the vertices will be updated.
+    public func makeMesh(vertices: UnsafeRawBufferPointer, stride: Int,
+                         attributes: [VertexAttribute], indices: IndexData? = nil,
+                         topology: Topology = .triangleList,
+                         usage: MeshUsage = .static) throws -> Mesh {
+        guard stride > 0 else {
+            throw EngineError(.invalidArgument, "the vertex stride must be positive")
+        }
+        let layout = attributes.map(\.cValue)
+        var handle: W3DMesh = 0
+        try mutate {
+            layout.withUnsafeBufferPointer { layoutPointer in
+                withIndices(indices) { indexPointer, indexCount, indexFormat in
+                    var desc = W3DMeshDesc(
+                        vertices: vertices.baseAddress, vertex_bytes: vertices.count,
+                        vertex_stride: UInt32(clamping: stride),
+                        attribute_count: UInt32(clamping: layoutPointer.count),
+                        attributes: layoutPointer.baseAddress, indices: indexPointer,
+                        index_count: UInt32(clamping: indexCount),
+                        index_format: indexFormat.rawValue, topology: topology.rawValue,
+                        usage: usage.rawValue)
+                    return w3d_mesh_create(rawHandle, &desc, &handle)
+                }
+            }
+        }
+        return Mesh(rawValue: handle)
+    }
+
+    /// Creates a mesh from interleaved vertex bytes with an arbitrary layout, as
+    /// `makeMesh(vertices:stride:attributes:indices:topology:usage:)` does for a raw buffer.
+    public func makeMesh(vertexData: Data, stride: Int, attributes: [VertexAttribute],
+                         indices: IndexData? = nil, topology: Topology = .triangleList,
+                         usage: MeshUsage = .static) throws -> Mesh {
+        try vertexData.withUnsafeBytes {
+            try makeMesh(vertices: $0, stride: stride, attributes: attributes, indices: indices,
+                         topology: topology, usage: usage)
+        }
+    }
+
+    /// Creates a mesh from an array of trivial vertex structs with an arbitrary layout. The
+    /// stride is `MemoryLayout<Vertex>.stride`; describe the fields' offsets in `attributes`
+    /// (for example with `MemoryLayout<Vertex>.offset(of:)`).
+    public func makeMesh<Vertex>(vertices: [Vertex], attributes: [VertexAttribute],
+                                 indices: IndexData? = nil, topology: Topology = .triangleList,
+                                 usage: MeshUsage = .static) throws -> Mesh {
+        precondition(_isPOD(Vertex.self), "\(Vertex.self) must be a trivial type")
+        return try vertices.withUnsafeBytes {
+            try makeMesh(vertices: $0, stride: MemoryLayout<Vertex>.stride,
+                         attributes: attributes, indices: indices, topology: topology,
+                         usage: usage)
+        }
+    }
+
+    /// Overwrites vertices of a `.dynamic` mesh, starting at vertex `firstVertex`. `bytes` must
+    /// be a whole number of vertices and stay inside the mesh.
+    public func updateVertices(of mesh: Mesh, startingAt firstVertex: Int = 0,
+                               bytes: UnsafeRawBufferPointer) throws {
+        try mutate {
+            w3d_mesh_update_vertices(rawHandle, mesh.rawValue, UInt32(clamping: firstVertex),
+                                     bytes.baseAddress, bytes.count)
+        }
+    }
+
+    /// Overwrites vertices of a `.dynamic` mesh from bytes.
+    public func updateVertices(of mesh: Mesh, startingAt firstVertex: Int = 0,
+                               data: Data) throws {
+        try data.withUnsafeBytes {
+            try updateVertices(of: mesh, startingAt: firstVertex, bytes: $0)
+        }
+    }
+
+    /// Overwrites vertices of a `.dynamic` mesh from an array of trivial vertex structs.
+    public func updateVertices<Vertex>(of mesh: Mesh, startingAt firstVertex: Int = 0,
+                                       with vertices: [Vertex]) throws {
+        precondition(_isPOD(Vertex.self), "\(Vertex.self) must be a trivial type")
+        try vertices.withUnsafeBytes {
+            try updateVertices(of: mesh, startingAt: firstVertex, bytes: $0)
+        }
+    }
+
+    /// Overwrites the vertices of a `.dynamic` standard-layout mesh.
+    public func updateVertices(of mesh: Mesh, startingAt firstVertex: Int = 0,
+                               with vertices: [StandardVertex]) throws {
+        try updateVertices(of: mesh, startingAt: firstVertex, with: vertices.map(\.cValue))
+    }
+
+    /// Destroys a mesh. Nodes that draw it draw nothing.
+    public func destroy(_ mesh: Mesh) throws {
+        try mutate { w3d_mesh_destroy(rawHandle, mesh.rawValue) }
+    }
+
+    // MARK: Textures
+
+    /// Creates a texture from RGBA8 pixels: rows top to bottom, 4 bytes per pixel, no padding.
+    public func makeTexture(rgba8 pixels: UnsafeRawBufferPointer, width: Int, height: Int,
+                            options: TextureOptions = TextureOptions()) throws -> Texture {
+        guard width > 0, height > 0, width <= Int(UInt32.max), height <= Int(UInt32.max) else {
+            throw EngineError(.invalidData, "a texture needs a positive width and height")
+        }
+        let (expected, overflow) = width.multipliedReportingOverflow(by: height * 4)
+        guard !overflow, pixels.count == expected, let base = pixels.baseAddress else {
+            throw EngineError(.invalidData,
+                              "\(width)x\(height) RGBA8 needs \(width * height * 4) bytes, got \(pixels.count)")
+        }
+        var desc = W3DTextureDesc()
+        desc.pixels = base.assumingMemoryBound(to: UInt8.self)
+        desc.width = UInt32(width)
+        desc.height = UInt32(height)
+        desc.srgb = options.srgb
+        desc.mipmaps = options.mipmaps
+        desc.filter = options.filter.rawValue
+        desc.address_mode = options.addressMode.rawValue
+        var handle: W3DTexture = 0
+        try mutate { w3d_texture_create(rawHandle, &desc, &handle) }
+        return Texture(rawValue: handle)
+    }
+
+    /// Creates a texture from RGBA8 pixel bytes: rows top to bottom, no padding.
+    public func makeTexture(rgba8 pixels: Data, width: Int, height: Int,
+                            options: TextureOptions = TextureOptions()) throws -> Texture {
+        try pixels.withUnsafeBytes {
+            try makeTexture(rgba8: $0, width: width, height: height, options: options)
+        }
+    }
+
+    /// Creates a texture from an image, converted to RGBA8 in the sRGB colour space (straight
+    /// alpha, rows top to bottom). `options.srgb` should stay true for ordinary images.
+    public func makeTexture(cgImage: CGImage,
+                            options: TextureOptions = TextureOptions()) throws -> Texture {
+        guard let pixels = rgba8Pixels(of: cgImage) else {
+            throw EngineError(.invalidData, "the image could not be converted to RGBA8")
+        }
+        return try makeTexture(rgba8: pixels, width: cgImage.width, height: cgImage.height,
+                               options: options)
+    }
+
+    /// Destroys a texture. Materials that use it sample white.
+    public func destroy(_ texture: Texture) throws {
+        try mutate { w3d_texture_destroy(rawHandle, texture.rawValue) }
+    }
+
+    // MARK: Storage buffers
+
+    /// Creates an application storage buffer. `bytes.count` must be a non-zero multiple of 4.
+    public func makeStorageBuffer(bytes: UnsafeRawBufferPointer) throws -> StorageBuffer {
+        var handle: W3DBuffer = 0
+        try mutate { w3d_buffer_create(rawHandle, bytes.baseAddress, bytes.count, &handle) }
+        return StorageBuffer(rawValue: handle)
+    }
+
+    /// Creates an application storage buffer from bytes.
+    public func makeStorageBuffer(data: Data) throws -> StorageBuffer {
+        try data.withUnsafeBytes { try makeStorageBuffer(bytes: $0) }
+    }
+
+    /// Creates an application storage buffer from an array of trivial values (for example
+    /// `SIMD4<Float>` or a struct that mirrors a WGSL struct with its padding).
+    public func makeStorageBuffer<Element>(_ elements: [Element]) throws -> StorageBuffer {
+        precondition(_isPOD(Element.self), "\(Element.self) must be a trivial type")
+        return try elements.withUnsafeBytes { try makeStorageBuffer(bytes: $0) }
+    }
+
+    /// Overwrites part of a storage buffer. `offset` and `bytes.count` must be multiples of 4.
+    public func updateStorageBuffer(_ buffer: StorageBuffer, offset: Int = 0,
+                                    bytes: UnsafeRawBufferPointer) throws {
+        try mutate {
+            w3d_buffer_update(rawHandle, buffer.rawValue, offset, bytes.baseAddress, bytes.count)
+        }
+    }
+
+    /// Overwrites part of a storage buffer from bytes.
+    public func updateStorageBuffer(_ buffer: StorageBuffer, offset: Int = 0,
+                                    data: Data) throws {
+        try data.withUnsafeBytes { try updateStorageBuffer(buffer, offset: offset, bytes: $0) }
+    }
+
+    /// Overwrites part of a storage buffer from an array of trivial values. `offset` is in bytes.
+    public func updateStorageBuffer<Element>(_ buffer: StorageBuffer, offset: Int = 0,
+                                             with elements: [Element]) throws {
+        precondition(_isPOD(Element.self), "\(Element.self) must be a trivial type")
+        try elements.withUnsafeBytes {
+            try updateStorageBuffer(buffer, offset: offset, bytes: $0)
+        }
+    }
+
+    /// Destroys a storage buffer.
+    public func destroy(_ buffer: StorageBuffer) throws {
+        try mutate { w3d_buffer_destroy(rawHandle, buffer.rawValue) }
+    }
+
+    // MARK: Shaders
+
+    /// Validates WGSL source and registers it as a material shader. Validation happens before
+    /// the call returns: invalid source throws ``EngineError/Code-swift.enum/shaderError`` with
+    /// the diagnostic.
+    ///
+    /// The engine does not prepend anything: start the source with ``ShaderSource/prelude`` to
+    /// get the frame globals, the instance inputs and the helpers that the built-in shaders use.
+    public func makeShader(wgsl: String, name: String? = nil) throws -> Shader {
+        var source = wgsl
+        var handle: W3DShader = 0
+        try mutate {
+            source.withUTF8 { utf8 in
+                let text = UnsafeRawPointer(utf8.baseAddress)?.assumingMemoryBound(to: CChar.self)
+                if let name {
+                    return name.withCString {
+                        w3d_shader_create(rawHandle, $0, text, utf8.count, &handle)
+                    }
+                }
+                return w3d_shader_create(rawHandle, nil, text, utf8.count, &handle)
+            }
+        }
+        return Shader(rawValue: handle)
+    }
+
+    /// Destroys a shader created with ``makeShader(wgsl:name:)``.
+    public func destroy(_ shader: Shader) throws {
+        try mutate { w3d_shader_destroy(rawHandle, shader.rawValue) }
+    }
+
+    // MARK: Materials
+
+    /// Creates a material.
+    public func makeMaterial(_ descriptor: MaterialDescriptor) throws -> Material {
+        guard descriptor.textures.count <= 4 else {
+            throw EngineError(.invalidArgument, "a material has at most 4 textures")
+        }
+        guard descriptor.buffers.count <= 4 else {
+            throw EngineError(.invalidArgument, "a material has at most 4 storage buffers")
+        }
+        var desc = W3DMaterialDesc()
+        desc.blend = descriptor.blend.rawValue
+        desc.cull = descriptor.cull.rawValue
+        desc.buffer_count = UInt32(descriptor.buffers.count)
+        let color = descriptor.baseColor
+        desc.base_color = (color.x, color.y, color.z, color.w)
+        let textures = descriptor.textures.map(\.rawValue) + [UInt64](repeating: 0, count: 4)
+        desc.textures = (textures[0], textures[1], textures[2], textures[3])
+        let buffers = descriptor.buffers.map(\.rawValue) + [UInt64](repeating: 0, count: 4)
+        desc.buffers = (buffers[0], buffers[1], buffers[2], buffers[3])
+        desc.disable_depth_test = !descriptor.depthTest
+        desc.disable_depth_write = !descriptor.depthWrite
+        let parameters: Data
+        switch descriptor.kind {
+        case .unlit:
+            desc.kind = W3D_MATERIAL_KIND_UNLIT.rawValue
+            parameters = Data()
+        case .lit:
+            desc.kind = W3D_MATERIAL_KIND_LIT.rawValue
+            parameters = Data()
+        case let .custom(shader, block):
+            desc.kind = W3D_MATERIAL_KIND_CUSTOM.rawValue
+            desc.shader = shader.rawValue
+            parameters = block
+        }
+        var handle: W3DMaterial = 0
+        try mutate {
+            parameters.withUnsafeBytes { block in
+                desc.params = block.isEmpty ? nil : block.baseAddress
+                desc.params_len = block.count
+                return w3d_material_create(rawHandle, &desc, &handle)
+            }
+        }
+        return Material(rawValue: handle)
+    }
+
+    /// Built-in materials: replaces the base colour (linear RGBA).
+    public func setColor(_ color: SIMD4<Float>, of material: Material) throws {
+        try mutate { withFloats(color) { w3d_material_set_color(rawHandle, material.rawValue, $0) } }
+    }
+
+    /// Custom materials: replaces the uniform block. Same size rules as at creation.
+    public func setParameters(_ parameters: Data, of material: Material) throws {
+        try mutate {
+            parameters.withUnsafeBytes {
+                w3d_material_set_params(rawHandle, material.rawValue, $0.baseAddress, $0.count)
+            }
+        }
+    }
+
+    /// Custom materials: replaces the uniform block with the bytes of a trivial value.
+    public func setParameters<Parameters>(_ parameters: Parameters,
+                                          of material: Material) throws {
+        try setParameters(bytesOf(parameters), of: material)
+    }
+
+    /// Destroys a material. Nodes that use it draw nothing.
+    public func destroy(_ material: Material) throws {
+        try mutate { w3d_material_destroy(rawHandle, material.rawValue) }
+    }
+
+    // MARK: Nodes
+
+    /// Creates a node that draws `mesh` with `material`.
+    public func makeNode(mesh: Mesh, material: Material,
+                         transform: simd_float4x4 = matrix_identity_float4x4) throws -> Node {
+        var handle: W3DNode = 0
+        try mutate {
+            withFloats(transform) {
+                w3d_node_create(rawHandle, mesh.rawValue, material.rawValue, $0, &handle)
+            }
+        }
+        return Node(rawValue: handle)
+    }
+
+    /// Sets a node's model matrix.
+    public func setTransform(_ transform: simd_float4x4, of node: Node) throws {
+        try mutate {
+            withFloats(transform) { w3d_node_set_transform(rawHandle, node.rawValue, $0) }
+        }
+    }
+
+    /// Sets a node's tint (linear RGBA multiplier).
+    public func setTint(_ tint: SIMD4<Float>, of node: Node) throws {
+        try mutate { withFloats(tint) { w3d_node_set_tint(rawHandle, node.rawValue, $0) } }
+    }
+
+    /// Shows or hides a node.
+    public func setVisible(_ visible: Bool, of node: Node) throws {
+        try mutate { w3d_node_set_visible(rawHandle, node.rawValue, visible) }
+    }
+
+    /// Changes the material a node draws with.
+    public func setMaterial(_ material: Material, of node: Node) throws {
+        try mutate { w3d_node_set_material(rawHandle, node.rawValue, material.rawValue) }
+    }
+
+    /// Draws the node's mesh once per instance, each relative to the node's transform. An empty
+    /// array returns the node to a single, non-instanced draw.
+    public func setInstances(_ instances: [Instance], of node: Node) throws {
+        let converted = instances.map(\.cValue)
+        try mutate {
+            converted.withUnsafeBufferPointer {
+                w3d_node_set_instances(rawHandle, node.rawValue, $0.baseAddress,
+                                       UInt32(clamping: $0.count))
+            }
+        }
+    }
+
+    /// Destroys a node.
+    public func destroy(_ node: Node) throws {
+        try mutate { w3d_node_destroy(rawHandle, node.rawValue) }
+    }
+}
+
+/// Calls `body` with the base address and count of an optional array (nil, 0 if absent).
+private func withOptionalBuffer<Element, R>(
+    _ values: [Element]?, _ body: (UnsafePointer<Element>?, Int) -> R
+) -> R {
+    guard let values else { return body(nil, 0) }
+    return values.withUnsafeBufferPointer { body($0.baseAddress, $0.count) }
+}
+
+/// Calls `body` with the pointer, count and format of optional index data.
+private func withIndices<R>(
+    _ indices: IndexData?, _ body: (UnsafeRawPointer?, Int, W3DIndexFormat) -> R
+) -> R {
+    switch indices {
+    case .none:
+        return body(nil, 0, W3D_INDEX_FORMAT_NONE)
+    case let .uint16(values)?:
+        return values.withUnsafeBufferPointer {
+            body(UnsafeRawPointer($0.baseAddress), $0.count, W3D_INDEX_FORMAT_UINT16)
+        }
+    case let .uint32(values)?:
+        return values.withUnsafeBufferPointer {
+            body(UnsafeRawPointer($0.baseAddress), $0.count, W3D_INDEX_FORMAT_UINT32)
+        }
+    }
+}

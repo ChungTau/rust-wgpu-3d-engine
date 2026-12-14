@@ -1,0 +1,239 @@
+import CoreGraphics
+import Foundation
+import simd
+import WGPU3DEngineFFI
+import XCTest
+@testable import WGPU3DEngine
+
+@MainActor
+final class EngineTests: XCTestCase {
+    func testABIVersionMatchesHeader() throws {
+        XCTAssertEqual(EngineHost.abiVersion, EngineHost.headerABIVersion)
+        XCTAssertEqual(EngineHost.abiVersion, UInt32(W3D_ABI_VERSION))
+        XCTAssertNoThrow(try EngineHost.verifyABI())
+        XCTAssertFalse(EngineHost.version.isEmpty)
+        XCTAssertGreaterThan(EngineHost.now, 0)
+    }
+
+    func testEngineCreateAndDestroy() throws {
+        var engine: Engine? = try Engine(configuration: EngineConfiguration(sampleCount: 1))
+        let raw = try XCTUnwrap(engine?.rawHandle)
+        XCTAssertNotEqual(raw, 0)
+        var stats = W3DEngineStats()
+        XCTAssertEqual(w3d_engine_stats(raw, &stats), W3D_STATUS_OK)
+        engine = nil
+        // Released on the main thread with no surface: destroyed at once.
+        XCTAssertEqual(w3d_engine_stats(raw, &stats), W3D_STATUS_INVALID_HANDLE)
+    }
+
+    func testEveryResourceKindCanBeCreatedAndDestroyed() throws {
+        let engine = try Engine()
+        let primitives: [Primitive] = [
+            .triangle, .quad(), .plane(width: 4, depth: 4, subdivisions: 2), .box(),
+            .sphere(radius: 1, segments: 16, rings: 8), .cylinder(), .torus(),
+        ]
+        let meshes = try primitives.map { try engine.makeMesh($0) }
+        XCTAssertEqual(Set(meshes).count, meshes.count)
+
+        let standard = try engine.makeMesh(
+            vertices: [
+                StandardVertex(position: [0, 0, 0]), StandardVertex(position: [1, 0, 0]),
+                StandardVertex(position: [0, 1, 0]),
+            ],
+            indices: [0, 1, 2], usage: .dynamic)
+        try engine.updateVertices(of: standard, with: [StandardVertex(position: [0, 0, 1])])
+
+        let custom = try makeCustomMesh(engine)
+        let pixels = Data(repeating: 255, count: 4 * 4 * 4)
+        let texture = try engine.makeTexture(rgba8: pixels, width: 4, height: 4)
+        let buffer = try engine.makeStorageBuffer([SIMD4<Float>(1, 1, 1, 1)])
+        try engine.updateStorageBuffer(buffer, with: [SIMD4<Float>(0.5, 0.5, 0.5, 1)])
+        let shader = try engine.makeShader(wgsl: testShaderSource, name: "test")
+        let lit = try engine.makeMaterial(.lit(color: [1, 0, 0, 1], texture: texture))
+        let unlit = try engine.makeMaterial(.unlit(color: [0, 1, 0, 1]))
+        let customMaterial = try engine.makeMaterial(
+            .custom(shader: shader, parameters: SIMD4<Float>(1, 1, 1, 1), buffers: [buffer]))
+        try engine.setColor([0, 0, 1, 1], of: lit)
+        try engine.setParameters(SIMD4<Float>(0.2, 0.4, 0.6, 1), of: customMaterial)
+
+        let node = try engine.makeNode(mesh: meshes[3], material: lit)
+        try engine.setTransform(matrix_identity_float4x4, of: node)
+        try engine.setTint([1, 1, 1, 0.5], of: node)
+        try engine.setVisible(false, of: node)
+        try engine.setMaterial(unlit, of: node)
+        try engine.setInstances((0..<8).map { _ in Instance() }, of: node)
+        try engine.setInstances([], of: node)
+        let customNode = try engine.makeNode(mesh: custom, material: customMaterial)
+
+        try engine.destroy(customNode)
+        try engine.destroy(node)
+        try engine.destroy(customMaterial)
+        try engine.destroy(unlit)
+        try engine.destroy(lit)
+        try engine.destroy(shader)
+        try engine.destroy(buffer)
+        try engine.destroy(texture)
+        try engine.destroy(custom)
+        try engine.destroy(standard)
+        for mesh in meshes { try engine.destroy(mesh) }
+        XCTAssertEqual(engine.drainErrors(), [])
+    }
+
+    func testStaleHandlesAreRejected() throws {
+        let engine = try Engine()
+        let mesh = try engine.makeMesh(.box())
+        let material = try engine.makeMaterial(.lit())
+        let node = try engine.makeNode(mesh: mesh, material: material)
+        try engine.destroy(node)
+        assertEngineError(.invalidHandle) { try engine.destroy(node) }
+        assertEngineError(.invalidHandle) { try engine.setTransform(matrix_identity_float4x4, of: node) }
+        try engine.destroy(mesh)
+        assertEngineError(.invalidHandle) { try engine.makeNode(mesh: mesh, material: material) }
+        assertEngineError(.invalidHandle) { try engine.destroy(Texture(rawValue: 0)) }
+        assertEngineError(.invalidHandle) { try engine.destroy(Node(rawValue: 0xDEAD_BEEF)) }
+    }
+
+    func testForeignHandlesAreRejected() throws {
+        let first = try Engine()
+        let second = try Engine()
+        let mesh = try first.makeMesh(.sphere())
+        let material = try second.makeMaterial(.unlit())
+        assertEngineError(.invalidHandle) { try second.makeNode(mesh: mesh, material: material) }
+        assertEngineError(.invalidHandle) { try second.destroy(mesh) }
+        try first.destroy(mesh)
+    }
+
+    func testInvalidMeshDataThrowsWithAMessage() throws {
+        let engine = try Engine()
+        let position = VertexAttribute(.position, format: .float32x3, offset: 0, shaderLocation: 0)
+        // Not a whole number of vertices.
+        XCTAssertThrowsError(try engine.makeMesh(vertexData: Data(count: 10), stride: 12,
+                                                 attributes: [position])) { error in
+            let error = error as? EngineError
+            XCTAssertNotNil(error)
+            XCTAssertFalse(error?.message.isEmpty ?? true)
+        }
+        // No position attribute.
+        let color = VertexAttribute(.color(), format: .float32x4, offset: 0, shaderLocation: 3)
+        XCTAssertThrowsError(try engine.makeMesh(vertexData: Data(count: 48), stride: 16,
+                                                 attributes: [color])) { error in
+            XCTAssertFalse((error as? EngineError)?.message.isEmpty ?? true)
+        }
+        // Indices out of range.
+        XCTAssertThrowsError(try engine.makeMesh(
+            vertices: [StandardVertex(position: .zero)], indices: [0, 1, 2])) { error in
+            XCTAssertFalse((error as? EngineError)?.message.isEmpty ?? true)
+        }
+        // Texture bytes that do not match the size (checked before the library is called).
+        assertEngineError(.invalidData) {
+            try engine.makeTexture(rgba8: Data(count: 15), width: 2, height: 2)
+        }
+        // Too many textures.
+        let texture = try engine.makeTexture(rgba8: Data(count: 4), width: 1, height: 1)
+        assertEngineError(.invalidArgument) {
+            try engine.makeMaterial(MaterialDescriptor(kind: .lit,
+                                                       textures: Array(repeating: texture, count: 5)))
+        }
+    }
+
+    func testInvalidWGSLThrowsShaderError() throws {
+        let engine = try Engine()
+        assertEngineError(.shaderError) {
+            try engine.makeShader(wgsl: "fn broken( -> {", name: "broken")
+        }
+        assertEngineError(.shaderError) {
+            // Valid WGSL without the vertex and fragment stages of a material shader.
+            try engine.makeShader(wgsl: "fn helper() -> f32 { return 1.0; }")
+        }
+    }
+
+    func testCameraAndOrbitCalls() throws {
+        let engine = try Engine()
+        try engine.setPerspective(fovY: .pi / 3, near: 0.1, far: 100)
+        try engine.setOrthographic(height: 10, near: 0.1, far: 100)
+        try engine.setPerspective(fovY: .pi / 3, near: 0.1, far: 100)
+        try engine.lookAt(eye: [0, 2, 5], target: .zero)
+        try engine.setOrbit(target: .zero, distance: 5, yaw: 0, pitch: 0.3)
+        try engine.setOrbitLimits(minDistance: 1, maxDistance: 50, minPitch: -1.2, maxPitch: 1.2)
+        try engine.orbitRotate(yaw: 0.5, pitch: 0.1)
+        // Panning and picking need the view's size, which only a tick provides.
+        assertEngineError(.refused) { try engine.orbitPan(dxPixels: 10, dyPixels: -5) }
+        assertEngineError(.refused) { try engine.screenRay(atPixel: [1, 1]) }
+        try engine.orbitZoom(by: 1.5)
+        try engine.frameSphere(center: [0, 1, 0], radius: 2)
+        try engine.setDirectionalLight(direction: [-0.3, -1, -0.2], color: [1, 1, 1], intensity: 2)
+        try engine.setAmbientLight(color: [0.2, 0.2, 0.3], intensity: 1)
+        try engine.setClearColor([0.1, 0.1, 0.12, 1])
+        engine.requestFrame()
+        XCTAssertEqual(engine.drainErrors(), [])
+    }
+
+    func testOffMainThreadCallFailsWithWrongThread() throws {
+        // The main thread calls first, so it is the UI thread on every platform.
+        let engine = try Engine()
+        let raw = engine.rawHandle
+        let status = Box<UInt32>(UInt32.max)
+        let message = Box<String>("")
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            status.value = w3d_engine_request_frame(raw).rawValue
+            message.value = EngineError.lastErrorMessage() ?? ""
+            done.signal()
+        }
+        // The main thread waits for it: same QoS, no priority inversion.
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        XCTAssertEqual(done.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(status.value, W3D_STATUS_WRONG_THREAD.rawValue)
+        XCTAssertFalse(message.value.isEmpty)
+        // Still usable from the UI thread.
+        XCTAssertEqual(w3d_engine_request_frame(raw), W3D_STATUS_OK)
+    }
+
+    func testTextureFromCGImage() throws {
+        let engine = try Engine()
+        let image = try XCTUnwrap(makeImage(width: 8, height: 4))
+        let texture = try engine.makeTexture(cgImage: image)
+        try engine.destroy(texture)
+    }
+
+    private func makeCustomMesh(_ engine: Engine) throws -> Mesh {
+        struct Vertex {
+            var x: Float, y: Float, z: Float
+            var weight: Float
+        }
+        let vertices = [
+            Vertex(x: 0, y: 0, z: 0, weight: 1), Vertex(x: 1, y: 0, z: 0, weight: 0.5),
+            Vertex(x: 0, y: 1, z: 0, weight: 0.25),
+        ]
+        let attributes = [
+            VertexAttribute(.position, format: .float32x3, offset: 0, shaderLocation: 0),
+            VertexAttribute(.custom(id: 1), format: .float32, offset: 12, shaderLocation: 5),
+        ]
+        let mesh = try engine.makeMesh(vertices: vertices, attributes: attributes,
+                                       indices: .uint16([0, 1, 2]), usage: .dynamic)
+        try engine.updateVertices(of: mesh, startingAt: 1,
+                                  with: [Vertex(x: 2, y: 0, z: 0, weight: 0.75)])
+        return mesh
+    }
+}
+
+/// An image whose top row is red and every other row blue, opaque.
+func makeImage(width: Int, height: Int) -> CGImage? {
+    var bytes = [UInt8](repeating: 0, count: width * height * 4)
+    for y in 0..<height {
+        for x in 0..<width {
+            let i = (y * width + x) * 4
+            bytes[i] = y == 0 ? 255 : 0
+            bytes[i + 2] = y == 0 ? 0 : 255
+            bytes[i + 3] = 255
+        }
+    }
+    guard let provider = CGDataProvider(data: Data(bytes) as CFData),
+          let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+    return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                   bytesPerRow: width * 4, space: space,
+                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                   provider: provider, decode: nil, shouldInterpolate: false,
+                   intent: .defaultIntent)
+}

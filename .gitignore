@@ -6,7 +6,8 @@ target/
 
 # Xcode / Swift
 .build/
-build/
+/build/
+examples/ios-demo/build/
 DerivedData/
 xcuserdata/
 *.xcuserstate
