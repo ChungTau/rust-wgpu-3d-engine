@@ -19,6 +19,10 @@ use crate::target::{AttachmentKey, FrameTarget};
 use crate::uniforms::{FrameGlobals, FrameGlobalsInput, InstanceRecord, INSTANCE_STRIDE};
 use crate::upload::UploadQueue;
 
+/// Zeros for the part of an immediate data block a node does not cover.
+static IMMEDIATE_ZEROS: [u8; crate::shader::MAX_IMMEDIATE_SIZE as usize] =
+    [0; crate::shader::MAX_IMMEDIATE_SIZE as usize];
+
 /// The result of [`Renderer::encode`]: an unsubmitted command buffer.
 #[derive(Debug)]
 pub struct EncodedFrame {
@@ -285,6 +289,10 @@ impl Renderer {
             let mut current_pipeline = u32::MAX;
             let mut current_material = u32::MAX;
             let mut current_mesh = u32::MAX;
+            // Immediate data last written: (block size, source node). The
+            // pass keeps it across pipeline changes, so a draw needing the
+            // same bytes for a block of the same size writes nothing.
+            let mut current_immediates: Option<(u32, Option<u32>)> = None;
             for batch in draw_list::batches(&self.draws) {
                 let (Some(Some(pipeline)), Some(Some(material)), Some(Some(mesh))) = (
                     self.pipelines
@@ -309,6 +317,28 @@ impl Renderer {
                     }
                     current_pipeline = batch.pipeline;
                     stats.pipeline_switches += 1;
+                }
+                let immediate_size = self.pipelines.entries[batch.pipeline as usize].immediate_size;
+                if immediate_size > 0
+                    && current_immediates != Some((immediate_size, batch.immediates))
+                {
+                    let data = batch
+                        .immediates
+                        .and_then(|node| scene.nodes.get_by_index(node))
+                        .and_then(|node| node.immediates.as_ref())
+                        .map_or(&[][..], |data| data.as_bytes());
+                    // Every byte of the block must be written before a
+                    // draw; what the node's data does not cover is zero.
+                    let size = immediate_size as usize;
+                    let len = data.len().min(size);
+                    if len > 0 {
+                        pass.set_immediates(0, &data[..len]);
+                    }
+                    if len < size {
+                        pass.set_immediates(len as u32, &IMMEDIATE_ZEROS[..size - len]);
+                    }
+                    current_immediates = Some((immediate_size, batch.immediates));
+                    stats.immediate_writes += 1;
                 }
                 if batch.material != current_material {
                     pass.set_bind_group(1, Some(&material.group1), &[]);

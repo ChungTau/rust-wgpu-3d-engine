@@ -9,7 +9,8 @@ use engine_core::glam::Mat4;
 use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, MeshData};
 use engine_render::shader::{ValidatedShader, MATERIAL_BUFFER_SLOTS};
 use engine_render::{
-    InstanceTransform, Material, MeshUsage, ResourceRetention, Scene, ShaderHandle, TextureOptions,
+    ImmediateData, InstanceTransform, Material, MeshUsage, ResourceRetention, Scene, ShaderHandle,
+    TextureOptions,
 };
 
 use super::ids::{allocate, Kind};
@@ -498,6 +499,18 @@ impl SceneClient {
             return Err(argument("an instance is not finite"));
         }
         self.send(SceneCommand::SetNodeInstances { id, instances });
+        Ok(())
+    }
+
+    /// Sets a node's immediate data, the bytes of its shader's `var<immediate>` block, or
+    /// (`None`) clears it. See [`Node::immediates`](engine_render::Node::immediates).
+    pub fn set_node_immediates(
+        &mut self,
+        id: NodeId,
+        immediates: Option<ImmediateData>,
+    ) -> Result<(), ClientError> {
+        self.node(id)?;
+        self.send(SceneCommand::SetNodeImmediates { id, immediates });
         Ok(())
     }
 

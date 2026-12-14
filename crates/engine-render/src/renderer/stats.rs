@@ -24,10 +24,14 @@ pub struct RenderStats {
     /// Visible nodes drawn.
     pub nodes_drawn: u32,
     /// Visible nodes skipped because their mesh, material, shader or
-    /// pipeline was unavailable.
+    /// pipeline was unavailable, or their immediate data is larger than
+    /// their shader's immediate block.
     pub nodes_skipped: u32,
     /// Pipeline changes in the main pass.
     pub pipeline_switches: u32,
+    /// Immediate data writes (`set_immediates` calls). A draw that needs
+    /// the same bytes as the previous one reuses them without a write.
+    pub immediate_writes: u32,
     /// Pipelines created while encoding this frame.
     pub pipelines_created: u32,
     /// Bytes staged in the upload queue by this frame.

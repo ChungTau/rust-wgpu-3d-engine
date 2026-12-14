@@ -100,7 +100,10 @@ impl Renderer {
         )
         .ok_or("its shader does not exist")?;
         if shader.module.is_none() {
-            return Err(format!("shader `{}` failed to compile", shader.info.name));
+            return Err(format!(
+                "shader `{}` could not be created on this device",
+                shader.info.name
+            ));
         }
         if let Some(size) = shader.info.params_size {
             if (material.params.len() as u32) < size {

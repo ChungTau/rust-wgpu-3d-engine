@@ -170,6 +170,8 @@ scene.set_node_visible(node, false)?;
 
 Nodes are flat: there is no parent-child hierarchy. Compose transforms in application code. Nodes of the same mesh and material that sort next to each other are merged into one instanced draw automatically.
 
+A node can also carry a few bytes of immediate data for its shader's `var<immediate>` block (`Node::with_immediates`, `Scene::set_node_immediates`), set per draw without a buffer. It needs `GpuConfig::immediate_size`; see [per-node immediate data](custom-rendering.md#per-node-immediate-data).
+
 ## Camera and orbit controller
 
 `Camera` is a `Transform` plus a `Projection` (`Perspective { fov_y, near, far }` or `Orthographic { height, near, far }`). It looks down its local -Z axis.

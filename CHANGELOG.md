@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## Unreleased
 
+### Added
+
+- Per-node immediate data (`wgpu::Features::IMMEDIATES`; `setVertexBytes`/`setFragmentBytes` on Metal): custom shaders may declare one `var<immediate>` block of up to 256 bytes, filled for each draw from `Node::immediates` (`ImmediateData`, `Node::with_immediates`, `Scene::set_node_immediates`). Enabled per device with `GpuConfig::immediate_size`; `GpuCapabilities::max_immediate_size`, `ShaderInfo::immediate_size`, `RenderStats::immediate_writes`, `shader::MAX_IMMEDIATE_SIZE` and `require_immediates` (shared device-request helper) are new. Nodes with immediate data are drawn on their own (their own instances still in one call).
+- iOS host: `HostConfig::immediate_size` and `SceneClient::set_node_immediates`. C ABI: `W3DHostConfig.immediate_size` (the former `reserved` field; same size and offset, 0 keeps it off) and `w3d_node_set_immediates` (57 functions; ABI revision 1, unchanged, since both are additive). Swift: `HostConfiguration(immediateSize:)`, `Engine.setImmediates(_:of:)`, `setImmediates(bytes:of:)` and `clearImmediates(of:)`.
+
+### Changed
+
+- Breaking for code that builds these structs with literals or matches `SceneError` exhaustively: `GpuConfig`, `GpuCapabilities`, `ShaderInfo`, `Node`, `RenderStats` and `engine_ios::HostConfig` have new public fields, and `SceneError` has the new variant `InvalidImmediateData`.
+- Shader validation accepts `var<immediate>`. A shader whose immediate block the device cannot hold is reported as `ShaderError::Interface` before its module is created, and a material whose shader has no module now reports "could not be created on this device" instead of "failed to compile".
+- Among draws with the same pipeline, material and mesh, nodes without immediate data now sort before nodes with it, so they still merge into one instanced draw.
+- iOS demo: configures `HostConfiguration(immediateSize: 16)`, adds five beacons coloured by per-node immediate data, and its self-test now also fails on any render-thread error.
+
 ## 0.1.1 - 2026-12-15
 
 Tagged `v0.1.1` with a prebuilt `WGPU3DEngineFFI` XCFramework (C ABI revision 1, unchanged; the Swift API is unchanged). The Rust crates' public API changes with the `wgpu` 31 upgrade, because `wgpu` types appear in it.

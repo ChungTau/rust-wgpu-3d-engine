@@ -293,7 +293,11 @@ typedef struct W3DHostConfig {
     uint64_t settle_ns;
     /** A W3DRenderMode. 0 = continuous. */
     uint32_t render_mode;
-    uint32_t reserved;
+    /**
+     * Bytes of per-draw immediate data (`var<immediate>` in WGSL) the device enables: 0 (off)
+     * or a multiple of 4 up to 256. Shaders with a larger immediate block cannot be used.
+     */
+    uint32_t immediate_size;
 } W3DHostConfig;
 
 /** Engine settings. Zero-initialise for the defaults. */
@@ -764,6 +768,13 @@ W3DStatus w3d_node_set_material(W3DEngine engine, W3DNode node, W3DMaterial mate
  */
 W3DStatus w3d_node_set_instances(W3DEngine engine, W3DNode node, const W3DInstance *instances,
                                  uint32_t count);
+/**
+ * Sets the bytes the node's shader reads from its `var<immediate>` block when the node is drawn
+ * (4 to 256, a multiple of 4; bytes past them read as zero). `len` 0 (with any `bytes`) clears
+ * them. A node whose bytes are longer than its shader's block is not drawn. Needs
+ * W3DHostConfig.immediate_size.
+ */
+W3DStatus w3d_node_set_immediates(W3DEngine engine, W3DNode node, const void *bytes, size_t len);
 W3DStatus w3d_node_destroy(W3DEngine engine, W3DNode node);
 
 /* ------------------------------------------------------------------------------------------

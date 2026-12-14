@@ -6,7 +6,9 @@ use engine_core::{
     primitives, Camera, Color, ImageData, MeshData, PixelFormat, Projection, VertexFormat,
     VertexLayout, VertexSemantic,
 };
-use engine_render::{InstanceTransform, MeshUsage, ResourceRetention, TextureOptions};
+use engine_render::{
+    ImmediateData, InstanceTransform, MeshUsage, ResourceRetention, TextureOptions,
+};
 use std::sync::atomic::Ordering;
 
 fn pair() -> (SceneInbox, SceneClient) {
@@ -215,6 +217,10 @@ fn commands_apply_in_order_and_map_ids_to_handles() {
             Some(vec![InstanceTransform::new(translation(2.0)); 3]),
         )
         .unwrap();
+    let immediates = ImmediateData::new(vec![5; 16]).unwrap();
+    client
+        .set_node_immediates(node, Some(immediates.clone()))
+        .unwrap();
     client.update_buffer(buffer, 4, vec![9; 4]).unwrap();
     assert!(client.update_buffer(buffer, 30, vec![9; 4]).is_err());
 
@@ -237,6 +243,7 @@ fn commands_apply_in_order_and_map_ids_to_handles() {
     assert_eq!(drawn.tint, Color::GREEN);
     assert!(!drawn.visible);
     assert_eq!(drawn.instance_count(), 3);
+    assert_eq!(drawn.immediates.as_ref(), Some(&immediates));
     let material = scene.material(inbox.material_handle(lit).unwrap()).unwrap();
     assert_eq!(
         material.standard_params().unwrap().base_color,

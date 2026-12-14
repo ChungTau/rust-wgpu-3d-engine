@@ -300,6 +300,8 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
         settle_ns: SETTLE_NS,
         render_mode: RenderMode::Continuous,
         finish_timeout_ns: None,
+        // Every Metal device supports immediate data: the observed device is opened with it.
+        immediate_size: 16,
     };
     assert!(configure(config));
     app_phase(Phase::Active);

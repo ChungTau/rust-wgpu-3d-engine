@@ -31,6 +31,24 @@ pub const MAX_PARAMS_SIZE: u32 = 256;
 pub const MATERIAL_TEXTURE_SLOTS: usize = 4;
 /// Maximum number of application storage buffers per material.
 pub const MATERIAL_BUFFER_SLOTS: usize = 4;
+/// Maximum size in bytes of a shader's immediate data block
+/// (`var<immediate>`), and of the per-node data that fills it.
+///
+/// wgpu tracks immediate data in 64 slots of 4 bytes, so this is the most
+/// any device can use; the device must also have been created with a
+/// large enough [`GpuConfig::immediate_size`](crate::GpuConfig::immediate_size).
+pub const MAX_IMMEDIATE_SIZE: u32 = 256;
+
+/// Bytes of immediate data pipelines on `device` can use: its
+/// `max_immediate_size` (capped at [`MAX_IMMEDIATE_SIZE`]) if it was
+/// created with [`wgpu::Features::IMMEDIATES`], else 0.
+pub(crate) fn device_immediate_size(device: &wgpu::Device) -> u32 {
+    if device.features().contains(wgpu::Features::IMMEDIATES) {
+        device.limits().max_immediate_size.min(MAX_IMMEDIATE_SIZE)
+    } else {
+        0
+    }
+}
 
 /// Scalar type of a shader vertex input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,6 +88,10 @@ pub struct ShaderInfo {
     pub params_size: Option<u32>,
     /// `true` if the shader declares any `@group(2)` binding.
     pub uses_group2: bool,
+    /// Size in bytes of the shader's immediate data block
+    /// (`var<immediate>`), rounded up to a multiple of 4, if it declares
+    /// one. Filled per draw from [`Node::immediates`](crate::Node::immediates).
+    pub immediate_size: Option<u32>,
 }
 
 impl ShaderInfo {
@@ -88,8 +110,10 @@ fn parse_error(name: &str, source: &str, e: &naga::front::wgsl::ParseError) -> S
 
 /// Parses and validates WGSL, returning the naga module.
 ///
-/// Uses naga's default capabilities (the WebGPU baseline); shaders relying
-/// on optional device features are rejected here.
+/// Uses naga's default capabilities (the WebGPU baseline) plus immediate
+/// data (`var<immediate>`); shaders relying on other optional device
+/// features are rejected here. Whether the device supports immediate data
+/// is checked when a pipeline is created.
 pub fn validate_wgsl(name: &str, source: &str) -> Result<naga::Module, ShaderError> {
     validate_wgsl_with_info(name, source).map(|(module, _)| module)
 }
@@ -102,7 +126,7 @@ pub(crate) fn validate_wgsl_with_info(
     let module = naga::front::wgsl::parse_str(source).map_err(|e| parse_error(name, source, &e))?;
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::default(),
+        naga::valid::Capabilities::default() | naga::valid::Capabilities::IMMEDIATES,
     );
     let info = validator
         .validate(&module)
@@ -226,7 +250,19 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
     let gctx = module.to_ctx();
     let mut params_size = None;
     let mut uses_group2 = false;
+    let mut immediate_size = None;
     for (_, var) in module.global_variables.iter() {
+        if var.space == naga::AddressSpace::Immediate {
+            let size = module.types[var.ty].inner.size(gctx).next_multiple_of(4);
+            if size > MAX_IMMEDIATE_SIZE {
+                return Err(interface(
+                    name,
+                    format!("immediate data block is {size} bytes (max {MAX_IMMEDIATE_SIZE})"),
+                ));
+            }
+            immediate_size = Some(immediate_size.map_or(size, |s: u32| s.max(size)));
+            continue;
+        }
         let Some(binding) = &var.binding else {
             continue;
         };
@@ -311,6 +347,7 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
         vertex_inputs,
         params_size,
         uses_group2,
+        immediate_size,
     })
 }
 
@@ -642,5 +679,50 @@ mod tests {
     fn strip_comments_keeps_code() {
         assert_eq!(strip_comments("a // b\nc"), "a \nc");
         assert_eq!(strip_comments("a /* b */ c"), "a  c");
+    }
+
+    fn immediate_shader(block: &str) -> String {
+        format!(
+            "{SHADER_PRELUDE}
+            {block}
+            @vertex fn vs_main(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {{
+                return frame.view_proj * vec4<f32>(pos, 1.0);
+            }}
+            @fragment fn fs_main() -> @location(0) vec4<f32> {{
+                return vec4<f32>(imm.x);
+            }}"
+        )
+    }
+
+    #[test]
+    fn immediate_blocks_are_reflected() {
+        let info = reflect_material_shader("none", UNLIT_WGSL).unwrap();
+        assert_eq!(info.immediate_size, None);
+
+        let src = immediate_shader("var<immediate> imm: vec4<f32>;");
+        assert_eq!(
+            reflect_material_shader("v4", &src).unwrap().immediate_size,
+            Some(16)
+        );
+
+        // A vec3 is 12 bytes; a struct rounds up to its alignment.
+        let src = immediate_shader("var<immediate> imm: vec3<f32>;");
+        assert_eq!(
+            reflect_material_shader("v3", &src).unwrap().immediate_size,
+            Some(12)
+        );
+        let src = immediate_shader("struct I { x: f32, c: vec3<f32> }; var<immediate> imm: I;");
+        assert_eq!(
+            reflect_material_shader("s", &src).unwrap().immediate_size,
+            Some(32)
+        );
+
+        let src = immediate_shader(
+            "struct I { x: f32, a: mat4x4<f32>, b: mat4x4<f32>, c: mat4x4<f32>, d: mat4x4<f32> };
+            var<immediate> imm: I;",
+        );
+        let err = reflect_material_shader("big", &src).unwrap_err();
+        assert!(matches!(err, ShaderError::Interface { .. }), "{err}");
+        assert!(err.to_string().contains("immediate"), "{err}");
     }
 }

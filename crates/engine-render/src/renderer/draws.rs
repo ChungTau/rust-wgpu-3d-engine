@@ -97,6 +97,20 @@ impl Renderer {
                 stats.nodes_skipped += 1;
                 continue;
             };
+            // Immediate data must fit the shader's block (a shader without
+            // one has room for none).
+            let immediate_room = pipelines
+                .entries
+                .get(pipeline as usize)
+                .map_or(0, |e| e.immediate_size as usize);
+            if node
+                .immediates
+                .as_ref()
+                .is_some_and(|data| data.len() > immediate_room)
+            {
+                stats.nodes_skipped += 1;
+                continue;
+            }
             let blended = gpu.state.blend.is_blended();
             let key = if blended {
                 let origin = view * node.transform.w_axis;
@@ -113,6 +127,7 @@ impl Renderer {
                 node: index,
                 instances,
                 blended,
+                immediates: node.immediates.is_some(),
             });
             stats.nodes_drawn += 1;
         }

@@ -10,6 +10,7 @@
 
 mod buffers;
 mod environment;
+mod immediates;
 mod materials;
 mod meshes;
 mod nodes;
@@ -24,6 +25,7 @@ use crate::handle::{ShaderHandle, Slots};
 use shaders::builtin_entry;
 
 pub(crate) use buffers::BufferEntry;
+pub use immediates::ImmediateData;
 pub(crate) use materials::MaterialEntry;
 pub(crate) use meshes::MeshEntry;
 pub use meshes::{MeshInfo, MeshUsage};

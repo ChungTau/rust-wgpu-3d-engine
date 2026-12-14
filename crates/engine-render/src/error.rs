@@ -150,6 +150,13 @@ pub enum SceneError {
     InvalidMaterial(String),
     /// Built-in shaders cannot be removed.
     BuiltinShader,
+    /// Per-node immediate data must be 4 to
+    /// [`MAX_IMMEDIATE_SIZE`](crate::shader::MAX_IMMEDIATE_SIZE) bytes long
+    /// and a multiple of 4.
+    InvalidImmediateData {
+        /// Length of the rejected data in bytes.
+        len: usize,
+    },
 }
 
 impl fmt::Display for SceneError {
@@ -175,6 +182,11 @@ impl fmt::Display for SceneError {
             ),
             SceneError::InvalidMaterial(msg) => write!(f, "invalid material: {msg}"),
             SceneError::BuiltinShader => f.write_str("built-in shaders cannot be removed"),
+            SceneError::InvalidImmediateData { len } => write!(
+                f,
+                "immediate data of {len} bytes must be 4 to {} bytes and a multiple of 4",
+                crate::shader::MAX_IMMEDIATE_SIZE
+            ),
         }
     }
 }

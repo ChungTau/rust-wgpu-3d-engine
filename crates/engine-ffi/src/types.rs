@@ -282,8 +282,9 @@ pub struct W3DHostConfig {
     pub settle_ns: u64,
     /// A `W3DRenderMode`. 0 = continuous.
     pub render_mode: u32,
-    /// Ignored.
-    pub reserved: u32,
+    /// Bytes of per-draw immediate data (`var<immediate>`) the device enables: 0 (off) or a
+    /// multiple of 4 up to 256.
+    pub immediate_size: u32,
 }
 
 /// Engine settings.
@@ -622,7 +623,7 @@ macro_rules! layouts {
 }
 
 layouts! {
-    W3DHostConfig { settle_ns, render_mode, reserved }
+    W3DHostConfig { settle_ns, render_mode, immediate_size }
     W3DEngineConfig { sample_count, no_depth, release_cpu_copies, reserved }
     W3DViewState { width_px, height_px, scale, in_window, hidden, reserved }
     W3DTick { opened, surface, state, halt, refusal, wants_tick, reserved }

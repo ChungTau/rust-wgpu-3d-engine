@@ -12,6 +12,7 @@ use crate::error::{RenderError, ShaderError};
 use crate::pipeline::MeshLayoutKey;
 use crate::scene::{ResourceRetention, Scene};
 use crate::scope;
+use crate::shader::device_immediate_size;
 use crate::texture::texture_format;
 use crate::upload::{MeshPart, UploadQueue};
 
@@ -143,6 +144,25 @@ impl Renderer {
     fn sync_shaders(&mut self, device: &wgpu::Device, scene: &Scene) {
         for (index, generation, entry) in scene.shaders.iter() {
             if lookup(&self.mirrors.shaders, index, generation, |m| m.generation).is_some() {
+                continue;
+            }
+            // Without room for the shader's immediate data the device
+            // would reject the module with a less helpful message.
+            let needed = entry.info.immediate_size.unwrap_or(0);
+            let available = device_immediate_size(device);
+            if needed > available {
+                self.record(RenderError::Shader(ShaderError::Interface {
+                    name: entry.info.name.clone(),
+                    message: format!(
+                        "the shader uses {needed} bytes of immediate data but the device \
+                         allows {available}; set GpuConfig::immediate_size"
+                    ),
+                }));
+                *slot(&mut self.mirrors.shaders, index) = Some(ShaderMirror {
+                    generation,
+                    module: None,
+                    info: Arc::clone(&entry.info),
+                });
                 continue;
             }
             let (module, error) = scope::capture(device, || {

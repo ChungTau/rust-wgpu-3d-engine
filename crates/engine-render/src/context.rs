@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::GpuError;
+use crate::shader::{device_immediate_size, MAX_IMMEDIATE_SIZE};
 use crate::target::normalize_sample_count;
 
 /// Maximum number of uncaptured errors kept by [`GpuErrors`].
@@ -36,6 +37,17 @@ pub struct GpuConfig {
     pub required_features: wgpu::Features,
     /// Memory allocation strategy hint.
     pub memory_hints: wgpu::MemoryHints,
+    /// Bytes of per-draw immediate data to enable (`var<immediate>` in
+    /// WGSL, filled from [`Node::immediates`](crate::Node::immediates)).
+    ///
+    /// 0 (the default) leaves immediate data off. Otherwise it must be a
+    /// multiple of 4 and at most [`MAX_IMMEDIATE_SIZE`]; the device is then
+    /// created with [`wgpu::Features::IMMEDIATES`] and a
+    /// `max_immediate_size` of at least this many bytes, and creation fails
+    /// with [`GpuError::RequestDevice`] if the adapter cannot provide them.
+    /// Shaders whose immediate block is larger than the device allows are
+    /// rejected when their pipeline is created.
+    pub immediate_size: u32,
 }
 
 impl Default for GpuConfig {
@@ -49,8 +61,50 @@ impl Default for GpuConfig {
             limits: LimitsPolicy::Downlevel,
             required_features: wgpu::Features::empty(),
             memory_hints: wgpu::MemoryHints::Performance,
+            immediate_size: 0,
         }
     }
+}
+
+/// Adds what `immediate_size` bytes of immediate data need to a device
+/// request: [`wgpu::Features::IMMEDIATES`] in `features` and a
+/// `max_immediate_size` of at least `immediate_size` in `limits`.
+///
+/// Does nothing for 0. Fails if `immediate_size` is not a multiple of 4,
+/// exceeds [`MAX_IMMEDIATE_SIZE`], or is more than the adapter supports
+/// (`adapter_features`, `adapter_limits`).
+pub fn require_immediates(
+    immediate_size: u32,
+    adapter_features: wgpu::Features,
+    adapter_limits: &wgpu::Limits,
+    features: &mut wgpu::Features,
+    limits: &mut wgpu::Limits,
+) -> Result<(), GpuError> {
+    if immediate_size == 0 {
+        return Ok(());
+    }
+    if !immediate_size.is_multiple_of(wgpu::IMMEDIATE_DATA_ALIGNMENT)
+        || immediate_size > MAX_IMMEDIATE_SIZE
+    {
+        return Err(GpuError::RequestDevice(format!(
+            "immediate_size {immediate_size} must be a multiple of {} and at most {MAX_IMMEDIATE_SIZE}",
+            wgpu::IMMEDIATE_DATA_ALIGNMENT
+        )));
+    }
+    if !adapter_features.contains(wgpu::Features::IMMEDIATES) {
+        return Err(GpuError::RequestDevice(
+            "the adapter does not support immediate data (Features::IMMEDIATES)".into(),
+        ));
+    }
+    if adapter_limits.max_immediate_size < immediate_size {
+        return Err(GpuError::RequestDevice(format!(
+            "immediate_size {immediate_size} exceeds the adapter's max_immediate_size {}",
+            adapter_limits.max_immediate_size
+        )));
+    }
+    *features |= wgpu::Features::IMMEDIATES;
+    limits.max_immediate_size = limits.max_immediate_size.max(immediate_size);
+    Ok(())
 }
 
 /// What the device can do, captured at creation.
@@ -68,6 +122,10 @@ pub struct GpuCapabilities {
     pub max_storage_buffer_binding_size: u64,
     /// Whether the device can run compute shaders with storage buffers.
     pub compute: bool,
+    /// Bytes of immediate data a pipeline can use: the device's
+    /// `max_immediate_size`, capped at [`MAX_IMMEDIATE_SIZE`]; 0 unless
+    /// [`GpuConfig::immediate_size`] was set.
+    pub max_immediate_size: u32,
 }
 
 #[derive(Default)]
@@ -175,16 +233,24 @@ async fn open_device(
         .await
         .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
     let adapter_limits = adapter.limits();
-    let required_limits = match config.limits {
-        LimitsPolicy::Adapter => adapter_limits,
+    let mut required_limits = match config.limits {
+        LimitsPolicy::Adapter => adapter_limits.clone(),
         LimitsPolicy::Downlevel => {
-            wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits)
+            wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone())
         }
     };
+    let mut required_features = config.required_features;
+    require_immediates(
+        config.immediate_size,
+        adapter.features(),
+        &adapter_limits,
+        &mut required_features,
+        &mut required_limits,
+    )?;
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("engine device"),
-            required_features: config.required_features,
+            required_features,
             required_limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: config.memory_hints.clone(),
@@ -371,6 +437,7 @@ impl GpuContext {
             max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
             compute: limits.max_compute_workgroups_per_dimension > 0
                 && limits.max_storage_buffers_per_shader_stage > 0,
+            max_immediate_size: device_immediate_size(&self.device),
         }
     }
 

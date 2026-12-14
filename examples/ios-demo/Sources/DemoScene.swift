@@ -2,9 +2,10 @@ import Foundation
 import simd
 import WGPU3DEngine
 
-/// The demo's scene: a ground plane, lit primitives, an instanced ring, a textured cube and a
+/// The demo's scene: a ground plane, lit primitives, an instanced ring, a textured cube, a
 /// "field" drawn by an application shader that reads an application storage buffer and a custom
-/// vertex attribute, both rewritten every frame.
+/// vertex attribute, both rewritten every frame, and a row of beacons that share one mesh and
+/// one material but get their colour from per-node immediate data.
 @MainActor
 final class DemoScene {
     let engine: Engine
@@ -18,6 +19,12 @@ final class DemoScene {
     private let fieldBuffer: StorageBuffer
     private var fieldVertices: [FieldVertex]
     private var mutations = 0
+    private var beacons: [Node] = []
+
+    /// Bytes of immediate data the host enables: one `vec4<f32>` per beacon.
+    static let immediateSize = 16
+    /// Beacons in the row.
+    static let beaconCount = 5
 
     /// Grid of the field: `fieldCells` x `fieldCells` quads.
     private static let fieldCells = 48
@@ -118,6 +125,17 @@ final class DemoScene {
         let material = try engine.makeMaterial(fieldMaterial)
         field = try engine.makeNode(mesh: fieldMesh, material: material,
                                     transform: .translation([0, 0.3, 0.3]))
+
+        // Beacons: one mesh, one material; the colour is each node's immediate data.
+        let beaconShader = try engine.makeShader(wgsl: ShaderSource.prelude + beaconShaderSource,
+                                                 name: "beacon")
+        let beaconMaterial = try engine.makeMaterial(.custom(shader: beaconShader))
+        let beaconMesh = try engine.makeMesh(.sphere(radius: 0.16, segments: 20, rings: 10))
+        for index in 0..<Self.beaconCount {
+            let x = (Float(index) - Float(Self.beaconCount - 1) / 2) * 0.8
+            beacons.append(try engine.makeNode(mesh: beaconMesh, material: beaconMaterial,
+                                               transform: .translation([x, 1.9, -0.8])))
+        }
         try update(time: 0)
     }
 
@@ -142,6 +160,12 @@ final class DemoScene {
         try engine.updateVertices(of: fieldMesh, with: fieldVertices)
         // The storage buffer: time and a slowly cycling colour ramp.
         try engine.updateStorageBuffer(fieldBuffer, with: [Self.fieldParams(time: t)])
+        // Immediate data: each beacon's colour, a hue running along the row.
+        for (index, beacon) in beacons.enumerated() {
+            let phase = Float(index) / Float(Self.beaconCount) + t * 0.15
+            let color = Self.hue(phase - phase.rounded(.down))
+            try engine.setImmediates(color * (0.75 + 0.25 * sin(t * 3 + Float(index))), of: beacon)
+        }
     }
 
     /// One visible scene change (used by the self-test): toggles the textured cube's tint.
@@ -269,6 +293,23 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let base = mix(field.low_color.rgb, field.high_color.rgb, in.weight) * material.tint.rgb;
     let diffuse = frame.ambient.rgb + frame.light_color.rgb * max(dot(n, frame.light_direction.xyz), 0.0);
     return encode_output(vec4<f32>(base * diffuse, 1.0));
+}
+"""
+
+/// The beacons' shader (appended to `ShaderSource.prelude`): an unlit colour read from the
+/// node's immediate data, set per draw.
+private let beaconShaderSource = """
+
+var<immediate> beacon: vec4<f32>;
+
+@vertex
+fn vs_main(@location(0) position: vec3<f32>, instance: InstanceInput) -> @builtin(position) vec4<f32> {
+    return frame.view_proj * instance_model(instance) * vec4<f32>(position, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return encode_output(vec4<f32>(beacon.rgb, 1.0));
 }
 """
 

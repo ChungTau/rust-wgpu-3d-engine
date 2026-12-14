@@ -39,6 +39,9 @@ final class DemoModel: ObservableObject {
         }
         var created: Engine?
         do {
+            // Before anything else reaches the host: the device enables 16 bytes of per-draw
+            // immediate data, which the scene's beacons use.
+            try EngineHost.configure(HostConfiguration(immediateSize: DemoScene.immediateSize))
             let engine = try Engine(configuration: EngineConfiguration(sampleCount: 4))
             created = engine
             scene = try DemoScene(engine: engine)

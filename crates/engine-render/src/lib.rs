@@ -76,7 +76,9 @@ mod texture;
 mod uniforms;
 mod upload;
 
-pub use context::{GpuCapabilities, GpuConfig, GpuContext, GpuErrors, LimitsPolicy};
+pub use context::{
+    require_immediates, GpuCapabilities, GpuConfig, GpuContext, GpuErrors, LimitsPolicy,
+};
 pub use convert::{index_format, topology, vertex_attributes, vertex_format};
 pub use engine::{Engine, EngineConfig, FrameOutcome, SkipReason};
 pub use engine_core::{FramePacing, FrameScheduler, RenderMode};
@@ -97,7 +99,8 @@ pub use renderer::{
     needs_manual_srgb, EncodedFrame, RenderSettings, RenderStats, Renderer, ResourceCounts,
 };
 pub use scene::{
-    InstanceTransform, MeshInfo, MeshUsage, Node, ResourceRetention, Scene, TextureInfo,
+    ImmediateData, InstanceTransform, MeshInfo, MeshUsage, Node, ResourceRetention, Scene,
+    TextureInfo,
 };
 pub use surface::{
     acquire_action, AcquireAction, AcquireOutcome, AcquireStatus, RenderSurface, SurfaceConfig,
@@ -116,10 +119,10 @@ pub use upload::{TextureRegion, UploadQueue, UploadStats};
 pub mod prelude {
     pub use crate::{
         BlendMode, BufferHandle, CullMode, Engine, EngineConfig, FrameContext, FrameHooks,
-        FrameOutcome, FrameTarget, GpuConfig, GpuContext, InstanceTransform, Material,
-        MaterialHandle, MeshHandle, MeshUsage, Node, NodeHandle, OffscreenTarget, RenderError,
-        RenderSettings, RenderStats, Renderer, Scene, ShaderHandle, SkipReason, TextureHandle,
-        TextureOptions, UploadQueue,
+        FrameOutcome, FrameTarget, GpuConfig, GpuContext, ImmediateData, InstanceTransform,
+        Material, MaterialHandle, MeshHandle, MeshUsage, Node, NodeHandle, OffscreenTarget,
+        RenderError, RenderSettings, RenderStats, Renderer, Scene, ShaderHandle, SkipReason,
+        TextureHandle, TextureOptions, UploadQueue,
     };
     pub use engine_core::prelude::*;
 }
