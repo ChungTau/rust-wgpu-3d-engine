@@ -97,15 +97,15 @@ final class TypesTests: XCTestCase {
         }
     }
 
-    func testPreludeIsACopyOfTheRepositoryFile() throws {
-        guard let root = repositoryRoot() else {
-            throw XCTSkip("the repository is not readable from this process")
+    func testPreludeComesFromTheLibrary() {
+        let prelude = ShaderSource.prelude
+        XCTAssertFalse(prelude.isEmpty)
+        XCTAssertEqual(prelude.utf8.count, w3d_shader_prelude(nil, 0))
+        XCTAssertEqual(prelude, readCString { w3d_shader_prelude($0, $1) })
+        for declaration in ["var<uniform> frame: FrameGlobals", "struct InstanceInput",
+                            "fn instance_model", "fn encode_output"] {
+            XCTAssertTrue(prelude.contains(declaration), declaration)
         }
-        let url = root.appendingPathComponent("shaders/prelude.wgsl")
-        guard let file = try? String(contentsOf: url, encoding: .utf8) else {
-            throw XCTSkip("shaders/prelude.wgsl is not readable from this process")
-        }
-        XCTAssertEqual(ShaderSource.prelude, file.hasSuffix("\n") ? String(file.dropLast()) : file)
     }
 
     func testPrimitiveParameters() {

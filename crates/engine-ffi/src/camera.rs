@@ -195,7 +195,8 @@ pub extern "C" fn w3d_orbit_rotate(
 }
 
 /// Moves the target so that it follows a drag of the given pixels, with the view size of the
-/// last tick (`W3D_STATUS_REFUSED` before a tick saw a sized view).
+/// last tick that had one (`W3D_STATUS_REFUSED`, changing nothing, before a tick saw a sized
+/// view: a drag in pixels means nothing without one).
 #[no_mangle]
 pub extern "C" fn w3d_orbit_pan(engine: W3DEngine, delta_x_px: f32, delta_y_px: f32) -> W3DStatus {
     guard(|| {
@@ -231,8 +232,9 @@ pub extern "C" fn w3d_orbit_zoom(engine: W3DEngine, factor: f32) -> W3DStatus {
     })
 }
 
-/// Frames a sphere so that it fills the view (with the aspect ratio of the last tick's view, or
-/// 1 before one).
+/// Frames a sphere so that it fills the view, once: with the aspect ratio of this engine's last
+/// tick that had a view size, or 1 (a square view) before any. Never refused for want of a size;
+/// the drawn projection's aspect ratio follows the drawable's size every frame regardless.
 ///
 /// # Safety
 ///
@@ -261,7 +263,7 @@ pub unsafe extern "C" fn w3d_orbit_frame_sphere(
 }
 
 /// The world-space ray through a pixel of the view (as of the last tick's size): its origin and
-/// unit direction. `W3D_STATUS_REFUSED` before a tick saw a sized view.
+/// unit direction. `W3D_STATUS_REFUSED`, writing nothing, before a tick saw a sized view.
 ///
 /// # Safety
 ///

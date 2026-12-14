@@ -82,6 +82,22 @@ struct Params { color: vec4<f32> };
 @fragment fn fs_main() -> @location(0) vec4<f32> { return params.color; }
 ";
 
+/// A custom shader that uses the prelude's globals, instance input and helpers.
+const PRELUDE_BODY: &str = "
+struct Params { color: vec4<f32> };
+@group(1) @binding(0) var<uniform> params: Params;
+struct Out { @builtin(position) clip: vec4<f32>, @location(0) tint: vec4<f32> };
+@vertex fn vs_main(@location(0) position: vec3<f32>, instance: InstanceInput) -> Out {
+    var out: Out;
+    out.clip = frame.view_proj * instance_model(instance) * vec4<f32>(position, 1.0);
+    out.tint = instance.tint;
+    return out;
+}
+@fragment fn fs_main(in: Out) -> @location(0) vec4<f32> {
+    return encode_output(params.color * in.tint);
+}
+";
+
 #[test]
 fn every_entry_point_checks_ownership_input_and_thread() {
     // The library itself, any thread.
@@ -96,6 +112,22 @@ fn every_entry_point_checks_ownership_input_and_thread() {
     assert_eq!(small[2], 0, "truncated and terminated");
     assert_eq!(last_error(), "", "no failure yet on this thread");
     assert!(w3d_host_now_ns() > 0);
+
+    // The shader prelude: the renderer's own, copied as the version string is.
+    let prelude = engine_render::shader::SHADER_PRELUDE;
+    // SAFETY: null with capacity 0 is allowed.
+    let len = unsafe { w3d_shader_prelude(null_mut(), 0) };
+    assert_eq!(len, prelude.len());
+    assert!(len > 0);
+    let mut copy = vec![0x55 as c_char; len + 1];
+    // SAFETY: a writable buffer of its length.
+    assert_eq!(
+        unsafe { w3d_shader_prelude(copy.as_mut_ptr(), copy.len()) },
+        len
+    );
+    let bytes: Vec<u8> = copy[..len].iter().map(|c| *c as u8).collect();
+    assert_eq!(String::from_utf8(bytes).unwrap(), prelude);
+    assert_eq!(copy[len], 0, "terminated");
 
     // Engines: null outputs, bad configurations, zero and unknown handles.
     // SAFETY: null output (refused before any write).
@@ -351,6 +383,23 @@ fn every_entry_point_checks_ownership_input_and_thread() {
             w3d_shader_create(a, null(), SHADER.as_ptr().cast(), SHADER.len(), &mut shader),
             W3D_STATUS_OK,
         );
+        // A shader written against the prelude that the library hands out validates.
+        let mut text = vec![0 as c_char; w3d_shader_prelude(null_mut(), 0) + 1];
+        let len = w3d_shader_prelude(text.as_mut_ptr(), text.len());
+        let mut source: Vec<u8> = text[..len].iter().map(|c| *c as u8).collect();
+        source.extend_from_slice(PRELUDE_BODY.as_bytes());
+        let mut with_prelude = 0;
+        expect(
+            w3d_shader_create(
+                a,
+                null(),
+                source.as_ptr().cast(),
+                source.len(),
+                &mut with_prelude,
+            ),
+            W3D_STATUS_OK,
+        );
+        expect(w3d_shader_destroy(a, with_prelude), W3D_STATUS_OK);
         let mut custom = material_desc(W3D_MATERIAL_KIND_CUSTOM);
         custom.shader = shader;
         let block = [0u8; 512];

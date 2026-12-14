@@ -162,6 +162,10 @@ fn refusal_code(refusal: Option<engine_ios::Refusal>) -> u32 {
 /// Drives the engine once per display refresh. `layer` is the hosting view's `CAMetalLayer`, or
 /// null. `W3D_STATUS_UNSUPPORTED` on platforms without `CAMetalLayer`.
 ///
+/// One live surface per process: a tick that does not own it (another engine, or another or a
+/// null layer) changes nothing of it and is refused with `W3D_REFUSAL_ALREADY_OPEN` (see the
+/// header for the details).
+///
 /// # Safety
 ///
 /// `layer` is null or a live object for the duration of the call (used only if it is a

@@ -469,6 +469,12 @@ impl Settle {
         self.interval
     }
 
+    /// Changes the interval and keeps the activation: the new interval is measured from the same
+    /// moment the app became active, so a debounce configured after an activation still ends.
+    pub fn set_interval(&mut self, interval_ns: u64) {
+        self.interval = interval_ns;
+    }
+
     /// The app became active, which it was not. Call on every transition into
     /// [`Phase::Active`]; this restarts the interval.
     pub fn activated(&mut self, now: Nanos) {
@@ -723,6 +729,23 @@ mod tests {
         let mut immediate = Settle::new(0);
         immediate.activated(at(5));
         assert_eq!(immediate.settled(Phase::Active, at(5)), Some(at(5)));
+    }
+
+    #[test]
+    fn a_new_interval_is_measured_from_the_same_activation() {
+        let mut settle = Settle::new(50);
+        settle.activated(at(100));
+        settle.set_interval(200);
+        assert_eq!(settle.interval(), 200);
+        assert_eq!(settle.settled(Phase::Active, at(299)), None);
+        assert_eq!(settle.settled(Phase::Active, at(300)), Some(at(300)));
+        let mut before = Settle::new(50);
+        before.set_interval(10);
+        assert_eq!(
+            before.settled(Phase::Active, at(1000)),
+            None,
+            "never active"
+        );
     }
 
     fn give_up() -> Instant {

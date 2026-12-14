@@ -416,6 +416,17 @@ pub(crate) fn close(mail: &Mailbox, reason: CloseReason, now: impl Fn() -> Nanos
     }
 }
 
+/// Why a tick that does not own the live generation opens nothing: the refusals of [`may_open`]
+/// that concern the host as a whole (halted, detaching) or say that an epoch is open; anything
+/// else about the live generation's own reopening reads as [`Refusal::Open`], since a surface
+/// is attached and only its owner may use it.
+fn foreign_refusal(conditions: &OpenConditions, retries: &SurfaceRetries) -> Refusal {
+    match may_open(conditions, retries) {
+        Err(refusal @ (Refusal::Open | Refusal::Halted | Refusal::Detaching)) => refusal,
+        _ => Refusal::Open,
+    }
+}
+
 /// Runs `body`, and turns a panic into `failure`. A panic on the UI thread is sticky: the host
 /// reports [`Halt::Failed`] from then on, and opens nothing more.
 ///
@@ -445,11 +456,20 @@ pub(crate) trait Layer {
     fn address(&self) -> *const c_void;
 }
 
-/// The current generation and the retain of its layer.
+/// The current generation, the retain of its layer, and the painter it was attached with.
 #[derive(Debug)]
 pub(crate) struct Entry<R> {
     generation: u64,
     layer: R,
+    painter: PainterId,
+}
+
+impl<R: Layer> Entry<R> {
+    /// Whether a tick with `layer` and `painter` is the one that owns this generation: the same
+    /// layer, attached with the same painter.
+    fn owned_by(&self, layer: *mut c_void, painter: PainterId) -> bool {
+        self.layer.address() == layer.cast_const() && self.painter == painter
+    }
 }
 
 /// The UI thread's own state.
@@ -488,12 +508,13 @@ impl<R: Layer> Ui<R> {
         }
     }
 
-    /// The first configuration stays.
+    /// The first configuration stays. It may follow phase reports: the activation already
+    /// recorded is kept, and the configured settle interval is measured from it.
     pub(crate) fn configure(&mut self, config: HostConfig) -> bool {
         if self.config.is_some() {
             return false;
         }
-        self.settle = Settle::new(config.settle_ns);
+        self.settle.set_interval(config.settle_ns);
         self.mail.set_render_mode(config.render_mode);
         self.config = Some(config);
         true
@@ -553,6 +574,12 @@ impl<R: Layer> Ui<R> {
     /// One display-link tick: detaches a lost generation, retires one the host detached itself,
     /// opens the next epoch if it may, posts the view's size and wakes the render thread.
     /// `retain` takes the layer's retain; `spawn` starts the render thread.
+    ///
+    /// One surface is live per process. A tick that does not own the current generation (another
+    /// layer, a null one, or another painter) is only refused: with [`Refusal::Open`], or
+    /// [`Refusal::Halted`] / [`Refusal::Detaching`] when those apply. It posts no size, scale or
+    /// frame request, so the live surface keeps rendering as its owner's ticks say; once that
+    /// generation is detached and destroyed, the same tick may open a generation of its own.
     pub(crate) fn tick(
         &mut self,
         candidate: Option<(*mut c_void, View)>,
@@ -588,13 +615,23 @@ impl<R: Layer> Ui<R> {
             closed_out: self.mail.closed_out(),
             halt: self.halt(),
         };
-        let opened = may_open(&conditions, &self.retries).and_then(|()| {
-            let layer = candidate.map_or(null_mut(), |(layer, _)| layer);
-            self.open(layer, painter, retain, spawn)
-        });
-        self.post_geometry(candidate, scale);
-        if self.mail.gate.word().is_open() && self.mail.render_mode() == RenderMode::Continuous {
-            self.mail.request_frame();
+        let layer = candidate.map_or(null_mut(), |(layer, _)| layer);
+        let foreign = self
+            .entry
+            .as_ref()
+            .is_some_and(|entry| !entry.owned_by(layer, painter));
+        let opened = if foreign {
+            Err(foreign_refusal(&conditions, &self.retries))
+        } else {
+            may_open(&conditions, &self.retries)
+                .and_then(|()| self.open(layer, painter, retain, spawn))
+        };
+        if !foreign {
+            self.post_geometry(candidate, scale);
+            let open = self.mail.gate.word().is_open();
+            if open && self.mail.render_mode() == RenderMode::Continuous {
+                self.mail.request_frame();
+            }
         }
         self.wake();
         let status = self.status();
@@ -635,9 +672,10 @@ impl<R: Layer> Ui<R> {
         spawn: impl FnOnce() -> Option<Thread>,
     ) -> Result<u64, Refusal> {
         match &self.entry {
-            // Another view waits until this generation is detached.
-            Some(entry) if entry.layer.address() != layer.cast_const() => {
-                return Err(Refusal::NoView);
+            // Another view or painter waits until this generation is detached (`tick` refuses
+            // it before this; checked again so that no path can attach it).
+            Some(entry) if !entry.owned_by(layer, painter) => {
+                return Err(Refusal::Open);
             }
             Some(_) => {}
             None => {
@@ -657,20 +695,19 @@ impl<R: Layer> Ui<R> {
                 self.entry = Some(Entry {
                     generation: self.last,
                     layer: retained,
+                    painter,
                 });
             }
         }
         self.mail.gate.open().ok_or(Refusal::Open)
     }
 
-    /// The size of this generation's view, or zero: nothing is acquired for a hidden one.
+    /// The size of this generation's view, or zero: nothing is acquired for a hidden one, or
+    /// while it is detaching. Only the owner's tick (or one with no generation) posts.
     fn post_geometry(&self, candidate: Option<(*mut c_void, View)>, scale: f32) {
-        let ours = |layer: *mut c_void| {
-            let entry = self.entry.as_ref().filter(|_| !self.detaching);
-            entry.is_some_and(|entry| entry.layer.address() == layer.cast_const())
-        };
+        let attached = self.entry.is_some() && !self.detaching;
         let size = match candidate {
-            Some((layer, view)) if ours(layer) && view.shows() => view.size,
+            Some((_, view)) if attached && view.shows() => view.size,
             _ => (0, 0),
         };
         let scale = if scale.is_finite() && scale > 0.0 {

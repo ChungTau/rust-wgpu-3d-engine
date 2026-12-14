@@ -15,6 +15,15 @@ final class EngineTests: XCTestCase {
         XCTAssertGreaterThan(EngineHost.now, 0)
     }
 
+    func testACustomShaderWrittenAgainstThePreludeValidates() throws {
+        let engine = try Engine()
+        let shader = try engine.makeShader(wgsl: testShaderSource, name: "prelude")
+        try engine.destroy(shader)
+        // Without the prelude the same body does not validate: it uses the prelude's names.
+        let body = String(testShaderSource.dropFirst(ShaderSource.prelude.count))
+        assertEngineError(.shaderError) { try engine.makeShader(wgsl: body, name: "bare") }
+    }
+
     func testEngineCreateAndDestroy() throws {
         var engine: Engine? = try Engine(configuration: EngineConfiguration(sampleCount: 1))
         let raw = try XCTUnwrap(engine?.rawHandle)

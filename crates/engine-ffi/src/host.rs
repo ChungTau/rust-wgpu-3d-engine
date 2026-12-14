@@ -135,8 +135,10 @@ fn no_host() -> Outcome {
     ))
 }
 
-/// Configures the host, once, before the first tick. `config` may be null for the defaults.
-/// `W3D_STATUS_REFUSED` if the host is configured already.
+/// Configures the host, once, before the first tick (which configures the defaults otherwise).
+/// `config` may be null for the defaults. `W3D_STATUS_REFUSED` if the host is configured
+/// already. Phase reports may come before it: the settle interval is measured from the last
+/// activation, whenever it was reported.
 ///
 /// # Safety
 ///

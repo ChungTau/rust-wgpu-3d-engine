@@ -6,12 +6,13 @@
 //! real Metal device, not what iOS does around the lifecycle.
 #![cfg(target_vendor = "apple")]
 
-use std::ffi::c_char;
-use std::ptr::null;
+use std::ffi::{c_char, c_void};
+use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use engine_ffi::*;
 use objc2::rc::Retained;
+use objc2::{msg_send, Encode, Encoding};
 use objc2_quartz_core::CAMetalLayer;
 
 const TICK: Duration = Duration::from_millis(16);
@@ -68,6 +69,76 @@ fn translation(x: f32, y: f32, z: f32) -> [f32; 16] {
     ]
 }
 
+/// `CGSize` on 64-bit Apple platforms.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Size {
+    width: f64,
+    height: f64,
+}
+
+// SAFETY: the layout and encoding of `CGSize` with 64-bit `CGFloat`.
+unsafe impl Encode for Size {
+    const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+}
+
+/// The layer's drawable size in pixels, as the render thread configured it through wgpu.
+fn drawable_size(layer: &CAMetalLayer) -> (u32, u32) {
+    // SAFETY: `drawableSize` is a CAMetalLayer property of this type.
+    let size: Size = unsafe { msg_send![layer, drawableSize] };
+    (size.width as u32, size.height as u32)
+}
+
+fn retain_count(layer: &CAMetalLayer) -> usize {
+    // SAFETY: a method of NSObject, with its type.
+    unsafe { msg_send![layer, retainCount] }
+}
+
+fn pointer(layer: &CAMetalLayer) -> *mut c_void {
+    (layer as *const CAMetalLayer).cast_mut().cast()
+}
+
+fn small_size(view: &W3DViewState) -> (u32, u32) {
+    (view.width_px, view.height_px)
+}
+
+fn view(width_px: u32, height_px: u32) -> W3DViewState {
+    W3DViewState {
+        width_px,
+        height_px,
+        scale: 2.0,
+        in_window: 1,
+        hidden: 0,
+        reserved: [0; 2],
+    }
+}
+
+/// The world-space ray through a pixel.
+fn screen_ray(engine: W3DEngine, x: f32, y: f32) -> ([f32; 3], [f32; 3]) {
+    let (mut origin, mut direction) = ([0.0f32; 3], [0.0f32; 3]);
+    // SAFETY: two outputs of 3 floats.
+    ok(unsafe { w3d_camera_screen_ray(engine, x, y, origin.as_mut_ptr(), direction.as_mut_ptr()) });
+    (origin, direction)
+}
+
+#[track_caller]
+fn assert_near(actual: [f32; 3], expected: [f32; 3], what: &str) {
+    let close = actual
+        .iter()
+        .zip(expected)
+        .all(|(a, e)| (a - e).abs() < 1e-4);
+    assert!(close, "{what}: {actual:?}, expected {expected:?}");
+}
+
+/// The unit direction through normalized device coordinates `(x, y)` of a camera at +Z looking
+/// down -Z with a vertical field of view of 1 radian.
+fn expected_direction(x: f32, y: f32, aspect: f32) -> [f32; 3] {
+    let t = 0.5f32.tan();
+    let v = [x * t * aspect, y * t, -1.0];
+    let n = v.iter().map(|c| c * c).sum::<f32>().sqrt();
+    [v[0] / n, v[1] / n, v[2] / n]
+}
+
 struct App {
     layer: Retained<CAMetalLayer>,
     engine: W3DEngine,
@@ -77,10 +148,16 @@ struct App {
 
 impl App {
     fn tick(&mut self) -> W3DTick {
+        let layer = pointer(&self.layer);
+        let view = self.view;
+        self.tick_with(layer, &view)
+    }
+
+    /// A tick with any layer (or null) and view.
+    fn tick_with(&mut self, layer: *mut c_void, view: &W3DViewState) -> W3DTick {
         let mut tick = W3DTick::default();
-        let layer = Retained::as_ptr(&self.layer).cast_mut().cast();
-        // SAFETY: the layer is alive across the call; valid view and output.
-        ok(unsafe { w3d_engine_tick(self.engine, layer, &self.view, &mut tick) });
+        // SAFETY: the layer is null or alive across the call; valid view and output.
+        ok(unsafe { w3d_engine_tick(self.engine, layer, view, &mut tick) });
         self.ticks += 1;
         tick
     }
@@ -460,21 +537,45 @@ fn an_application_drives_the_engine_through_the_c_abi_on_metal() {
     assert!(stats.triangles > 1000);
     assert_eq!(app.poll_error(), None);
 
-    // Screen-space calls use the tick's view size.
-    let (mut origin, mut direction) = ([0.0f32; 3], [0.0f32; 3]);
-    // SAFETY: two outputs of 3 floats.
+    // Screen-space calls use the tick's view size, and follow it when it changes (a rotation):
+    // the ray through the centre is the camera's forward direction, the rays through the
+    // corners spread with the view's aspect ratio. The drawable follows the view as well, and
+    // every frame's projection takes its aspect ratio from the drawable's size.
+    assert_eq!(drawable_size(&app.layer), (320, 240));
+    ok(w3d_camera_set_perspective(engine, 1.0, 0.1, 100.0));
+    // SAFETY: 3 floats each.
     ok(unsafe {
-        w3d_camera_screen_ray(
+        w3d_camera_look_at(
             engine,
-            160.0,
-            120.0,
-            origin.as_mut_ptr(),
-            direction.as_mut_ptr(),
+            [0.0f32, 0.0, 5.0].as_ptr(),
+            [0.0f32; 3].as_ptr(),
+            [0.0f32, 1.0, 0.0].as_ptr(),
         )
     });
-    let length = direction.iter().map(|v| v * v).sum::<f32>().sqrt();
-    assert!((length - 1.0).abs() < 1e-4, "{direction:?}");
+    let first_layer = app.layer.clone();
+    for (width, height) in [(320u32, 240u32), (240, 320), (320, 240)] {
+        app.view = view(width, height);
+        app.until("resized", |_, _| {
+            drawable_size(&first_layer) == (width, height)
+        });
+        let (w, h, aspect) = (width as f32, height as f32, width as f32 / height as f32);
+        let what = format!("{width}x{height}");
+        let (origin, centre) = screen_ray(engine, w / 2.0, h / 2.0);
+        assert_near(origin, [0.0, 0.0, 5.0], &what);
+        assert_near(centre, [0.0, 0.0, -1.0], &format!("{what} centre"));
+        let (_, top_left) = screen_ray(engine, 0.0, 0.0);
+        assert_near(
+            top_left,
+            expected_direction(-1.0, 1.0, aspect),
+            &format!("{what} top left"),
+        );
+        let (_, bottom_right) = screen_ray(engine, w, h);
+        let expected = expected_direction(1.0, -1.0, aspect);
+        assert_near(bottom_right, expected, &format!("{what} bottom right"));
+    }
     ok(w3d_orbit_pan(engine, 10.0, -5.0));
+    // SAFETY: 3 floats.
+    ok(unsafe { w3d_orbit_frame_sphere(engine, [0.0f32; 3].as_ptr(), 2.5) });
 
     // On demand: an idle scene lets the display link stop and commits nothing.
     ok(w3d_host_set_render_mode(W3D_RENDER_MODE_ON_DEMAND));
@@ -537,13 +638,100 @@ fn an_application_drives_the_engine_through_the_c_abi_on_metal() {
     assert_eq!(d.missing_reason, 0);
     assert_eq!(app.poll_error(), None);
 
-    // Teardown: refused while the surface lives; detach; destroy once retired.
+    // One live surface per process: a second engine ticking its own layer, no layer, or a
+    // zero-sized view while the first is running is refused, retains nothing, and changes
+    // nothing of the live surface, which keeps presenting at its size. So does the first engine
+    // ticking with a layer that is not its surface's.
+    let mut second_engine = 0;
+    // SAFETY: null configuration (defaults) and a valid output.
+    ok(unsafe { w3d_engine_create(null(), &mut second_engine) });
+    let sphere_b = primitive(second_engine, W3D_PRIMITIVE_SPHERE, &[0.5]);
+    let unlit_b = material(
+        second_engine,
+        &base_material(W3D_MATERIAL_KIND_UNLIT, [0.9, 0.2, 0.2, 1.0]),
+    );
+    node(second_engine, sphere_b, unlit_b, translation(0.0, 0.0, 0.0));
+    let mut second = App {
+        layer: CAMetalLayer::new(),
+        engine: second_engine,
+        view: view(64, 48),
+        ticks: 0,
+    };
+    let second_layer = pointer(&second.layer);
+    let second_retains = retain_count(&second.layer);
+    let empty = view(0, 0);
+    let small = second.view;
+    // Continuous: the owner's every tick asks for a frame.
+    ok(w3d_host_set_render_mode(W3D_RENDER_MODE_CONTINUOUS));
+    let running = app.until("running", |tick, _| tick.state == W3D_SURFACE_STATE_RUNNING);
+    assert_eq!(running.surface, surface);
+    let before = status().presented;
+    const ROUNDS: u64 = 30;
+    for _ in 0..ROUNDS {
+        let own = app.tick();
+        assert_eq!(own.surface, surface);
+        let foreign = [
+            (
+                second.tick_with(second_layer, &small),
+                "another engine and layer",
+            ),
+            (
+                second.tick_with(null_mut(), &small),
+                "another engine, no layer",
+            ),
+            (
+                second.tick_with(second_layer, &empty),
+                "another engine, zero-sized view",
+            ),
+        ];
+        for (tick, what) in foreign {
+            assert_eq!(tick.refusal, W3D_REFUSAL_ALREADY_OPEN, "{what}: {tick:?}");
+            assert_eq!((tick.opened, tick.surface), (0, 0), "{what}");
+            assert_eq!(tick.state, W3D_SURFACE_STATE_NONE, "{what}");
+            assert!(tick.wants_tick, "{what}: tick again later");
+        }
+        let own_elsewhere = app.tick_with(second_layer, &small);
+        assert_eq!(own_elsewhere.refusal, W3D_REFUSAL_ALREADY_OPEN);
+        assert_eq!((own_elsewhere.opened, own_elsewhere.surface), (0, surface));
+        std::thread::sleep(TICK);
+    }
+    let presented = status().presented - before;
+    println!("presented {presented} frames in {ROUNDS} rounds with a second engine ticking");
+    assert!(
+        presented >= ROUNDS / 2,
+        "the live surface kept presenting: {presented} frames in {ROUNDS} rounds"
+    );
+    // Deterministic: only foreign ticks, and a frame requested of the owner after them. A
+    // foreign tick that posted a size (or a size of zero) would stop or resize these frames.
+    let before = status().presented;
+    for _ in 0..ROUNDS {
+        second.tick_with(second_layer, &small);
+        second.tick_with(null_mut(), &empty);
+        app.tick_with(second_layer, &small);
+        ok(w3d_engine_request_frame(engine));
+        std::thread::sleep(TICK);
+    }
+    let requested = status().presented - before;
+    println!("presented {requested} requested frames in {ROUNDS} rounds of foreign ticks only");
+    assert!(
+        requested >= ROUNDS / 2,
+        "requested frames were presented: {requested} in {ROUNDS} rounds"
+    );
+    assert_eq!(status().surface, surface);
+    assert_eq!(drawable_size(&app.layer), (320, 240), "at its own size");
+    assert_eq!(retain_count(&second.layer), second_retains, "not retained");
+
+    // Teardown: refused while the surface lives; detach; destroy once retired. The second
+    // engine, ticking all along, is told that the surface is detaching.
     assert_eq!(w3d_engine_destroy(engine), W3D_STATUS_REFUSED);
     ok(w3d_surface_detach(surface));
     let mut result = W3D_DESTROY_REFUSED;
     let start = Instant::now();
     while result == W3D_DESTROY_REFUSED {
         app.tick();
+        let waiting = second.tick();
+        assert_eq!(waiting.refusal, W3D_REFUSAL_DETACHING, "{waiting:?}");
+        assert_eq!(waiting.opened, 0);
         // SAFETY: a valid output.
         ok(unsafe { w3d_surface_destroy(surface, &mut result) });
         assert!(start.elapsed() < BOUND, "never retired");
@@ -558,6 +746,38 @@ fn an_application_drives_the_engine_through_the_c_abi_on_metal() {
     assert_eq!(w3d_surface_detach(surface), W3D_STATUS_INVALID_HANDLE);
     let end = diagnostics();
     ok(w3d_engine_destroy(engine));
+
+    // Now the second engine opens a surface of its own, on its layer, at its size.
+    let mut second_surface = 0;
+    second.until("second surface", |tick, status| {
+        if tick.opened != 0 {
+            second_surface = tick.opened;
+        }
+        tick.surface != 0 && status.presented >= 5
+    });
+    assert_ne!(second_surface, 0);
+    assert_ne!(second_surface, surface, "surface handles are never reused");
+    assert_eq!(drawable_size(&second.layer), small_size(&small));
+    assert_eq!(second.poll_error(), None);
+    ok(w3d_surface_detach(second_surface));
+    let mut result = W3D_DESTROY_REFUSED;
+    let start = Instant::now();
+    while result == W3D_DESTROY_REFUSED {
+        second.tick_with(null_mut(), &view(0, 0));
+        // SAFETY: a valid output.
+        ok(unsafe { w3d_surface_destroy(second_surface, &mut result) });
+        assert!(start.elapsed() < BOUND, "the second surface never retired");
+        std::thread::sleep(TICK);
+    }
+    assert_eq!(result, W3D_DESTROY_RETIRED);
+    assert_eq!(retain_count(&second.layer), second_retains, "released");
+    ok(w3d_engine_destroy(second_engine));
+    let after_second = diagnostics();
+    summary("second", &after_second);
+    assert_eq!(after_second.commits_after_close, 0);
+    assert_eq!(after_second.commits_outside_sections, 0);
+    assert_eq!(after_second.surfaces_retained, 0);
+    assert_eq!(after_second.halt, W3D_HALT_NONE);
 
     // Dead handles afterwards.
     let mut tick = W3DTick::default();

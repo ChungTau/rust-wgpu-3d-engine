@@ -145,6 +145,10 @@ typedef enum W3DHalt {
 /** Why a tick did not open a surface. */
 typedef enum W3DRefusal {
     W3D_REFUSAL_NONE = 0,
+    /**
+     * A surface is open already: this engine's own (nothing to open), or, for a tick that does
+     * not own the live surface, the surface of another layer or engine (see w3d_engine_tick).
+     */
     W3D_REFUSAL_ALREADY_OPEN = 1,
     W3D_REFUSAL_HALTED = 2,
     W3D_REFUSAL_DETACHING = 3,
@@ -554,13 +558,27 @@ size_t w3d_version_string(char *buf, size_t cap);
  */
 size_t w3d_last_error_message(char *buf, size_t cap);
 
+/**
+ * Copies the WGSL prelude for custom material shaders into `buf`, as w3d_version_string does,
+ * and returns its full length. The prelude declares the engine's frame globals
+ * (@group(0) @binding(0)), the per-instance vertex inputs (locations 11..15) and the helpers of
+ * the built-in shaders. The engine prepends nothing to a custom shader: begin the source given
+ * to w3d_shader_create with this text. Any thread.
+ */
+size_t w3d_shader_prelude(char *buf, size_t cap);
+
 /* ------------------------------------------------------------------------------------------
  * Host: process-wide lifecycle. One surface can be live at a time.
  * ---------------------------------------------------------------------------------------- */
 
 /**
- * Sets the host's configuration. Optional; must come before the first w3d_engine_tick.
- * Returns W3D_STATUS_REFUSED if the host is already configured. `config` may be null.
+ * Sets the host's configuration, once per process. Optional: the first w3d_engine_tick
+ * configures the defaults (keeping the render mode chosen with w3d_host_set_render_mode), and
+ * a later call returns W3D_STATUS_REFUSED, as does a second call. `config` may be null.
+ *
+ * It may come before or after w3d_host_app_phase reports: the settle interval is measured from
+ * the moment the application last became ACTIVE, whenever that was reported, so configuring
+ * after an ACTIVE report neither restarts nor cancels the debounce.
  */
 W3DStatus w3d_host_configure(const W3DHostConfig *config);
 
@@ -616,6 +634,23 @@ W3DStatus w3d_engine_destroy(W3DEngine engine);
  * tick opens a surface on the layer and retains the layer; `out_tick->opened` then names it.
  * The caller must keep the view alive until w3d_surface_destroy retires that surface, and
  * must never change the layer's drawable size itself.
+ *
+ * One live surface per process. The live surface belongs to the engine whose tick opened it,
+ * on that layer; only ticks of that engine with that layer post its size and visibility (a
+ * hidden, window-less or zero-sized view of the owner stops its drawing). Any other tick (of
+ * another engine, or of the owner with another layer or a null one) never changes the live
+ * surface's size, visibility or engine, retains nothing and opens nothing, whatever its view:
+ * its `refusal` is W3D_REFUSAL_ALREADY_OPEN (or, while no epoch is open, W3D_REFUSAL_HALTED if
+ * the host is halted and W3D_REFUSAL_DETACHING while the live surface is being detached). For
+ * another engine it also returns `out_tick->surface` 0, `state` W3D_SURFACE_STATE_NONE and
+ * `wants_tick` true: that engine should keep ticking, or tick again later; once
+ * w3d_surface_destroy has retired the live surface, its next tick can open a surface of its
+ * own. (The owner's own ticks without its layer, for example while its detached surface is
+ * being retired, still report its surface and state.)
+ *
+ * The view's size, when its width and height are not zero, is also recorded for this engine's
+ * screen-space functions (w3d_orbit_pan, w3d_camera_screen_ray, w3d_orbit_frame_sphere),
+ * whether or not this engine owns the live surface.
  *
  * Returns W3D_STATUS_UNSUPPORTED on platforms without CAMetalLayer.
  */
@@ -753,16 +788,30 @@ W3DStatus w3d_orbit_set_limits(W3DEngine engine, float min_distance, float max_d
                                float min_pitch, float max_pitch);
 /** Rotates around the target by the given angles and applies the result to the camera. */
 W3DStatus w3d_orbit_rotate(W3DEngine engine, float delta_yaw, float delta_pitch);
-/** Moves the target so that it follows a drag of the given number of pixels on screen. */
+/**
+ * Moves the target so that it follows a drag of the given number of pixels on screen, using
+ * the view size of this engine's most recent tick that had one. Returns W3D_STATUS_REFUSED,
+ * changing nothing, until a w3d_engine_tick of this engine has seen a view with a non-zero
+ * width and height.
+ */
 W3DStatus w3d_orbit_pan(W3DEngine engine, float delta_x_px, float delta_y_px);
 /** Zooms by a factor: above 1 moves closer. */
 W3DStatus w3d_orbit_zoom(W3DEngine engine, float factor);
-/** Frames a sphere so that it fills the view. */
+/**
+ * Frames a sphere so that it fills the view, once (a later resize does not frame it again).
+ * The aspect ratio (width / height) used is that of the view size of this engine's most
+ * recent tick that had one; before any w3d_engine_tick of this engine has seen a view with a
+ * non-zero width and height it is 1, as for a square view (call it again after the first
+ * tick to frame for the real view). Never refused for want of a view size. The projection's
+ * aspect ratio itself always follows the view: every frame is drawn with the drawable's size.
+ */
 W3DStatus w3d_orbit_frame_sphere(W3DEngine engine, const float center[3], float radius);
 
 /**
- * Computes the world-space ray through a pixel of the view (as of the last tick's size).
- * Writes the origin and the unit direction.
+ * Computes the world-space ray through a pixel of the view, with the view size of this
+ * engine's most recent tick that had one (so after a rotation or resize, the next tick's).
+ * Writes the origin and the unit direction. Returns W3D_STATUS_REFUSED, writing nothing,
+ * until a w3d_engine_tick of this engine has seen a view with a non-zero width and height.
  */
 W3DStatus w3d_camera_screen_ray(W3DEngine engine, float x_px, float y_px, float out_origin[3],
                                 float out_direction[3]);

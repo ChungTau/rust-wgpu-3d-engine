@@ -74,11 +74,23 @@ impl Rig {
     }
 
     fn tick_with(&mut self, layer: &FakeLayer, view: View, ms: u64) -> Ticked {
-        let candidate = Some((layer.pointer(), view));
-        let layer = layer.clone();
+        self.tick_as(Some(layer), view, PainterId(1), 3.0, ms)
+    }
+
+    /// A tick with any layer (or none), painter and scale.
+    fn tick_as(
+        &mut self,
+        layer: Option<&FakeLayer>,
+        view: View,
+        painter: PainterId,
+        scale: f32,
+        ms: u64,
+    ) -> Ticked {
+        let candidate = layer.map(|layer| (layer.pointer(), view));
+        let layer = layer.cloned();
         let spawn = || Some(std::thread::current());
         self.ui
-            .tick(candidate, 3.0, PainterId(1), at(ms), || Some(layer), spawn)
+            .tick(candidate, scale, painter, at(ms), || layer, spawn)
     }
 
     fn tick(&mut self, ms: u64) -> Ticked {
@@ -198,17 +210,168 @@ fn a_background_tick_does_not_ask_for_more_ticks() {
 }
 
 #[test]
-fn another_view_waits_for_the_detach() {
+fn configuring_after_an_activation_keeps_it() {
+    let mail = mailbox();
+    let mut ui: Ui<FakeLayer> = Ui::new(mail);
+    ui.phase(Phase::Active, at(0));
+    let config = HostConfig {
+        settle_ns: 100 * MS,
+        ..HostConfig::default()
+    };
+    assert!(ui.configure(config));
+    let layer = FakeLayer::new();
+    let mut tick = |ms| {
+        let candidate = Some((layer.pointer(), VIEW));
+        let retain = || Some(layer.clone());
+        ui.tick(candidate, 1.0, PainterId(1), at(ms), retain, || {
+            Some(std::thread::current())
+        })
+    };
+    let early = tick(99);
+    assert_eq!(early.refusal, Some(Refusal::Unsettled));
+    assert!(early.wants_tick, "settling: keep ticking");
+    let settled = tick(100);
+    assert_eq!(
+        (settled.opened, settled.refusal),
+        (1, None),
+        "the configured interval, measured from the activation before it"
+    );
+}
+
+#[test]
+fn configuring_before_the_activation_measures_from_the_activation() {
+    let mail = mailbox();
+    let mut ui: Ui<FakeLayer> = Ui::new(mail);
+    let config = HostConfig {
+        settle_ns: 100 * MS,
+        ..HostConfig::default()
+    };
+    assert!(ui.configure(config));
+    let layer = FakeLayer::new();
+    let tick = |ui: &mut Ui<FakeLayer>, ms| {
+        let candidate = Some((layer.pointer(), VIEW));
+        let retain = || Some(layer.clone());
+        ui.tick(candidate, 1.0, PainterId(1), at(ms), retain, || {
+            Some(std::thread::current())
+        })
+    };
+    let inactive = tick(&mut ui, 500);
+    assert_eq!(inactive.refusal, Some(Refusal::Unsettled));
+    assert!(!inactive.wants_tick, "not active: nothing to wait for");
+    ui.phase(Phase::Active, at(1_000));
+    assert_eq!(tick(&mut ui, 1_099).refusal, Some(Refusal::Unsettled));
+    assert_eq!(tick(&mut ui, 1_100).opened, 1);
+}
+
+#[test]
+fn a_tick_that_does_not_own_the_live_surface_changes_nothing_of_it() {
+    let mut rig = Rig::active();
+    let owner = rig.layer.clone();
+    assert_eq!(rig.tick(50).opened, 1);
+    assert!(rig.mail.take_request());
+    let other = FakeLayer::new();
+    let small = View {
+        size: (64, 48),
+        ..VIEW
+    };
+    let empty = View {
+        size: (0, 0),
+        ..VIEW
+    };
+    let hidden = View {
+        hidden: true,
+        ..VIEW
+    };
+    let foreign = [
+        (
+            Some(&other),
+            small,
+            PainterId(2),
+            "another layer and painter",
+        ),
+        (Some(&other), small, PainterId(1), "another layer"),
+        (Some(&owner), small, PainterId(2), "another painter"),
+        (None, small, PainterId(1), "no layer"),
+        (None, empty, PainterId(2), "no layer, no size"),
+        (Some(&other), empty, PainterId(2), "a zero-sized view"),
+        (Some(&other), hidden, PainterId(2), "a hidden view"),
+    ];
+    for (ms, (layer, view, painter, what)) in (60..).zip(foreign) {
+        let ticked = rig.tick_as(layer, view, painter, 1.5, ms);
+        assert_eq!(
+            (ticked.opened, ticked.refusal, ticked.handle),
+            (0, Some(Refusal::Open), 1),
+            "{what}"
+        );
+        assert!(ticked.wants_tick, "{what}: a surface is live, tick again");
+        assert_eq!(rig.mail.geometry(), VIEW.size, "{what}: the size stays");
+        assert_eq!(rig.mail.scale(), 3.0, "{what}: the scale stays");
+        assert!(!rig.mail.take_request(), "{what}: no frame is asked for");
+        assert_eq!(rig.mail.painter(), PainterId(1), "{what}");
+        assert_eq!(
+            rig.mail.layer().map(NonNull::as_ptr),
+            Some(owner.pointer()),
+            "{what}"
+        );
+        assert!(
+            rig.mail.gate.word().is_open(),
+            "{what}: the epoch stays open"
+        );
+    }
+    assert_eq!(other.retains(), 1, "never retained");
+    // The owner's own ticks still post its size and visibility.
+    let resized = View {
+        size: (400, 300),
+        ..VIEW
+    };
+    assert_eq!(
+        rig.tick_with(&owner, resized, 80).refusal,
+        Some(Refusal::Open)
+    );
+    assert_eq!(rig.mail.geometry(), (400, 300));
+    rig.tick_with(&owner, hidden, 81);
+    assert_eq!(rig.mail.geometry(), (0, 0), "hidden by its owner");
+}
+
+#[test]
+fn another_view_waits_for_the_detach_and_then_opens_its_own() {
     let mut rig = Rig::active();
     rig.tick(50);
     rig.ui.phase(Phase::Inactive, at(60));
     rig.closed_out();
     rig.ui.phase(Phase::Active, at(70));
     let other = FakeLayer::new();
-    let ticked = rig.tick_with(&other, VIEW, 200);
-    assert_eq!((ticked.refusal, ticked.handle), (Some(Refusal::NoView), 1));
+    let small = View {
+        size: (64, 48),
+        ..VIEW
+    };
+    // The gate is closed, and the owner would reopen it: the other view is still refused.
+    let ticked = rig.tick_as(Some(&other), small, PainterId(2), 2.0, 200);
+    assert_eq!((ticked.refusal, ticked.handle), (Some(Refusal::Open), 1));
+    assert!(ticked.wants_tick);
     assert_eq!(other.retains(), 1);
-    assert_eq!(rig.mail.geometry(), (0, 0), "nothing to draw on");
+    assert_eq!(rig.mail.geometry(), VIEW.size, "the owner's size stays");
+    assert!(!rig.mail.gate.word().is_open(), "nothing opened");
+    // Detaching: the other view is told so.
+    rig.ui.detach(1, at(210));
+    let ticked = rig.tick_as(Some(&other), small, PainterId(2), 2.0, 220);
+    assert_eq!(ticked.refusal, Some(Refusal::Detaching));
+    // Dropped and destroyed: the other view opens a generation of its own.
+    rig.closed_out();
+    rig.mail.set_state(State::Dropped);
+    let (destroyed, entry) = rig.ui.destroy(1);
+    assert_eq!(destroyed, Destroyed::Retired);
+    drop(entry);
+    let ticked = rig.tick_as(Some(&other), small, PainterId(2), 2.0, 230);
+    assert_eq!((ticked.opened, ticked.handle), (2, 2));
+    assert_eq!(other.retains(), 2);
+    assert_eq!(rig.mail.painter(), PainterId(2));
+    assert_eq!(rig.mail.geometry(), small.size);
+    assert_eq!(rig.mail.scale(), 2.0);
+    // Now the first view is the foreign one.
+    let ticked = rig.tick_with(&rig.layer.clone(), VIEW, 240);
+    assert_eq!(ticked.refusal, Some(Refusal::Open));
+    assert_eq!(rig.mail.geometry(), small.size);
 }
 
 #[test]

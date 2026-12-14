@@ -6,8 +6,9 @@ import WGPU3DEngineFFI
 ///
 /// * **Owner.** The hosting view whose tick opened the live surface is held strongly until the
 ///   surface is detached: the library retained its layer, and the view (the layer's delegate)
-///   must outlive it. Other views do not tick while an owner exists (they would post a size of
-///   zero for the owner's surface); they wait, and are woken when the owner lets go.
+///   must outlive it. Other views do not tick while an owner exists: the library would only
+///   refuse them (`W3D_REFUSAL_ALREADY_OPEN`, leaving the owner's surface untouched), so they
+///   pause their display links instead, and are woken when the owner lets go.
 /// * **Reaper.** A detached surface moves here together with strong references to its engine and
 ///   its view. A timer on the main run loop ticks the engine without a layer and polls
 ///   `w3d_surface_destroy` until the surface retires, then lets go of both. If that was the last

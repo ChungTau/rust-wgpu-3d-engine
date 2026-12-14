@@ -1,4 +1,4 @@
-//! Library: version and the last error. Any thread.
+//! Library: version, the shader prelude and the last error. Any thread.
 use std::ffi::c_char;
 
 use crate::guard::{copy_string, last_error};
@@ -20,6 +20,19 @@ pub extern "C" fn w3d_abi_version() -> u32 {
 pub unsafe extern "C" fn w3d_version_string(buf: *mut c_char, cap: usize) -> usize {
     // SAFETY: forwarded.
     unsafe { copy_string(env!("CARGO_PKG_VERSION"), buf, cap) }
+}
+
+/// Copies the WGSL prelude that custom material shaders are written against
+/// ([`engine_render::shader::SHADER_PRELUDE`], the one source of it) into `buf`, as
+/// [`w3d_version_string`] does, and returns its full length. Any thread.
+///
+/// # Safety
+///
+/// `buf` is null or valid for writes of `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn w3d_shader_prelude(buf: *mut c_char, cap: usize) -> usize {
+    // SAFETY: forwarded.
+    unsafe { copy_string(engine_render::shader::SHADER_PRELUDE, buf, cap) }
 }
 
 /// Copies the calling thread's most recent failure message into `buf`, as

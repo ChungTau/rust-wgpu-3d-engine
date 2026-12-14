@@ -605,7 +605,8 @@ pub struct OpenConditions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum Refusal {
-    /// The gate is open already.
+    /// The gate is open already, or (to a tick that does not own it) a generation of another
+    /// layer or painter is attached: one surface per process.
     Open = 1,
     /// The render thread or the UI thread is halted.
     Halted = 2,

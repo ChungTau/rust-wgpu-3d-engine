@@ -115,9 +115,9 @@ public enum EngineHost {
     private static var configured = false
     private static var currentRenderMode = RenderMode.continuous
 
-    /// Sets the host's configuration, once per process. Optional; call it before creating the
-    /// first ``Engine`` and before reporting any phase: the package configures the defaults at
-    /// that point otherwise. Throws ``EngineError/Code-swift.enum/refused`` if the host is
+    /// Sets the host's configuration, once per process. Optional; call it before the package
+    /// reports the first phase or ticks the first engine, which configure the defaults
+    /// otherwise. Throws ``EngineError/Code-swift.enum/refused`` if the host is
     /// already configured.
     public static func configure(_ configuration: HostConfiguration) throws {
         var config = W3DHostConfig()
@@ -132,9 +132,10 @@ public enum EngineHost {
 
     /// Configures the defaults unless the application configured the host already.
     ///
-    /// Called before the first phase report and before every tick. The library resets its
-    /// activation debounce when it is configured, so a configuration that followed an ACTIVE
-    /// phase report would leave the host unsettled until the next activation.
+    /// Called before the first phase report and before every tick. The order does not matter to
+    /// the library (it measures the settle interval from the last activation, whether that was
+    /// reported before or after the configuration); configuring first simply fixes the host's
+    /// settings before anything else reaches it.
     static func ensureConfigured() {
         guard !configured else { return }
         configured = true

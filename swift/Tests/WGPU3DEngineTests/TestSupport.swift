@@ -30,14 +30,6 @@ func pump(timeout: TimeInterval, slice: TimeInterval = 0.008,
     return try body()
 }
 
-/// The repository root, found from this file's path; nil if the sources are not on disk.
-func repositoryRoot(file: String = #filePath) -> URL? {
-    var url = URL(fileURLWithPath: file)
-    for _ in 0..<4 { url.deleteLastPathComponent() }
-    let marker = url.appendingPathComponent("Package.swift")
-    return FileManager.default.fileExists(atPath: marker.path) ? url : nil
-}
-
 /// Asserts that `body` throws an ``EngineError`` with `code` and a non-empty message.
 @MainActor
 func assertEngineError<T>(_ code: EngineError.Code, file: StaticString = #filePath,
