@@ -1,0 +1,175 @@
+//! # engine-ios
+//!
+//! Lifecycle and GPU-submission safety for driving a wgpu renderer from a UI thread on Apple
+//! platforms.
+//!
+//! iOS may terminate a process, or error its GPU work, if the process submits GPU commands after
+//! it entered the background; and freeing a surface or its layer while the GPU still uses them is
+//! a use-after-free. This crate contains the platform-independent logic that prevents both. It
+//! has no dependencies and is tested on every platform with injected time; the parts that touch
+//! wgpu, Metal and the layer build on it.
+//!
+//! ## Threads
+//!
+//! * **The UI thread** (on iOS, the main thread) receives lifecycle events and display-link
+//!   ticks. It never waits for the GPU, a drawable or the render thread, and holds no lock the
+//!   render thread takes: it changes atomics and wakes the render thread.
+//! * **The render thread** (one per process) owns every wgpu object and makes every wgpu call.
+//! * **Handler threads**, chosen by the GPU driver, run the scheduled and completed handlers of
+//!   command buffers. They write atomics of their own buffer's record and nothing else.
+//!
+//! ## Invariants
+//!
+//! 1. **One word admits all GPU work** ([`gate`]). Every commit-capable call runs inside a
+//!    [`Section`] that the render thread obtains from [`Gate::admit`] as its last step before the
+//!    call. The UI thread's [`Gate::close`] is the first effect of every event that must stop GPU
+//!    submission (resigning active, entering the background, detaching the view): a single atomic
+//!    `fetch_and` that cannot panic. Every admission is ordered before the close, which then sees
+//!    the section in progress, or after it and refused. A section admitted just before a close may
+//!    still finish its submit and the paired present; nothing else is committed afterwards.
+//! 2. **No stale work.** Each opening raises the epoch, and an admission names the epoch its
+//!    work began in: work begun before a close (for example, a drawable acquired before the app
+//!    resigned) can never be admitted after a later reopening.
+//! 3. **Acknowledge, then close out** ([`barrier::Barrier`]). The render thread acknowledges a
+//!    closed epoch only when no section runs and the UI thread has finished recording the close;
+//!    it closes the epoch out only once every command buffer in flight at that moment has
+//!    finished. The UI thread opens no new epoch before that ([`barrier::may_open`]), and only
+//!    after the app has been active without interruption for a debounce interval
+//!    ([`gate::Settle`]), which outlasts the brief spurious activation that locking a device can
+//!    produce.
+//! 4. **Release only on proof** ([`records`], [`ledger`]). An observed command queue records
+//!    every command buffer and its completion. A detached generation's surface is dropped, and
+//!    its layer released, only once every buffer it committed has completed (or ended with an
+//!    error, which is terminal). If any buffer may exist without a record, or a record can never
+//!    learn its buffer's end, the surface and layer are kept for the rest of the process and no
+//!    new generation starts. A timeout is never permission to free.
+//! 5. **Bounded work.** At most [`barrier::MAX_FRAMES_IN_FLIGHT`] frames are in flight, counted
+//!    from the records. When the records are nearly full, admission is refused and frames are
+//!    dropped rather than records of unfinished buffers given up.
+//! 6. **Failures stop, they do not retry blindly.** A lost device is rebuilt once per process; a
+//!    second loss is a failure. A lost surface is recreated at most twice per activation, with
+//!    backoff ([`barrier::SurfaceRetries`]). A missing drawable is retried a bounded number of
+//!    times ([`acquire::NoDrawablePolicy`]). The halt level ([`barrier::Halt`]) only gets worse,
+//!    except for a quarantine that ends when its late buffers finish.
+//!
+//! ## Modules
+//!
+//! * [`time`]: timestamps and the injectable clock.
+//! * [`gate`]: the admission word, the app phase and the activation debounce.
+//! * [`acquire`]: what to do with each result of acquiring a drawable.
+//! * [`records`]: the bookkeeping of every command buffer.
+//! * [`ledger`]: the render thread's interface to that bookkeeping, and a test fake.
+//! * [`barrier`]: the render thread's and the UI thread's decisions, and diagnostics.
+//! * `painters` (Apple platforms): two built-in painters, a clear colour and a triangle.
+//!
+//! On Apple platforms (iOS, and macOS for testing) the crate also has the host itself: the render
+//! thread, wgpu on Metal behind an observed command queue, and the functions below. Elsewhere it
+//! builds without them, and without dependencies.
+//!
+//! ## The host
+//!
+//! The host application calls, on the UI thread:
+//!
+//! * `configure(HostConfig)` once, then `app_phase(Phase)` at launch and on every phase change;
+//! * `close(CloseReason)` as the **first statement** of its handlers for resigning active,
+//!   entering the background, and the view leaving its window;
+//! * `tick(layer, View, scale, PainterId, now())` on every display-link tick, while
+//!   `Ticked::wants_tick` or `Status::live` says so;
+//! * `detach(handle)` when the view goes away for good, then `destroy(handle)` on later ticks until
+//!   it answers `Retired` or `RetiredWithError`;
+//! * `request_frame()`, `memory_warning()`, `set_render_mode(RenderMode)`, `status()` and
+//!   `diagnostics()` as it needs.
+//!
+//! What it draws comes from painters (`Painter`), registered from any thread with
+//! `register_painter`. Every call to a painter is made on the render thread. A painter's encode
+//! returns one command buffer, which the render thread submits; the painter's writes go through
+//! the `UploadSink` that it is given inside the frame's admitted section. It never sees the
+//! queue's submit, present or poll.
+//!
+//! ## The host application's contract
+//!
+//! The host relies on these, and cannot check most of them:
+//!
+//! 1. The view's `layerClass` is `CAMetalLayer`, and the layer is passed to every tick. A tick
+//!    with any other object opens nothing.
+//! 2. The layer's delegate (normally the view) returns `NSNull()` from `action(for:forKey:)`: no
+//!    implicit animation of the layer's properties, which the render thread changes.
+//! 3. Sizes are in pixels: the view's bounds times its content scale. The host passes the size to
+//!    the render thread, which sets the layer's `drawableSize` through wgpu. The UI side never
+//!    sets or reads `drawableSize` itself.
+//! 4. `close` is the first statement of the will-resign-active, did-enter-background and
+//!    view-left-window handlers, before anything else that could take time or fail. Nothing in
+//!    `close` before the gate's closing can panic.
+//! 5. The view, and so its layer, is held strongly by the application until `destroy` returns
+//!    `Retired` or `RetiredWithError` for its generation. The host also keeps its own retain of
+//!    the layer until then; a generation that is `Retained` keeps the layer to the end of the
+//!    process.
+//! 6. Every host function is called on the UI thread: on iOS the main thread, elsewhere the first
+//!    thread that called the host. Calls from other threads are refused and change nothing. Only
+//!    `register_painter`, `unregister_painter` and `now` may be called from any thread.
+//! 7. The process is built with `panic = "unwind"` (the crate refuses to build otherwise): a panic
+//!    in the host is contained and halts it, rather than aborting the app.
+#![warn(missing_docs)]
+
+// A panic must stay on the thread that raised it: the render thread and the UI thread's calls
+// contain theirs, and an abort would take the app down instead of halting the host.
+#[cfg(panic = "abort")]
+compile_error!("engine-ios needs panic = \"unwind\": it contains panics instead of aborting");
+
+pub mod acquire;
+pub mod barrier;
+pub mod gate;
+pub mod ledger;
+pub mod records;
+pub mod time;
+
+// Generic, and tested on every platform; only Apple builds run them.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod host;
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod painter;
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod render;
+
+#[cfg(target_vendor = "apple")]
+mod api;
+#[cfg(target_vendor = "apple")]
+mod backend;
+#[cfg(target_vendor = "apple")]
+mod observer;
+#[cfg(target_vendor = "apple")]
+pub mod painters;
+#[cfg(target_vendor = "apple")]
+mod queue;
+#[cfg(target_vendor = "apple")]
+mod sys;
+
+pub use acquire::{Acquired, NoDrawable, NoDrawablePolicy, SurfaceState};
+pub use barrier::{
+    may_open, Barrier, BarrierConfig, Diagnostics, EpochDiagnostics, Halt, OpenConditions, Refusal,
+    Release, SurfaceRetries, View,
+};
+pub use gate::{AppPhase, CloseReason, Closing, Gate, Phase, PhaseReading, Section, Settle, Word};
+pub use host::{Destroyed, HostConfig, State, Status, Ticked};
+pub use ledger::{
+    DeviceId, Finished, Ledger, LedgerDiagnostics, MissingReason, Present, SectionId, SectionKind,
+    Snapshot, Swept,
+};
+pub use painter::{PaintError, PainterId, RenderMode};
+pub use records::{Buffer, Counters, Outcome, Records};
+pub use time::{AtomicNanos, Clock, ManualClock, MonotonicClock, Nanos};
+
+#[cfg(target_vendor = "apple")]
+pub use api::{
+    app_phase, close, configure, destroy, detach, diagnostics, memory_warning, now,
+    register_painter, request_frame, set_render_mode, simulate_device_loss, status, tick,
+    unregister_painter,
+};
+#[cfg(target_vendor = "apple")]
+pub use painter::{PaintTarget, Painter};
+#[cfg(target_vendor = "apple")]
+pub use queue::UploadSink;
+
+#[cfg(test)]
+#[path = "scan_tests.rs"]
+mod scan_tests;

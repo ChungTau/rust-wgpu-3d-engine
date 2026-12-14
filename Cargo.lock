@@ -183,6 +183,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-ios"
+version = "0.1.0"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "objc2-quartz-core",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "engine-render"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,358 @@
+//! The process-wide host: the functions a host application calls.
+//!
+//! Every function but [`register_painter`], [`unregister_painter`] and [`now`] belongs to the UI
+//! thread: on iOS the main thread, elsewhere the thread that first used the host. On any other
+//! thread a call is refused: it returns its failure value and changes nothing. A panic inside a
+//! call is contained: the call returns its failure value and the host reports [`Halt::Failed`]
+//! from then on.
+//!
+//! # Locks
+//!
+//! The UI thread and the render thread share atomics only, with one exception: the diagnostics
+//! snapshot sits behind a mutex. The render thread only ever holds it to copy a plain value in,
+//! never across a wgpu call, and uses `try_lock`, skipping one publication rather than waiting;
+//! the UI thread holds it to copy the value out. So neither thread can wait on the other for
+//! longer than a copy, and the render thread never waits at all. Atomics alone would need the
+//! snapshot split into many words, torn between passes; a copy under a brief lock is consistent.
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Mutex, OnceLock};
+use std::thread::{self, Thread};
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{msg_send, ClassType};
+use objc2_quartz_core::CAMetalLayer;
+
+use crate::backend::Wgpu;
+use crate::barrier::{BarrierConfig, Diagnostics, Halt, View};
+use crate::gate::{CloseReason, Phase};
+use crate::host::{self, contain, Destroyed, HostConfig, Layer, Mailbox, Status, Ticked, Ui};
+use crate::observer::Observer;
+use crate::painter::{PainterId, PainterMail, Painters, RenderMode};
+use crate::render::{Owner, Pause};
+use crate::sys;
+use crate::time::Nanos;
+use crate::Painter;
+
+impl Layer for Retained<CAMetalLayer> {
+    fn address(&self) -> *const c_void {
+        Retained::as_ptr(self).cast()
+    }
+}
+
+type Mail = PainterMail<Box<dyn Painter>>;
+
+static MAIL: OnceLock<Mailbox> = OnceLock::new();
+/// Where painters are sent, and the render thread's end until it takes it.
+type Channel = (Sender<Mail>, Mutex<Option<Receiver<Mail>>>);
+
+static PAINTERS: OnceLock<Channel> = OnceLock::new();
+static NEXT_PAINTER: AtomicU64 = AtomicU64::new(1);
+/// Outside iOS: the system id of the thread that first used the host.
+#[cfg(not(target_os = "ios"))]
+static UI_THREAD: AtomicU64 = AtomicU64::new(0);
+
+fn mail() -> &'static Mailbox {
+    MAIL.get_or_init(Mailbox::new)
+}
+
+fn painters() -> &'static Channel {
+    PAINTERS.get_or_init(|| {
+        let (sender, receiver) = channel();
+        (sender, Mutex::new(Some(receiver)))
+    })
+}
+
+thread_local! {
+    /// Thread-local, so it is only ever reached from the UI thread. Never dropped: a destructor
+    /// at thread exit would release a layer that the render thread may still use.
+    static UI: ManuallyDrop<RefCell<Ui<Retained<CAMetalLayer>>>> =
+        ManuallyDrop::new(RefCell::new(Ui::new(mail())));
+}
+
+/// Whether the calling thread is the UI thread. Cannot panic.
+fn on_ui_thread() -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        sys::is_main_thread()
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        host::claims(&UI_THREAD, sys::thread_id())
+    }
+}
+
+/// Runs `body` on the UI thread's state, if this is the UI thread and the state is not in use
+/// (a call from inside a layer's release, for example); otherwise returns `failure`.
+fn with_ui<R>(failure: R, body: impl FnOnce(&mut Ui<Retained<CAMetalLayer>>) -> R) -> R {
+    if !on_ui_thread() {
+        return failure;
+    }
+    let mail = mail();
+    let mut body = Some(body);
+    let ran = contain(mail, None, || {
+        UI.with(|ui| {
+            let mut ui = ui.try_borrow_mut().ok()?;
+            body.take().map(|body| body(&mut ui))
+        })
+    });
+    ran.unwrap_or(failure)
+}
+
+fn spawn(mail: &'static Mailbox, config: HostConfig) -> Option<Thread> {
+    let receiver = painters()
+        .1
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()?;
+    let spawned = thread::Builder::new()
+        .name("w3d-render".to_owned())
+        .spawn(move || run(mail, config, receiver));
+    // Detached: the thread never ends.
+    spawned.ok().map(|handle| handle.thread().clone())
+}
+
+fn run(mail: &'static Mailbox, config: HostConfig, receiver: Receiver<Mail>) -> ! {
+    sys::raise_qos();
+    let barrier = BarrierConfig {
+        finish_timeout_ns: config.finish_timeout_ns,
+    };
+    // The observer's records belong to this thread.
+    let ledger = Observer::new();
+    let mut owner = Owner::new(
+        mail,
+        barrier,
+        Wgpu::default(),
+        ledger,
+        Painters::new(receiver),
+    );
+    loop {
+        match owner.turn() {
+            Pause::UntilWoken => thread::park(),
+            Pause::For(duration) => thread::park_timeout(duration),
+        }
+    }
+}
+
+/// The time now on the crate's clock (`CLOCK_UPTIME_RAW`), which [`tick`] expects.
+pub fn now() -> Nanos {
+    sys::now()
+}
+
+/// Configures the host, once per process, before the first tick. False if it was configured
+/// already (the first configuration stays) or off the UI thread.
+pub fn configure(config: HostConfig) -> bool {
+    with_ui(false, |ui| ui.configure(config))
+}
+
+/// Records the app's phase: at launch, and on entering the foreground, becoming active, resigning
+/// and entering the background. Leaving the active phase closes admission first. Use [`close`] as
+/// the first statement of the handlers that must stop GPU work; this may follow it.
+pub fn app_phase(phase: Phase) {
+    with_ui((), |ui| ui.phase(phase, sys::now()));
+}
+
+/// Closes admission: the first statement of the will-resign-active, did-enter-background and
+/// view-left-window handlers. Its first effect is one atomic operation that cannot fail; from
+/// then on no new GPU work is admitted. Refused off the UI thread.
+pub fn close(reason: CloseReason) {
+    if !on_ui_thread() {
+        return;
+    }
+    // No mailbox: nothing was ever opened.
+    if let Some(mail) = MAIL.get() {
+        contain(mail, (), || host::close(mail, reason, sys::now));
+        with_ui((), |ui| ui.wake());
+    }
+}
+
+/// One display-link tick, with the layer of the view that is attached or waits, or null, the
+/// view's state, its scale (pixels per point), and the painter to attach a new generation with.
+/// Opens an epoch if it may; the first epoch of a generation retains the layer.
+///
+/// # Safety
+///
+/// `layer` is null or a live object that the caller keeps alive across the call (a view's
+/// layer); it is used only if it is a `CAMetalLayer`.
+pub unsafe fn tick(
+    layer: *mut c_void,
+    view: View,
+    scale: f32,
+    painter: PainterId,
+    now: Nanos,
+) -> Ticked {
+    let refused = Ticked {
+        opened: 0,
+        refusal: Some(crate::Refusal::Halted),
+        handle: 0,
+        state: crate::State::Opening,
+        halt: Halt::Failed,
+        wants_tick: false,
+    };
+    let (ticked, retired) = with_ui((refused, Vec::new()), |ui| {
+        // SAFETY: null, or live across the call by the caller's contract.
+        let candidate = unsafe { metal_layer(layer) }.map(|layer| (layer, view));
+        // SAFETY: as above; and it is a CAMetalLayer. The retain is the host's from here on.
+        let retain = || unsafe { Retained::retain(layer.cast::<CAMetalLayer>()) };
+        let config = ui.config();
+        let start = || config.and_then(|config| spawn(mail(), config));
+        let ticked = ui.tick(candidate, scale, painter, now, retain, start);
+        (ticked, ui.take_retired())
+    });
+    // Outside the borrow: releasing a layer may call back.
+    drop(retired);
+    ticked
+}
+
+/// The layer, if it is a `CAMetalLayer`.
+///
+/// # Safety
+///
+/// `layer` is null or a live object.
+unsafe fn metal_layer(layer: *mut c_void) -> Option<*mut c_void> {
+    // SAFETY: null, or a live object by the caller's contract.
+    let object = unsafe { layer.cast::<AnyObject>().as_ref() }?;
+    // SAFETY: `isKindOfClass:` is an NSObject method with this type, sent to a live object.
+    let metal: bool = unsafe { msg_send![object, isKindOfClass: CAMetalLayer::class()] };
+    metal.then_some(layer)
+}
+
+/// The host's status. Off the UI thread, a failure.
+pub fn status() -> Status {
+    let failed = Status {
+        handle: 0,
+        state: crate::State::Opening,
+        halt: Halt::Failed,
+        presented: 0,
+        last_present: None,
+        live: false,
+    };
+    with_ui(failed, |ui| ui.status())
+}
+
+/// Closes admission and asks for the generation to be detached, in any phase. Returns at once;
+/// the status reports the rest. A stale handle changes nothing.
+pub fn detach(handle: u64) {
+    if !on_ui_thread() {
+        return;
+    }
+    if let Some(mail) = MAIL.get() {
+        // The close first, then the request.
+        contain(mail, (), || {
+            if handle != 0 && mail.generation() == handle {
+                host::close(mail, CloseReason::Detach, sys::now);
+            }
+        });
+    }
+    with_ui((), |ui| ui.detach(handle, sys::now()));
+}
+
+/// Releases the layer of a detached generation whose surface the render thread dropped, and
+/// says how it retired. Refused, with nothing released, before that, for a stale handle, and for
+/// a retained generation.
+pub fn destroy(handle: u64) -> Destroyed {
+    let (destroyed, entry) = with_ui((Destroyed::Refused, None), |ui| ui.destroy(handle));
+    // Outside the borrow: releasing a layer may call back.
+    drop(entry);
+    destroyed
+}
+
+/// Asks for one frame (in either mode).
+pub fn request_frame() {
+    with_ui((), |ui| ui.request_frame());
+}
+
+/// The system is low on memory: every painter trims, on the render thread, and one frame follows.
+pub fn memory_warning() {
+    with_ui((), |ui| ui.memory_warning());
+}
+
+/// Changes when frames are drawn.
+pub fn set_render_mode(mode: RenderMode) {
+    with_ui((), |ui| ui.set_render_mode(mode));
+}
+
+/// For testing a host application's recovery: marks the device lost and destroys it, on the
+/// render thread, at its next pass outside the background. The device is rebuilt once per
+/// process; a second loss, simulated or real, halts the host for good.
+pub fn simulate_device_loss() {
+    with_ui((), |ui| ui.simulate_device_loss());
+}
+
+/// A snapshot of the render thread's diagnostics, as of its last pass; `None` before the first.
+/// The render thread publishes it under a mutex that it only ever holds to copy a plain value,
+/// never across a wgpu call, and skips publishing while this reads it.
+pub fn diagnostics() -> Option<Diagnostics> {
+    with_ui(None, |_| MAIL.get().and_then(Mailbox::diagnostics))
+}
+
+/// Registers a painter, from any thread, without blocking. It moves to the render thread, where
+/// every call to it is made.
+pub fn register_painter(painter: Box<dyn Painter>) -> PainterId {
+    let id = PainterId(NEXT_PAINTER.fetch_add(1, Ordering::Relaxed));
+    // Fails only if the render thread's receiver is gone, which it never is.
+    let _ = painters().0.send(PainterMail::Register(id, painter));
+    id
+}
+
+/// Unregisters a painter, from any thread, without blocking. It is dropped on the render thread.
+/// A generation attached with it draws nothing more.
+pub fn unregister_painter(id: PainterId) {
+    let _ = painters().0.send(PainterMail::Unregister(id));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Refusal;
+
+    /// The only test here that uses the process-wide host.
+    #[test]
+    fn calls_off_the_ui_thread_are_refused() {
+        let ui = thread::spawn(|| {
+            let configured = configure(HostConfig::default());
+            app_phase(Phase::Active);
+            (configured, status())
+        });
+        let (configured, own) = ui.join().unwrap();
+        assert!(configured);
+        assert_eq!((own.halt, own.handle), (Halt::None, 0));
+        // This thread came second.
+        assert!(!configure(HostConfig::default()));
+        assert_eq!(status().halt, Halt::Failed);
+        assert_eq!(destroy(1), Destroyed::Refused);
+        assert_eq!(diagnostics(), None);
+        let layer = CAMetalLayer::new();
+        let pointer = Retained::as_ptr(&layer).cast_mut().cast::<c_void>();
+        // SAFETY: a method of NSObject, with its type.
+        let retains = || -> usize { unsafe { msg_send![&*layer, retainCount] } };
+        let before = retains();
+        let view = View {
+            in_window: true,
+            hidden: false,
+            size: (64, 64),
+        };
+        // SAFETY: a live layer, kept alive across the call.
+        let ticked = unsafe { tick(pointer, view, 1.0, PainterId(1), now()) };
+        assert_eq!(ticked.refusal, Some(Refusal::Halted));
+        assert_eq!(retains(), before, "not retained");
+    }
+
+    #[test]
+    fn only_a_metal_layer_is_taken() {
+        let layer = CAMetalLayer::new();
+        let pointer = Retained::as_ptr(&layer).cast_mut().cast::<c_void>();
+        // SAFETY: a live object, kept alive across the calls.
+        unsafe {
+            assert_eq!(metal_layer(pointer), Some(pointer));
+            assert_eq!(metal_layer(std::ptr::null_mut()), None);
+            let other = objc2::runtime::NSObject::new();
+            let other = Retained::as_ptr(&other).cast_mut().cast::<c_void>();
+            assert_eq!(metal_layer(other), None);
+        }
+    }
+}

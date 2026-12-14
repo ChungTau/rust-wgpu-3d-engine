@@ -1,0 +1,1036 @@
+//! The render loop against a simulated wgpu and a simulated observer, with the UI thread's host
+//! on the same thread and the time given to every step.
+use super::*;
+use crate::barrier::{Refusal, View, SURFACE_BACKOFF_NS};
+use crate::gate::CloseReason;
+use crate::host::tests::{mailbox, FakeLayer, VIEW};
+use crate::host::{self, Destroyed, HostConfig, Ticked, Ui};
+use crate::ledger::fake::Fake;
+use crate::ledger::MissingReason;
+use crate::painter::PainterMail;
+use std::cell::{Cell, RefCell, RefMut};
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
+use std::thread;
+
+const MS: u64 = 1_000_000;
+
+fn at(ms: f64) -> Nanos {
+    Nanos(((1_000.0 + ms) * MS as f64).round() as u64)
+}
+
+thread_local! {
+    /// How many autorelease pools the fake has open on this thread.
+    static POOLS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// What the test makes of a painter. Shared, so that the test sees it after the move.
+#[derive(Debug, Default)]
+struct Brush {
+    events: Vec<&'static str>,
+    /// On demand: wants a frame.
+    wants: bool,
+    /// Its encode fails.
+    fails: bool,
+    /// Its upload writes, which needs a buffer of staged writes.
+    writes: bool,
+}
+
+struct FakePainter(Rc<RefCell<Brush>>);
+
+impl Drop for FakePainter {
+    fn drop(&mut self) {
+        self.0.borrow_mut().events.push("dropped");
+    }
+}
+
+/// Something happens just before a call.
+type Hook = (&'static str, Box<dyn FnOnce()>);
+
+/// What the test makes of wgpu.
+#[derive(Default)]
+struct World {
+    before: Vec<Hook>,
+    statuses: VecDeque<Acquired<()>>,
+    reports: Option<(&'static str, Reported)>,
+    panics: Option<&'static str>,
+    reported: Option<Reported>,
+    device: bool,
+    surface: bool,
+    texture: bool,
+    commands: bool,
+    /// Staged writes wait for the next submit.
+    pending: bool,
+    stamp: u64,
+    size: (u32, u32),
+    /// The pools open at each encode.
+    pools_at_encode: Vec<u32>,
+}
+
+struct FakeGpu {
+    ledger: Rc<RefCell<Fake>>,
+    world: Rc<RefCell<World>>,
+}
+
+impl FakeGpu {
+    fn hook(&self, name: &'static str) {
+        let hook = {
+            let mut world = self.world.borrow_mut();
+            let next = world.before.iter().position(|(call, _)| *call == name);
+            next.map(|index| world.before.remove(index).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn call(&self, name: &'static str) {
+        self.hook(name);
+        self.ledger.borrow_mut().calls.push(name);
+        let mut world = self.world.borrow_mut();
+        assert_ne!(world.panics, Some(name), "injected");
+        if let Some((_, reported)) = world.reports.filter(|(call, _)| *call == name) {
+            world.reported = Some(reported);
+        }
+    }
+
+    /// wgpu makes `count` buffers and commits every one it has, unless the device reported.
+    fn commit(&self, count: usize) {
+        if self.world.borrow().reported.is_none() {
+            let mut ledger = self.ledger.borrow_mut();
+            for _ in 0..count {
+                ledger.create();
+            }
+            ledger.commit_all();
+        }
+    }
+
+    fn brush(painter: &mut FakePainter) -> RefMut<'_, Brush> {
+        painter.0.borrow_mut()
+    }
+}
+
+impl Gpu for FakeGpu {
+    type Painter = FakePainter;
+
+    fn now(&self) -> Nanos {
+        self.hook("now");
+        self.ledger.borrow().now
+    }
+
+    fn pool<R>(body: impl FnOnce() -> R) -> R {
+        POOLS.with(|pools| pools.set(pools.get() + 1));
+        let result = body();
+        POOLS.with(|pools| pools.set(pools.get() - 1));
+        result
+    }
+
+    fn create_surface(&mut self, _: NonNull<c_void>) -> Result<(), String> {
+        self.call("create_surface");
+        let mut world = self.world.borrow_mut();
+        assert!(!std::mem::replace(&mut world.surface, true));
+        Ok(())
+    }
+
+    fn has_device(&self) -> bool {
+        self.world.borrow().device
+    }
+
+    fn open_device(&mut self, _: &Section<'_>) -> Result<(), String> {
+        self.call("open_device");
+        // Its own staged writes: committed by the first submit.
+        self.ledger.borrow_mut().create();
+        let mut world = self.world.borrow_mut();
+        if world.reported == Some(Reported::Error) {
+            return Err("injected".to_owned());
+        }
+        world.device = true;
+        world.pending = true;
+        world.stamp += 1;
+        Ok(())
+    }
+
+    fn reported(&self) -> Option<Reported> {
+        self.world.borrow().reported
+    }
+
+    fn stamp(&self) -> u64 {
+        self.world.borrow().stamp
+    }
+
+    fn device_ready(&mut self, painter: &mut FakePainter) {
+        self.call("device_ready");
+        Self::brush(painter).events.push("device_ready");
+    }
+
+    fn device_lost(&mut self, painter: &mut FakePainter) {
+        Self::brush(painter).events.push("device_lost");
+    }
+
+    fn configure(&mut self, size: (u32, u32)) {
+        self.call("configure");
+        let mut world = self.world.borrow_mut();
+        assert!(!world.texture, "a texture is held");
+        world.size = size;
+    }
+
+    fn acquire(&mut self) -> Acquired<()> {
+        self.call("acquire");
+        let mut world = self.world.borrow_mut();
+        let status = world.statuses.pop_front();
+        let status = status.unwrap_or(Acquired::Success(()));
+        status.map(|()| world.texture = true)
+    }
+
+    fn wants_frame(&mut self, painter: &mut FakePainter) -> bool {
+        Self::brush(painter).wants
+    }
+
+    fn encode(&mut self, painter: &mut FakePainter, _: f32, _: Nanos) -> bool {
+        self.call("encode");
+        let mut brush = Self::brush(painter);
+        brush.events.push("encode");
+        brush.wants = false;
+        if brush.fails {
+            return false;
+        }
+        self.ledger.borrow_mut().create();
+        let mut world = self.world.borrow_mut();
+        world.commands = true;
+        world.pools_at_encode.push(POOLS.with(Cell::get));
+        true
+    }
+
+    fn upload(&mut self, painter: &mut FakePainter, _: &Section<'_>) {
+        self.call("upload");
+        let writes = Self::brush(painter).writes;
+        let mut world = self.world.borrow_mut();
+        if writes && !std::mem::replace(&mut world.pending, true) {
+            self.ledger.borrow_mut().create();
+        }
+    }
+
+    fn submit_frame(&mut self, _: &Section<'_>) {
+        self.call("submit");
+        let mut world = self.world.borrow_mut();
+        assert!(std::mem::take(&mut world.commands), "one");
+        world.pending = false;
+        drop(world);
+        self.commit(0);
+    }
+
+    fn present_frame(&mut self, _: &Section<'_>) {
+        self.call("present");
+        assert!(std::mem::take(&mut self.world.borrow_mut().texture));
+        if self.world.borrow().reported.is_none() {
+            self.commit(1);
+            let mut ledger = self.ledger.borrow_mut();
+            if let Some(last) = ledger.buffers.last_mut() {
+                last.present = true;
+            }
+        }
+    }
+
+    fn drop_commands(&mut self) {
+        if std::mem::take(&mut self.world.borrow_mut().commands) {
+            self.call("drop_commands");
+        }
+    }
+
+    fn drop_texture(&mut self) {
+        if std::mem::take(&mut self.world.borrow_mut().texture) {
+            self.call("drop_texture");
+        }
+    }
+
+    fn frame_dropped(&mut self, painter: &mut FakePainter) {
+        Self::brush(painter).events.push("frame_dropped");
+    }
+
+    fn trim(&mut self, painter: &mut FakePainter) {
+        Self::brush(painter).events.push("trim");
+    }
+
+    fn drop_surface(&mut self) {
+        self.call("drop_surface");
+        let mut world = self.world.borrow_mut();
+        assert!(!world.texture);
+        world.surface = false;
+    }
+
+    fn poll_once(&mut self) {
+        self.call("poll");
+    }
+
+    fn lose(&mut self) {
+        self.call("lose");
+        self.world.borrow_mut().reported = Some(Reported::Lost);
+    }
+
+    fn park_device(&mut self) {
+        self.call("park_device");
+        let mut world = self.world.borrow_mut();
+        assert!(!world.surface, "its surface is dropped first");
+        (world.device, world.reported) = (false, None);
+    }
+}
+
+/// The UI thread and the render thread on one thread, with the time given to every step.
+struct Rig {
+    ui: Ui<FakeLayer>,
+    mail: &'static Mailbox,
+    owner: Owner<FakeGpu, Rc<RefCell<Fake>>>,
+    ledger: Rc<RefCell<Fake>>,
+    world: Rc<RefCell<World>>,
+    painters: Sender<PainterMail<FakePainter>>,
+    brush: Rc<RefCell<Brush>>,
+    painter: PainterId,
+    layer: FakeLayer,
+    size: (u32, u32),
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self::with(HostConfig::default())
+    }
+
+    fn with(config: HostConfig) -> Self {
+        let mail = mailbox();
+        let mut ui = Ui::new(mail);
+        assert!(ui.configure(config));
+        ui.phase(Phase::Active, at(-100.0));
+        let ledger = Rc::new(RefCell::new(Fake::default()));
+        ledger.borrow_mut().gate = Some(Arc::clone(&mail.gate));
+        let world = Rc::new(RefCell::new(World::default()));
+        let gpu = FakeGpu {
+            ledger: Rc::clone(&ledger),
+            world: Rc::clone(&world),
+        };
+        let (painters, receiver) = channel();
+        let brush = Rc::new(RefCell::new(Brush::default()));
+        let painter = PainterId(1);
+        let fake = FakePainter(Rc::clone(&brush));
+        painters.send(PainterMail::Register(painter, fake)).unwrap();
+        let barrier = BarrierConfig::default();
+        Self {
+            ui,
+            mail,
+            owner: Owner::new(
+                mail,
+                barrier,
+                gpu,
+                Rc::clone(&ledger),
+                Painters::new(receiver),
+            ),
+            ledger,
+            world,
+            painters,
+            brush,
+            painter,
+            layer: FakeLayer::new(),
+            size: VIEW.size,
+        }
+    }
+
+    /// After its first frame, which is finished.
+    fn running() -> Self {
+        let mut rig = Self::new();
+        rig.frame(0.0);
+        rig.finish(1.0);
+        rig.turn(2.0);
+        rig.calls();
+        rig.events();
+        rig
+    }
+
+    fn set(&self, ms: f64) {
+        self.ledger.borrow_mut().now = at(ms);
+    }
+
+    fn tick(&mut self, ms: f64) -> Ticked {
+        let view = View {
+            size: self.size,
+            ..VIEW
+        };
+        self.tick_with(ms, view)
+    }
+
+    fn tick_with(&mut self, ms: f64, view: View) -> Ticked {
+        self.set(ms);
+        let layer = self.layer.clone();
+        let candidate = Some((layer.pointer(), view));
+        let spawn = || Some(thread::current());
+        let ticked = self
+            .ui
+            .tick(candidate, 2.0, self.painter, at(ms), || Some(layer), spawn);
+        drop(self.ui.take_retired());
+        ticked
+    }
+
+    fn turn(&mut self, ms: f64) -> Pause {
+        self.set(ms);
+        self.owner.turn()
+    }
+
+    /// A tick, and the render thread's pass that it wakes.
+    fn frame(&mut self, ms: f64) -> Ticked {
+        let ticked = self.tick(ms);
+        self.turn(ms + 0.1);
+        ticked
+    }
+
+    fn finish(&self, ms: f64) {
+        self.ledger.borrow_mut().finish_all(at(ms));
+    }
+
+    fn resign(&mut self, ms: f64) {
+        host::close(self.mail, CloseReason::Resign, || at(ms));
+        self.ui.wake();
+    }
+
+    fn phase(&mut self, phase: Phase, ms: f64) {
+        self.ui.phase(phase, at(ms));
+    }
+
+    fn detach(&mut self, ms: f64) {
+        let handle = self.ui.handle();
+        self.ui.detach(handle, at(ms));
+    }
+
+    fn destroy(&mut self, handle: u64) -> Destroyed {
+        let (destroyed, entry) = self.ui.destroy(handle);
+        drop(entry);
+        destroyed
+    }
+
+    /// Something happens just before the render thread makes this call.
+    fn before(&self, call: &'static str, hook: impl FnOnce() + 'static) {
+        let hook = (call, Box::new(hook) as Box<dyn FnOnce()>);
+        self.world.borrow_mut().before.push(hook);
+    }
+
+    fn resign_before(&self, call: &'static str, ms: f64) {
+        let mail = self.mail;
+        self.before(call, move || {
+            host::close(mail, CloseReason::Resign, || at(ms));
+        });
+    }
+
+    fn report_in(&self, call: &'static str, reported: Reported) {
+        self.world.borrow_mut().reports = Some((call, reported));
+    }
+
+    /// The calls since the last look.
+    fn calls(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.ledger.borrow_mut().calls)
+    }
+
+    /// The painter's events since the last look.
+    fn events(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.brush.borrow_mut().events)
+    }
+
+    fn committed(&self) -> usize {
+        let ledger = self.ledger.borrow();
+        ledger.buffers.iter().filter(|b| b.committed).count()
+    }
+
+    fn uncommitted(&self) -> usize {
+        let ledger = self.ledger.borrow();
+        let left = |b: &&crate::ledger::fake::FakeBuffer| !b.committed && !b.dropped;
+        ledger.buffers.iter().filter(left).count()
+    }
+
+    fn ended(&self) -> Option<(SectionKind, Present)> {
+        self.ledger.borrow().ended.last().copied()
+    }
+
+    fn state(&self) -> State {
+        self.mail.state()
+    }
+
+    fn halt(&self) -> Halt {
+        self.ui.status().halt
+    }
+
+    fn presented(&self) -> u64 {
+        self.ui.status().presented
+    }
+
+    /// Detaches, finishes everything and lets the render thread drop the surface; returns the
+    /// destroy's answer.
+    fn retire(&mut self, ms: f64) -> Destroyed {
+        let handle = self.ui.handle();
+        self.detach(ms);
+        self.finish(ms + 1.0);
+        self.turn(ms + 2.0);
+        self.turn(ms + 3.0);
+        self.destroy(handle)
+    }
+}
+
+const FRAME: &[&str] = &[
+    "frame_begin",
+    "acquire",
+    "encode",
+    "section_begin",
+    "upload",
+    "submit",
+    "present",
+    "section_end",
+];
+
+const CREATED: &[&str] = &[
+    "create_surface",
+    "section_begin",
+    "open_device",
+    "section_end",
+    "device_ready",
+    "configure",
+];
+
+// The frame path.
+
+#[test]
+fn the_first_frame_creates_everything_once_and_only_in_sections() {
+    let mut rig = Rig::new();
+    let ticked = rig.frame(0.0);
+    assert_eq!((ticked.opened, ticked.handle), (1, 1));
+    assert_eq!(rig.calls(), [CREATED, FRAME].concat());
+    assert_eq!(rig.ledger.borrow().ended[0].0, SectionKind::Open);
+    assert_eq!(rig.ended(), Some((SectionKind::Frame, Present::Ok)));
+    // The device's staged writes, the frame's commands and the present.
+    assert_eq!((rig.committed(), rig.uncommitted()), (3, 0));
+    assert_eq!(rig.state(), State::Running);
+    assert_eq!(rig.presented(), 1);
+    assert_eq!(rig.world.borrow().size, VIEW.size);
+    assert_eq!(rig.events(), ["device_ready", "encode"]);
+    rig.finish(1.0);
+    rig.frame(16.0);
+    assert_eq!(rig.calls(), FRAME);
+    assert_eq!(rig.committed(), 5);
+    assert_eq!(rig.presented(), 2);
+    // One tick, one frame.
+    rig.finish(17.0);
+    rig.turn(20.0);
+    rig.turn(21.0);
+    assert_eq!(rig.calls(), [""; 0]);
+}
+
+#[test]
+fn every_pass_and_every_frame_has_its_own_pool() {
+    let mut rig = Rig::running();
+    rig.frame(16.0);
+    assert_eq!(rig.world.borrow().pools_at_encode.last(), Some(&2));
+    assert_eq!(POOLS.with(Cell::get), 0);
+}
+
+#[test]
+fn a_frame_that_admit_refuses_drops_its_commands_then_its_texture() {
+    let mut rig = Rig::running();
+    rig.resign_before("encode", 15.0);
+    rig.frame(16.0);
+    let dropped = [
+        "frame_begin",
+        "acquire",
+        "encode",
+        "drop_commands",
+        "drop_texture",
+        "frame_dropped",
+        "snapshot",
+    ];
+    assert_eq!(rig.calls(), dropped);
+    assert_eq!(rig.events(), ["encode", "frame_dropped"]);
+    assert_eq!(rig.uncommitted(), 0);
+    assert_eq!(rig.presented(), 1);
+}
+
+#[test]
+fn a_close_before_acquiring_acquires_nothing() {
+    let mut rig = Rig::running();
+    rig.resign_before("acquire", 15.0);
+    rig.frame(16.0);
+    assert_eq!(
+        rig.calls(),
+        [
+            "frame_begin",
+            "acquire",
+            "drop_texture",
+            "frame_dropped",
+            "snapshot"
+        ]
+    );
+    // The painter did not encode, so it is not told.
+    assert_eq!(rig.events(), [""; 0]);
+}
+
+#[test]
+fn a_close_inside_the_section_is_followed_by_the_submit_and_its_present() {
+    let mut rig = Rig::running();
+    rig.resign_before("submit", 15.0);
+    rig.frame(16.0);
+    assert_eq!(rig.calls(), [FRAME, &["snapshot"]].concat());
+    assert_eq!(rig.ended(), Some((SectionKind::Frame, Present::Ok)));
+    assert_eq!(rig.uncommitted(), 0);
+    let diagnostics = rig.mail.diagnostics().unwrap();
+    assert_eq!(diagnostics.acknowledged, 1);
+}
+
+#[test]
+fn a_failing_painter_drops_the_frame_and_is_asked_again() {
+    let mut rig = Rig::running();
+    rig.brush.borrow_mut().fails = true;
+    rig.frame(16.0);
+    assert_eq!(
+        rig.calls(),
+        [
+            "frame_begin",
+            "acquire",
+            "encode",
+            "drop_texture",
+            "frame_dropped"
+        ]
+    );
+    assert_eq!(rig.events(), ["encode", "frame_dropped"]);
+    rig.brush.borrow_mut().fails = false;
+    rig.frame(32.0);
+    assert_eq!(rig.calls(), FRAME);
+}
+
+#[test]
+fn a_submit_error_presents_nothing_and_fails() {
+    let mut rig = Rig::running();
+    rig.report_in("submit", Reported::Error);
+    rig.frame(16.0);
+    assert_eq!(
+        rig.calls(),
+        [
+            "frame_begin",
+            "acquire",
+            "encode",
+            "section_begin",
+            "upload",
+            "submit"
+        ]
+        .into_iter()
+        .chain(["drop_texture", "section_end"])
+        .collect::<Vec<_>>()
+    );
+    assert_eq!(rig.ended(), Some((SectionKind::Frame, Present::Error)));
+    assert_eq!(rig.halt(), Halt::Failed);
+    assert_eq!(rig.presented(), 1);
+}
+
+#[test]
+fn staged_writes_are_committed_by_the_frames_submit() {
+    let mut rig = Rig::running();
+    rig.brush.borrow_mut().writes = true;
+    rig.frame(16.0);
+    assert_eq!(rig.calls(), FRAME);
+    // Commands, staged writes and present.
+    assert_eq!((rig.committed(), rig.uncommitted()), (6, 0));
+}
+
+#[test]
+fn at_most_two_frames_are_in_flight() {
+    let mut rig = Rig::running();
+    rig.frame(16.0);
+    rig.frame(32.0);
+    rig.frame(48.0);
+    assert_eq!(rig.presented(), 3);
+    assert_eq!(rig.owner.barrier.frames_in_flight(), 2);
+    rig.finish(50.0);
+    rig.turn(51.0);
+    assert_eq!(rig.presented(), 4, "the request waited");
+}
+
+#[test]
+fn a_missing_drawable_is_retried_later_and_not_for_ever() {
+    let mut rig = Rig::running();
+    let timeouts = [Acquired::Timeout; 5];
+    rig.world.borrow_mut().statuses.extend(timeouts);
+    rig.frame(16.0);
+    rig.calls();
+    let backoff = Duration::from_nanos(NoDrawablePolicy::BACKOFF_NS);
+    assert!(matches!(rig.turn(17.0), Pause::For(pause) if pause < backoff));
+    for (attempt, ms) in [(2, 120.0), (3, 230.0), (4, 340.0)] {
+        rig.frame(ms);
+        let attempts = rig.calls().iter().filter(|c| **c == "acquire").count();
+        assert_eq!(attempts, 1, "attempt {attempt}");
+    }
+    // Reported: nothing more in this epoch.
+    assert_eq!(rig.turn(500.0), Pause::UntilWoken);
+    rig.frame(600.0);
+    assert!(!rig.calls().contains(&"acquire"));
+    // The next epoch tries again.
+    rig.resign(700.0);
+    rig.turn(701.0);
+    rig.finish(702.0);
+    rig.turn(703.0);
+    rig.phase(Phase::Inactive, 704.0);
+    rig.phase(Phase::Active, 705.0);
+    rig.frame(800.0);
+    assert!(rig.calls().contains(&"acquire"));
+}
+
+#[test]
+fn a_panic_poisons_and_nothing_follows() {
+    let mut rig = Rig::running();
+    rig.world.borrow_mut().panics = Some("submit");
+    assert_eq!(rig.frame(16.0).state, State::Running);
+    assert_eq!(rig.halt(), Halt::Poisoned);
+    rig.world.borrow_mut().panics = None;
+    rig.calls();
+    // Nothing more, not even the acknowledgement of a close.
+    rig.resign(20.0);
+    assert_eq!(rig.turn(21.0), Pause::UntilWoken);
+    rig.finish(22.0);
+    rig.turn(23.0);
+    assert_eq!(rig.calls(), [""; 0]);
+    let ticked = rig.tick(100.0);
+    assert_eq!(ticked.refusal, Some(Refusal::Halted));
+}
+
+// The lifecycle.
+
+#[test]
+fn resign_acknowledges_closes_out_and_reopens_only_after_settling() {
+    let mut rig = Rig::running();
+    rig.frame(16.0);
+    rig.resign(17.0);
+    rig.phase(Phase::Inactive, 17.0);
+    assert_eq!(rig.turn(18.0), Pause::For(LOOK_AGAIN));
+    assert_eq!(rig.mail.acknowledged(), 1);
+    assert_eq!(rig.mail.closed_out(), 0, "a frame is in flight");
+    assert_eq!(rig.tick(19.0).refusal, Some(Refusal::NotClosedOut));
+    rig.finish(20.0);
+    rig.turn(21.0);
+    assert_eq!(rig.mail.closed_out(), 1);
+    assert_eq!(rig.tick(22.0).refusal, Some(Refusal::Unsettled));
+    rig.phase(Phase::Active, 30.0);
+    let ticked = rig.tick(60.0);
+    assert_eq!(
+        (ticked.refusal, ticked.wants_tick),
+        (Some(Refusal::Unsettled), true)
+    );
+    rig.calls();
+    let ticked = rig.frame(80.0);
+    assert_eq!((ticked.opened, ticked.handle), (2, 1));
+    // The same surface, device and configuration.
+    assert_eq!(rig.calls(), FRAME);
+}
+
+#[test]
+fn nothing_but_the_acknowledgement_runs_in_the_background() {
+    let mut rig = Rig::running();
+    rig.frame(16.0);
+    rig.calls();
+    rig.events();
+    rig.phase(Phase::Background, 17.0);
+    rig.ui.memory_warning();
+    rig.turn(18.0);
+    assert_eq!(rig.calls(), ["snapshot"]);
+    assert_eq!(rig.mail.acknowledged(), 1);
+    // Detaching waits for the foreground too.
+    rig.detach(19.0);
+    rig.finish(20.0);
+    for ms in [21.0, 22.0, 23.0] {
+        rig.turn(ms);
+    }
+    assert_eq!(rig.calls(), [""; 0]);
+    assert_eq!(rig.state(), State::Running);
+    assert_eq!(rig.events(), ["trim"], "a trim touches no GPU");
+    rig.phase(Phase::Inactive, 30.0);
+    rig.turn(31.0);
+    assert_eq!(rig.calls(), ["drop_surface", "poll"]);
+    assert_eq!(rig.state(), State::Dropped);
+}
+
+#[test]
+fn a_resize_waits_for_every_buffer_of_the_generation() {
+    let mut rig = Rig::running();
+    rig.frame(16.0);
+    rig.size = (500, 400);
+    rig.frame(32.0);
+    assert_eq!(rig.state(), State::ResizePending);
+    assert_eq!(rig.calls(), FRAME);
+    rig.frame(48.0);
+    assert_eq!(rig.calls(), [""; 0]);
+    rig.finish(50.0);
+    rig.turn(51.0);
+    assert_eq!(rig.calls(), [&["configure"], FRAME].concat());
+    assert_eq!(rig.state(), State::Running);
+    assert_eq!(rig.world.borrow().size, (500, 400));
+}
+
+#[test]
+fn nothing_is_acquired_for_zero_size_or_a_hidden_view_but_the_epoch_stays_open() {
+    let mut rig = Rig::running();
+    let hidden = View {
+        hidden: true,
+        ..VIEW
+    };
+    rig.tick_with(16.0, hidden);
+    rig.turn(16.5);
+    rig.size = (0, 0);
+    rig.frame(32.0);
+    assert_eq!(rig.calls(), [""; 0]);
+    assert!(rig.mail.gate.word().is_open());
+    assert_eq!(rig.state(), State::Running);
+    rig.size = VIEW.size;
+    rig.frame(48.0);
+    assert_eq!(rig.calls(), FRAME);
+}
+
+#[test]
+fn a_view_that_never_shows_opens_nothing() {
+    let mut rig = Rig::new();
+    let empty = View {
+        size: (0, 0),
+        ..VIEW
+    };
+    let ticked = rig.tick_with(0.0, empty);
+    assert_eq!((ticked.refusal, ticked.handle), (Some(Refusal::NoView), 0));
+    assert!(!ticked.wants_tick);
+}
+
+#[test]
+fn a_lost_surface_is_attached_again_twice_with_backoff_then_stays_lost() {
+    let mut rig = Rig::running();
+    let mut ms = 16.0;
+    for (loss, backoff) in [(1u64, 1u64), (2, 2)] {
+        rig.world.borrow_mut().statuses.push_back(Acquired::Lost);
+        rig.frame(ms);
+        assert_eq!(rig.state(), State::SurfaceLost, "loss {loss}");
+        // The host detaches it; the render thread drops it once its work finished.
+        rig.tick(ms + 1.0);
+        rig.finish(ms + 2.0);
+        rig.turn(ms + 3.0);
+        assert_eq!(rig.state(), State::Dropped);
+        let ticked = rig.tick(ms + 4.0);
+        assert_eq!(
+            (ticked.handle, ticked.refusal),
+            (0, Some(Refusal::SurfaceRetry))
+        );
+        assert!(ticked.wants_tick);
+        let backoff_ms = (SURFACE_BACKOFF_NS * backoff / MS) as f64;
+        ms += 1.0 + backoff_ms;
+        rig.calls();
+        let ticked = rig.frame(ms);
+        assert_eq!(ticked.handle, loss + 1);
+        assert_eq!(rig.calls(), [&CREATED[..1], &CREATED[5..], FRAME].concat());
+        rig.finish(ms + 1.0);
+        ms += 16.0;
+    }
+    rig.world.borrow_mut().statuses.push_back(Acquired::Lost);
+    rig.frame(ms);
+    let ticked = rig.tick(ms + 1000.0);
+    assert_eq!((ticked.state, ticked.handle), (State::SurfaceLost, 3));
+    // A new activation may try again.
+    rig.phase(Phase::Inactive, ms + 1001.0);
+    rig.phase(Phase::Active, ms + 1002.0);
+    rig.tick(ms + 1003.0);
+    rig.finish(ms + 1004.0);
+    rig.turn(ms + 1005.0);
+    assert_eq!(rig.state(), State::Dropped);
+}
+
+#[test]
+fn a_lost_device_is_parked_and_rebuilt_once_and_a_second_loss_fails() {
+    let mut rig = Rig::running();
+    rig.ui.simulate_device_loss();
+    rig.frame(16.0);
+    assert_eq!(rig.calls(), ["lose"]);
+    assert_eq!(rig.state(), State::DeviceLost);
+    assert_eq!(rig.events(), ["device_lost"]);
+    rig.tick(17.0);
+    rig.turn(18.0);
+    assert_eq!(rig.calls(), ["snapshot", "drop_surface", "park_device"]);
+    assert_eq!(rig.state(), State::Dropped);
+    // The host retires it and attaches the view again at once.
+    let ticked = rig.tick(19.0);
+    assert_eq!((ticked.opened, ticked.handle), (2, 2));
+    // The next generation opens a new device, in a Rebuild section.
+    let ticked = rig.frame(60.0);
+    assert_eq!(ticked.handle, 2);
+    assert_eq!(rig.calls(), [CREATED, FRAME].concat());
+    assert_eq!(
+        rig.ledger
+            .borrow()
+            .ended
+            .iter()
+            .filter(|(k, _)| *k == SectionKind::Rebuild)
+            .count(),
+        1
+    );
+    assert_eq!(rig.events(), ["device_ready", "encode"]);
+    assert_eq!(rig.halt(), Halt::None);
+    // A second loss is the end.
+    rig.finish(61.0);
+    rig.report_in("acquire", Reported::Lost);
+    rig.frame(76.0);
+    assert_eq!(rig.halt(), Halt::Failed);
+    assert_eq!(rig.state(), State::DeviceLost);
+    rig.tick(77.0);
+    rig.turn(78.0);
+    assert_eq!(rig.state(), State::Dropped);
+    assert_eq!(rig.tick(200.0).refusal, Some(Refusal::Halted));
+}
+
+#[test]
+fn a_detach_waits_then_drops_and_destroy_retires() {
+    let mut rig = Rig::running();
+    rig.frame(16.0);
+    rig.calls();
+    let handle = rig.ui.handle();
+    rig.detach(17.0);
+    assert_eq!(rig.destroy(handle), Destroyed::Refused);
+    assert_eq!(rig.turn(18.0), Pause::For(LOOK_AGAIN));
+    assert_eq!(rig.state(), State::Detaching);
+    assert_eq!(rig.calls(), ["snapshot"]);
+    rig.finish(20.0);
+    rig.turn(21.0);
+    assert_eq!(rig.calls(), ["drop_surface", "poll"]);
+    assert_eq!(rig.state(), State::Dropped);
+    let retains = rig.layer.retains();
+    assert_eq!(rig.destroy(handle), Destroyed::Retired);
+    assert_eq!(rig.layer.retains(), retains - 1);
+    assert_eq!(rig.destroy(handle), Destroyed::Refused, "stale");
+    assert!(!rig.ui.status().live);
+}
+
+#[test]
+fn an_errored_buffer_retires_with_error() {
+    let mut rig = Rig::running();
+    rig.frame(16.0);
+    let last = rig.ledger.borrow().buffers.len() - 1;
+    rig.ledger.borrow_mut().buffers[last].error = true;
+    assert_eq!(rig.retire(17.0), Destroyed::RetiredWithError);
+}
+
+#[test]
+fn a_missing_record_retains_for_ever_and_no_generation_follows() {
+    let mut rig = Rig::running();
+    rig.frame(16.0);
+    rig.ledger.borrow_mut().missing = Some(MissingReason::Unseen);
+    let handle = rig.ui.handle();
+    assert_eq!(rig.retire(17.0), Destroyed::Refused);
+    assert_eq!(rig.state(), State::Retained);
+    assert_eq!(rig.halt(), Halt::Retained);
+    assert!(!rig.calls().contains(&"drop_surface"));
+    for ms in [30.0, 300.0, 3000.0] {
+        assert_eq!(rig.destroy(handle), Destroyed::Refused);
+        let ticked = rig.frame(ms);
+        assert_eq!(
+            (ticked.refusal, ticked.handle),
+            (Some(Refusal::Halted), handle)
+        );
+    }
+    assert_eq!(rig.layer.retains(), 2, "the host keeps its retain");
+}
+
+#[test]
+fn the_painter_continues_across_a_detach_and_a_new_attach() {
+    let mut rig = Rig::new();
+    rig.frame(0.0);
+    rig.finish(1.0);
+    assert_eq!(rig.events(), ["device_ready", "encode"]);
+    assert_eq!(rig.retire(16.0), Destroyed::Retired);
+    assert_eq!(
+        rig.calls()[CREATED.len() + FRAME.len()..],
+        ["snapshot", "drop_surface", "poll"]
+    );
+    let ticked = rig.frame(100.0);
+    assert_eq!(ticked.handle, 2);
+    assert_eq!(rig.calls(), [&CREATED[..1], &CREATED[5..], FRAME].concat());
+    // Not told again: the same device.
+    assert_eq!(rig.events(), ["encode"]);
+}
+
+#[test]
+fn an_unregistered_painter_is_dropped_on_the_render_thread_and_nothing_is_drawn() {
+    let mut rig = Rig::running();
+    rig.painters
+        .send(PainterMail::Unregister(rig.painter))
+        .unwrap();
+    rig.frame(16.0);
+    assert_eq!(rig.events(), ["dropped"]);
+    assert_eq!(rig.calls(), [""; 0]);
+}
+
+#[test]
+fn on_demand_an_idle_scene_commits_nothing_and_a_request_draws_once() {
+    let config = HostConfig {
+        render_mode: RenderMode::OnDemand,
+        ..HostConfig::default()
+    };
+    let mut rig = Rig::with(config);
+    rig.frame(0.0);
+    rig.finish(1.0);
+    rig.calls();
+    let committed = rig.committed();
+    for ms in [16.0, 32.0, 48.0] {
+        rig.frame(ms);
+    }
+    assert_eq!((rig.committed(), rig.presented()), (committed, 1));
+    assert_eq!(rig.calls(), [""; 0]);
+    rig.ui.request_frame();
+    rig.turn(60.0);
+    rig.turn(61.0);
+    assert_eq!(rig.calls(), FRAME);
+    assert_eq!(rig.presented(), 2);
+    rig.brush.borrow_mut().wants = true;
+    rig.finish(62.0);
+    rig.frame(64.0);
+    rig.frame(80.0);
+    assert_eq!(rig.presented(), 3, "the painter asked once");
+}
+
+#[test]
+fn a_memory_warning_trims_every_painter_and_draws_one_frame() {
+    let config = HostConfig {
+        render_mode: RenderMode::OnDemand,
+        ..HostConfig::default()
+    };
+    let mut rig = Rig::with(config);
+    rig.frame(0.0);
+    rig.finish(1.0);
+    rig.events();
+    rig.ui.memory_warning();
+    rig.turn(10.0);
+    assert_eq!(rig.events(), ["trim", "encode"]);
+    assert_eq!(rig.presented(), 2);
+}
+
+#[test]
+fn a_close_during_creation_continues_in_the_next_epoch() {
+    let mut rig = Rig::new();
+    rig.resign_before("open_device", 0.05);
+    rig.frame(0.0);
+    assert_eq!(
+        rig.calls(),
+        [
+            "create_surface",
+            "section_begin",
+            "open_device",
+            "section_end",
+            "snapshot"
+        ]
+    );
+    rig.phase(Phase::Inactive, 1.0);
+    rig.turn(2.0);
+    rig.phase(Phase::Active, 3.0);
+    rig.frame(100.0);
+    assert_eq!(rig.calls(), [&CREATED[4..], FRAME].concat());
+}
+
+#[test]
+fn a_failed_open_ends_everything() {
+    let mut rig = Rig::new();
+    rig.report_in("open_device", Reported::Error);
+    rig.frame(0.0);
+    assert_eq!(rig.ended(), Some((SectionKind::Open, Present::Error)));
+    assert_eq!(rig.halt(), Halt::Failed);
+}

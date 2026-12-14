@@ -1,0 +1,653 @@
+//! The render thread: one thread, for the life of the process, that owns every wgpu object and
+//! makes every wgpu call. It draws while the UI thread has an epoch open, acknowledges and closes
+//! out each one that is closed, and drops a surface only on the ledger's proof.
+//!
+//! The UI thread reaches it only through the [`Mailbox`], so it never waits for this thread,
+//! however long a drawable or a configure takes. The loop is generic over [`Gpu`], what it does
+//! with wgpu, and [`Ledger`], what it asks the command-buffer observer, so that tests drive it
+//! with simulated ones and injected time.
+//!
+//! # One pass
+//!
+//! 1. Take in painters, finish what the GPU finished.
+//! 2. Unless the app is in the background: meet a new epoch (and begin its generation), then work
+//!    while the epoch is open: create the surface, open the device in an Open or Rebuild
+//!    section, configure (only once the generation's GPU work finished, so that a configure never
+//!    waits), acquire a drawable, encode, read the word again, admit the Frame section, stage the
+//!    painter's writes, submit, and present; or drop the frame, its commands first and then its
+//!    texture.
+//! 3. Acknowledge a closed epoch, close it out once its GPU work finished.
+//! 4. Unless the app is in the background: release a detached generation on the ledger's word.
+//! 5. Publish the state; the closed-out epoch last, with release.
+//! 6. Pick the pause.
+//!
+//! In the background nothing but steps 1, 3 and 5 runs (and a memory warning's trim): no wgpu
+//! call that could reach the GPU. Every pass, and every frame within it, runs inside an
+//! autorelease pool. A panic poisons the thread: everything it held is kept as it was, and it
+//! never passes again.
+use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ptr::NonNull;
+use std::time::Duration;
+
+use crate::acquire::{Acquired, NoDrawable, NoDrawablePolicy, SurfaceState};
+use crate::barrier::{Barrier, BarrierConfig, Halt, Release, LOOK_AGAIN_NS};
+use crate::gate::{Phase, Section, Word};
+use crate::host::{Mailbox, State};
+use crate::ledger::{Finished, Ledger, Present, SectionKind};
+use crate::painter::{PainterId, Painters, RenderMode};
+use crate::time::Nanos;
+
+/// How often the render thread looks again while something is awaited.
+pub(crate) const LOOK_AGAIN: Duration = Duration::from_nanos(LOOK_AGAIN_NS);
+
+/// What a device reported outside a return value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reported {
+    /// A validation or out-of-memory error: a failure.
+    Error,
+    /// The device is lost: rebuilt once per process.
+    Lost,
+}
+
+/// What the render thread does with wgpu, so that tests can do it instead. A call that may commit
+/// takes the section that admits it. What is held stays held when a call panics, except what
+/// submit and present take by value: wgpu drops that, and no commit follows.
+pub(crate) trait Gpu {
+    /// A registered painter, as this backend calls it.
+    type Painter;
+
+    fn now(&self) -> Nanos;
+    /// Runs `body` inside an autorelease pool.
+    fn pool<R>(body: impl FnOnce() -> R) -> R;
+
+    /// The surface of `layer`, and before the first device what that needs.
+    fn create_surface(&mut self, layer: NonNull<c_void>) -> Result<(), String>;
+    fn has_device(&self) -> bool;
+    fn open_device(&mut self, section: &Section<'_>) -> Result<(), String>;
+    /// What the device reported so far. A loss wins over an error.
+    fn reported(&self) -> Option<Reported>;
+    /// Changes whenever a device is opened or the surface format changes; painters are told.
+    fn stamp(&self) -> u64;
+    fn device_ready(&mut self, painter: &mut Self::Painter);
+    fn device_lost(&mut self, painter: &mut Self::Painter);
+    fn configure(&mut self, size: (u32, u32));
+
+    fn acquire(&mut self) -> Acquired<()>;
+    fn wants_frame(&mut self, painter: &mut Self::Painter) -> bool;
+    /// One command buffer of the frame; false if the painter made none.
+    fn encode(&mut self, painter: &mut Self::Painter, scale: f32, time: Nanos) -> bool;
+    /// Staged writes, inside the frame's section.
+    fn upload(&mut self, painter: &mut Self::Painter, section: &Section<'_>);
+    fn submit_frame(&mut self, section: &Section<'_>);
+    fn present_frame(&mut self, section: &Section<'_>);
+    /// Nothing if there are none, like the next; neither commits anything.
+    fn drop_commands(&mut self);
+    /// Unpresented.
+    fn drop_texture(&mut self);
+    fn frame_dropped(&mut self, painter: &mut Self::Painter);
+    fn trim(&mut self, painter: &mut Self::Painter);
+
+    fn drop_surface(&mut self);
+    /// Once, without waiting.
+    fn poll_once(&mut self);
+    /// Marks the device lost, then destroys it.
+    fn lose(&mut self);
+    /// Keeps a lost device, and its queue, to the end of the process.
+    fn park_device(&mut self);
+}
+
+/// How long the thread rests after a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pause {
+    UntilWoken,
+    For(Duration),
+}
+
+/// The running generation.
+#[derive(Debug, Default)]
+struct Generation {
+    painter: PainterId,
+    surface: Option<SurfaceState>,
+    size: (u32, u32),
+    /// Its surface was configured before.
+    configured: bool,
+    /// The device and the painter were made ready, and the state is Running.
+    prepared: bool,
+    /// The surface or the device is lost, and the UI thread detaches it.
+    over: bool,
+    resize_pending: bool,
+}
+
+/// The render thread's state.
+pub(crate) struct Owner<G: Gpu, L> {
+    mail: &'static Mailbox,
+    gpu: G,
+    ledger: L,
+    pub(crate) barrier: Barrier,
+    painters: Painters<G::Painter>,
+    generation: Option<Generation>,
+    /// The last generation seen; 0 for none.
+    id: u64,
+    /// The last epoch seen.
+    epoch: u64,
+    /// A frame is due whatever the mode: a new epoch, a resize, a request or a memory warning.
+    due: bool,
+    /// The loss of the current device was counted.
+    lost: bool,
+    no_drawable: NoDrawablePolicy,
+    /// No frame starts before this; `u64::MAX` waits for the next epoch.
+    blocked_until: Nanos,
+    frame: u64,
+}
+
+impl<G: Gpu, L: Ledger> Owner<G, L> {
+    pub(crate) fn new(
+        mail: &'static Mailbox,
+        config: BarrierConfig,
+        gpu: G,
+        ledger: L,
+        painters: Painters<G::Painter>,
+    ) -> Self {
+        Self {
+            mail,
+            gpu,
+            ledger,
+            barrier: Barrier::new(config),
+            painters,
+            generation: None,
+            id: 0,
+            epoch: 0,
+            due: false,
+            lost: false,
+            no_drawable: NoDrawablePolicy::default(),
+            blocked_until: Nanos::UNSET,
+            frame: 0,
+        }
+    }
+
+    /// One pass. After a panic there is no other: everything stays as it was, on purpose.
+    pub(crate) fn turn(&mut self) -> Pause {
+        if self.barrier.halt() == Halt::Poisoned {
+            return Pause::UntilWoken;
+        }
+        let passed = catch_unwind(AssertUnwindSafe(|| G::pool(|| self.pass())));
+        passed.unwrap_or_else(|_| {
+            self.barrier.stop(Halt::Poisoned);
+            self.mail.set_halt(Halt::Poisoned);
+            Pause::UntilWoken
+        })
+    }
+
+    fn pass(&mut self) -> Pause {
+        // The word before anything else: a pass begins nothing in an epoch opened after it.
+        let word = self.mail.gate.word();
+        let phase = self.mail.app.read().phase;
+        self.painters.receive();
+        self.barrier.finish(self.gpu.now(), phase, &mut self.ledger);
+        if self.mail.take_trim() {
+            self.trim();
+        }
+        let mut pause = Pause::UntilWoken;
+        if phase != Phase::Background {
+            if self.mail.take_loss() {
+                self.gpu.lose();
+            }
+            self.meet(word);
+            if word.is_open() {
+                pause = self.work();
+            }
+        }
+        let now = self.gpu.now();
+        let mail = self.mail;
+        if self.barrier.acknowledge(&mail.gate, &mut self.ledger, now) {
+            mail.acknowledge(self.barrier.acknowledged());
+        }
+        self.barrier.close_out(&mail.gate, &mut self.ledger, now);
+        if phase != Phase::Background {
+            self.release();
+        }
+        self.report();
+        self.rest(pause, phase)
+    }
+
+    /// A memory warning: every painter trims, and a frame follows.
+    fn trim(&mut self) {
+        let Self { painters, gpu, .. } = self;
+        for slot in painters.iter_mut() {
+            gpu.trim(&mut slot.painter);
+        }
+        self.due = true;
+    }
+
+    /// A new epoch, and the generation that a creating open made.
+    fn meet(&mut self, word: Word) {
+        if word.epoch() == self.epoch {
+            return;
+        }
+        self.epoch = word.epoch();
+        self.due = true;
+        self.blocked_until = Nanos::UNSET;
+        let id = self.mail.generation();
+        if self.id != id {
+            self.id = id;
+            self.barrier.begin(id);
+            self.generation = Some(Generation {
+                painter: self.mail.painter(),
+                ..Generation::default()
+            });
+        }
+    }
+
+    /// Whether this epoch still admits work. Only `admit` decides.
+    fn is_open(&self) -> bool {
+        self.mail.gate.word().admits(self.epoch)
+    }
+
+    /// Last before a call that may commit. Refused while halted, on a device that reported
+    /// anything, when the observer has little room, and by the gate itself.
+    fn admit(&mut self) -> Option<Section<'static>> {
+        let mail = self.mail;
+        let reported = self.gpu.reported().is_some();
+        self.barrier
+            .admit(&mail.gate, self.epoch, reported, &self.ledger)
+    }
+
+    /// How a section ends that has `sound` to say if the device reported nothing.
+    fn outcome(&self, sound: Present) -> Present {
+        match self.gpu.reported() {
+            None => sound,
+            Some(Reported::Error) => Present::Error,
+            Some(Reported::Lost) => Present::Lost,
+        }
+    }
+
+    /// The sweep, then the end of the section, then its record. After an error or a loss the
+    /// observer lets go of what the section left uncommitted: no call can commit it any more.
+    fn end(&mut self, section: Section<'_>, kind: SectionKind, present: Present) {
+        let end = self.gpu.now();
+        let swept = self.ledger.section_end(present);
+        drop(section);
+        self.barrier.section_ended(kind, end, swept);
+    }
+
+    fn fail(&mut self) {
+        self.barrier.stop(Halt::Failed);
+    }
+
+    /// Whether the device has reported nothing. A loss ends the generation, an error everything.
+    fn is_sound(&mut self) -> bool {
+        match self.gpu.reported() {
+            None => return true,
+            Some(Reported::Lost) if !self.lost => {
+                self.lost = true;
+                self.barrier.device_lost();
+                let Self { painters, gpu, .. } = self;
+                for slot in painters.iter_mut().filter(|slot| slot.ready != 0) {
+                    gpu.device_lost(&mut slot.painter);
+                    slot.ready = 0;
+                }
+                self.end_generation(State::DeviceLost);
+            }
+            Some(Reported::Error) if self.barrier.halt() < Halt::Failed => self.fail(),
+            Some(_) => {}
+        }
+        false
+    }
+
+    /// The UI thread detaches it.
+    fn end_generation(&mut self, state: State) {
+        if let Some(generation) = &mut self.generation {
+            generation.over = true;
+            // Once a detach was requested, its own states follow, and the last is for good.
+            if !self.barrier.was_asked_to_detach() {
+                self.mail.set_state(state);
+            }
+        }
+    }
+
+    fn work(&mut self) -> Pause {
+        let size = self.mail.geometry();
+        let Some(painter) = self.generation.as_ref().filter(|g| !g.over) else {
+            return Pause::UntilWoken;
+        };
+        let painter = painter.painter;
+        if size.0 == 0
+            || size.1 == 0
+            || self.barrier.halt() != Halt::None
+            || !self.is_sound()
+            || !self.is_ready()
+        {
+            return Pause::UntilWoken;
+        }
+        let now = self.gpu.now();
+        if now < self.blocked_until {
+            return match self.blocked_until {
+                Nanos(u64::MAX) => Pause::UntilWoken,
+                until => Pause::For(Duration::from_nanos(until.since(now))),
+            };
+        }
+        if self.generation.as_ref().map(|g| g.size) != Some(size) {
+            self.due = true;
+        }
+        if !self.is_configured(size) {
+            return Pause::For(LOOK_AGAIN);
+        }
+        // The request stays while frames are in flight; finishing ones are looked at soon.
+        if !self.barrier.has_room_for_frame() || !self.ready(painter) {
+            return Pause::UntilWoken;
+        }
+        self.due |= self.mail.take_request();
+        let wanted = self.due || {
+            let on_demand = self.mail.render_mode() == RenderMode::OnDemand;
+            let Self { painters, gpu, .. } = self;
+            let slot = painters.get_mut(painter);
+            on_demand && slot.is_some_and(|slot| gpu.wants_frame(&mut slot.painter))
+        };
+        if wanted && self.draw(painter) {
+            self.due = false;
+        }
+        Pause::UntilWoken
+    }
+
+    /// Tells the painter about the device, if it was not told about this one. False if there is
+    /// no such painter.
+    fn ready(&mut self, painter: PainterId) -> bool {
+        let stamp = self.gpu.stamp();
+        let Self { painters, gpu, .. } = self;
+        let Some(slot) = painters.get_mut(painter) else {
+            return false;
+        };
+        if slot.ready != stamp {
+            gpu.device_ready(&mut slot.painter);
+            slot.ready = stamp;
+        }
+        true
+    }
+
+    /// Creates what is missing. What a close interrupts continues in the next epoch.
+    fn is_ready(&mut self) -> bool {
+        let Some(generation) = &self.generation else {
+            return false;
+        };
+        let (surface, prepared, painter) =
+            (generation.surface, generation.prepared, generation.painter);
+        if surface.is_none() {
+            let Some(layer) = self.mail.layer().filter(|_| self.is_open()) else {
+                return false;
+            };
+            if self.gpu.create_surface(layer).is_err() {
+                self.fail();
+                return false;
+            }
+            self.set_surface(SurfaceState::Unconfigured);
+        }
+        if !self.gpu.has_device() && !self.open_device() {
+            return false;
+        }
+        if !prepared {
+            if !self.is_open() {
+                return false;
+            }
+            self.ready(painter);
+            if !self.is_sound() {
+                return false;
+            }
+            if let Some(generation) = &mut self.generation {
+                generation.prepared = true;
+            }
+            self.mail.set_state(State::Running);
+        }
+        true
+    }
+
+    fn set_surface(&mut self, state: SurfaceState) {
+        if let Some(generation) = &mut self.generation {
+            generation.surface = Some(state);
+        }
+    }
+
+    /// In a section of its own: creating a device makes the buffer of its staged writes.
+    fn open_device(&mut self) -> bool {
+        let kind = if self.barrier.lost_a_device() {
+            SectionKind::Rebuild
+        } else {
+            SectionKind::Open
+        };
+        let Some(section) = self.admit() else {
+            return false;
+        };
+        self.ledger.section_begin(kind, self.epoch, self.id);
+        let opened = self.gpu.open_device(&section);
+        // What the new device reported, if anything.
+        let present = match opened {
+            Ok(()) => self.outcome(Present::NotApplicable),
+            Err(_) => Present::Error,
+        };
+        self.end(section, kind, present);
+        if opened.is_err() {
+            self.fail();
+        }
+        opened.is_ok()
+    }
+
+    /// Configures if the size changed or the surface asked for it. No texture is held here, and
+    /// a configure that would wait for the GPU waits here instead, without blocking.
+    fn is_configured(&mut self, size: (u32, u32)) -> bool {
+        let Some(generation) = &self.generation else {
+            return false;
+        };
+        if generation.surface == Some(SurfaceState::Configured) && generation.size == size {
+            self.resized();
+            return true;
+        }
+        let finished = match self.ledger.finished(self.id) {
+            Finished::Waiting => false,
+            Finished::Completed | Finished::Errored => true,
+            // The first configure replaces nothing of its own, so the known buffers are enough.
+            // One whose completed handler failed is missing, and never finishes.
+            Finished::Missing(_) => {
+                !generation.configured && self.barrier.unfinished_since().is_none()
+            }
+        };
+        if !finished {
+            if let Some(generation) = &mut self.generation {
+                generation.resize_pending = true;
+            }
+            self.mail.set_state(State::ResizePending);
+            return false;
+        }
+        if !self.is_open() {
+            return false;
+        }
+        if let Some(generation) = &mut self.generation {
+            // Before the call: a panic or an error leaves it unconfigured.
+            generation.surface = Some(SurfaceState::Unconfigured);
+            generation.configured = true;
+            generation.size = size;
+        }
+        self.gpu.configure(size);
+        // After a failed configure, acquiring is fatal inside wgpu.
+        if !self.is_sound() {
+            return false;
+        }
+        self.set_surface(SurfaceState::Configured);
+        self.resized();
+        true
+    }
+
+    fn resized(&mut self) {
+        if let Some(generation) = &mut self.generation {
+            if std::mem::take(&mut generation.resize_pending) {
+                self.mail.set_state(State::Running);
+            }
+        }
+    }
+
+    /// One frame, or none of it. True if it was presented.
+    fn draw(&mut self, painter: PainterId) -> bool {
+        self.frame += 1;
+        self.ledger.frame_begin(self.frame, self.epoch, self.id);
+        let mut encoded = false;
+        let ran = G::pool(|| {
+            let ran = self.run_frame(painter, &mut encoded);
+            if !ran {
+                self.gpu.drop_commands();
+                self.gpu.drop_texture();
+            }
+            ran
+        });
+        if !ran {
+            // With the pool drained, wgpu's last references are gone too.
+            self.ledger.drop_frame(self.frame);
+            let Self { painters, gpu, .. } = self;
+            if let Some(slot) = painters.get_mut(painter).filter(|_| encoded) {
+                gpu.frame_dropped(&mut slot.painter);
+            }
+        }
+        ran && self.gpu.reported().is_none()
+    }
+
+    /// The word is read before and after acquiring and after encoding; `admit` decides.
+    fn run_frame(&mut self, painter: PainterId, encoded: &mut bool) -> bool {
+        if !self.is_open() || !self.is_sound() || !self.acquire() {
+            return false;
+        }
+        if !self.is_open() || !self.is_sound() {
+            return false;
+        }
+        let (scale, time) = (self.mail.scale(), self.gpu.now());
+        let Self { painters, gpu, .. } = self;
+        let Some(slot) = painters.get_mut(painter) else {
+            return false;
+        };
+        // From here on the painter hears of a dropped frame, also if its encode failed.
+        *encoded = true;
+        let made = gpu.encode(&mut slot.painter, scale, time);
+        made && self.is_sound() && self.is_open() && self.submit_and_present(painter)
+    }
+
+    fn acquire(&mut self) -> bool {
+        let acquired = self.gpu.acquire();
+        let open = self.is_open();
+        let missing = acquired.is_missing_drawable();
+        let (texture, state) = acquired.resolve();
+        self.set_surface(state);
+        match state {
+            SurfaceState::Configured | SurfaceState::Unconfigured => {}
+            SurfaceState::Lost => self.end_generation(State::SurfaceLost),
+            SurfaceState::Invalid => {
+                // A failure, unless the device is marked lost.
+                if self.is_sound() {
+                    self.fail();
+                }
+            }
+        }
+        if texture.is_some() {
+            self.no_drawable.acquired();
+        } else if missing {
+            self.blocked_until = match self.no_drawable.failed(open) {
+                NoDrawable::RetryAfter(pause) => self.gpu.now().saturating_add(pause),
+                NoDrawable::NextEpoch | NoDrawable::Report => Nanos(u64::MAX),
+            };
+        }
+        texture.is_some()
+    }
+
+    /// The Frame section: the painter's writes, one submit and, unless the device reported
+    /// anything, its present, whatever the UI thread does meanwhile.
+    fn submit_and_present(&mut self, painter: PainterId) -> bool {
+        let Some(section) = self.admit() else {
+            return false;
+        };
+        self.ledger
+            .section_begin(SectionKind::Frame, self.epoch, self.id);
+        let Self { painters, gpu, .. } = self;
+        if let Some(slot) = painters.get_mut(painter) {
+            gpu.upload(&mut slot.painter, &section);
+        }
+        if self.gpu.reported().is_none() {
+            self.gpu.submit_frame(&section);
+        } else {
+            self.gpu.drop_commands();
+        }
+        if self.gpu.reported().is_none() {
+            self.gpu.present_frame(&section);
+        } else {
+            self.gpu.drop_texture();
+        }
+        let present = self.outcome(Present::Ok);
+        self.end(section, SectionKind::Frame, present);
+        if self.is_sound() {
+            self.mail.note_present(self.gpu.now());
+        }
+        true
+    }
+
+    /// Drops or retains a detached generation, if the barrier says so.
+    fn release(&mut self) {
+        if self.generation.is_none() {
+            return;
+        }
+        let Some(request) = self.mail.detach_request(self.id) else {
+            return;
+        };
+        if self.barrier.detach(request) {
+            self.mail.set_state(State::Detaching);
+        }
+        let mail = self.mail;
+        match self.barrier.release(&mail.gate, &mut self.ledger) {
+            Release::Wait => {}
+            Release::Drop { errored } => self.drop_generation(errored),
+            Release::Retain(reason) => {
+                self.barrier.retained(reason, self.gpu.now());
+                self.mail.set_state(State::Retained);
+            }
+        }
+    }
+
+    /// The proof was given: no record is missing, and every buffer finished.
+    fn drop_generation(&mut self, errored: bool) {
+        // Nothing autoreleased here may hold the last reference to the layer.
+        G::pool(|| {
+            self.gpu.drop_surface();
+            // Best effort, and proof of nothing.
+            if self.gpu.reported().is_none() {
+                self.gpu.poll_once();
+            }
+        });
+        self.is_sound();
+        if self.gpu.reported() == Some(Reported::Lost) {
+            self.gpu.park_device();
+            self.lost = false;
+        }
+        self.barrier.dropped(errored, self.gpu.now());
+        self.generation = None;
+        // Last: from here on, the UI thread may release the layer.
+        self.mail.set_state(if errored {
+            State::DroppedWithError
+        } else {
+            State::Dropped
+        });
+    }
+
+    /// The end of the pass: diagnostics, then the halt level and the closed-out epoch.
+    fn report(&mut self) {
+        let diagnostics = self.barrier.diagnostics(&mut self.ledger);
+        self.mail.publish(diagnostics);
+        self.mail
+            .report(self.barrier.halt(), self.barrier.closed_out());
+    }
+
+    /// Looks again soon while anything is waited for; the UI thread's wake needs no look.
+    fn rest(&self, pause: Pause, phase: Phase) -> Pause {
+        match pause {
+            Pause::UntilWoken if self.barrier.is_waiting(phase) => Pause::For(LOOK_AGAIN),
+            pause => pause,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "render_tests.rs"]
+mod tests;

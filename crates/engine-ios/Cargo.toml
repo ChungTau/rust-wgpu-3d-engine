@@ -1,0 +1,44 @@
+[package]
+name = "engine-ios"
+description = "Lifecycle and GPU-submission safety for driving a wgpu renderer from a UI thread on Apple platforms."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["wgpu", "ios", "metal", "rendering", "lifecycle"]
+categories = ["graphics", "rendering"]
+
+[lib]
+name = "engine_ios"
+
+[features]
+default = []
+# Exposes `ledger::fake`, a simulated command-buffer observer with injected time, so that tests
+# of other crates can drive the render-thread logic without Metal.
+test-support = []
+
+[dependencies]
+
+# Everything that touches wgpu or the Objective-C runtime. The wgpu version is pinned exactly: the
+# command-queue observer depends on what wgpu-hal sends to the queue (see the upgrade checklist at
+# the top of `src/observer.rs`), and a test fails unless the resolved version is the pinned one.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+wgpu = { version = "=30.0.2", default-features = false, features = ["std", "metal", "wgsl"] }
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSString"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "MTLAllocation",
+    "MTLCommandBuffer",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLResource",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "CATransaction"] }
+block2 = "0.6.2"
+pollster = "1.0.1"
+
+[lints]
+workspace = true

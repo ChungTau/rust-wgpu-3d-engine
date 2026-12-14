@@ -1,0 +1,727 @@
+//! The UI thread's side: the mailbox it shares with the render thread, the one generation, and
+//! the tick. Generic over the layer's retain, so that it is tested with plain values; the
+//! process-wide host in `api` instantiates it with the real layer.
+//!
+//! The UI thread holds no lock that the render thread holds and waits for nothing: it changes
+//! atomics and wakes the render thread. (The one exception is reading the diagnostics snapshot,
+//! under a mutex that the render thread holds only to copy a plain value, never across a wgpu
+//! call.)
+//!
+//! # Layer lifetime
+//!
+//! The tick that opens the first epoch of a generation takes a retain of the layer, on the UI
+//! thread, and keeps it here, where only that thread can reach it. The render thread borrows the
+//! pointer, and wgpu takes its own retain while the surface exists. The render thread publishes
+//! that the surface is dropped (a release store of the state) only after dropping it, and
+//! [`Ui::destroy`] gives up this retain only after reading that (an acquire load). So the layer
+//! outlives every use by wgpu, wgpu's release on the render thread is never the last one, and the
+//! last one happens on the UI thread. A retained generation keeps its layer to the end of the
+//! process.
+use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ptr::{null_mut, NonNull};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::Thread;
+
+use crate::barrier::{
+    may_open, Diagnostics, Halt, OpenConditions, Refusal, SurfaceRetries, View, SURFACE_RETRIES,
+};
+use crate::gate::{AppPhase, CloseReason, Gate, Phase, Settle, DEFAULT_SETTLE_NS};
+use crate::painter::{PainterId, RenderMode};
+use crate::time::{AtomicNanos, Nanos};
+
+/// The state of the current generation, as the render thread publishes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum State {
+    /// Created by a tick; the render thread has not drawn yet.
+    Opening = 1,
+    /// Drawing.
+    Running = 2,
+    /// The view's size changed; the surface is reconfigured once the generation's GPU work has
+    /// finished.
+    ResizePending = 3,
+    /// The surface was lost. The host detaches the generation and attaches the view again, with
+    /// a backoff, at most twice per activation.
+    SurfaceLost = 4,
+    /// The device was lost. The host detaches the generation; the next one opens a new device,
+    /// once per process.
+    DeviceLost = 5,
+    /// A detach was requested; the surface is dropped once its GPU work is proven finished.
+    Detaching = 6,
+    /// The render thread will not touch the layer again: `destroy` may release it.
+    Dropped = 7,
+    /// As `Dropped`, and some of its GPU work ended with an error.
+    DroppedWithError = 8,
+    /// The end of some GPU work cannot be proven: the surface and the layer are kept to the end
+    /// of the process, and no new generation starts.
+    Retained = 9,
+}
+
+impl State {
+    /// The state with this numeric value; an unknown one reads as `Opening`.
+    pub const fn from_u32(value: u32) -> Self {
+        match value {
+            2 => Self::Running,
+            3 => Self::ResizePending,
+            4 => Self::SurfaceLost,
+            5 => Self::DeviceLost,
+            6 => Self::Detaching,
+            7 => Self::Dropped,
+            8 => Self::DroppedWithError,
+            9 => Self::Retained,
+            _ => Self::Opening,
+        }
+    }
+
+    /// The numeric value, stable across releases.
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    /// The host detaches such a generation by itself.
+    pub const fn is_lost(self) -> bool {
+        matches!(self, Self::SurfaceLost | Self::DeviceLost)
+    }
+
+    /// The surface is dropped: the layer may be released.
+    pub const fn is_dropped(self) -> bool {
+        matches!(self, Self::Dropped | Self::DroppedWithError)
+    }
+}
+
+/// What became of a `destroy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum Destroyed {
+    /// Nothing was released: a stale handle, no detach requested, or the surface not dropped (yet,
+    /// or ever, if it is retained). Ask again later.
+    Refused = 0,
+    /// The layer was released.
+    Retired = 1,
+    /// The layer was released, and some of the generation's GPU work ended with an error.
+    RetiredWithError = 2,
+}
+
+/// The host's settings, given once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostConfig {
+    /// How long the app must have been active, without interruption, before an epoch opens.
+    /// Default: [`DEFAULT_SETTLE_NS`].
+    pub settle_ns: u64,
+    /// When frames are drawn. It can be changed later with
+    /// [`set_render_mode`](crate::set_render_mode).
+    pub render_mode: RenderMode,
+    /// See [`BarrierConfig::finish_timeout_ns`](crate::BarrierConfig::finish_timeout_ns).
+    pub finish_timeout_ns: Option<u64>,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            settle_ns: DEFAULT_SETTLE_NS,
+            render_mode: RenderMode::Continuous,
+            finish_timeout_ns: None,
+        }
+    }
+}
+
+/// What the host reports. Plain data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status {
+    /// The current generation; 0 for none.
+    pub handle: u64,
+    /// Its state, as last published by the render thread.
+    pub state: State,
+    /// The halt level: the render thread's, or a worse one of the UI thread's own.
+    pub halt: Halt,
+    /// Frames presented in the process.
+    pub presented: u64,
+    /// When the last frame was presented, on the crate's clock.
+    pub last_present: Option<Nanos>,
+    /// A generation is attached, or the last closed epoch's GPU work is not proven finished:
+    /// keep ticking.
+    pub live: bool,
+}
+
+/// What one tick did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticked {
+    /// The epoch this tick opened; 0 for none.
+    pub opened: u64,
+    /// Why no epoch was opened, if none was.
+    pub refusal: Option<Refusal>,
+    /// The current generation after the tick; 0 for none.
+    pub handle: u64,
+    /// Its state.
+    pub state: State,
+    /// The halt level.
+    pub halt: Halt,
+    /// Whether the host needs further ticks: something is attached, waits for the GPU, or waits
+    /// for time to pass (the settle interval or a surface retry).
+    pub wants_tick: bool,
+}
+
+/// Shared between the UI thread and the render thread. Atomics only (and the diagnostics
+/// snapshot), so neither can wait for the other.
+#[derive(Debug)]
+pub(crate) struct Mailbox {
+    pub(crate) gate: Arc<Gate>,
+    pub(crate) app: AppPhase,
+    // From the UI thread.
+    /// Something of the UI thread's panicked: sticky.
+    panicked: AtomicBool,
+    /// The generation that the last creating open made, stored with its layer before the open.
+    generation: AtomicU64,
+    layer: AtomicPtr<c_void>,
+    painter: AtomicU64,
+    geometry: AtomicU64,
+    scale: AtomicU32,
+    mode: AtomicU32,
+    requested: AtomicBool,
+    trim: AtomicBool,
+    lose: AtomicBool,
+    /// The generation to detach, and since when.
+    detach: AtomicU64,
+    detach_at: AtomicNanos,
+    // From the render thread.
+    state: AtomicU32,
+    halt: AtomicU32,
+    acknowledged: AtomicU64,
+    closed_out: AtomicU64,
+    presented: AtomicU64,
+    last_present: AtomicNanos,
+    diagnostics: Mutex<Option<Diagnostics>>,
+}
+
+impl Default for Mailbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Mailbox {
+    pub(crate) fn new() -> Self {
+        Self {
+            gate: Arc::new(Gate::new()),
+            app: AppPhase::new(),
+            panicked: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            layer: AtomicPtr::new(null_mut()),
+            painter: AtomicU64::new(0),
+            geometry: AtomicU64::new(0),
+            scale: AtomicU32::new(1.0f32.to_bits()),
+            mode: AtomicU32::new(RenderMode::Continuous.as_u32()),
+            requested: AtomicBool::new(false),
+            trim: AtomicBool::new(false),
+            lose: AtomicBool::new(false),
+            detach: AtomicU64::new(0),
+            detach_at: AtomicNanos::new(),
+            state: AtomicU32::new(State::Opening.as_u32()),
+            halt: AtomicU32::new(Halt::None.as_u32()),
+            acknowledged: AtomicU64::new(0),
+            closed_out: AtomicU64::new(0),
+            presented: AtomicU64::new(0),
+            last_present: AtomicNanos::new(),
+            diagnostics: Mutex::new(None),
+        }
+    }
+
+    /// UI thread, before the open. The gate word's release makes it visible to the render thread.
+    fn begin(&self, generation: u64, layer: *mut c_void, painter: PainterId) {
+        self.layer.store(layer, Ordering::Relaxed);
+        self.painter.store(painter.0, Ordering::Relaxed);
+        self.state.store(State::Opening.as_u32(), Ordering::Relaxed);
+        self.generation.store(generation, Ordering::Relaxed);
+    }
+
+    /// Render thread, after it saw the epoch that the generation began with.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn layer(&self) -> Option<NonNull<c_void>> {
+        NonNull::new(self.layer.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn painter(&self) -> PainterId {
+        PainterId(self.painter.load(Ordering::Relaxed))
+    }
+
+    /// The latest pixel size; zero means that there is nothing to draw on.
+    pub(crate) fn geometry(&self) -> (u32, u32) {
+        let packed = self.geometry.load(Ordering::Acquire);
+        ((packed >> 32) as u32, packed as u32)
+    }
+
+    fn set_geometry(&self, (width, height): (u32, u32), scale: f32) {
+        self.scale.store(scale.to_bits(), Ordering::Relaxed);
+        let packed = (u64::from(width) << 32) | u64::from(height);
+        self.geometry.store(packed, Ordering::Release);
+    }
+
+    pub(crate) fn scale(&self) -> f32 {
+        f32::from_bits(self.scale.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn render_mode(&self) -> RenderMode {
+        RenderMode::from_u32(self.mode.load(Ordering::Relaxed)).unwrap_or_default()
+    }
+
+    pub(crate) fn set_render_mode(&self, mode: RenderMode) {
+        self.mode.store(mode.as_u32(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn request_frame(&self) {
+        self.requested.store(true, Ordering::Release);
+    }
+
+    /// Takes the pending request. However many were posted, there is at most one.
+    pub(crate) fn take_request(&self) -> bool {
+        self.requested.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn request_trim(&self) {
+        self.trim.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_trim(&self) -> bool {
+        self.trim.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn request_loss(&self) {
+        self.lose.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_loss(&self) -> bool {
+        self.lose.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn request_detach(&self, generation: u64, at: Nanos) {
+        self.detach_at.store(at);
+        self.detach.store(generation, Ordering::Release);
+    }
+
+    pub(crate) fn detach_request(&self, generation: u64) -> Option<Nanos> {
+        if self.detach.load(Ordering::Acquire) != generation {
+            return None;
+        }
+        self.detach_at.load()
+    }
+
+    pub(crate) fn state(&self) -> State {
+        State::from_u32(self.state.load(Ordering::Acquire))
+    }
+
+    /// Release: what the render thread did before (dropping a surface) is visible to the UI
+    /// thread that reads the state.
+    pub(crate) fn set_state(&self, state: State) {
+        self.state.store(state.as_u32(), Ordering::Release);
+    }
+
+    /// At once, and not at the end of the pass.
+    pub(crate) fn acknowledge(&self, epoch: u64) {
+        self.acknowledged.store(epoch, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acknowledged(&self) -> u64 {
+        self.acknowledged.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_halt(&self, halt: Halt) {
+        self.halt.store(halt.as_u32(), Ordering::Release);
+    }
+
+    fn halt(&self) -> Halt {
+        Halt::from_u32(self.halt.load(Ordering::Acquire))
+    }
+
+    /// The end of a pass. The closed-out epoch is stored last, after everything the render thread
+    /// read of older epochs.
+    pub(crate) fn report(&self, halt: Halt, closed_out: u64) {
+        self.set_halt(halt);
+        self.closed_out.store(closed_out, Ordering::Release);
+    }
+
+    pub(crate) fn closed_out(&self) -> u64 {
+        self.closed_out.load(Ordering::Acquire)
+    }
+
+    /// Render thread: a copy of a plain value under the lock, and only if the UI thread is not
+    /// reading it just now (then the next pass publishes).
+    pub(crate) fn publish(&self, diagnostics: Diagnostics) {
+        if let Ok(mut slot) = self.diagnostics.try_lock() {
+            *slot = Some(diagnostics);
+        }
+    }
+
+    /// The last published diagnostics. The lock is only ever held for a copy.
+    pub(crate) fn diagnostics(&self) -> Option<Diagnostics> {
+        *self
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// UI thread, after a panic of its own: for good.
+    pub(crate) fn note_panic(&self) {
+        self.panicked.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_panicked(&self) -> bool {
+        self.panicked.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_present(&self, at: Nanos) {
+        self.last_present.store(at);
+        self.presented.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn presented(&self) -> u64 {
+        self.presented.load(Ordering::Acquire)
+    }
+}
+
+/// The first effect of every event that stops GPU submission: the gate closes before anything
+/// else, and nothing before it can panic. Then the app phase follows: a resignation only counts
+/// as one from the active phase.
+pub(crate) fn close(mail: &Mailbox, reason: CloseReason, now: impl Fn() -> Nanos) {
+    mail.gate.close(reason, &now);
+    match reason {
+        CloseReason::Resign if mail.app.phase() == Phase::Active => {
+            mail.app.set(Phase::Inactive, now());
+        }
+        CloseReason::Background => {
+            mail.app.set(Phase::Background, now());
+        }
+        CloseReason::Resign | CloseReason::Detach => {}
+    }
+}
+
+/// Runs `body`, and turns a panic into `failure`. A panic on the UI thread is sticky: the host
+/// reports [`Halt::Failed`] from then on, and opens nothing more.
+///
+/// `AssertUnwindSafe` is sound here: what the UI thread's calls change is atomics, whose every
+/// change is a single store, and its own state, which a panic leaves at worst without a new
+/// generation (the retain of a layer is taken in the same step that records it).
+pub(crate) fn contain<R>(mail: &Mailbox, failure: R, body: impl FnOnce() -> R) -> R {
+    catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|_| {
+        mail.note_panic();
+        failure
+    })
+}
+
+/// Whether the thread `me` is the UI thread, where the UI thread is the first that asked: an
+/// atomic compare-and-swap of the thread's id, which cannot fail or panic. `me` is never 0.
+/// (On iOS the UI thread is the main thread, which the system says.)
+#[cfg_attr(target_os = "ios", allow(dead_code))]
+pub(crate) fn claims(owner: &AtomicU64, me: u64) -> bool {
+    match owner.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => true,
+        Err(first) => first == me,
+    }
+}
+
+/// What keeps a layer alive: the host's own retain. Compared by address, never messaged.
+pub(crate) trait Layer {
+    fn address(&self) -> *const c_void;
+}
+
+/// The current generation and the retain of its layer.
+#[derive(Debug)]
+pub(crate) struct Entry<R> {
+    generation: u64,
+    layer: R,
+}
+
+/// The UI thread's own state.
+#[derive(Debug)]
+pub(crate) struct Ui<R> {
+    mail: &'static Mailbox,
+    config: Option<HostConfig>,
+    owner: Option<Thread>,
+    /// The render thread could not be started.
+    failed: bool,
+    last: u64,
+    entry: Option<Entry<R>>,
+    detaching: bool,
+    /// The host detached the current generation by itself, after a loss: it also retires it.
+    self_detached: bool,
+    settle: Settle,
+    retries: SurfaceRetries,
+    /// Retired entries, released by the caller once it no longer borrows this.
+    retired: Vec<Entry<R>>,
+}
+
+impl<R: Layer> Ui<R> {
+    pub(crate) fn new(mail: &'static Mailbox) -> Self {
+        Self {
+            mail,
+            config: None,
+            owner: None,
+            failed: false,
+            last: 0,
+            entry: None,
+            detaching: false,
+            self_detached: false,
+            settle: Settle::new(DEFAULT_SETTLE_NS),
+            retries: SurfaceRetries::default(),
+            retired: Vec::new(),
+        }
+    }
+
+    /// The first configuration stays.
+    pub(crate) fn configure(&mut self, config: HostConfig) -> bool {
+        if self.config.is_some() {
+            return false;
+        }
+        self.settle = Settle::new(config.settle_ns);
+        self.mail.set_render_mode(config.render_mode);
+        self.config = Some(config);
+        true
+    }
+
+    pub(crate) fn config(&self) -> Option<HostConfig> {
+        self.config
+    }
+
+    /// Wakes the render thread: sets a one-place token, which neither blocks nor queues.
+    pub(crate) fn wake(&self) {
+        if let Some(owner) = &self.owner {
+            owner.unpark();
+        }
+    }
+
+    /// The app's phase. Leaving the active phase closes the gate first.
+    pub(crate) fn phase(&mut self, phase: Phase, now: Nanos) {
+        match phase {
+            Phase::Background => close(self.mail, CloseReason::Background, || now),
+            Phase::Inactive => close(self.mail, CloseReason::Resign, || now),
+            Phase::Active => {}
+        }
+        if phase == Phase::Active && self.mail.app.phase() != Phase::Active {
+            self.settle.activated(now);
+            self.retries.activated();
+        }
+        self.mail.app.set(phase, now);
+        self.wake();
+    }
+
+    fn detach_current(&mut self, now: Nanos) {
+        let Some(entry) = &self.entry else {
+            return;
+        };
+        close(self.mail, CloseReason::Detach, || now);
+        if !self.detaching {
+            self.detaching = true;
+            self.mail.request_detach(entry.generation, now);
+        }
+        self.wake();
+    }
+
+    /// Closes the gate and asks for the generation to be detached, in any phase. A stale handle
+    /// changes nothing.
+    pub(crate) fn detach(&mut self, handle: u64, now: Nanos) {
+        if self.handle() == handle && handle != 0 {
+            self.detach_current(now);
+        }
+        self.wake();
+    }
+
+    pub(crate) fn handle(&self) -> u64 {
+        self.entry.as_ref().map_or(0, |entry| entry.generation)
+    }
+
+    /// One display-link tick: detaches a lost generation, retires one the host detached itself,
+    /// opens the next epoch if it may, posts the view's size and wakes the render thread.
+    /// `retain` takes the layer's retain; `spawn` starts the render thread.
+    pub(crate) fn tick(
+        &mut self,
+        candidate: Option<(*mut c_void, View)>,
+        scale: f32,
+        painter: PainterId,
+        now: Nanos,
+        retain: impl FnOnce() -> Option<R>,
+        spawn: impl FnOnce() -> Option<Thread>,
+    ) -> Ticked {
+        let state = self.mail.state();
+        // A surface lost more often than it may be recreated in this activation stays so, for
+        // the host application to see, until the app is activated again.
+        let retry = state != State::SurfaceLost || self.retries.losses() < SURFACE_RETRIES;
+        if self.entry.is_some() && !self.detaching && state.is_lost() && retry {
+            if state == State::SurfaceLost {
+                self.retries.lost(now);
+            }
+            self.self_detached = true;
+            self.detach_current(now);
+        }
+        if self.self_detached {
+            if let (_, Some(entry)) = self.destroy(self.handle()) {
+                self.retired.push(entry);
+            }
+        }
+        let conditions = OpenConditions {
+            now,
+            word: self.mail.gate.word(),
+            view: candidate.map(|(_, view)| view),
+            settled: self.settle.settled(self.mail.app.phase(), now).is_some(),
+            detaching: self.entry.is_some() && self.detaching,
+            // Acquire, and before the rest: what the render thread published with it is seen.
+            closed_out: self.mail.closed_out(),
+            halt: self.halt(),
+        };
+        let opened = may_open(&conditions, &self.retries).and_then(|()| {
+            let layer = candidate.map_or(null_mut(), |(layer, _)| layer);
+            self.open(layer, painter, retain, spawn)
+        });
+        self.post_geometry(candidate, scale);
+        if self.mail.gate.word().is_open() && self.mail.render_mode() == RenderMode::Continuous {
+            self.mail.request_frame();
+        }
+        self.wake();
+        let status = self.status();
+        let refusal = opened.err();
+        let active = self.mail.app.phase() == Phase::Active;
+        let waits = match refusal {
+            Some(Refusal::SurfaceRetry | Refusal::NotClosedOut) => true,
+            Some(Refusal::Unsettled) => active,
+            _ => false,
+        };
+        Ticked {
+            opened: opened.unwrap_or(0),
+            refusal,
+            handle: status.handle,
+            state: status.state,
+            halt: status.halt,
+            wants_tick: status.live || waits,
+        }
+    }
+
+    /// The render thread's halt level, or the UI thread's own if that is worse.
+    fn halt(&self) -> Halt {
+        let own = if self.failed || self.mail.has_panicked() {
+            Halt::Failed
+        } else {
+            Halt::None
+        };
+        own.max(self.mail.halt())
+    }
+
+    /// Opens the next epoch, and with no generation creates one in the same step. From the retain
+    /// to the open nothing can fail.
+    fn open(
+        &mut self,
+        layer: *mut c_void,
+        painter: PainterId,
+        retain: impl FnOnce() -> Option<R>,
+        spawn: impl FnOnce() -> Option<Thread>,
+    ) -> Result<u64, Refusal> {
+        match &self.entry {
+            // Another view waits until this generation is detached.
+            Some(entry) if entry.layer.address() != layer.cast_const() => {
+                return Err(Refusal::NoView);
+            }
+            Some(_) => {}
+            None => {
+                if self.config.is_none() {
+                    return Err(Refusal::Halted);
+                }
+                if self.owner.is_none() && !self.failed {
+                    self.owner = spawn();
+                    self.failed = self.owner.is_none();
+                }
+                if self.failed {
+                    return Err(Refusal::Halted);
+                }
+                let retained = retain().ok_or(Refusal::NoView)?;
+                self.last += 1;
+                self.mail.begin(self.last, layer, painter);
+                self.entry = Some(Entry {
+                    generation: self.last,
+                    layer: retained,
+                });
+            }
+        }
+        self.mail.gate.open().ok_or(Refusal::Open)
+    }
+
+    /// The size of this generation's view, or zero: nothing is acquired for a hidden one.
+    fn post_geometry(&self, candidate: Option<(*mut c_void, View)>, scale: f32) {
+        let ours = |layer: *mut c_void| {
+            let entry = self.entry.as_ref().filter(|_| !self.detaching);
+            entry.is_some_and(|entry| entry.layer.address() == layer.cast_const())
+        };
+        let size = match candidate {
+            Some((layer, view)) if ours(layer) && view.shows() => view.size,
+            _ => (0, 0),
+        };
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        self.mail.set_geometry(size, scale);
+    }
+
+    pub(crate) fn status(&self) -> Status {
+        let presented = self.mail.presented();
+        Status {
+            handle: self.handle(),
+            state: self.mail.state(),
+            halt: self.halt(),
+            presented,
+            last_present: self.mail.last_present.load(),
+            live: self.entry.is_some() || self.mail.closed_out() != self.mail.gate.word().epoch(),
+        }
+    }
+
+    /// Forgets a generation whose surface is dropped. The caller drops the entry, and with it the
+    /// layer's retain, once it no longer borrows this: releasing a layer may run code that calls
+    /// back.
+    pub(crate) fn destroy(&mut self, handle: u64) -> (Destroyed, Option<Entry<R>>) {
+        let state = self.mail.state();
+        let ours = handle != 0 && self.handle() == handle;
+        if !ours || !self.detaching || !state.is_dropped() {
+            return (Destroyed::Refused, None);
+        }
+        self.detaching = false;
+        self.self_detached = false;
+        let destroyed = match state {
+            State::DroppedWithError => Destroyed::RetiredWithError,
+            _ => Destroyed::Retired,
+        };
+        (destroyed, self.entry.take())
+    }
+
+    /// The entries that ticks retired, for the caller to drop outside its borrow.
+    pub(crate) fn take_retired(&mut self) -> Vec<Entry<R>> {
+        std::mem::take(&mut self.retired)
+    }
+
+    pub(crate) fn request_frame(&self) {
+        self.mail.request_frame();
+        self.wake();
+    }
+
+    pub(crate) fn memory_warning(&self) {
+        self.mail.request_trim();
+        self.mail.request_frame();
+        self.wake();
+    }
+
+    pub(crate) fn set_render_mode(&self, mode: RenderMode) {
+        self.mail.set_render_mode(mode);
+        self.wake();
+    }
+
+    pub(crate) fn simulate_device_loss(&self) {
+        self.mail.request_loss();
+        self.wake();
+    }
+}
+
+#[cfg(test)]
+#[path = "host_tests.rs"]
+pub(crate) mod tests;
