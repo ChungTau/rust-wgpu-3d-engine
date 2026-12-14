@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `Aabb::transformed` is documented as conservative.
 - `Cargo.lock` pins `ordered-float` to 5.4.0 and `image` to 0.25.9. Their newer releases need Rust 1.90 and 1.88, which would break the declared MSRV.
 - The `custom-shader`, `mesh-viewer` and `benchmark` examples and their READMEs follow the API changes.
+- Internal restructuring (no public Rust or C API change): split the largest source files (`engine-core`'s `mesh`, `engine-render`'s `renderer` and `scene`, `engine-ios`'s `gate` and `scene_client`, and `engine-ffi`'s `scene`) into submodules, and updated the source-scan and header-conformance tests to walk submodules recursively.
 
 ### Added
 
