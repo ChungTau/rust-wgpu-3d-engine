@@ -146,24 +146,42 @@ mod source_rules {
     /// Files allowed to contain them.
     const ALLOWED: &[&str] = &["upload.rs", "engine.rs", "offscreen.rs", "context.rs"];
 
+    /// Every `.rs` file under `src`, recursively, named by its path relative
+    /// to `src` with `/` separators (`scene.rs`, `renderer/mod.rs`, …).
     fn sources() -> Vec<(String, String)> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut out = Vec::new();
-        let entries = std::fs::read_dir(&dir).expect("src directory");
-        for entry in entries {
-            let path = entry.expect("dir entry").path();
-            if path.extension().is_some_and(|e| e == "rs") {
-                let name = path
-                    .file_name()
-                    .expect("file name")
-                    .to_string_lossy()
-                    .into_owned();
-                let text = std::fs::read_to_string(&path).expect("source file");
-                out.push((name, text));
+        let mut folders = vec![dir.clone()];
+        while let Some(folder) = folders.pop() {
+            let entries = std::fs::read_dir(&folder).expect("src directory");
+            for entry in entries {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let name = path
+                        .strip_prefix(&dir)
+                        .expect("inside src")
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    let text = std::fs::read_to_string(&path).expect("source file");
+                    out.push((name, text));
+                }
             }
         }
         assert!(out.len() > 10, "found the sources");
         out
+    }
+
+    /// The top-level module file a source belongs to: `renderer/mod.rs`
+    /// and `renderer/sync.rs` both belong to `renderer.rs`.
+    fn module_file(name: &str) -> String {
+        match name.split_once('/') {
+            Some((module, _)) => format!("{module}.rs"),
+            None => name.to_owned(),
+        }
     }
 
     /// Strips `#[cfg(test)]` modules (everything from the first
@@ -203,7 +221,7 @@ mod source_rules {
                 "target.rs",
                 "postfx.rs",
             ]
-            .contains(&name.as_str())
+            .contains(&module_file(&name).as_str())
             {
                 assert!(
                     !library_code(&text).contains("wgpu::Queue"),

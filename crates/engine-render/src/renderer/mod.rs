@@ -1,0 +1,226 @@
+//! The renderer: realises a [`Scene`] on a device and encodes frames.
+
+mod draws;
+mod encode;
+mod materials;
+mod mirrors;
+mod pipeline_cache;
+mod samples;
+mod settings;
+mod shared;
+mod stats;
+mod sync;
+
+use std::collections::HashMap;
+
+use crate::draw_list::DrawItem;
+use crate::error::RenderError;
+#[cfg(doc)]
+use crate::hooks::FrameContext;
+#[cfg(doc)]
+use crate::scene::Scene;
+use crate::target::Attachments;
+use crate::texture::SamplerDesc;
+#[cfg(doc)]
+use crate::upload::UploadQueue;
+
+pub use encode::{needs_manual_srgb, EncodedFrame};
+pub(crate) use mirrors::Mirrors;
+pub use settings::RenderSettings;
+pub use stats::{RenderStats, ResourceCounts};
+
+use pipeline_cache::Pipelines;
+use samples::SampleKey;
+use shared::Core;
+
+/// Maximum number of errors kept by [`Renderer::take_errors`].
+const MAX_ERRORS: usize = 64;
+
+/// Realises a [`Scene`] on a device and encodes frames.
+///
+/// A `Renderer` never names a `wgpu::Queue`. [`Renderer::encode`] records
+/// one frame into a command buffer and stages every buffer/texture write in
+/// an [`UploadQueue`]; the caller flushes the queue and submits (see
+/// [`Engine`](crate::Engine) for the ordinary sequence; hosts that must
+/// gate queue access, e.g. while an app is backgrounded, do the same
+/// steps inside their own admission section).
+///
+/// # Steady-state allocation
+///
+/// Draw lists, the upload arena, per-material pipeline caches and every
+/// other scratch vector keep their capacity across frames, GPU objects are
+/// created only when the scene or the target changes, and pipelines are
+/// cached. Encoding an unchanged scene therefore performs no heap
+/// allocation in this crate (wgpu itself allocates while recording
+/// commands). [`Renderer::scratch_growth_events`] counts frames in which
+/// any of the renderer's scratch buffers had to grow, so tests can assert
+/// it stays constant.
+pub struct Renderer {
+    settings: RenderSettings,
+    device: Option<wgpu::Device>,
+    core: Option<Core>,
+    mirrors: Mirrors,
+    pipelines: Pipelines,
+    samplers: HashMap<SamplerDesc, wgpu::Sampler>,
+    attachments: Attachments,
+    draws: Vec<DrawItem>,
+    errors: Vec<RenderError>,
+    dropped_errors: u64,
+    synced_revision: u64,
+    synced_removal_epoch: u64,
+    next_epoch: u64,
+    frame_index: u64,
+    time_seconds: f32,
+    /// `(queue id, flushes)` of the upload queue used by the last encode.
+    last_upload_mark: Option<(u64, u64)>,
+    scratch_growth: u64,
+    /// The sample count resolved by [`Renderer::resolve_sample_count`].
+    resolved_samples: Option<(SampleKey, u32)>,
+    /// Identity of the view behind [`FrameContext::scene_color`]; see
+    /// [`FrameContext::scene_color_generation`].
+    scene_color_generation: u64,
+}
+
+impl std::fmt::Debug for Renderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Renderer")
+            .field("settings", &self.settings)
+            .field("frame_index", &self.frame_index)
+            .field("resources", &self.resource_counts())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Renderer {
+    /// Creates a renderer. GPU objects are created lazily by the first
+    /// [`Renderer::encode`]; `device` is remembered so encoding with a
+    /// different device later automatically drops every mirror.
+    pub fn new(device: &wgpu::Device, settings: RenderSettings) -> Self {
+        Self {
+            settings,
+            device: Some(device.clone()),
+            core: None,
+            mirrors: Mirrors::default(),
+            pipelines: Pipelines::default(),
+            samplers: HashMap::new(),
+            attachments: Attachments::default(),
+            draws: Vec::new(),
+            errors: Vec::new(),
+            dropped_errors: 0,
+            synced_revision: 0,
+            synced_removal_epoch: 0,
+            next_epoch: 1,
+            frame_index: 0,
+            time_seconds: 0.0,
+            last_upload_mark: None,
+            scratch_growth: 0,
+            resolved_samples: None,
+            scene_color_generation: 0,
+        }
+    }
+
+    /// The settings.
+    pub fn settings(&self) -> RenderSettings {
+        self.settings
+    }
+
+    /// Changes the settings (attachments and pipelines are re-created
+    /// lazily as needed).
+    pub fn set_settings(&mut self, settings: RenderSettings) {
+        self.settings = settings;
+    }
+
+    /// Sets the time exposed to shaders (`FrameGlobals::params.x`), in
+    /// seconds. Values wrap every hour to keep `f32` precision.
+    pub fn set_time(&mut self, seconds: f64) {
+        self.time_seconds = seconds.rem_euclid(3600.0) as f32;
+    }
+
+    /// Number of frames encoded so far.
+    pub fn frame_index(&self) -> u64 {
+        self.frame_index
+    }
+
+    /// Layout of the frame globals bind group (`@group(0)`), available
+    /// after the first encode.
+    pub fn frame_globals_layout(&self) -> Option<&wgpu::BindGroupLayout> {
+        self.core.as_ref().map(|c| &c.frame_layout)
+    }
+
+    /// Layout of the material bind group (`@group(1)`), available after
+    /// the first encode.
+    pub fn material_layout(&self) -> Option<&wgpu::BindGroupLayout> {
+        self.core.as_ref().map(|c| &c.material_layout)
+    }
+
+    /// Takes the errors recorded since the last call (pipeline creation
+    /// failures, unavailable resources, invalid materials, …). At most 64
+    /// are kept between calls.
+    pub fn take_errors(&mut self) -> Vec<RenderError> {
+        std::mem::take(&mut self.errors)
+    }
+
+    /// Number of errors dropped because more than 64 were pending.
+    pub fn dropped_errors(&self) -> u64 {
+        self.dropped_errors
+    }
+
+    /// Number of frames in which any of the renderer's scratch buffers
+    /// (draw list, upload arena, upload lists) had to grow. Stays constant
+    /// in the steady state.
+    pub fn scratch_growth_events(&self) -> u64 {
+        self.scratch_growth
+    }
+
+    /// Live GPU object counts.
+    pub fn resource_counts(&self) -> ResourceCounts {
+        let live = |n: usize| n;
+        ResourceCounts {
+            meshes: live(self.mirrors.meshes.iter().flatten().count()),
+            textures: self.mirrors.textures.iter().flatten().count(),
+            buffers: self.mirrors.buffers.iter().flatten().count(),
+            shaders: self.mirrors.shaders.iter().flatten().count(),
+            materials: self.mirrors.materials.iter().flatten().count(),
+            pipelines: self.pipelines.entries.len(),
+            samplers: self.samplers.len(),
+            mirror_slots: self.mirrors.slots(),
+        }
+    }
+
+    /// Drops every GPU object (mirrors, pipelines, attachments, caches).
+    /// Everything is re-created from the scene's CPU copies by the next
+    /// [`Renderer::encode`] — with the same device or a new one (device-loss
+    /// recovery). Resources whose CPU data was released are reported as
+    /// [`RenderError::ResourceUnavailable`] and skipped.
+    pub fn invalidate_device(&mut self) {
+        self.device = None;
+        self.core = None;
+        self.mirrors = Mirrors::default();
+        self.pipelines = Pipelines::default();
+        self.samplers.clear();
+        self.attachments.clear();
+        self.synced_revision = 0;
+        self.synced_removal_epoch = 0;
+        self.last_upload_mark = None;
+        self.resolved_samples = None;
+    }
+
+    /// Drops caches that are rebuilt on demand (pipelines, samplers not in
+    /// use, transient attachments, scratch capacity). Call on memory
+    /// pressure.
+    pub fn trim(&mut self) {
+        self.pipelines.clear_pipelines();
+        self.pipelines.layouts.clear();
+        self.samplers.clear();
+        self.attachments.clear();
+        self.draws = Vec::new();
+    }
+
+    fn record(&mut self, error: RenderError) {
+        if self.errors.len() < MAX_ERRORS {
+            self.errors.push(error);
+        } else {
+            self.dropped_errors += 1;
+        }
+    }
+}

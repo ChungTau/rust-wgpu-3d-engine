@@ -1,0 +1,466 @@
+//! The CPU-only scene description.
+//!
+//! A [`Scene`] is plain data: it never touches a device, is `Send`, and can
+//! be built or mutated on any thread. A [`Renderer`](crate::Renderer)
+//! realises it lazily on a device, keeping GPU mirrors keyed by handle, and
+//! re-uploads only what changed (tracked through per-resource revisions and
+//! dirty byte ranges). Because the scene owns the CPU copies, it can be
+//! re-realised on a new device after device loss, unless
+//! [`ResourceRetention::ReleaseAfterUpload`] is used.
+
+mod buffers;
+mod environment;
+mod materials;
+mod meshes;
+mod nodes;
+mod shaders;
+mod textures;
+
+use engine_core::{AmbientLight, Camera, Color, DirectionalLight};
+
+#[cfg(doc)]
+use crate::error::SceneError;
+use crate::handle::{ShaderHandle, Slots};
+use shaders::builtin_entry;
+
+pub(crate) use buffers::BufferEntry;
+pub(crate) use materials::MaterialEntry;
+pub(crate) use meshes::MeshEntry;
+pub use meshes::{MeshInfo, MeshUsage};
+pub use nodes::{InstanceTransform, Node};
+pub(crate) use shaders::ShaderEntry;
+pub(crate) use textures::TextureEntry;
+pub use textures::TextureInfo;
+
+/// Whether the scene keeps CPU copies of mesh and texture data after they
+/// have been uploaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ResourceRetention {
+    /// Keep CPU copies (the default). Resources can be re-uploaded
+    /// automatically after device loss
+    /// ([`Renderer::invalidate_device`](crate::Renderer::invalidate_device)).
+    #[default]
+    KeepCpuCopies,
+    /// Free mesh and texture bytes after their first upload (less memory).
+    /// Such resources **cannot** be re-realised after device loss: they
+    /// are skipped (and reported) until the application replaces them
+    /// with [`Scene::replace_mesh`] / [`Scene::update_texture`]. Partial
+    /// vertex updates of released meshes are still possible; they are
+    /// staged as patches.
+    ReleaseAfterUpload,
+}
+
+/// A CPU-only, device-free scene: resources (meshes, textures, shaders,
+/// storage buffers, materials), nodes, a camera and lights.
+///
+/// All handles are generational: a handle to a removed resource is stale
+/// and every operation on it fails with [`SceneError::StaleHandle`] (or
+/// returns `None`), never panics.
+///
+/// # Revision and change detection
+///
+/// Every change bumps [`Scene::revision`], which drives on-demand
+/// rendering: an [`Engine`](crate::Engine) renders a frame only when the
+/// revision moved (or a frame was requested). Value setters (`set_camera`,
+/// `set_node_transform`, `set_material_color`, `update_buffer`, …) compare
+/// the new value with the current one and leave the revision alone when
+/// they are equal, so calling them every tick with unchanged values costs
+/// no frame; they return whether anything changed. The `*_mut` accessors
+/// ([`Scene::camera_mut`], [`Scene::node_mut`], [`Scene::material_mut`])
+/// cannot know what the caller will do and *always* mark the scene changed;
+/// prefer the setters in code that runs every tick. Additions, removals
+/// and wholesale replacements always count as changes.
+pub struct Scene {
+    pub(crate) meshes: Slots<MeshEntry>,
+    pub(crate) textures: Slots<TextureEntry>,
+    pub(crate) materials: Slots<MaterialEntry>,
+    pub(crate) nodes: Slots<Node>,
+    pub(crate) shaders: Slots<ShaderEntry>,
+    pub(crate) buffers: Slots<BufferEntry>,
+    camera: Camera,
+    ambient: AmbientLight,
+    directional: DirectionalLight,
+    clear_color: Color,
+    retention: ResourceRetention,
+    revision: u64,
+    /// Revision of the last resource (non-node) mutation.
+    pub(crate) resource_revision: u64,
+    /// Bumped whenever any resource is removed.
+    pub(crate) removal_epoch: u64,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for Scene {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Scene")
+            .field("revision", &self.revision)
+            .field("meshes", &self.meshes.len())
+            .field("textures", &self.textures.len())
+            .field("materials", &self.materials.len())
+            .field("nodes", &self.nodes.len())
+            .field("shaders", &self.shaders.len())
+            .field("buffers", &self.buffers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn union(range: Option<(u64, u64)>, start: u64, end: u64) -> Option<(u64, u64)> {
+    Some(match range {
+        Some((a, b)) => (a.min(start), b.max(end)),
+        None => (start, end),
+    })
+}
+
+impl Scene {
+    /// An empty scene with the built-in shaders, a default camera at the
+    /// origin, default lights and a dark grey clear colour.
+    pub fn new() -> Self {
+        let mut shaders = Slots::default();
+        let unlit = shaders.insert(builtin_entry(true));
+        let standard = shaders.insert(builtin_entry(false));
+        debug_assert_eq!(
+            (unlit, standard),
+            (
+                (
+                    ShaderHandle::UNLIT.index(),
+                    ShaderHandle::UNLIT.generation()
+                ),
+                (
+                    ShaderHandle::STANDARD.index(),
+                    ShaderHandle::STANDARD.generation()
+                )
+            )
+        );
+        Self {
+            meshes: Slots::default(),
+            textures: Slots::default(),
+            materials: Slots::default(),
+            nodes: Slots::default(),
+            shaders,
+            buffers: Slots::default(),
+            camera: Camera::default(),
+            ambient: AmbientLight::default(),
+            directional: DirectionalLight::default(),
+            clear_color: Color::rgb(0.02, 0.02, 0.025),
+            retention: ResourceRetention::default(),
+            revision: 1,
+            resource_revision: 1,
+            removal_epoch: 0,
+        }
+    }
+
+    /// A monotonically increasing counter bumped by every change (see
+    /// [Revision and change detection](Scene#revision-and-change-detection)):
+    /// setters given an equal value leave it unchanged, `*_mut` accessors
+    /// always bump it.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Marks the scene changed (bumps [`Scene::revision`]) without changing
+    /// anything, so an [`Engine`](crate::Engine) in on-demand mode renders
+    /// a frame.
+    pub fn mark_changed(&mut self) {
+        self.bump();
+    }
+
+    fn bump(&mut self) -> u64 {
+        self.revision += 1;
+        self.revision
+    }
+
+    fn bump_resource(&mut self) -> u64 {
+        let r = self.bump();
+        self.resource_revision = r;
+        r
+    }
+
+    fn bump_removal(&mut self) {
+        self.bump_resource();
+        self.removal_epoch += 1;
+    }
+
+    /// The CPU-copy retention policy.
+    #[inline]
+    pub fn retention(&self) -> ResourceRetention {
+        self.retention
+    }
+
+    /// Changes the retention policy for resources uploaded from now on.
+    /// Returns whether it changed.
+    pub fn set_retention(&mut self, retention: ResourceRetention) -> bool {
+        if self.retention == retention {
+            return false;
+        }
+        self.retention = retention;
+        self.bump();
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::SceneError;
+    use crate::handle::{MaterialHandle, NodeHandle};
+    use crate::material::Material;
+    use crate::texture::TextureOptions;
+    use engine_core::glam::Mat4;
+    use engine_core::{primitives, ImageData, PixelFormat};
+
+    fn assert_send<T: Send>() {}
+
+    #[test]
+    fn scene_is_send() {
+        assert_send::<Scene>();
+    }
+
+    #[test]
+    fn handles_are_generational() {
+        let mut scene = Scene::new();
+        let a = scene.add_mesh(primitives::cube(1.0)).unwrap();
+        scene.remove_mesh(a).unwrap();
+        assert_eq!(scene.remove_mesh(a), Err(SceneError::StaleHandle));
+        let b = scene.add_mesh(primitives::cube(2.0)).unwrap();
+        assert_eq!(a.index(), b.index(), "slot reused");
+        assert_ne!(a, b);
+        assert!(scene.mesh(a).is_none());
+        assert!(scene.mesh(b).is_some());
+        assert_eq!(
+            scene.update_mesh_vertices(a, 0, &[]),
+            Err(SceneError::StaleHandle)
+        );
+        assert!(scene.node_mut(NodeHandle::from_raw_parts(5, 1)).is_none());
+        assert!(scene
+            .material_mut(MaterialHandle::from_raw_parts(0, 9))
+            .is_none());
+    }
+
+    #[test]
+    fn revisions_track_every_mutation() {
+        let mut scene = Scene::new();
+        let r0 = scene.revision();
+        let mesh = scene.add_mesh(primitives::cube(1.0)).unwrap();
+        let r1 = scene.revision();
+        assert!(r1 > r0);
+        assert_eq!(scene.resource_revision, r1);
+        let mat = scene.add_material(Material::lit(Color::RED)).unwrap();
+        let node = scene.add_node(Node::new(mesh, mat));
+        let r2 = scene.revision();
+        assert!(r2 > r1);
+        assert!(scene.resource_revision < r2, "nodes are not resources");
+        scene
+            .set_node_transform(node, Mat4::from_scale(engine_core::glam::Vec3::splat(2.0)))
+            .unwrap();
+        scene.camera_mut();
+        scene.set_clear_color(Color::BLACK);
+        assert_eq!(scene.revision(), r2 + 3);
+        // Failed mutations do not bump.
+        let r3 = scene.revision();
+        assert!(scene.remove_node(NodeHandle::from_raw_parts(9, 9)).is_err());
+        assert_eq!(scene.revision(), r3);
+        let epoch = scene.removal_epoch;
+        scene.remove_material(mat).unwrap();
+        assert_eq!(scene.removal_epoch, epoch + 1);
+    }
+
+    #[test]
+    fn setters_skip_equal_values() {
+        let mut scene = Scene::new();
+        let mesh = scene.add_mesh(primitives::cube(1.0)).unwrap();
+        let other_mesh = scene.add_mesh(primitives::cube(2.0)).unwrap();
+        let mat = scene.add_material(Material::lit(Color::RED)).unwrap();
+        let other_mat = scene.add_material(Material::unlit(Color::RED)).unwrap();
+        let node = scene.add_node(Node::new(mesh, mat));
+        let buffer = scene.add_buffer(vec![3; 16]);
+        let dynamic = scene
+            .add_mesh_with(
+                primitives::quad(engine_core::glam::Vec2::ONE),
+                MeshUsage::Dynamic,
+            )
+            .unwrap();
+        let stride = scene.mesh_info(dynamic).unwrap().layout.stride as usize;
+        let vertex = scene.mesh(dynamic).unwrap().vertex_data[..stride].to_vec();
+
+        // Each setter: an equal value changes nothing, a new one bumps once.
+        fn check(scene: &mut Scene, name: &str, set: &mut dyn FnMut(&mut Scene, bool) -> bool) {
+            let before = scene.revision();
+            assert!(!set(scene, false), "{name}: equal value reported a change");
+            assert_eq!(scene.revision(), before, "{name}: equal value bumped");
+            assert!(set(scene, true), "{name}: new value not reported");
+            assert_eq!(scene.revision(), before + 1, "{name}: one bump");
+        }
+        let camera = *scene.camera();
+        let moved = Camera::default().looking_at(
+            engine_core::glam::Vec3::ONE,
+            engine_core::glam::Vec3::ZERO,
+            engine_core::glam::Vec3::Y,
+        );
+        check(&mut scene, "camera", &mut |s, new| {
+            s.set_camera(if new { moved } else { camera })
+        });
+        let ambient = *scene.ambient();
+        check(&mut scene, "ambient", &mut |s, new| {
+            let mut a = ambient;
+            if new {
+                a.intensity = 0.7;
+            }
+            s.set_ambient(a)
+        });
+        let light = *scene.directional();
+        check(&mut scene, "directional", &mut |s, new| {
+            let mut l = light;
+            if new {
+                l.intensity = 0.3;
+            }
+            s.set_directional(l)
+        });
+        let clear = scene.clear_color();
+        check(&mut scene, "clear colour", &mut |s, new| {
+            s.set_clear_color(if new { Color::WHITE } else { clear })
+        });
+        check(&mut scene, "retention", &mut |s, new| {
+            s.set_retention(if new {
+                ResourceRetention::ReleaseAfterUpload
+            } else {
+                ResourceRetention::KeepCpuCopies
+            })
+        });
+        let scale = Mat4::from_scale(engine_core::glam::Vec3::splat(2.0));
+        check(&mut scene, "node transform", &mut |s, new| {
+            s.set_node_transform(node, if new { scale } else { Mat4::IDENTITY })
+                .unwrap()
+        });
+        check(&mut scene, "node tint", &mut |s, new| {
+            s.set_node_tint(node, if new { Color::BLUE } else { Color::WHITE })
+                .unwrap()
+        });
+        check(&mut scene, "node visibility", &mut |s, new| {
+            s.set_node_visible(node, !new).unwrap()
+        });
+        check(&mut scene, "node mesh", &mut |s, new| {
+            s.set_node_mesh(node, if new { other_mesh } else { mesh })
+                .unwrap()
+        });
+        check(&mut scene, "node material", &mut |s, new| {
+            s.set_node_material(node, if new { other_mat } else { mat })
+                .unwrap()
+        });
+        let instances = Some(vec![InstanceTransform::new(Mat4::IDENTITY)]);
+        check(&mut scene, "node instances", &mut |s, new| {
+            s.set_node_instances(node, if new { instances.clone() } else { None })
+                .unwrap()
+        });
+        check(&mut scene, "whole node", &mut |s, new| {
+            let current = s.node(node).unwrap().clone();
+            let visible = current.visible;
+            s.set_node(node, current.with_visible(new ^ visible))
+                .unwrap()
+        });
+        check(&mut scene, "material colour", &mut |s, new| {
+            s.set_material_color(mat, if new { Color::GREEN } else { Color::RED })
+                .unwrap()
+        });
+        let params = scene.material(mat).unwrap().params.clone();
+        check(&mut scene, "material params", &mut |s, new| {
+            let mut p = params.clone();
+            if new {
+                p[0] ^= 1;
+            }
+            s.set_material_params(mat, p).unwrap()
+        });
+        let texture = scene
+            .add_texture(
+                ImageData::solid(Color::RED, 1, 1).unwrap(),
+                TextureOptions::default(),
+            )
+            .unwrap();
+        check(&mut scene, "material texture", &mut |s, new| {
+            s.set_material_texture(mat, 1, new.then_some(texture))
+                .unwrap()
+        });
+        check(&mut scene, "material render state", &mut |s, new| {
+            let mut state = s.material(mat).unwrap().render_state;
+            if new {
+                state.depth_write = !state.depth_write;
+            }
+            s.set_material_render_state(mat, state).unwrap()
+        });
+        check(&mut scene, "whole material", &mut |s, new| {
+            let mut m = s.material(mat).unwrap().clone();
+            if new {
+                m.textures[2] = Some(texture);
+            }
+            s.set_material(mat, m).unwrap()
+        });
+        check(&mut scene, "buffer bytes", &mut |s, new| {
+            s.update_buffer(buffer, 4, &[if new { 9 } else { 3 }; 8])
+                .unwrap()
+        });
+        check(&mut scene, "mesh vertices", &mut |s, new| {
+            let mut bytes = vertex.clone();
+            if new {
+                bytes[0] ^= 1;
+            }
+            s.update_mesh_vertices(dynamic, 0, &bytes).unwrap()
+        });
+
+        // A material setter that would make the material invalid is an
+        // error and changes nothing.
+        let before = scene.revision();
+        assert!(scene.set_material_params(mat, vec![0; 3]).is_err());
+        assert!(scene.set_material_texture(mat, 4, None).is_err());
+        assert_eq!(scene.revision(), before);
+        // A custom material has no base colour: nothing to change.
+        let custom = scene
+            .add_material(Material::custom(ShaderHandle::UNLIT))
+            .unwrap();
+        let before = scene.revision();
+        assert!(!scene.set_material_color(custom, Color::BLUE).unwrap());
+        assert_eq!(scene.revision(), before);
+        // Stale handles are errors.
+        assert_eq!(
+            scene.set_node_tint(NodeHandle::from_raw_parts(9, 9), Color::RED),
+            Err(SceneError::StaleHandle)
+        );
+        // The `_mut` accessors and `mark_changed` always bump.
+        let before = scene.revision();
+        scene.camera_mut();
+        scene.node_mut(node).unwrap();
+        scene.material_mut(mat).unwrap();
+        scene.mark_changed();
+        assert_eq!(scene.revision(), before + 4);
+    }
+
+    #[test]
+    fn invalid_inputs_are_errors() {
+        let mut scene = Scene::new();
+        let bad_image = ImageData {
+            width: 2,
+            height: 2,
+            format: PixelFormat::Rgba8Unorm,
+            pixels: vec![0; 3],
+        };
+        assert!(matches!(
+            scene.add_texture(bad_image, TextureOptions::default()),
+            Err(SceneError::InvalidImage(_))
+        ));
+        let mut mesh = primitives::cube(1.0);
+        mesh.vertex_count += 1;
+        assert!(matches!(
+            scene.add_mesh(mesh),
+            Err(SceneError::InvalidMesh(_))
+        ));
+        assert!(matches!(
+            scene.add_material(Material::custom(ShaderHandle::UNLIT).with_params(vec![0; 3])),
+            Err(SceneError::InvalidMaterial(_))
+        ));
+        assert!(scene.add_shader("bad", "not wgsl").is_err());
+    }
+}

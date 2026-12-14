@@ -1,0 +1,72 @@
+//! Counters reported by the renderer: [`RenderStats`] for one encoded frame
+//! and [`ResourceCounts`] for the live GPU objects.
+
+use std::time::Duration;
+
+#[cfg(doc)]
+use super::{EncodedFrame, Renderer};
+#[cfg(doc)]
+use crate::upload::UploadQueue;
+
+/// Counters and CPU timings describing one encoded frame.
+///
+/// Returned by [`Renderer::encode`] (in [`EncodedFrame::stats`]) and by the
+/// [`Engine`](crate::Engine) rendering calls. Not to be confused with
+/// [`engine_core::FrameStats`], the frame scheduler's statistics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderStats {
+    /// Draw calls recorded in the main pass.
+    pub draw_calls: u32,
+    /// Instances drawn.
+    pub instances: u32,
+    /// Triangles drawn (all instances).
+    pub triangles: u64,
+    /// Visible nodes drawn.
+    pub nodes_drawn: u32,
+    /// Visible nodes skipped because their mesh, material, shader or
+    /// pipeline was unavailable.
+    pub nodes_skipped: u32,
+    /// Pipeline changes in the main pass.
+    pub pipeline_switches: u32,
+    /// Pipelines created while encoding this frame.
+    pub pipelines_created: u32,
+    /// Bytes staged in the upload queue by this frame.
+    pub upload_bytes: u64,
+    /// MSAA sample count in use.
+    pub sample_count: u32,
+    /// CPU wall-clock time spent inside [`Renderer::encode`] for this frame:
+    /// syncing changed resources (buffer and texture creation, staging their
+    /// bytes), building and sorting the draw list, staging instance data and
+    /// frame globals, both frame hooks and recording the main pass, up to and
+    /// including `CommandEncoder::finish`. Measured with
+    /// [`std::time::Instant`].
+    pub encode_time: Duration,
+    /// CPU wall-clock time the [`Engine`](crate::Engine) spent flushing the
+    /// frame's [`UploadQueue`] (the queue writes of every staged upload) and
+    /// in `Queue::submit`. It does not include waiting for the GPU, surface
+    /// acquisition or presentation. Zero when the caller drives
+    /// [`Renderer::encode`] directly (it flushes and submits itself).
+    pub submit_time: Duration,
+}
+
+/// Number of live GPU objects held by a renderer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceCounts {
+    /// Realised meshes.
+    pub meshes: usize,
+    /// Realised textures.
+    pub textures: usize,
+    /// Realised storage buffers.
+    pub buffers: usize,
+    /// Compiled shader modules.
+    pub shaders: usize,
+    /// Realised materials.
+    pub materials: usize,
+    /// Cached render pipelines.
+    pub pipelines: usize,
+    /// Cached samplers.
+    pub samplers: usize,
+    /// Total length of the mirror tables (bounded by the scene's slot
+    /// high-water marks; does not grow under create/destroy churn).
+    pub mirror_slots: usize,
+}

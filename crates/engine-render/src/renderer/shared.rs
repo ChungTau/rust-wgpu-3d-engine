@@ -1,0 +1,128 @@
+//! Device-wide objects shared by every frame (bind group layouts, the frame
+//! globals buffer, the default texture and sampler, the default-attribute
+//! and instance buffers), created lazily by the first encode.
+
+use super::Renderer;
+use crate::pipeline::{self, DEFAULT_ATTRIBUTE_BYTES};
+use crate::texture::SamplerDesc;
+use crate::uniforms::INSTANCE_STRIDE;
+use crate::upload::UploadQueue;
+
+pub(super) struct Core {
+    pub(super) frame_layout: wgpu::BindGroupLayout,
+    pub(super) material_layout: wgpu::BindGroupLayout,
+    pub(super) frame_buffer: wgpu::Buffer,
+    pub(super) frame_group: wgpu::BindGroup,
+    pub(super) white_view: wgpu::TextureView,
+    pub(super) default_sampler: wgpu::Sampler,
+    pub(super) defaults_buffer: wgpu::Buffer,
+    pub(super) instances: wgpu::Buffer,
+    pub(super) instance_capacity: u64,
+}
+
+pub(super) fn create_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size.max(4).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+impl Renderer {
+    pub(super) fn ensure_core(&mut self, device: &wgpu::Device, uploads: &mut UploadQueue) {
+        if self.core.is_some() {
+            return;
+        }
+        let frame_layout = pipeline::frame_layout(device);
+        let material_layout = pipeline::material_layout(device);
+        let frame_buffer = create_buffer(
+            device,
+            "engine frame globals",
+            crate::uniforms::FRAME_GLOBALS_SIZE,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("engine frame globals"),
+            layout: &frame_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: frame_buffer.as_entire_binding(),
+            }],
+        });
+        let white = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("engine white"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        uploads.stage_texture(
+            &white,
+            crate::upload::TextureRegion {
+                mip_level: 0,
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            4,
+            &[255; 4],
+        );
+        let defaults_buffer = create_buffer(
+            device,
+            "engine default attributes",
+            std::mem::size_of_val(&DEFAULT_ATTRIBUTE_BYTES) as u64,
+            wgpu::BufferUsages::VERTEX,
+        );
+        // Cannot fail: offset 0, 48 bytes.
+        let _ = uploads.stage_buffer(
+            &defaults_buffer,
+            0,
+            bytemuck::cast_slice(&DEFAULT_ATTRIBUTE_BYTES),
+        );
+        let default_sampler = self.sampler(device, SamplerDesc::LINEAR);
+        // Storage-buffer layouts for 1..=4 buffers, needed while building
+        // material bind groups.
+        for count in 1..=crate::shader::MATERIAL_BUFFER_SLOTS as u8 {
+            self.pipelines.buffer_layout(device, count);
+        }
+        let instance_capacity = 64 * INSTANCE_STRIDE;
+        self.core = Some(Core {
+            frame_layout,
+            material_layout,
+            frame_buffer,
+            frame_group,
+            white_view: white.create_view(&wgpu::TextureViewDescriptor::default()),
+            default_sampler,
+            defaults_buffer,
+            instances: create_buffer(
+                device,
+                "engine instances",
+                instance_capacity,
+                wgpu::BufferUsages::VERTEX,
+            ),
+            instance_capacity,
+        });
+    }
+
+    fn sampler(&mut self, device: &wgpu::Device, desc: SamplerDesc) -> wgpu::Sampler {
+        let desc = desc.normalized();
+        self.samplers
+            .entry(desc)
+            .or_insert_with(|| device.create_sampler(&desc.to_wgpu()))
+            .clone()
+    }
+}
