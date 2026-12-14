@@ -10,9 +10,9 @@ use super::shared::create_buffer;
 use super::Renderer;
 use crate::error::{RenderError, ShaderError};
 use crate::pipeline::MeshLayoutKey;
-use crate::scene::{ResourceRetention, Scene};
+use crate::scene::{ResourceRetention, Scene, ShaderEntry};
 use crate::scope;
-use crate::shader::device_immediate_size;
+use crate::shader::{device_immediate_size, MSL_FRAGMENT_ENTRY};
 use crate::texture::texture_format;
 use crate::upload::{MeshPart, UploadQueue};
 
@@ -146,46 +146,56 @@ impl Renderer {
             if lookup(&self.mirrors.shaders, index, generation, |m| m.generation).is_some() {
                 continue;
             }
-            // Without room for the shader's immediate data the device
-            // would reject the module with a less helpful message.
-            let needed = entry.info.immediate_size.unwrap_or(0);
-            let available = device_immediate_size(device);
-            if needed > available {
-                self.record(RenderError::Shader(ShaderError::Interface {
-                    name: entry.info.name.clone(),
-                    message: format!(
-                        "the shader uses {needed} bytes of immediate data but the device \
-                         allows {available}; set GpuConfig::immediate_size"
-                    ),
-                }));
-                *slot(&mut self.mirrors.shaders, index) = Some(ShaderMirror {
-                    generation,
-                    module: None,
-                    info: Arc::clone(&entry.info),
-                });
-                continue;
-            }
-            let (module, error) = scope::capture(device, || {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(&entry.info.name),
-                    source: wgpu::ShaderSource::Wgsl((&*entry.source).into()),
-                })
-            });
-            let module = match error {
-                None => Some(module),
+            let (module, msl_fragment) = match unavailable(device, entry) {
                 Some(message) => {
-                    self.record(RenderError::Shader(ShaderError::Device {
+                    self.record(RenderError::Shader(ShaderError::Interface {
                         name: entry.info.name.clone(),
                         message,
                     }));
-                    None
+                    (None, None)
                 }
+                None => self.create_shader(device, entry),
             };
             *slot(&mut self.mirrors.shaders, index) = Some(ShaderMirror {
                 generation,
                 module,
+                msl_fragment,
                 info: Arc::clone(&entry.info),
             });
+        }
+    }
+
+    /// Creates the shader's modules (WGSL, and the MSL fragment stage if it
+    /// has one). Both or neither: a failure is recorded and gives `None`.
+    fn create_shader(
+        &mut self,
+        device: &wgpu::Device,
+        entry: &ShaderEntry,
+    ) -> (Option<wgpu::ShaderModule>, Option<wgpu::ShaderModule>) {
+        let name = &entry.info.name;
+        let (module, error) = scope::capture(device, || {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(name),
+                source: wgpu::ShaderSource::Wgsl((&*entry.source).into()),
+            })
+        });
+        let (msl_fragment, msl_error) = match &entry.msl_fragment {
+            None => (None, None),
+            Some(msl) => {
+                let (msl_module, msl_error) =
+                    scope::capture(device, || create_msl_fragment(device, name, msl));
+                (Some(msl_module), msl_error)
+            }
+        };
+        match error.or(msl_error) {
+            None => (Some(module), msl_fragment),
+            Some(message) => {
+                self.record(RenderError::Shader(ShaderError::Device {
+                    name: name.clone(),
+                    message,
+                }));
+                (None, None)
+            }
         }
     }
 
@@ -291,5 +301,57 @@ impl Renderer {
                 triangles: entry.info.triangle_count(),
             });
         }
+    }
+}
+
+/// Why the device cannot create `entry`'s modules, if it cannot: wgpu
+/// would reject them with a less helpful message.
+fn unavailable(device: &wgpu::Device, entry: &ShaderEntry) -> Option<String> {
+    let needed = entry.info.immediate_size.unwrap_or(0);
+    let available = device_immediate_size(device);
+    if needed > available {
+        return Some(format!(
+            "the shader uses {needed} bytes of immediate data but the device allows \
+             {available}; set GpuConfig::immediate_size"
+        ));
+    }
+    if entry.msl_fragment.is_some() {
+        if !device
+            .features()
+            .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+        {
+            return Some(
+                "MSL fragment stages need a device created with GpuConfig::passthrough_shaders"
+                    .to_owned(),
+            );
+        }
+        let backend = device.adapter_info().backend;
+        if backend != wgpu::Backend::Metal {
+            return Some(format!(
+                "MSL fragment stages run only on Metal, not on {backend:?}"
+            ));
+        }
+    }
+    None
+}
+
+/// The MSL fragment stage as a passthrough module.
+#[allow(unsafe_code)]
+fn create_msl_fragment(device: &wgpu::Device, name: &str, msl: &str) -> wgpu::ShaderModule {
+    let entry_points = [wgpu::PassthroughShaderEntryPoint {
+        name: MSL_FRAGMENT_ENTRY.into(),
+        workgroup_size: (0, 0, 0),
+    }];
+    // SAFETY: the source came through `ValidatedShader::with_msl_fragment`, whose caller
+    // guarantees that it is a correct MSL fragment stage for this shader; the device has
+    // `PASSTHROUGH_SHADERS` (checked by `unavailable`). The entry point is listed, as the
+    // Metal backend looks it up by name.
+    unsafe {
+        device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+            label: Some(name),
+            entry_points: std::borrow::Cow::Borrowed(&entry_points),
+            msl: Some(msl.into()),
+            ..Default::default()
+        })
     }
 }

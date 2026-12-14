@@ -71,6 +71,13 @@ pub enum BlendMode {
     Premultiplied,
     /// Additive: `src × a + dst`.
     Additive,
+    /// **Experimental.** No fixed-function blending: the shader computes
+    /// the final colour itself, typically from the colour already in the
+    /// target, read by an MSL fragment stage
+    /// ([`ValidatedShader::with_msl_fragment`](crate::shader::ValidatedShader::with_msl_fragment)).
+    /// Drawn like the other blended modes: after opaque draws, back to
+    /// front, without depth writes.
+    Programmable,
 }
 
 impl BlendMode {

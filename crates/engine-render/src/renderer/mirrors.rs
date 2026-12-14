@@ -38,7 +38,10 @@ pub(super) struct BufferMirror {
 
 pub(super) struct ShaderMirror {
     pub(super) generation: u32,
+    /// `None` if the shader could not be created (reported once).
     pub(super) module: Option<wgpu::ShaderModule>,
+    /// The experimental MSL fragment stage, when the shader has one.
+    pub(super) msl_fragment: Option<wgpu::ShaderModule>,
     pub(super) info: Arc<ShaderInfo>,
 }
 

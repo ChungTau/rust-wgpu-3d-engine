@@ -315,6 +315,29 @@ impl SceneClient {
     /// [`Scene::add_shader`], and registers it.
     pub fn create_shader(&mut self, name: &str, wgsl: &str) -> Result<ShaderId, ClientError> {
         let shader = ValidatedShader::new(name, wgsl).map_err(ClientError::Shader)?;
+        Ok(self.register_shader(shader))
+    }
+
+    /// **Experimental.** Validates the WGSL here and registers a shader whose fragment stage is
+    /// the MSL `msl` (see [`ValidatedShader::with_msl_fragment`]). The host's device enables
+    /// passthrough shaders whenever Metal offers them.
+    ///
+    /// # Safety
+    ///
+    /// As for [`ValidatedShader::with_msl_fragment`]: nothing checks the MSL.
+    pub unsafe fn create_shader_with_msl_fragment(
+        &mut self,
+        name: &str,
+        wgsl: &str,
+        msl: &str,
+    ) -> Result<ShaderId, ClientError> {
+        // SAFETY: the caller's guarantee about `msl` is passed on unchanged.
+        let shader = unsafe { ValidatedShader::with_msl_fragment(name, wgsl, msl) }
+            .map_err(ClientError::Shader)?;
+        Ok(self.register_shader(shader))
+    }
+
+    fn register_shader(&mut self, shader: ValidatedShader) -> ShaderId {
         let id = ShaderId(allocate(Kind::Shader));
         let meta = ShaderMeta {
             params_size: shader.info().params_size,
@@ -322,7 +345,7 @@ impl SceneClient {
         };
         self.shaders.insert(id, meta);
         self.send(SceneCommand::CreateShader { id, shader });
-        Ok(id)
+        id
     }
 
     /// Removes a registered shader. The built-in ones cannot be removed.

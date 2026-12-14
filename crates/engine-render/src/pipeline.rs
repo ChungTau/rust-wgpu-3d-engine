@@ -139,7 +139,7 @@ fn compare(c: DepthCompare) -> wgpu::CompareFunction {
 /// The blend state of a mode; `None` for opaque (no blending at all).
 pub(crate) fn blend_state(mode: BlendMode) -> Option<wgpu::BlendState> {
     match mode {
-        BlendMode::Opaque => None,
+        BlendMode::Opaque | BlendMode::Programmable => None,
         BlendMode::AlphaBlend => Some(wgpu::BlendState::ALPHA_BLENDING),
         BlendMode::Premultiplied => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         BlendMode::Additive => Some(wgpu::BlendState {
@@ -206,6 +206,8 @@ pub(crate) fn depth_state(
 pub(crate) struct PipelineDesc<'a> {
     pub label: &'a str,
     pub module: &'a wgpu::ShaderModule,
+    /// An MSL fragment stage replacing the WGSL one.
+    pub msl_fragment: Option<&'a wgpu::ShaderModule>,
     pub info: &'a ShaderInfo,
     pub layout: &'a wgpu::PipelineLayout,
     pub mesh: &'a MeshLayoutKey,
@@ -264,16 +266,20 @@ pub(crate) fn create_render_pipeline(
             mask: !0,
             alpha_to_coverage_enabled: false,
         },
-        fragment: desc
-            .info
-            .fragment_entry
-            .as_deref()
-            .map(|entry| wgpu::FragmentState {
-                module: desc.module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                targets: &targets,
-            }),
+        fragment: match desc.msl_fragment {
+            Some(module) => Some((module, crate::shader::MSL_FRAGMENT_ENTRY)),
+            None => desc
+                .info
+                .fragment_entry
+                .as_deref()
+                .map(|entry| (desc.module, entry)),
+        }
+        .map(|(module, entry)| wgpu::FragmentState {
+            module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            targets: &targets,
+        }),
         multiview_mask: None,
         cache: None,
     })

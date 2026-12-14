@@ -4,8 +4,9 @@ import WGPU3DEngine
 
 /// The demo's scene: a ground plane, lit primitives, an instanced ring, a textured cube, a
 /// "field" drawn by an application shader that reads an application storage buffer and a custom
-/// vertex attribute, both rewritten every frame, and a row of beacons that share one mesh and
-/// one material but get their colour from per-node immediate data.
+/// vertex attribute, both rewritten every frame, a row of beacons that share one mesh and
+/// one material but get their colour from per-node immediate data, and a lens whose MSL fragment
+/// stage blends with what is behind it (experimental programmable blending).
 @MainActor
 final class DemoScene {
     let engine: Engine
@@ -20,6 +21,18 @@ final class DemoScene {
     private var fieldVertices: [FieldVertex]
     private var mutations = 0
     private var beacons: [Node] = []
+    private var lens: (node: Node, material: Material)?
+
+    /// Whether the lens is built. The simulator's Metal cannot read render targets in a fragment
+    /// function ("reading from a rendertarget is not supported"), so there the lens's pipeline
+    /// would be rejected (reported as a render error, the lens skipped).
+    static let programmableBlending: Bool = {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        return true
+        #endif
+    }()
 
     /// Bytes of immediate data the host enables: one `vec4<f32>` per beacon.
     static let immediateSize = 16
@@ -136,7 +149,27 @@ final class DemoScene {
             beacons.append(try engine.makeNode(mesh: beaconMesh, material: beaconMaterial,
                                                transform: .translation([x, 1.9, -0.8])))
         }
+
+        // The lens: a WGSL vertex stage with an MSL fragment stage that reads the colour already
+        // in the target (`[[color(0)]]`) and blends it itself.
+        if Self.programmableBlending {
+            lens = try Self.makeLens(engine)
+        }
         try update(time: 0)
+    }
+
+    private static func makeLens(_ engine: Engine) throws -> (node: Node, material: Material) {
+        let lensShader = try engine.makeShader(wgsl: ShaderSource.prelude + lensShaderSource,
+                                               mslFragment: lensFragmentSource, name: "lens")
+        var lensDescriptor = MaterialDescriptor.custom(
+            shader: lensShader, parameters: Self.lensParams(time: 0))
+        lensDescriptor.blend = .programmable
+        lensDescriptor.cull = .none
+        let material = try engine.makeMaterial(lensDescriptor)
+        let mesh = try engine.makeMesh(.quad(width: 1.5, height: 1.5))
+        let node = try engine.makeNode(mesh: mesh, material: material,
+                                       transform: .translation([-1.5, 1.1, 1.4]))
+        return (node, material)
     }
 
     /// Advances the animation to `time` seconds.
@@ -165,6 +198,12 @@ final class DemoScene {
             let phase = Float(index) / Float(Self.beaconCount) + t * 0.15
             let color = Self.hue(phase - phase.rounded(.down))
             try engine.setImmediates(color * (0.75 + 0.25 * sin(t * 3 + Float(index))), of: beacon)
+        }
+        // The lens turns to and fro, its rings drifting outwards.
+        if let lens {
+            try engine.setTransform(.translation([-1.5, 1.1, 1.4]) * .rotationY(0.5 * sin(t * 0.6)),
+                                    of: lens.node)
+            try engine.setParameters(Self.lensParams(time: t), of: lens.material)
         }
     }
 
@@ -234,6 +273,17 @@ final class DemoScene {
     }
 
     /// A saturated colour around the hue circle (linear RGB).
+    /// The lens's parameters (mirrors `LensParams` in the WGSL and the MSL).
+    struct LensParams {
+        var color: SIMD4<Float>
+        /// x = ring phase, yzw unused.
+        var wave: SIMD4<Float>
+    }
+
+    private static func lensParams(time: Float) -> LensParams {
+        LensParams(color: [0.95, 0.75, 0.2, 1], wave: [time * 0.4, 0, 0, 0])
+    }
+
     static func hue(_ h: Float) -> SIMD4<Float> {
         let r = 0.5 + 0.5 * cos(2 * .pi * (h + 0.0))
         let g = 0.5 + 0.5 * cos(2 * .pi * (h + 2.0 / 3.0))
@@ -310,6 +360,63 @@ fn vs_main(@location(0) position: vec3<f32>, instance: InstanceInput) -> @builti
 @fragment
 fn fs_main() -> @location(0) vec4<f32> {
     return encode_output(vec4<f32>(beacon.rgb, 1.0));
+}
+"""
+
+/// The lens's vertex stage and interface (appended to `ShaderSource.prelude`). Its fragment
+/// stage is `lensFragmentSource`; any WGSL fragment entry point would be ignored.
+private let lensShaderSource = """
+
+struct LensParams {
+    color: vec4<f32>,
+    wave: vec4<f32>,
+};
+@group(1) @binding(0) var<uniform> lens: LensParams;
+
+struct LensOutput {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@location(0) position: vec3<f32>, @location(2) uv: vec2<f32>,
+           instance: InstanceInput) -> LensOutput {
+    var out: LensOutput;
+    out.clip = frame.view_proj * instance_model(instance) * vec4<f32>(position, 1.0);
+    out.uv = uv;
+    return out;
+}
+"""
+
+/// The lens's MSL fragment stage. `[[user(loc0)]]` is the WGSL output at `@location(0)`;
+/// `buffer(1)` is the material parameters (`buffer(0)` holds the frame globals). Inside a
+/// disc it alternates rings of difference blending with the lens colour and inversion of the
+/// colour behind; fragments outside the disc are discarded.
+private let lensFragmentSource = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct LensParams {
+    float4 color;
+    float4 wave;
+};
+
+struct LensInput {
+    float2 uv [[user(loc0)]];
+};
+
+fragment float4 fs_main(LensInput in [[stage_in]], float4 dst [[color(0)]],
+                        constant LensParams& lens [[buffer(1)]]) {
+    float r = length(in.uv - 0.5) * 2.0;
+    if (r > 1.0) {
+        discard_fragment();
+    }
+    float ring = step(0.5, fract(r * 3.0 - lens.wave.x));
+    float3 difference = abs(lens.color.rgb - dst.rgb);
+    float3 inverted = saturate(1.0 - dst.rgb);
+    float3 rgb = mix(difference, inverted, ring);
+    float rim = smoothstep(0.93, 0.98, r);
+    return float4(mix(rgb, lens.color.rgb, rim), 1.0);
 }
 """
 

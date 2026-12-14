@@ -264,6 +264,45 @@ extension Engine {
         return Shader(rawValue: handle)
     }
 
+    /// Experimental: registers a shader whose vertex stage and interface come from WGSL,
+    /// validated as by ``makeShader(wgsl:name:)``, and whose fragment stage is Metal Shading
+    /// Language, passed to Metal unchecked. The point is programmable blending: the MSL fragment
+    /// function may read the target's current colour as `float4 dst [[color(0)]]`; use the
+    /// material with ``BlendMode/programmable``.
+    ///
+    /// The MSL must define `fragment ... fs_main(...)` whose `[[stage_in]]` members are named
+    /// `[[user(locN)]]` after the WGSL vertex outputs at `@location(N)`. Fragment resources:
+    /// `buffer(0)` frame globals, `buffer(1)` material parameters, `texture(i)` and `sampler(i)`
+    /// material texture `i`, `buffer(2 + i)` storage buffer `i`; if the WGSL declares
+    /// `var<immediate>`, its block is `buffer(0)` and the buffers above move up by one. MSL errors are not thrown here: they arrive later as render errors, and the
+    /// material's nodes are skipped. A wrong shader can produce garbage or GPU errors.
+    public func makeShader(wgsl: String, mslFragment: String, name: String? = nil) throws -> Shader {
+        var source = wgsl
+        var msl = mslFragment
+        var handle: W3DShader = 0
+        try mutate {
+            source.withUTF8 { wgslUTF8 in
+                msl.withUTF8 { mslUTF8 in
+                    let text = UnsafeRawPointer(wgslUTF8.baseAddress)?
+                        .assumingMemoryBound(to: CChar.self)
+                    let fragment = UnsafeRawPointer(mslUTF8.baseAddress)?
+                        .assumingMemoryBound(to: CChar.self)
+                    let engine = rawHandle
+                    let create = { (label: UnsafePointer<CChar>?) in
+                        w3d_shader_create_with_msl_fragment(
+                            engine, label, text, wgslUTF8.count, fragment, mslUTF8.count,
+                            &handle)
+                    }
+                    if let name {
+                        return name.withCString { create($0) }
+                    }
+                    return create(nil)
+                }
+            }
+        }
+        return Shader(rawValue: handle)
+    }
+
     /// Destroys a shader created with ``makeShader(wgsl:name:)``.
     public func destroy(_ shader: Shader) throws {
         try mutate { w3d_shader_destroy(rawHandle, shader.rawValue) }

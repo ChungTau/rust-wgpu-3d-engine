@@ -235,7 +235,7 @@ fn every_entry_point_checks_ownership_input_and_thread() {
             W3D_STATUS_INVALID_ARGUMENT,
         );
         desc = material_desc(W3D_MATERIAL_KIND_LIT);
-        desc.blend = 4;
+        desc.blend = 5;
         expect(
             w3d_material_create(a, &desc, &mut out),
             W3D_STATUS_INVALID_ARGUMENT,

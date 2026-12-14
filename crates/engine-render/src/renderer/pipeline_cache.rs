@@ -127,6 +127,7 @@ pub(super) fn resolve_pipeline(
                         &PipelineDesc {
                             label: &shader.info.name,
                             module,
+                            msl_fragment: shader.msl_fragment.as_ref(),
                             info: &shader.info,
                             layout: &layout,
                             mesh: &mesh,

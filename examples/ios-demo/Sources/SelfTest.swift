@@ -168,6 +168,10 @@ struct SelfTest {
                 if let error = model.setupError {
                     throw Failure(step: "invariants", reason: "error: \(error)")
                 }
+                // Including the lens's MSL fragment stage, which only Metal compiles.
+                if let queued = model.engine?.stats.errorsQueued, queued != 0 {
+                    throw Failure(step: "invariants", reason: "\(queued) render errors queued")
+                }
                 return [:]
             }
 

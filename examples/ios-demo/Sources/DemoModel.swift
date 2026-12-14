@@ -53,6 +53,7 @@ final class DemoModel: ObservableObject {
             "library": EngineHost.version, "abi": EngineHost.abiVersion,
             "options": ["logDiagnostics": options.logDiagnostics, "selfTest": options.selfTest],
             "setupError": setupError ?? NSNull(),
+            "programmableBlending": DemoScene.programmableBlending,
             "documents": log?.url.lastPathComponent ?? "",
         ])
         installHooks()

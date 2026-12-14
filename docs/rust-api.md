@@ -115,7 +115,7 @@ let changed = scene.set_material_color(glass, Color::rgb(1.0, 0.0, 0.0))?;
 assert!(changed);
 ```
 
-Opaque materials create pipelines without a blend state. Blended materials (`AlphaBlend`, `Premultiplied`, `Additive`) are drawn after all opaque draws, sorted back to front, with depth writes off. `with_alpha_cutoff(c)` enables alpha testing on the built-in shaders. Colours are linear; `Color::from_srgb` converts from sRGB ([coordinate-systems.md](coordinate-systems.md#colour)).
+Opaque materials create pipelines without a blend state. Blended materials (`AlphaBlend`, `Premultiplied`, `Additive`, and the experimental `Programmable`, whose shader blends itself) are drawn after all opaque draws, sorted back to front, with depth writes off. `Programmable` goes with a shader whose fragment stage is MSL that reads the target's colour; see [MSL fragment stages and programmable blending](custom-rendering.md#experimental-msl-fragment-stages-and-programmable-blending). `with_alpha_cutoff(c)` enables alpha testing on the built-in shaders. Colours are linear; `Color::from_srgb` converts from sRGB ([coordinate-systems.md](coordinate-systems.md#colour)).
 
 `Scene::add_material` validates the material (parameter block size, slot counts, buffers vs raw bind group). References to resources are resolved at render time: a node whose material, mesh or shader is gone is skipped, and a missing texture binds the default white texture.
 

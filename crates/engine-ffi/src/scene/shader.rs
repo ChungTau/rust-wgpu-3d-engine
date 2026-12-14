@@ -4,7 +4,7 @@ use std::ffi::{c_char, c_void, CStr};
 use engine_ios::ShaderId;
 
 use super::{engine_handle, nonzero, MAX_SHADER_SOURCE};
-use crate::guard::{guard, invalid, ui_thread};
+use crate::guard::{guard, invalid, ui_thread, Outcome};
 use crate::read::{bytes, non_null, out_ptr, write};
 use crate::registry::with_engine;
 use crate::types::*;
@@ -27,24 +27,10 @@ pub unsafe extern "C" fn w3d_shader_create(
     guard(|| {
         engine_handle(engine)?;
         out_ptr(out_shader, "out_shader")?;
-        non_null(wgsl, "wgsl")?;
-        if wgsl_len > MAX_SHADER_SOURCE {
-            return Err(invalid(format!(
-                "wgsl_len {wgsl_len} (at most {MAX_SHADER_SOURCE})"
-            )));
-        }
-        // SAFETY: non-null, `wgsl_len` readable bytes by the caller's contract.
-        let source = unsafe { bytes(wgsl.cast::<c_void>(), wgsl_len, "wgsl") }?;
-        let source = String::from_utf8(source)
-            .map_err(|error| invalid(format!("the WGSL source is not UTF-8: {error}")))?;
-        let name = if name.is_null() {
-            "shader".to_owned()
-        } else {
-            // SAFETY: non-null and NUL-terminated by the caller's contract.
-            unsafe { CStr::from_ptr(name) }
-                .to_string_lossy()
-                .into_owned()
-        };
+        // SAFETY: as the caller's contract states.
+        let source = unsafe { source(wgsl, wgsl_len, "wgsl") }?;
+        // SAFETY: null or NUL-terminated by the caller's contract.
+        let name = unsafe { label(name) };
         ui_thread()?;
         let id = with_engine(engine, |engine| {
             let id = engine.client.create_shader(&name, &source)?;
@@ -55,6 +41,83 @@ pub unsafe extern "C" fn w3d_shader_create(
         unsafe { write(out_shader, id.get()) };
         Ok(())
     })
+}
+
+/// Experimental: registers a shader whose vertex stage and interface come from WGSL (validated
+/// as by `w3d_shader_create`) and whose fragment stage is MSL, passed to Metal unchecked.
+///
+/// # Safety
+///
+/// As for `w3d_shader_create`, and `msl` is null or valid for `msl_len` bytes. The MSL itself
+/// is the caller's responsibility (see `ValidatedShader::with_msl_fragment`).
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn w3d_shader_create_with_msl_fragment(
+    engine: W3DEngine,
+    name: *const c_char,
+    wgsl: *const c_char,
+    wgsl_len: usize,
+    msl: *const c_char,
+    msl_len: usize,
+    out_shader: *mut W3DShader,
+) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        out_ptr(out_shader, "out_shader")?;
+        // SAFETY: as the caller's contract states.
+        let source = unsafe { source(wgsl, wgsl_len, "wgsl") }?;
+        // SAFETY: as the caller's contract states.
+        let msl = unsafe { self::source(msl, msl_len, "msl") }?;
+        // SAFETY: null or NUL-terminated by the caller's contract.
+        let name = unsafe { label(name) };
+        ui_thread()?;
+        let id = with_engine(engine, |engine| {
+            // SAFETY: the C caller vouches for the MSL, as this function's contract states.
+            let id = unsafe {
+                engine
+                    .client
+                    .create_shader_with_msl_fragment(&name, &source, &msl)
+            }?;
+            engine.changed();
+            Ok(id)
+        })?;
+        // SAFETY: checked non-null; writable by the caller's contract.
+        unsafe { write(out_shader, id.get()) };
+        Ok(())
+    })
+}
+
+/// Copies `len` bytes of UTF-8 shader source.
+///
+/// # Safety
+///
+/// `text` is null or valid for `len` bytes.
+unsafe fn source(text: *const c_char, len: usize, what: &str) -> Outcome<String> {
+    non_null(text, what)?;
+    if len > MAX_SHADER_SOURCE {
+        return Err(invalid(format!(
+            "{what}: {len} bytes (at most {MAX_SHADER_SOURCE})"
+        )));
+    }
+    // SAFETY: non-null, `len` readable bytes by the caller's contract.
+    let bytes = unsafe { bytes(text.cast::<c_void>(), len, what) }?;
+    String::from_utf8(bytes).map_err(|error| invalid(format!("`{what}` is not UTF-8: {error}")))
+}
+
+/// The label, or "shader" for null.
+///
+/// # Safety
+///
+/// `name` is null or a NUL-terminated string.
+unsafe fn label(name: *const c_char) -> String {
+    if name.is_null() {
+        "shader".to_owned()
+    } else {
+        // SAFETY: non-null and NUL-terminated by the caller's contract.
+        unsafe { CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned()
+    }
 }
 
 /// Removes a shader. The built-in shaders cannot be removed.

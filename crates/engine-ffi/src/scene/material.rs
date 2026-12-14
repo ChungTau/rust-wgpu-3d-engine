@@ -38,6 +38,7 @@ unsafe fn material_from_desc(desc: &W3DMaterialDesc) -> Outcome<MaterialSpec> {
         W3D_BLEND_MODE_ALPHA => BlendMode::AlphaBlend,
         W3D_BLEND_MODE_PREMULTIPLIED => BlendMode::Premultiplied,
         W3D_BLEND_MODE_ADDITIVE => BlendMode::Additive,
+        W3D_BLEND_MODE_PROGRAMMABLE => BlendMode::Programmable,
         other => return Err(invalid(format!("{other} is not a W3DBlendMode"))),
     };
     let cull = match desc.cull {
