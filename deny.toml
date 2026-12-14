@@ -1,0 +1,46 @@
+# cargo-deny configuration (schema of cargo-deny 0.18 and later).
+#
+#   cargo deny check licenses bans sources advisories
+#
+# The allow-list below holds every licence that occurs in the dependency
+# tree of the workspace (all features, all targets). Adding a dependency
+# whose licence is not listed fails the check on purpose: review the
+# licence first, then extend the list.
+
+[graph]
+# Check every platform's dependencies, not only the host's.
+all-features = true
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.93
+
+[bans]
+# Several versions of one crate are common in the graphics stack
+# (windowing and platform bindings); they are reported, not rejected.
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace members depend on each other by path with a version, which
+# is not a wildcard; path dependencies are exempt.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[advisories]
+# Advisories are read from the RustSec database fetched by cargo-deny.
+# Unmaintained-crate advisories are reported for every crate in the graph.
+unmaintained = "all"
+yanked = "warn"
+ignore = []
