@@ -5,9 +5,10 @@
 //!
 //! iOS may terminate a process, or error its GPU work, if the process submits GPU commands after
 //! it entered the background; and freeing a surface or its layer while the GPU still uses them is
-//! a use-after-free. This crate contains the platform-independent logic that prevents both. It
-//! has no dependencies and is tested on every platform with injected time; the parts that touch
-//! wgpu, Metal and the layer build on it.
+//! a use-after-free. This crate contains the platform-independent logic that prevents both. That
+//! logic uses no other crate and is tested on every platform with injected time; the parts that
+//! touch wgpu, Metal and the layer build on it. (`engine-render` and `engine-core` serve only the
+//! scene that the host draws.)
 //!
 //! ## Threads
 //!
@@ -61,10 +62,12 @@
 //! * [`ledger`]: the render thread's interface to that bookkeeping, and a test fake.
 //! * [`barrier`]: the render thread's and the UI thread's decisions, and diagnostics.
 //! * `painters` (Apple platforms): two built-in painters, a clear colour and a triangle.
+//! * [`SceneClient`] and [`SceneInbox`]: an `engine-render` scene edited from the UI thread by
+//!   commands, and, on Apple platforms, `ScenePainter`, the standard painter that draws it.
 //!
 //! On Apple platforms (iOS, and macOS for testing) the crate also has the host itself: the render
 //! thread, wgpu on Metal behind an observed command queue, and the functions below. Elsewhere it
-//! builds without them, and without dependencies.
+//! builds without them (and without wgpu's Metal backend and the Objective-C runtime).
 //!
 //! ## The host
 //!
@@ -130,6 +133,8 @@ mod host;
 mod painter;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 mod render;
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod scene_client;
 
 #[cfg(target_vendor = "apple")]
 mod api;
@@ -141,6 +146,8 @@ mod observer;
 pub mod painters;
 #[cfg(target_vendor = "apple")]
 mod queue;
+#[cfg(target_vendor = "apple")]
+mod scene_painter;
 #[cfg(target_vendor = "apple")]
 mod sys;
 
@@ -157,18 +164,25 @@ pub use ledger::{
 };
 pub use painter::{PaintError, PainterId, RenderMode};
 pub use records::{Buffer, Counters, Outcome, Records};
+pub use scene_client::{
+    scene_channel, BufferId, ClientError, MaterialId, MaterialSpec, MeshId, NodeId, SceneClient,
+    SceneCommand, SceneInbox, ScenePainterConfig, SceneStats, ShaderId, TextureId, MAX_BUFFER_SIZE,
+    MAX_QUEUED_ERRORS, MAX_TEXTURE_SIZE,
+};
 pub use time::{AtomicNanos, Clock, ManualClock, MonotonicClock, Nanos};
 
 #[cfg(target_vendor = "apple")]
 pub use api::{
-    app_phase, close, configure, destroy, detach, diagnostics, memory_warning, now,
-    register_painter, request_frame, set_render_mode, simulate_device_loss, status, tick,
-    unregister_painter,
+    app_phase, close, configure, contained, destroy, detach, diagnostics, is_ui_thread,
+    memory_warning, now, register_painter, request_frame, set_render_mode, simulate_device_loss,
+    status, tick, unregister_painter,
 };
 #[cfg(target_vendor = "apple")]
 pub use painter::{PaintTarget, Painter};
 #[cfg(target_vendor = "apple")]
 pub use queue::UploadSink;
+#[cfg(target_vendor = "apple")]
+pub use scene_painter::{ScenePainter, COMMANDS_PER_CALL, MAX_DEFERRED_BYTES};
 
 #[cfg(test)]
 #[path = "scan_tests.rs"]

@@ -19,6 +19,10 @@ default = []
 test-support = []
 
 [dependencies]
+# The scene drawn through the host (`SceneClient`, `ScenePainter`). It brings wgpu on every platform;
+# the exact pin below applies to Apple targets, and the lock file resolves one wgpu for all.
+engine-core = { workspace = true }
+engine-render = { workspace = true }
 
 # Everything that touches wgpu or the Objective-C runtime. The wgpu version is pinned exactly: the
 # command-queue observer depends on what wgpu-hal sends to the queue (see the upgrade checklist at

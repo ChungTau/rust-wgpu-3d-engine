@@ -13,10 +13,14 @@ repository = "https://github.com/ChungTau/rust-wgpu-3d-engine"
 glam = { version = "0.34.3", default-features = false, features = ["std", "bytemuck"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 engine-core = { path = "crates/engine-core", version = "0.1.0" }
+engine-render = { path = "crates/engine-render", version = "0.1.0" }
+engine-ios = { path = "crates/engine-ios", version = "0.1.0" }
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"] }
 naga = { version = "30.0.2", features = ["wgsl-in"] }
 pollster = "1.0.1"
 png = "0.18.1"
+winit = "0.30.13"
+libc = "0.2.191"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

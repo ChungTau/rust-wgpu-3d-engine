@@ -1,0 +1,381 @@
+use super::*;
+use engine_core::glam::{Vec2, Vec3};
+use engine_core::{primitives, PixelFormat, VertexFormat, VertexLayout, VertexSemantic};
+
+fn pair() -> (SceneInbox, SceneClient) {
+    scene_channel(ResourceRetention::KeepCpuCopies)
+}
+
+const CUSTOM: &str = r"
+struct Globals { view_proj: mat4x4<f32>, pad: array<vec4<f32>, 12> };
+@group(0) @binding(0) var<uniform> globals: Globals;
+struct Params { color: vec4<f32>, extra: vec4<f32> };
+@group(1) @binding(0) var<uniform> params: Params;
+@vertex fn vs_main(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return globals.view_proj * vec4<f32>(position, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4<f32> { return params.color; }
+";
+
+fn translation(x: f32) -> Mat4 {
+    Mat4::from_translation(Vec3::new(x, 0.0, 0.0))
+}
+
+#[test]
+fn ids_are_typed_unique_and_never_zero() {
+    let (_, mut client) = pair();
+    let a = client
+        .create_mesh(primitives::cube(1.0), MeshUsage::Static)
+        .unwrap();
+    let b = client
+        .create_mesh(primitives::cube(1.0), MeshUsage::Static)
+        .unwrap();
+    let t = client
+        .create_texture(
+            ImageData::solid(Color::WHITE, 2, 2).unwrap(),
+            TextureOptions::default(),
+        )
+        .unwrap();
+    assert_ne!(a, b);
+    assert!(a.get() != 0 && t.get() != 0);
+    assert_ne!(a.get() >> KIND_SHIFT, t.get() >> KIND_SHIFT, "kinds differ");
+    assert!(!ShaderId::from_raw(a.get()).is_builtin());
+    assert!(ShaderId::UNLIT.is_builtin() && ShaderId::STANDARD.is_builtin());
+    // A texture id is not a mesh, and another client's mesh is not this client's.
+    assert!(!client.has_mesh(MeshId::from_raw(t.get())));
+    let (_, mut other) = pair();
+    assert_eq!(
+        other.destroy_mesh(a),
+        Err(ClientError::InvalidHandle("mesh"))
+    );
+    client.destroy_mesh(a).unwrap();
+    assert_eq!(
+        client.destroy_mesh(a),
+        Err(ClientError::InvalidHandle("mesh")),
+        "stale"
+    );
+}
+
+#[test]
+fn invalid_input_is_refused_synchronously_and_nothing_is_sent() {
+    let (mut inbox, mut client) = pair();
+    let sent = |client: &SceneClient| client.stats().requested;
+    let before = sent(&client);
+    // A mesh attribute at a location reserved for instance data.
+    let layout = VertexLayout::builder()
+        .attribute(VertexSemantic::Position, VertexFormat::Float32x3)
+        .attribute_at(VertexSemantic::Custom(0), VertexFormat::Float32, 11)
+        .build()
+        .unwrap();
+    let reserved = MeshData::new(
+        layout,
+        vec![0; 16 * 3],
+        None,
+        engine_core::PrimitiveTopology::TriangleList,
+    )
+    .unwrap();
+    assert!(matches!(
+        client.create_mesh(reserved, MeshUsage::Static),
+        Err(ClientError::InvalidData(_))
+    ));
+    let huge = ImageData {
+        width: MAX_TEXTURE_SIZE + 1,
+        height: 1,
+        format: PixelFormat::Rgba8Unorm,
+        pixels: vec![0; (MAX_TEXTURE_SIZE as usize + 1) * 4],
+    };
+    assert!(matches!(
+        client.create_texture(huge, TextureOptions::default()),
+        Err(ClientError::InvalidData(_))
+    ));
+    let short = ImageData {
+        width: 2,
+        height: 2,
+        format: PixelFormat::Rgba8Unorm,
+        pixels: vec![0; 3],
+    };
+    assert!(matches!(
+        client.create_texture(short, TextureOptions::default()),
+        Err(ClientError::InvalidData(_))
+    ));
+    assert!(matches!(
+        client.create_shader("bad", "fn nope("),
+        Err(ClientError::Shader(_))
+    ));
+    assert!(matches!(
+        client.create_buffer(vec![0; 6]),
+        Err(ClientError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        client.create_buffer(Vec::new()),
+        Err(ClientError::InvalidArgument(_))
+    ));
+    let mut params = MaterialSpec::custom(ShaderId::UNLIT);
+    params.params = vec![0; 17];
+    assert!(matches!(
+        client.create_material(params),
+        Err(ClientError::InvalidData(_))
+    ));
+    let mut missing = MaterialSpec::lit(Color::RED);
+    missing.textures[0] = Some(TextureId::from_raw(42));
+    assert_eq!(
+        client.create_material(missing),
+        Err(ClientError::InvalidHandle("texture"))
+    );
+    assert_eq!(
+        client.destroy_shader(ShaderId::STANDARD),
+        Err(ClientError::InvalidArgument(
+            "the built-in shaders cannot be destroyed".to_owned()
+        ))
+    );
+    let camera = Camera {
+        projection: Projection::Perspective {
+            fov_y: 0.0,
+            near: 0.1,
+            far: 10.0,
+        },
+        ..Camera::default()
+    };
+    assert!(client.set_camera(camera).is_err());
+    assert!(client
+        .set_clear_color(Color::new(f32::NAN, 0.0, 0.0, 1.0))
+        .is_err());
+
+    // A static mesh takes no vertex updates; a dynamic one takes whole vertices in range.
+    let quad = primitives::quad(Vec2::ONE);
+    let stride = quad.layout.stride as usize;
+    let fixed = client.create_mesh(quad.clone(), MeshUsage::Static).unwrap();
+    let dynamic = client.create_mesh(quad, MeshUsage::Dynamic).unwrap();
+    let after_creation = sent(&client);
+    assert!(client
+        .update_mesh_vertices(fixed, 0, vec![0; stride])
+        .is_err());
+    assert!(client
+        .update_mesh_vertices(dynamic, 0, vec![0; stride - 4])
+        .is_err());
+    assert!(client
+        .update_mesh_vertices(dynamic, 4, vec![0; stride])
+        .is_err());
+    assert_eq!(
+        sent(&client),
+        after_creation,
+        "nothing sent for refused changes"
+    );
+    assert_eq!(after_creation, before + 2);
+    client
+        .update_mesh_vertices(dynamic, 3, vec![0; stride])
+        .unwrap();
+    assert_eq!(inbox.apply(usize::MAX), 3);
+    assert!(client.poll_error().is_none(), "{:?}", client.poll_error());
+}
+
+#[test]
+fn commands_apply_in_order_and_map_ids_to_handles() {
+    let (mut inbox, mut client) = pair();
+    let mesh = client
+        .create_mesh(primitives::cube(1.0), MeshUsage::Static)
+        .unwrap();
+    let texture = client
+        .create_texture(
+            ImageData::solid(Color::WHITE, 4, 4).unwrap(),
+            TextureOptions::default(),
+        )
+        .unwrap();
+    let buffer = client.create_buffer(vec![1; 32]).unwrap();
+    let shader = client.create_shader("custom", CUSTOM).unwrap();
+    let mut lit = MaterialSpec::lit(Color::RED);
+    lit.textures[0] = Some(texture);
+    let lit = client.create_material(lit).unwrap();
+    let mut custom = MaterialSpec::custom(shader);
+    assert!(
+        client.create_material(custom.clone()).is_err(),
+        "too few parameter bytes for the shader"
+    );
+    custom.params = vec![0; 32];
+    custom.buffers.push(buffer);
+    let custom = client.create_material(custom).unwrap();
+    let node = client.create_node(mesh, lit, translation(1.0)).unwrap();
+    client.set_material_color(lit, Color::BLUE).unwrap();
+    assert!(client.set_material_color(custom, Color::BLUE).is_err());
+    assert!(client.set_material_params(lit, vec![0; 32]).is_err());
+    client.set_material_params(custom, vec![7; 32]).unwrap();
+    client.set_node_tint(node, Color::GREEN).unwrap();
+    client.set_node_visible(node, false).unwrap();
+    client.set_node_material(node, custom).unwrap();
+    client
+        .set_node_instances(
+            node,
+            Some(vec![InstanceTransform::new(translation(2.0)); 3]),
+        )
+        .unwrap();
+    client.update_buffer(buffer, 4, vec![9; 4]).unwrap();
+    assert!(client.update_buffer(buffer, 30, vec![9; 4]).is_err());
+
+    // Nothing is applied until the inbox applies it; then in order, bounded per call.
+    assert_eq!(inbox.scene().node_count(), 0);
+    assert_eq!(inbox.apply(3), 3);
+    assert_eq!(inbox.scene().mesh_count(), 1);
+    assert_eq!(inbox.scene().material_count(), 0);
+    let rest = inbox.apply(usize::MAX);
+    assert_eq!(inbox.received(), 3 + rest as u64);
+    assert_eq!(client.stats().commands_applied, inbox.received());
+    assert!(client.poll_error().is_none());
+
+    let scene = inbox.scene();
+    let handle = inbox.node_handle(node).unwrap();
+    let drawn = scene.node(handle).unwrap();
+    assert_eq!(drawn.mesh, inbox.mesh_handle(mesh).unwrap());
+    assert_eq!(drawn.material, inbox.material_handle(custom).unwrap());
+    assert_eq!(drawn.transform, translation(1.0));
+    assert_eq!(drawn.tint, Color::GREEN);
+    assert!(!drawn.visible);
+    assert_eq!(drawn.instance_count(), 3);
+    let material = scene.material(inbox.material_handle(lit).unwrap()).unwrap();
+    assert_eq!(
+        material.standard_params().unwrap().base_color,
+        Color::BLUE.to_array()
+    );
+    assert_eq!(material.textures[0], inbox.texture_handle(texture));
+    let custom_material = scene
+        .material(inbox.material_handle(custom).unwrap())
+        .unwrap();
+    assert_eq!(custom_material.params, vec![7; 32]);
+    assert_eq!(custom_material.shader, inbox.shader_handle(shader).unwrap());
+    assert_eq!(
+        custom_material.buffers,
+        vec![inbox.buffer_handle(buffer).unwrap()]
+    );
+    let bytes = scene
+        .buffer_data(inbox.buffer_handle(buffer).unwrap())
+        .unwrap();
+    assert_eq!(&bytes[..8], &[1, 1, 1, 1, 9, 9, 9, 9]);
+}
+
+#[test]
+fn a_burst_of_a_thousand_commands_is_applied_in_order() {
+    let (mut inbox, mut client) = pair();
+    let mesh = client
+        .create_mesh(primitives::cube(1.0), MeshUsage::Static)
+        .unwrap();
+    let material = client
+        .create_material(MaterialSpec::lit(Color::RED))
+        .unwrap();
+    let node = client.create_node(mesh, material, Mat4::IDENTITY).unwrap();
+    inbox.apply(usize::MAX);
+    let mut churn = Vec::new();
+    for i in 0..1000 {
+        match i % 4 {
+            // Creations and destructions interleaved: out of order, a destroy would miss.
+            0 => churn.push(client.create_node(mesh, material, Mat4::IDENTITY).unwrap()),
+            1 => client.destroy_node(churn.pop().unwrap()).unwrap(),
+            _ => client
+                .set_node_transform(node, translation(i as f32))
+                .unwrap(),
+        }
+    }
+    assert_eq!(inbox.apply(usize::MAX), 1000);
+    assert!(client.poll_error().is_none(), "{:?}", client.poll_error());
+    let handle = inbox.node_handle(node).unwrap();
+    assert_eq!(
+        inbox.scene().node(handle).unwrap().transform,
+        translation(999.0),
+        "the last transform wins"
+    );
+    assert_eq!(inbox.scene().node_count(), 1);
+}
+
+#[test]
+fn churn_leaves_the_scene_and_the_maps_flat() {
+    let (mut inbox, mut client) = pair();
+    let round = |client: &mut SceneClient| {
+        let mesh = client
+            .create_mesh(primitives::cube(1.0), MeshUsage::Static)
+            .unwrap();
+        let texture = client
+            .create_texture(
+                ImageData::solid(Color::WHITE, 2, 2).unwrap(),
+                TextureOptions::default(),
+            )
+            .unwrap();
+        let mut spec = MaterialSpec::unlit(Color::WHITE);
+        spec.textures[0] = Some(texture);
+        let material = client.create_material(spec).unwrap();
+        let node = client.create_node(mesh, material, Mat4::IDENTITY).unwrap();
+        client.destroy_node(node).unwrap();
+        client.destroy_material(material).unwrap();
+        client.destroy_texture(texture).unwrap();
+        client.destroy_mesh(mesh).unwrap();
+    };
+    for _ in 0..200 {
+        round(&mut client);
+        inbox.apply(usize::MAX);
+    }
+    let scene = inbox.scene();
+    assert_eq!(
+        (
+            scene.mesh_count(),
+            scene.texture_count(),
+            scene.material_count(),
+            scene.node_count()
+        ),
+        (0, 0, 0, 0)
+    );
+    assert!(inbox.meshes.is_empty() && inbox.textures.is_empty());
+    assert!(inbox.materials.is_empty() && inbox.nodes.is_empty());
+    assert!(client.meshes.is_empty() && client.nodes.is_empty());
+    assert!(client.poll_error().is_none());
+}
+
+#[test]
+fn render_thread_errors_are_queued_bounded_and_never_wait() {
+    let (mut inbox, mut client) = pair();
+    // Commands that only the render thread can find wrong: ids it never saw.
+    for raw in 0..(MAX_QUEUED_ERRORS as u64 + 10) {
+        client.send(SceneCommand::DestroyMesh(MeshId::from_raw(raw + 1)));
+    }
+    // While the UI thread holds the queue, the render thread keeps its errors for later.
+    let held = client.shared.errors.lock().unwrap();
+    inbox.apply(4);
+    assert_eq!(client.shared.errors_queued.load(Ordering::Relaxed), 0);
+    drop(held);
+    inbox.apply(usize::MAX);
+    let stats = client.stats();
+    assert_eq!(stats.errors_queued, MAX_QUEUED_ERRORS as u64);
+    assert_eq!(stats.errors_dropped, 10);
+    let first = client.poll_error().unwrap();
+    assert!(first.starts_with("destroying a mesh"), "{first}");
+    let mut left = 1;
+    while client.poll_error().is_some() {
+        left += 1;
+    }
+    assert_eq!(left, MAX_QUEUED_ERRORS);
+}
+
+#[test]
+fn requests_count_until_a_frame_covers_them() {
+    let (mut inbox, mut client) = pair();
+    assert!(client.is_idle(), "nothing was asked yet");
+    client.request_frame();
+    client.set_clear_color(Color::BLACK).unwrap();
+    assert!(!client.is_idle());
+    assert_eq!(inbox.apply(usize::MAX), 2);
+    assert!(!client.is_idle(), "applied is not drawn");
+    // What a painter does once a frame that covers them is admitted.
+    inbox
+        .shared()
+        .satisfied
+        .store(inbox.received(), Ordering::Release);
+    assert!(client.is_idle());
+    assert_eq!(inbox.scene().clear_color(), Color::BLACK);
+}
+
+#[test]
+fn a_dropped_inbox_takes_nothing_and_the_client_stays_usable() {
+    let (inbox, mut client) = pair();
+    drop(inbox);
+    let mesh = client
+        .create_mesh(primitives::cube(1.0), MeshUsage::Static)
+        .unwrap();
+    client.destroy_mesh(mesh).unwrap();
+    assert!(!client.is_idle(), "nothing will draw it");
+}

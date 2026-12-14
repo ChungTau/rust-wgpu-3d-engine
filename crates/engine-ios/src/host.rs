@@ -138,11 +138,15 @@ pub struct Status {
     pub halt: Halt,
     /// Frames presented in the process.
     pub presented: u64,
+    /// Frames presented by the current generation (or, with none, by the last one).
+    pub surface_presented: u64,
     /// When the last frame was presented, on the crate's clock.
     pub last_present: Option<Nanos>,
     /// A generation is attached, or the last closed epoch's GPU work is not proven finished:
     /// keep ticking.
     pub live: bool,
+    /// GPU work is admitted now: an epoch is open and was not closed.
+    pub admitted: bool,
 }
 
 /// What one tick did.
@@ -191,6 +195,9 @@ pub(crate) struct Mailbox {
     acknowledged: AtomicU64,
     closed_out: AtomicU64,
     presented: AtomicU64,
+    /// Of those, the current generation's: reset by the UI thread before its open, when every
+    /// present of the generation before it has happened (it was dropped).
+    surface_presented: AtomicU64,
     last_present: AtomicNanos,
     diagnostics: Mutex<Option<Diagnostics>>,
 }
@@ -223,6 +230,7 @@ impl Mailbox {
             acknowledged: AtomicU64::new(0),
             closed_out: AtomicU64::new(0),
             presented: AtomicU64::new(0),
+            surface_presented: AtomicU64::new(0),
             last_present: AtomicNanos::new(),
             diagnostics: Mutex::new(None),
         }
@@ -233,6 +241,7 @@ impl Mailbox {
         self.layer.store(layer, Ordering::Relaxed);
         self.painter.store(painter.0, Ordering::Relaxed);
         self.state.store(State::Opening.as_u32(), Ordering::Relaxed);
+        self.surface_presented.store(0, Ordering::Relaxed);
         self.generation.store(generation, Ordering::Relaxed);
     }
 
@@ -376,11 +385,18 @@ impl Mailbox {
 
     pub(crate) fn note_present(&self, at: Nanos) {
         self.last_present.store(at);
+        self.surface_presented.fetch_add(1, Ordering::Relaxed);
         self.presented.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn presented(&self) -> u64 {
         self.presented.load(Ordering::Acquire)
+    }
+
+    /// The current generation's presents. Read after [`Mailbox::presented`], whose acquire
+    /// orders it.
+    pub(crate) fn surface_presented(&self) -> u64 {
+        self.surface_presented.load(Ordering::Relaxed)
     }
 }
 
@@ -672,8 +688,10 @@ impl<R: Layer> Ui<R> {
             state: self.mail.state(),
             halt: self.halt(),
             presented,
+            surface_presented: self.mail.surface_presented(),
             last_present: self.mail.last_present.load(),
             live: self.entry.is_some() || self.mail.closed_out() != self.mail.gate.word().epoch(),
+            admitted: self.mail.gate.word().is_open(),
         }
     }
 

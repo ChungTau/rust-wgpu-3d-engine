@@ -5,19 +5,27 @@
 //! A window-less layer on macOS is not an iPhone: nothing here is evidence of what iOS does when
 //! an app resigns or enters the background. It checks that the pieces work together on a real
 //! Metal device, and that the observer sees every command buffer wgpu makes.
+//!
+//! The second half draws an `engine-render` scene through the host with the standard
+//! [`ScenePainter`], edited from this thread by its [`SceneClient`].
 #![cfg(target_vendor = "apple")]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use engine_core::glam::{Mat4, Vec3};
+use engine_core::{primitives, AmbientLight, Camera, Color, DirectionalLight, ImageData};
 use engine_ios::painters::TrianglePainter;
 use engine_ios::{
     app_phase, close, configure, destroy, detach, diagnostics, memory_warning, now,
     register_painter, request_frame, set_render_mode, simulate_device_loss, status, tick,
-    CloseReason, Destroyed, Diagnostics, HostConfig, Nanos, PaintError, PaintTarget, Painter,
-    PainterId, Phase, RenderMode, State, Status, Ticked, UploadSink, View,
+    CloseReason, Destroyed, Diagnostics, HostConfig, MaterialSpec, Nanos, PaintError, PaintTarget,
+    Painter, PainterId, Phase, RenderMode, SceneClient, ScenePainter, ScenePainterConfig,
+    SceneStats, State, Status, Ticked, UploadSink, View,
 };
+use engine_render::{MeshUsage, TextureOptions};
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2_quartz_core::CAMetalLayer;
@@ -80,6 +88,99 @@ impl Painter for Counting {
         self.counts.trimmed.fetch_add(1, Ordering::Relaxed);
         self.inner.trim();
     }
+}
+
+/// The scene painter, counted, and able to hold one encoded frame until the UI thread says.
+struct Held {
+    inner: ScenePainter,
+    ready: Arc<AtomicU64>,
+    /// Hold the next encoded frame.
+    armed: Arc<AtomicBool>,
+    held: Sender<()>,
+    release: Receiver<()>,
+}
+
+impl Painter for Held {
+    fn device_ready(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        self.ready.fetch_add(1, Ordering::Relaxed);
+        self.inner.device_ready(device, format);
+    }
+
+    fn device_lost(&mut self) {
+        self.inner.device_lost();
+    }
+
+    fn wants_frame(&mut self) -> bool {
+        self.inner.wants_frame()
+    }
+
+    fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        target: &PaintTarget<'_>,
+    ) -> Result<wgpu::CommandBuffer, PaintError> {
+        let encoded = self.inner.encode(device, target);
+        if self.armed.swap(false, Ordering::AcqRel) {
+            // Encoded and not yet admitted: the UI thread closes the gate meanwhile.
+            let _ = self.held.send(());
+            let _ = self.release.recv_timeout(BOUND);
+        }
+        encoded
+    }
+
+    fn upload(&mut self, sink: &UploadSink<'_>) {
+        self.inner.upload(sink);
+    }
+
+    fn frame_dropped(&mut self) {
+        self.inner.frame_dropped();
+    }
+
+    fn trim(&mut self) {
+        self.inner.trim();
+    }
+}
+
+/// The scene's resource counts that must not grow under churn.
+fn gpu_counts(stats: &SceneStats) -> [u32; 5] {
+    [
+        stats.gpu_meshes,
+        stats.gpu_textures,
+        stats.gpu_buffers,
+        stats.gpu_materials,
+        stats.gpu_mirror_slots,
+    ]
+}
+
+/// One round of churn: every kind made, drawn by a node, and removed again.
+fn churn(client: &mut SceneClient) {
+    let mesh = client
+        .create_mesh(primitives::uv_sphere(0.3, 12, 8), MeshUsage::Static)
+        .unwrap();
+    let texture = client
+        .create_texture(
+            ImageData::solid(Color::rgb(0.2, 0.8, 0.2), 8, 8).unwrap(),
+            TextureOptions::default(),
+        )
+        .unwrap();
+    let mut spec = MaterialSpec::unlit(Color::WHITE);
+    spec.textures[0] = Some(texture);
+    let material = client.create_material(spec).unwrap();
+    let node = client
+        .create_node(mesh, material, Mat4::from_translation(Vec3::X))
+        .unwrap();
+    client.destroy_node(node).unwrap();
+    client.destroy_material(material).unwrap();
+    client.destroy_texture(texture).unwrap();
+    client.destroy_mesh(mesh).unwrap();
+}
+
+/// The ledger's command buffers per presented frame, over `frames` frames from now.
+fn buffers_per_frame(app: &mut App, frames: u64) -> f64 {
+    let (created, presented) = (app.diagnostics().ledger.created, status().presented);
+    app.until("measured", |s| s.presented >= presented + frames);
+    let (created_to, presented_to) = (app.diagnostics().ledger.created, status().presented);
+    (created_to - created) as f64 / (presented_to - presented) as f64
 }
 
 /// The UI thread's side of a host application.
@@ -311,6 +412,7 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
     set_render_mode(RenderMode::Continuous);
     let before = status().presented;
     let again = app.until("re-attached", |s| s.presented >= before + 5);
+    let triangle_buffers = buffers_per_frame(&mut app, 30);
     assert!(again.handle > handle);
     assert_eq!(
         app.counts.ready.load(Ordering::Relaxed),
@@ -323,21 +425,243 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
     assert_eq!(observed.ledger.unseen, 0);
     assert_eq!(observed.ledger.forwarded, 0);
 
-    // 10b. A device loss, simulated: marked, destroyed, parked; the host detaches the generation
-    // by itself and the next one rebuilds the device, once.
+    // 10b. The triangle's generation ends; the scene painter takes the layer.
+    detach(again.handle);
+    app.until("triangle dropped", |s| s.state.is_dropped());
+    assert_eq!(destroy(again.handle), Destroyed::Retired);
+    let triangle = app.painter;
+    let triangle_handle = again.handle;
+
+    // 12. A lit cube, drawn by the scene painter.
+    let (painter, mut client) = ScenePainter::new(ScenePainterConfig::default());
+    let (held_sender, held) = channel();
+    let (release, release_receiver) = channel();
+    let armed = Arc::new(AtomicBool::new(false));
+    let scene_ready = Arc::new(AtomicU64::new(0));
+    app.painter = register_painter(Box::new(Held {
+        inner: painter,
+        ready: Arc::clone(&scene_ready),
+        armed: Arc::clone(&armed),
+        held: held_sender,
+        release: release_receiver,
+    }));
+    let cube = client
+        .create_mesh(primitives::cube(1.0), MeshUsage::Static)
+        .unwrap();
+    let lit = client
+        .create_material(MaterialSpec::lit(Color::rgb(0.8, 0.3, 0.2)))
+        .unwrap();
+    let node = client.create_node(cube, lit, Mat4::IDENTITY).unwrap();
+    let camera = Camera::default().looking_at(Vec3::new(2.0, 1.5, 3.0), Vec3::ZERO, Vec3::Y);
+    client.set_camera(camera).unwrap();
+    client
+        .set_directional_light(DirectionalLight::new(
+            Vec3::new(-0.4, -1.0, -0.3),
+            Color::WHITE,
+            2.0,
+        ))
+        .unwrap();
+    client
+        .set_ambient_light(AmbientLight {
+            color: Color::WHITE,
+            intensity: 0.1,
+        })
+        .unwrap();
+    client
+        .set_clear_color(Color::rgb(0.05, 0.05, 0.08))
+        .unwrap();
+    let before = status().presented;
+    let drawn = app.until("the scene", |s| {
+        s.handle > triangle_handle && s.presented >= before + 5 && client.is_idle()
+    });
+    let scene_handle = drawn.handle;
+    assert_eq!(drawn.state, State::Running);
+    assert_eq!(scene_ready.load(Ordering::Relaxed), 1, "the same device");
+    let stats = client.stats();
+    assert_eq!(stats.draw_calls, 1, "{stats:?}");
+    assert_eq!(stats.triangles, 12);
+    assert_eq!(stats.gpu_meshes, 1);
+    assert!(stats.upload_bytes_total > 0);
+    assert_eq!(client.poll_error(), None);
+    let scene_buffers = buffers_per_frame(&mut app, 30);
+    println!("command buffers per frame: triangle {triangle_buffers:.2}, scene {scene_buffers:.2}");
+
+    // 13. On demand: an idle scene commits nothing; a transform draws exactly one frame.
+    set_render_mode(RenderMode::OnDemand);
+    app.idle(15);
+    let idle_from = (status().presented, app.diagnostics().ledger.committed);
+    app.idle(20);
+    let idle_to = (status().presented, app.diagnostics().ledger.committed);
+    assert_eq!(idle_to, idle_from, "an idle scene commits nothing");
+    assert!(client.is_idle());
+    client
+        .set_node_transform(node, Mat4::from_rotation_y(0.5))
+        .unwrap();
+    assert!(!client.is_idle());
+    app.until("moved", |s| s.presented > idle_from.0);
+    app.idle(15);
+    assert_eq!(status().presented, idle_from.0 + 1, "exactly one frame");
+    assert!(client.is_idle());
+
+    // 14. A burst of a thousand commands, applied in order: a destroy out of order would fail.
+    let applied = client.stats().commands_applied;
+    let mut made = Vec::new();
+    for i in 0..1000 {
+        match i % 4 {
+            0 => made.push(client.create_node(cube, lit, Mat4::IDENTITY).unwrap()),
+            1 => client.destroy_node(made.pop().unwrap()).unwrap(),
+            _ => client
+                .set_node_transform(node, Mat4::from_rotation_y(i as f32 * 0.001))
+                .unwrap(),
+        }
+    }
+    let before = status().presented;
+    app.until("the burst", |_| client.is_idle());
+    let burst = client.stats();
+    assert_eq!(burst.commands_applied, applied + 1000);
+    assert_eq!(client.poll_error(), None, "applied in order");
+    assert_eq!(burst.draw_calls, 1);
+    println!(
+        "a burst of 1000 commands took {} frame(s)",
+        status().presented - before
+    );
+
+    // 15. Churn: what is made and removed again leaves the renderer's counts flat.
+    set_render_mode(RenderMode::Continuous);
+    churn(&mut client);
+    app.until("warmed up", |_| client.is_idle());
+    let flat = gpu_counts(&client.stats());
+    for round in 0..60 {
+        churn(&mut client);
+        if round % 3 == 0 {
+            app.tick();
+        }
+    }
+    app.until("churned", |_| client.is_idle());
+    let before = status().presented;
+    app.until("settled", |s| s.presented >= before + 3);
+    assert_eq!(gpu_counts(&client.stats()), flat, "{:?}", client.stats());
+    assert_eq!(client.poll_error(), None);
+
+    // 16. Background and foreground: nothing committed after the close.
+    close(CloseReason::Resign);
+    app_phase(Phase::Inactive);
+    close(CloseReason::Background);
+    app_phase(Phase::Background);
+    app.until("scene closed out", |_| {
+        let d = diagnostics().unwrap();
+        let epoch = d.last_closed.map_or(0, |e| e.epoch);
+        epoch > 0 && d.closed_out == epoch
+    });
+    let background = app.diagnostics();
+    client
+        .set_node_tint(node, Color::rgb(1.0, 0.9, 0.9))
+        .unwrap();
+    app.idle(10);
+    let still = app.diagnostics();
+    assert_eq!(still.ledger.committed, background.ledger.committed);
+    assert_eq!(still.ledger.commits_after_close, 0);
+    app_phase(Phase::Inactive);
+    app_phase(Phase::Active);
+    let before = status().presented;
+    app.until("foreground", |s| s.presented > before && client.is_idle());
+    let cycled = app.diagnostics();
+    summary("scene after background", &cycled);
+    assert_eq!(cycled.ledger.commits_after_close, 0);
+    assert_eq!(cycled.ledger.commits_outside_sections, 0);
+    assert_eq!(cycled.ledger.unseen, 0);
+    assert_eq!(cycled.ledger.forwarded, 0);
+
+    // 17. A dropped frame: encoded, then the gate closes before it is admitted. Its uploads (a
+    // new texture and mesh) are kept and written with the next admitted frame.
+    set_render_mode(RenderMode::OnDemand);
+    app.idle(5);
+    let dropped_before = app.diagnostics().ledger.frames_dropped;
+    let deferred_before = client.stats().deferred_bytes_total;
+    armed.store(true, Ordering::Release);
+    let sphere = client
+        .create_mesh(primitives::uv_sphere(0.5, 24, 16), MeshUsage::Static)
+        .unwrap();
+    let texture = client
+        .create_texture(
+            ImageData::solid(Color::rgb(0.3, 0.3, 0.9), 64, 64).unwrap(),
+            TextureOptions::default(),
+        )
+        .unwrap();
+    let mut spec = MaterialSpec::lit(Color::WHITE);
+    spec.textures[0] = Some(texture);
+    let textured = client.create_material(spec).unwrap();
+    client
+        .create_node(
+            sphere,
+            textured,
+            Mat4::from_translation(Vec3::new(1.5, 0.0, 0.0)),
+        )
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        app.tick();
+        if held.try_recv().is_ok() {
+            break;
+        }
+        assert!(start.elapsed() < BOUND, "no frame was encoded");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    close(CloseReason::Resign);
+    release.send(()).unwrap();
+    app.until("dropped", |_| client.stats().frames_dropped == 1);
+    assert!(!client.is_idle(), "a dropped frame satisfies nothing");
+    assert_eq!(app.diagnostics().ledger.frames_dropped, dropped_before + 1);
+    app_phase(Phase::Active);
+    app.until("deferred uploads written", |_| client.is_idle());
+    let deferred = client.stats();
+    assert!(
+        deferred.deferred_bytes_total > deferred_before + 64 * 64 * 4,
+        "{deferred:?}"
+    );
+    assert_eq!(deferred.draw_calls, 2);
+    assert_eq!(client.poll_error(), None);
+    let d = app.diagnostics();
+    assert_eq!(d.ledger.commits_after_close, 0);
+    assert_eq!(d.halt, engine_ios::Halt::None);
+
+    // 18. A device loss, simulated: marked, destroyed, parked; the host detaches the generation
+    // by itself and the next one rebuilds the device, once. The scene is realised again.
+    set_render_mode(RenderMode::Continuous);
+    let realised = gpu_counts(&client.stats());
     simulate_device_loss();
-    let lost_handle = again.handle;
     let before = status().presented;
     let rebuilt = app.until("rebuilt", |s| {
-        s.handle > lost_handle && s.state == State::Running && s.presented >= before + 3
+        s.handle > scene_handle
+            && s.state == State::Running
+            && s.presented >= before + 3
+            && client.is_idle()
     });
-    assert_eq!(app.counts.ready.load(Ordering::Relaxed), 2, "a new device");
+    assert_eq!(scene_ready.load(Ordering::Relaxed), 2, "a new device");
     let after_loss = app.diagnostics();
     summary("after loss", &after_loss);
     assert_eq!(after_loss.device_losses, 1);
     assert_eq!(after_loss.ledger.devices, 2);
     assert_eq!(rebuilt.halt, engine_ios::Halt::None);
-    let again = rebuilt;
+    let stats = client.stats();
+    assert_eq!(gpu_counts(&stats)[..4], realised[..4], "{stats:?}");
+    assert_eq!(stats.draw_calls, 2);
+    assert_eq!(client.poll_error(), None);
+
+    // 19. The triangle again, on the rebuilt device.
+    detach(rebuilt.handle);
+    app.until("scene dropped", |s| s.state.is_dropped());
+    assert_eq!(destroy(rebuilt.handle), Destroyed::Retired);
+    app.painter = triangle;
+    let before = status().presented;
+    let again = app.until("triangle again", |s| {
+        s.handle > rebuilt.handle && s.state == State::Running && s.presented >= before + 3
+    });
+    assert_eq!(
+        app.counts.ready.load(Ordering::Relaxed),
+        2,
+        "told of the new device"
+    );
 
     let end = app.diagnostics();
     assert_eq!(end.ledger.unseen, 0, "buffers made without a record");
@@ -347,9 +671,10 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
     );
     assert_eq!(end.ledger.missing, None);
     assert_eq!(end.ledger.commits_outside_sections, 0);
+    assert_eq!(end.ledger.commits_after_close, 0);
     assert_eq!(end.generations_retained, 0);
 
-    // 11. And the end, cleanly.
+    // 20. And the end, cleanly.
     detach(again.handle);
     app.until("dropped again", |s| s.state.is_dropped());
     assert_eq!(destroy(again.handle), Destroyed::Retired);
@@ -364,5 +689,6 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
         counts.trimmed.load(Ordering::Relaxed),
         app.ticks,
     );
+    println!("scene: {:?}", client.stats());
     summary("end", &app.diagnostics());
 }

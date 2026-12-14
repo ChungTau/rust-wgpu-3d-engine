@@ -74,6 +74,20 @@ thread_local! {
         ManuallyDrop::new(RefCell::new(Ui::new(mail())));
 }
 
+/// Whether the calling thread is the UI thread: on iOS the main thread, elsewhere the first thread
+/// that asked (this function, or any host function but [`register_painter`],
+/// [`unregister_painter`] and [`now`]). Cannot panic.
+pub fn is_ui_thread() -> bool {
+    on_ui_thread()
+}
+
+/// Runs `body`, from any thread, and contains a panic: `None` then, and the host reports
+/// [`Halt::Failed`] from then on, as after a panic inside a host function. For the entry points of
+/// foreign interfaces, which must not let a panic cross them.
+pub fn contained<R>(body: impl FnOnce() -> R) -> Option<R> {
+    contain(mail(), None, || Some(body()))
+}
+
 /// Whether the calling thread is the UI thread. Cannot panic.
 fn on_ui_thread() -> bool {
     #[cfg(target_os = "ios")]
@@ -228,8 +242,10 @@ pub fn status() -> Status {
         state: crate::State::Opening,
         halt: Halt::Failed,
         presented: 0,
+        surface_presented: 0,
         last_present: None,
         live: false,
+        admitted: false,
     };
     with_ui(failed, |ui| ui.status())
 }
