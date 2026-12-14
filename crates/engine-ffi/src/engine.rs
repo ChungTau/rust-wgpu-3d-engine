@@ -1,0 +1,450 @@
+//! Engines and their surfaces. UI thread.
+use std::ffi::c_char;
+
+use engine_core::{Camera, OrbitController};
+use engine_ios::ScenePainterConfig;
+use engine_render::{RenderSettings, ResourceRetention};
+
+use crate::guard::{bad_handle, copy_string, fail, guard, invalid, ui_thread, Outcome};
+use crate::read::{flag, out_ptr, value, write};
+use crate::registry::{new_engine_handle, with_engine, with_registry, Engine};
+use crate::types::*;
+
+/// The settings of an engine from its C configuration.
+fn painter_config(config: &W3DEngineConfig) -> Outcome<ScenePainterConfig> {
+    let sample_count = match config.sample_count {
+        0 => 4,
+        count @ (1 | 2 | 4 | 8) => count,
+        other => return Err(invalid(format!("sample_count {other}: 0, 1, 2, 4 or 8"))),
+    };
+    let render = RenderSettings {
+        sample_count,
+        depth_format: if flag(config.no_depth) {
+            None
+        } else {
+            RenderSettings::default().depth_format
+        },
+    };
+    let retention = if flag(config.release_cpu_copies) {
+        ResourceRetention::ReleaseAfterUpload
+    } else {
+        ResourceRetention::KeepCpuCopies
+    };
+    Ok(ScenePainterConfig { render, retention })
+}
+
+/// Creates an engine with an empty scene, the default camera placed by the default orbit.
+/// `config` may be null.
+///
+/// # Safety
+///
+/// `config` is null or points to a `W3DEngineConfig`; `out_engine` is null or valid for a write.
+#[no_mangle]
+pub unsafe extern "C" fn w3d_engine_create(
+    config: *const W3DEngineConfig,
+    out_engine: *mut W3DEngine,
+) -> W3DStatus {
+    guard(|| {
+        out_ptr(out_engine, "out_engine")?;
+        let config = if config.is_null() {
+            W3DEngineConfig::default()
+        } else {
+            // SAFETY: non-null, a W3DEngineConfig by the caller's contract.
+            unsafe { value(config, "config") }?
+        };
+        let config = painter_config(&config)?;
+        ui_thread()?;
+        #[cfg(target_vendor = "apple")]
+        let (client, painter) = {
+            let (painter, client) = engine_ios::ScenePainter::new(config);
+            (client, engine_ios::register_painter(Box::new(painter)))
+        };
+        #[cfg(not(target_vendor = "apple"))]
+        let (inbox, client) = engine_ios::scene_channel(config.retention);
+        let orbit = OrbitController::default();
+        let mut camera = Camera::default();
+        orbit.apply(&mut camera);
+        let mut engine = Engine {
+            client,
+            #[cfg(target_vendor = "apple")]
+            painter,
+            #[cfg(not(target_vendor = "apple"))]
+            inbox,
+            camera,
+            orbit,
+            view: None,
+        };
+        engine.send_camera(camera)?;
+        let handle = new_engine_handle();
+        with_registry(|registry| {
+            registry.engines.insert(handle, engine);
+            Ok(())
+        })?;
+        // SAFETY: checked non-null; writable by the caller's contract.
+        unsafe { write(out_engine, handle) };
+        Ok(())
+    })
+}
+
+/// Destroys an engine and everything it owns. `W3D_STATUS_REFUSED` while a surface it opened is
+/// not retired.
+#[no_mangle]
+pub extern "C" fn w3d_engine_destroy(engine: W3DEngine) -> W3DStatus {
+    guard(|| {
+        if engine == 0 {
+            return Err(bad_handle("engine"));
+        }
+        ui_thread()?;
+        with_registry(|registry| {
+            if !registry.engines.contains_key(&engine) {
+                return Err(bad_handle("engine"));
+            }
+            #[cfg(target_vendor = "apple")]
+            {
+                let current = engine_ios::status().handle;
+                let open = registry
+                    .surfaces
+                    .iter()
+                    .any(|(surface, owner)| *owner == engine && *surface == current);
+                if open {
+                    return Err(fail(
+                        W3D_STATUS_REFUSED,
+                        "a surface of this engine is not retired: detach it and destroy it first",
+                    ));
+                }
+            }
+            // Surfaces the host retired by itself go with the engine.
+            registry.surfaces.retain(|_, owner| *owner != engine);
+            let Some(removed) = registry.engines.remove(&engine) else {
+                return Err(bad_handle("engine"));
+            };
+            #[cfg(target_vendor = "apple")]
+            engine_ios::unregister_painter(removed.painter);
+            drop(removed);
+            Ok(())
+        })
+    })
+}
+
+/// Whether nothing needs a tick: on demand, this engine's surface running, nothing halted, an
+/// epoch open, and every change drawn.
+#[cfg(target_vendor = "apple")]
+fn idle(
+    mode: engine_ios::RenderMode,
+    ours: bool,
+    ticked: &engine_ios::Ticked,
+    engine: &Engine,
+) -> bool {
+    mode == engine_ios::RenderMode::OnDemand
+        && ours
+        && ticked.state == engine_ios::State::Running
+        && ticked.halt == engine_ios::Halt::None
+        && ticked.refusal == Some(engine_ios::Refusal::Open)
+        && engine.client.is_idle()
+}
+
+/// A `W3DRefusal`.
+#[cfg(target_vendor = "apple")]
+fn refusal_code(refusal: Option<engine_ios::Refusal>) -> u32 {
+    use engine_ios::Refusal;
+    match refusal {
+        None => W3D_REFUSAL_NONE,
+        Some(Refusal::Open) => W3D_REFUSAL_ALREADY_OPEN,
+        Some(Refusal::Halted) => W3D_REFUSAL_HALTED,
+        Some(Refusal::Detaching) => W3D_REFUSAL_DETACHING,
+        Some(Refusal::NotClosedOut) => W3D_REFUSAL_NOT_CLOSED_OUT,
+        Some(Refusal::Unsettled) => W3D_REFUSAL_UNSETTLED,
+        Some(Refusal::NoView) => W3D_REFUSAL_NO_VIEW,
+        Some(Refusal::SurfaceRetry) => W3D_REFUSAL_SURFACE_RETRY,
+    }
+}
+
+/// Drives the engine once per display refresh. `layer` is the hosting view's `CAMetalLayer`, or
+/// null. `W3D_STATUS_UNSUPPORTED` on platforms without `CAMetalLayer`.
+///
+/// # Safety
+///
+/// `layer` is null or a live object for the duration of the call (used only if it is a
+/// `CAMetalLayer`); `view` is null or points to a `W3DViewState`; `out_tick` is null or valid
+/// for a write.
+#[no_mangle]
+pub unsafe extern "C" fn w3d_engine_tick(
+    engine: W3DEngine,
+    layer: *mut std::ffi::c_void,
+    view: *const W3DViewState,
+    out_tick: *mut W3DTick,
+) -> W3DStatus {
+    guard(|| {
+        if engine == 0 {
+            return Err(bad_handle("engine"));
+        }
+        out_ptr(out_tick, "out_tick")?;
+        // SAFETY: null or a W3DViewState by the caller's contract.
+        let view = unsafe { value(view, "view") }?;
+        if !view.scale.is_finite() || view.scale <= 0.0 {
+            return Err(invalid(format!(
+                "view scale {}: finite and above 0",
+                view.scale
+            )));
+        }
+        ui_thread()?;
+        #[cfg(target_vendor = "apple")]
+        {
+            // SAFETY: forwarded.
+            let tick = unsafe { tick(engine, layer, &view) }?;
+            // SAFETY: checked non-null; writable by the caller's contract.
+            unsafe { write(out_tick, tick) };
+            Ok(())
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = layer;
+            with_engine(engine, |_| Ok(()))?;
+            Err(fail(
+                W3D_STATUS_UNSUPPORTED,
+                "there is no host on this platform (it needs CAMetalLayer)",
+            ))
+        }
+    })
+}
+
+/// The tick itself.
+///
+/// # Safety
+///
+/// As [`w3d_engine_tick`].
+#[cfg(target_vendor = "apple")]
+unsafe fn tick(
+    engine: W3DEngine,
+    layer: *mut std::ffi::c_void,
+    view: &W3DViewState,
+) -> Outcome<W3DTick> {
+    let (painter, mode, configure) = with_registry(|registry| {
+        let painter = registry
+            .engines
+            .get(&engine)
+            .ok_or_else(|| bad_handle("engine"))?
+            .painter;
+        let configure = !registry.configured;
+        registry.configured = true;
+        Ok((painter, registry.render_mode, configure))
+    })?;
+    if configure {
+        // The defaults, with the render mode chosen so far. False if the host was configured
+        // already by other code of the process: that configuration stays.
+        engine_ios::configure(engine_ios::HostConfig {
+            render_mode: mode,
+            ..engine_ios::HostConfig::default()
+        });
+    }
+    let before = engine_ios::status().handle;
+    let host_view = engine_ios::View {
+        in_window: flag(view.in_window),
+        hidden: flag(view.hidden),
+        size: (view.width_px, view.height_px),
+    };
+    // Outside the registry's borrow: releasing a layer may call back into the library.
+    // SAFETY: `layer` is null or live across the call by the caller's contract.
+    let ticked =
+        unsafe { engine_ios::tick(layer, host_view, view.scale, painter, engine_ios::now()) };
+    with_registry(|registry| {
+        let opened = ticked.handle != 0 && ticked.handle != before;
+        if opened {
+            registry.surfaces.insert(ticked.handle, engine);
+        }
+        let ours = ticked.handle != 0 && registry.surfaces.get(&ticked.handle) == Some(&engine);
+        let mode = registry.render_mode;
+        let entry = registry
+            .engines
+            .get_mut(&engine)
+            .ok_or_else(|| bad_handle("engine"))?;
+        if view.width_px > 0 && view.height_px > 0 {
+            entry.view = Some((view.width_px, view.height_px));
+        }
+        let surface = if ours { ticked.handle } else { 0 };
+        Ok(W3DTick {
+            opened: if opened { ticked.handle } else { 0 },
+            surface,
+            state: crate::host::state_code(surface, ticked.state),
+            halt: crate::host::halt_code(ticked.halt),
+            refusal: refusal_code(ticked.refusal),
+            wants_tick: ticked.wants_tick && !idle(mode, ours, &ticked, entry),
+            reserved: [0; 3],
+        })
+    })
+}
+
+/// Asks for one more frame.
+#[no_mangle]
+pub extern "C" fn w3d_engine_request_frame(engine: W3DEngine) -> W3DStatus {
+    guard(|| {
+        if engine == 0 {
+            return Err(bad_handle("engine"));
+        }
+        ui_thread()?;
+        with_engine(engine, |engine| {
+            engine.client.request_frame();
+            engine.changed();
+            Ok(())
+        })
+    })
+}
+
+/// Starts detaching a surface: closes GPU submission first, then lets the render thread drop
+/// it once its work completed. Returns at once. `W3D_STATUS_INVALID_HANDLE` for a handle this
+/// library does not know.
+#[no_mangle]
+pub extern "C" fn w3d_surface_detach(surface: W3DSurface) -> W3DStatus {
+    guard(|| {
+        if surface == 0 {
+            return Err(bad_handle("surface"));
+        }
+        ui_thread()?;
+        #[cfg(target_vendor = "apple")]
+        {
+            // First: it closes admission if `surface` is the current one, and ignores anything
+            // else.
+            engine_ios::detach(surface);
+            with_registry(|registry| {
+                if registry.surfaces.contains_key(&surface) {
+                    Ok(())
+                } else {
+                    Err(bad_handle("surface"))
+                }
+            })
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        Err(fail(
+            W3D_STATUS_UNSUPPORTED,
+            "there are no surfaces on this platform",
+        ))
+    })
+}
+
+/// Retires a detached surface and releases its layer. `out_result` receives a
+/// `W3DDestroyResult` whenever the call returns `W3D_STATUS_OK`.
+///
+/// # Safety
+///
+/// `out_result` is null or valid for a write of 4 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn w3d_surface_destroy(
+    surface: W3DSurface,
+    out_result: *mut u32,
+) -> W3DStatus {
+    guard(|| {
+        out_ptr(out_result, "out_result")?;
+        if surface == 0 {
+            return Err(bad_handle("surface"));
+        }
+        ui_thread()?;
+        #[cfg(target_vendor = "apple")]
+        {
+            let known = with_registry(|registry| Ok(registry.surfaces.contains_key(&surface)))?;
+            if !known {
+                return Err(bad_handle("surface"));
+            }
+            let result = if engine_ios::status().handle != surface {
+                // The host retired it by itself (after a loss); its layer was released.
+                W3D_DESTROY_RETIRED
+            } else {
+                // Outside the registry's borrow: releasing a layer may call back.
+                match engine_ios::destroy(surface) {
+                    engine_ios::Destroyed::Refused => W3D_DESTROY_REFUSED,
+                    engine_ios::Destroyed::Retired => W3D_DESTROY_RETIRED,
+                    engine_ios::Destroyed::RetiredWithError => W3D_DESTROY_RETIRED_WITH_ERROR,
+                }
+            };
+            if result != W3D_DESTROY_REFUSED {
+                with_registry(|registry| {
+                    registry.surfaces.remove(&surface);
+                    Ok(())
+                })?;
+            }
+            // SAFETY: checked non-null; writable by the caller's contract.
+            unsafe { write(out_result, result) };
+            Ok(())
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        Err(fail(
+            W3D_STATUS_UNSUPPORTED,
+            "there are no surfaces on this platform",
+        ))
+    })
+}
+
+/// Reads the engine's counters.
+///
+/// # Safety
+///
+/// `out` is null or valid for a write of a `W3DEngineStats`.
+#[no_mangle]
+pub unsafe extern "C" fn w3d_engine_stats(
+    engine: W3DEngine,
+    out: *mut W3DEngineStats,
+) -> W3DStatus {
+    guard(|| {
+        if engine == 0 {
+            return Err(bad_handle("engine"));
+        }
+        out_ptr(out, "out")?;
+        ui_thread()?;
+        let stats = with_engine(engine, |engine| Ok(engine.client.stats()))?;
+        let c = W3DEngineStats {
+            frames_encoded: stats.frames_encoded,
+            frames_dropped: stats.frames_dropped,
+            commands_applied: stats.commands_applied,
+            errors_queued: stats.errors_queued,
+            upload_bytes_total: stats.upload_bytes_total,
+            draw_calls: stats.draw_calls,
+            instances: stats.instances,
+            triangles: u32::try_from(stats.triangles).unwrap_or(u32::MAX),
+            nodes_drawn: stats.nodes_drawn,
+            sample_count: stats.sample_count,
+            reserved: 0,
+        };
+        // SAFETY: checked non-null; writable by the caller's contract.
+        unsafe { write(out, c) };
+        Ok(())
+    })
+}
+
+/// Removes the oldest queued render-thread error of the engine and copies it into `buf`;
+/// `*out_len` receives its full length, or 0 if none was queued.
+///
+/// # Safety
+///
+/// `buf` is null or valid for writes of `cap` bytes; `out_len` is null or valid for a write.
+#[no_mangle]
+pub unsafe extern "C" fn w3d_engine_poll_error(
+    engine: W3DEngine,
+    buf: *mut c_char,
+    cap: usize,
+    out_len: *mut usize,
+) -> W3DStatus {
+    guard(|| {
+        if engine == 0 {
+            return Err(bad_handle("engine"));
+        }
+        out_ptr(out_len, "out_len")?;
+        if buf.is_null() && cap > 0 {
+            return Err(invalid("`buf` is null but `cap` is not 0"));
+        }
+        ui_thread()?;
+        let error = with_engine(engine, |engine| Ok(engine.client.poll_error()))?;
+        let len = match error {
+            // SAFETY: `buf` is writable for `cap` bytes by the caller's contract.
+            Some(message) => unsafe { copy_string(&message, buf, cap) },
+            None => {
+                if cap > 0 {
+                    // SAFETY: as above, and `cap > 0`.
+                    unsafe { buf.write(0) };
+                }
+                0
+            }
+        };
+        // SAFETY: checked non-null; writable by the caller's contract.
+        unsafe { write(out_len, len) };
+        Ok(())
+    })
+}

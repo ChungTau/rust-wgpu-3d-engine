@@ -1,0 +1,26 @@
+[package]
+name = "engine-ffi"
+description = "C ABI (w3d_*) of rust-wgpu-3d-engine: scenes drawn through the threaded surface host."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["wgpu", "ffi", "ios", "metal", "rendering"]
+categories = ["graphics", "rendering", "external-ffi-bindings"]
+
+[lib]
+name = "engine_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+engine-core = { workspace = true }
+engine-render = { workspace = true }
+engine-ios = { workspace = true }
+
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
+objc2 = "0.6.5"
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,9 @@
+// Clang module of the C ABI, imported by Swift as `WGPU3DEngineFFI`.
+//
+// tools/build/build-xcframework.sh copies this file and w3d_engine.h into a `WGPU3DEngineFFI/`
+// subdirectory of each XCFramework slice's headers. The static library is linked through the
+// XCFramework, so the module asks for no library of its own.
+module WGPU3DEngineFFI {
+    header "w3d_engine.h"
+    export *
+}

@@ -1,0 +1,97 @@
+//! Reading what C hands over, and writing what it gets back. Every read copies, byte-wise or
+//! with `read_unaligned`, so no pointer needs any alignment.
+use std::ffi::c_void;
+
+use crate::guard::{invalid, Outcome};
+
+/// Fails unless `ptr` is non-null.
+pub(crate) fn non_null<T>(ptr: *const T, what: &str) -> Outcome {
+    if ptr.is_null() {
+        Err(invalid(format!("`{what}` is null")))
+    } else {
+        Ok(())
+    }
+}
+
+/// Fails unless the output pointer `ptr` is non-null.
+pub(crate) fn out_ptr<T>(ptr: *mut T, what: &str) -> Outcome {
+    non_null(ptr.cast_const(), what)
+}
+
+/// Copies one `T`.
+///
+/// # Safety
+///
+/// `ptr` is null or valid for a read of `size_of::<T>()` bytes holding a valid `T` (any bit
+/// pattern of the plain-data structures of this crate is valid).
+pub(crate) unsafe fn value<T: Copy>(ptr: *const T, what: &str) -> Outcome<T> {
+    non_null(ptr, what)?;
+    // SAFETY: non-null, and readable by the caller's contract; no alignment is assumed.
+    Ok(unsafe { ptr.read_unaligned() })
+}
+
+/// Copies `N` floats.
+///
+/// # Safety
+///
+/// `ptr` is null or valid for a read of `N` floats.
+pub(crate) unsafe fn floats<const N: usize>(ptr: *const f32, what: &str) -> Outcome<[f32; N]> {
+    // SAFETY: forwarded.
+    let values = unsafe { value(ptr.cast::<[f32; N]>(), what) }?;
+    if values.iter().all(|value| value.is_finite()) {
+        Ok(values)
+    } else {
+        Err(invalid(format!("`{what}` is not finite")))
+    }
+}
+
+/// Copies `len` bytes. A null pointer is allowed only with `len` 0.
+///
+/// # Safety
+///
+/// `ptr` is null or valid for a read of `len` bytes.
+pub(crate) unsafe fn bytes(ptr: *const c_void, len: usize, what: &str) -> Outcome<Vec<u8>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    non_null(ptr, what)?;
+    if len > isize::MAX as usize {
+        return Err(invalid(format!("`{what}`: {len} bytes")));
+    }
+    // SAFETY: non-null, readable for `len <= isize::MAX` bytes by the caller's contract; bytes
+    // need no alignment.
+    Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec())
+}
+
+/// Copies `count` values of `T`.
+///
+/// # Safety
+///
+/// `ptr` is null or valid for a read of `count` values of `T` (plain data).
+pub(crate) unsafe fn values<T: Copy>(ptr: *const T, count: usize, what: &str) -> Outcome<Vec<T>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    non_null(ptr, what)?;
+    (0..count)
+        .map(|index| {
+            // SAFETY: `index < count`, inside the readable range by the caller's contract.
+            Ok(unsafe { ptr.add(index).read_unaligned() })
+        })
+        .collect()
+}
+
+/// Writes `value` to a checked output pointer.
+///
+/// # Safety
+///
+/// `ptr` is non-null and valid for a write of `size_of::<T>()` bytes.
+pub(crate) unsafe fn write<T>(ptr: *mut T, value: T) {
+    // SAFETY: by the caller's contract; no alignment is assumed.
+    unsafe { ptr.write_unaligned(value) }
+}
+
+/// A C `bool` read as a byte: non-zero is true.
+pub(crate) fn flag(byte: u8) -> bool {
+    byte != 0
+}

@@ -1,0 +1,105 @@
+//! Conversions that need no thread and no host.
+use std::ffi::c_char;
+
+use engine_ios::{CloseReason, Diagnostics, EpochDiagnostics, Halt, MissingReason, Nanos};
+
+use super::*;
+
+#[test]
+fn strings_are_truncated_at_a_code_point_boundary_and_terminated() {
+    let mut buf = [0x7f as c_char; 6];
+    // SAFETY: a writable buffer of its length.
+    let len = unsafe { crate::guard::copy_string("ab\u{e9}cd", buf.as_mut_ptr(), 4) };
+    assert_eq!(len, 6);
+    // "ab" then the two bytes of e-acute do not fit in 3: cut before them.
+    assert_eq!(&buf[..4], &[b'a' as c_char, b'b' as c_char, 0, 0x7f]);
+    // SAFETY: as above.
+    assert_eq!(
+        unsafe { crate::guard::copy_string("xyz", std::ptr::null_mut(), 0) },
+        3
+    );
+}
+
+#[test]
+fn diagnostics_map_field_for_field() {
+    let epoch = EpochDiagnostics {
+        epoch: 7,
+        generation: Some(3),
+        reason: CloseReason::Detach,
+        closed_at: Nanos(100),
+        background_at: Some(Nanos(150)),
+        acknowledged_at: Nanos(110),
+        closed_out_at: Some(Nanos(300)),
+        in_flight_at_close: 2,
+        committed: 9,
+        committed_after_close: 0,
+        scheduled: 8,
+        finished: 9,
+        errored: 1,
+        last_commit: Nanos(90),
+        last_scheduled: Nanos(160),
+        last_finished: Nanos(140),
+        all_finished_at: Some(Nanos(290)),
+    };
+    let mut d = Diagnostics {
+        halt: Halt::Quarantined,
+        acknowledged: 7,
+        closed_out: 6,
+        epochs_closed_out: 6,
+        frames_in_flight: u64::MAX,
+        admissions_refused: 4,
+        device_losses: 1,
+        generations_dropped: 2,
+        generations_dropped_with_error: 1,
+        generations_retained: 0,
+        retained_reason: None,
+        last_closed: Some(epoch),
+        ledger: engine_ios::LedgerDiagnostics::default(),
+    };
+    d.ledger.created = 40;
+    d.ledger.missing = Some(MissingReason::Presents);
+    d.ledger.listed = 12;
+    let c = diagnostics_to_c(&d);
+    assert_eq!(c.halt, W3D_HALT_QUARANTINED);
+    assert_eq!(c.buffers_created, 40);
+    assert_eq!(c.device_losses, 1);
+    assert_eq!(c.frames_in_flight, u32::MAX, "saturated");
+    assert_eq!(c.records_listed, 12);
+    assert_eq!(c.missing_reason, 5);
+    assert_eq!(c.last_epoch, 7);
+    assert_eq!(c.last_close_reason, 3, "a detach");
+    assert_eq!(
+        (
+            c.last_closed_at_ns,
+            c.last_background_at_ns,
+            c.last_closed_out_at_ns
+        ),
+        (100, 150, 300)
+    );
+    assert_eq!(c.last_all_finished_at_ns, 290);
+    assert!(c.last_scheduled_after_background);
+    assert!(!c.last_finished_after_background);
+    d.last_closed = None;
+    let none = diagnostics_to_c(&d);
+    assert_eq!((none.last_epoch, none.last_close_reason), (0, 0));
+    for (reason, code) in [
+        (MissingReason::Unseen, 1),
+        (MissingReason::Forwarded, 2),
+        (MissingReason::HandlerAfterLetGo, 3),
+        (MissingReason::Handler, 4),
+        (MissingReason::Presents, 5),
+        (MissingReason::Uncommitted, 6),
+    ] {
+        assert_eq!(missing_reason_code(reason), code);
+    }
+}
+
+#[test]
+fn every_constant_is_listed_once() {
+    let mut names: Vec<_> = ALL_CONSTANTS.iter().map(|(name, _)| *name).collect();
+    names.sort_unstable();
+    let count = names.len();
+    names.dedup();
+    assert_eq!(names.len(), count);
+    assert_eq!(ALL_LAYOUTS.len(), 13);
+}

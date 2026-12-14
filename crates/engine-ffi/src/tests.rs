@@ -1,0 +1,510 @@
+//! Ownership and invalid input, through the C entry points. One test function: the thread that
+//! runs it becomes the UI thread, and its last step makes the host fail for good.
+use std::ffi::c_char;
+use std::ptr::{null, null_mut};
+
+use super::*;
+
+fn last_error() -> String {
+    let mut buf = [0 as c_char; 512];
+    // SAFETY: a writable buffer of its length.
+    let len = unsafe { w3d_last_error_message(buf.as_mut_ptr(), buf.len()) };
+    let bytes: Vec<u8> = buf[..len.min(511)].iter().map(|c| *c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Asserts a status and that a failure left a message.
+#[track_caller]
+fn expect(status: W3DStatus, wanted: W3DStatus) {
+    assert_eq!(status, wanted, "last error: {}", last_error());
+    if wanted != W3D_STATUS_OK {
+        assert!(!last_error().is_empty());
+    }
+}
+
+fn engine() -> W3DEngine {
+    let mut engine = 0;
+    // SAFETY: a valid output.
+    expect(
+        unsafe { w3d_engine_create(null(), &mut engine) },
+        W3D_STATUS_OK,
+    );
+    assert_ne!(engine, 0);
+    engine
+}
+
+fn cube(engine: W3DEngine) -> W3DMesh {
+    let mut mesh = 0;
+    // SAFETY: no parameters; a valid output.
+    let status =
+        unsafe { w3d_mesh_create_primitive(engine, W3D_PRIMITIVE_CUBOID, null(), 0, &mut mesh) };
+    expect(status, W3D_STATUS_OK);
+    mesh
+}
+
+fn lit(engine: W3DEngine) -> W3DMaterial {
+    let desc = material_desc(W3D_MATERIAL_KIND_LIT);
+    let mut material = 0;
+    // SAFETY: a valid description and output.
+    expect(
+        unsafe { w3d_material_create(engine, &desc, &mut material) },
+        W3D_STATUS_OK,
+    );
+    material
+}
+
+fn material_desc(kind: u32) -> W3DMaterialDesc {
+    W3DMaterialDesc {
+        kind,
+        blend: W3D_BLEND_MODE_OPAQUE,
+        cull: W3D_CULL_MODE_BACK,
+        buffer_count: 0,
+        shader: 0,
+        base_color: [1.0, 0.5, 0.25, 1.0],
+        textures: [0; 4],
+        buffers: [0; 4],
+        params: null(),
+        params_len: 0,
+        disable_depth_test: 0,
+        disable_depth_write: 0,
+        reserved: [0; 6],
+    }
+}
+
+const SHADER: &str = "
+struct Globals { view_proj: mat4x4<f32>, pad: array<vec4<f32>, 12> };
+@group(0) @binding(0) var<uniform> globals: Globals;
+struct Params { color: vec4<f32> };
+@group(1) @binding(0) var<uniform> params: Params;
+@vertex fn vs_main(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return globals.view_proj * vec4<f32>(position, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4<f32> { return params.color; }
+";
+
+#[test]
+fn every_entry_point_checks_ownership_input_and_thread() {
+    // The library itself, any thread.
+    assert_eq!(w3d_abi_version(), W3D_ABI_VERSION);
+    // SAFETY: null with capacity 0 is allowed.
+    let len = unsafe { w3d_version_string(null_mut(), 0) };
+    assert_eq!(len, env!("CARGO_PKG_VERSION").len());
+    let mut small = [0x55 as c_char; 3];
+    // SAFETY: a writable buffer of its length.
+    let full = unsafe { w3d_version_string(small.as_mut_ptr(), small.len()) };
+    assert_eq!(full, len);
+    assert_eq!(small[2], 0, "truncated and terminated");
+    assert_eq!(last_error(), "", "no failure yet on this thread");
+    assert!(w3d_host_now_ns() > 0);
+
+    // Engines: null outputs, bad configurations, zero and unknown handles.
+    // SAFETY: null output (refused before any write).
+    expect(
+        unsafe { w3d_engine_create(null(), null_mut()) },
+        W3D_STATUS_INVALID_ARGUMENT,
+    );
+    let bad = W3DEngineConfig {
+        sample_count: 3,
+        ..W3DEngineConfig::default()
+    };
+    let mut out = 0;
+    // SAFETY: valid pointers.
+    expect(
+        unsafe { w3d_engine_create(&bad, &mut out) },
+        W3D_STATUS_INVALID_ARGUMENT,
+    );
+    assert_eq!(out, 0, "outputs are written only on success");
+    let a = engine();
+    let b = engine();
+    assert_ne!(a, b);
+    expect(w3d_engine_request_frame(0), W3D_STATUS_INVALID_HANDLE);
+    expect(
+        w3d_engine_request_frame(a ^ 1 << 40),
+        W3D_STATUS_INVALID_HANDLE,
+    );
+    expect(w3d_engine_request_frame(a), W3D_STATUS_OK);
+
+    // Resources belong to their engine; stale ones are refused; kinds do not mix.
+    let mesh = cube(a);
+    let material = lit(a);
+    let mut node = 0;
+    // SAFETY: null transform (identity) and a valid output.
+    let status = unsafe { w3d_node_create(a, mesh, material, null(), &mut node) };
+    expect(status, W3D_STATUS_OK);
+    // SAFETY: as above.
+    let status = unsafe { w3d_node_create(b, mesh, material, null(), &mut out) };
+    expect(status, W3D_STATUS_INVALID_HANDLE);
+    // SAFETY: as above.
+    let status = unsafe { w3d_node_create(a, material, mesh, null(), &mut out) };
+    expect(status, W3D_STATUS_INVALID_HANDLE);
+    expect(w3d_mesh_destroy(b, mesh), W3D_STATUS_INVALID_HANDLE);
+    expect(w3d_node_destroy(a, 0), W3D_STATUS_INVALID_HANDLE);
+    let other_mesh = cube(b);
+    expect(w3d_mesh_destroy(a, other_mesh), W3D_STATUS_INVALID_HANDLE);
+    expect(w3d_mesh_destroy(b, other_mesh), W3D_STATUS_OK);
+    expect(w3d_mesh_destroy(b, other_mesh), W3D_STATUS_INVALID_HANDLE);
+
+    // Null pointers and out-of-range enumerations.
+    // SAFETY: nulls are refused before any read.
+    unsafe {
+        expect(
+            w3d_node_set_transform(a, node, null()),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_node_set_tint(a, node, null()),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_mesh_create(a, null(), &mut out),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_mesh_create_primitive(a, 99, null(), 0, &mut out),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_mesh_create_primitive(a, W3D_PRIMITIVE_SPHERE, null(), 2, &mut out),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        let params = [1.0f32, 2.5];
+        expect(
+            w3d_mesh_create_primitive(a, W3D_PRIMITIVE_SPHERE, params.as_ptr(), 2, &mut out),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        let too_many = [1.0f32; 3];
+        expect(
+            w3d_mesh_create_primitive(a, W3D_PRIMITIVE_QUAD, too_many.as_ptr(), 3, &mut out),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_material_set_color(a, material, null()),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_camera_look_at(a, null(), null(), null()),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_engine_poll_error(a, null_mut(), 4, &mut 0),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(w3d_host_status(null_mut()), W3D_STATUS_INVALID_ARGUMENT);
+    }
+    expect(w3d_host_set_render_mode(0), W3D_STATUS_INVALID_ARGUMENT);
+    expect(w3d_host_set_render_mode(3), W3D_STATUS_INVALID_ARGUMENT);
+    expect(w3d_host_app_phase(3), W3D_STATUS_INVALID_ARGUMENT);
+    expect(w3d_node_set_visible(a, node, 2), W3D_STATUS_OK);
+    let mut desc = material_desc(7);
+    // SAFETY: a valid description and output.
+    unsafe {
+        expect(
+            w3d_material_create(a, &desc, &mut out),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        desc = material_desc(W3D_MATERIAL_KIND_LIT);
+        desc.blend = 4;
+        expect(
+            w3d_material_create(a, &desc, &mut out),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        desc = material_desc(W3D_MATERIAL_KIND_LIT);
+        desc.base_color[0] = f32::NAN;
+        expect(
+            w3d_material_create(a, &desc, &mut out),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        desc = material_desc(W3D_MATERIAL_KIND_LIT);
+        desc.textures[1] = mesh;
+        expect(
+            w3d_material_create(a, &desc, &mut out),
+            W3D_STATUS_INVALID_HANDLE,
+        );
+    }
+
+    // Sizes: vertex data, textures, buffers, parameter blocks.
+    let attribute = W3DVertexAttribute {
+        semantic: W3D_VERTEX_SEMANTIC_POSITION,
+        semantic_index: 0,
+        format: W3D_VERTEX_FORMAT_FLOAT32X3,
+        offset: 0,
+        shader_location: 0,
+    };
+    let vertices = [0.0f32; 9];
+    let mut mesh_desc = W3DMeshDesc {
+        vertices: vertices.as_ptr().cast(),
+        vertex_bytes: 36,
+        vertex_stride: 12,
+        attribute_count: 1,
+        attributes: &attribute,
+        indices: null(),
+        index_count: 0,
+        index_format: W3D_INDEX_FORMAT_NONE,
+        topology: W3D_TOPOLOGY_TRIANGLE_LIST,
+        usage: W3D_MESH_USAGE_DYNAMIC,
+    };
+    let mut triangle = 0;
+    // SAFETY: the description's pointers are valid for its sizes.
+    unsafe {
+        expect(w3d_mesh_create(a, &mesh_desc, &mut triangle), W3D_STATUS_OK);
+        mesh_desc.vertex_bytes = 30;
+        expect(
+            w3d_mesh_create(a, &mesh_desc, &mut out),
+            W3D_STATUS_INVALID_DATA,
+        );
+        mesh_desc.vertex_bytes = 36;
+        mesh_desc.topology = 9;
+        expect(
+            w3d_mesh_create(a, &mesh_desc, &mut out),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        mesh_desc.topology = W3D_TOPOLOGY_TRIANGLE_LIST;
+        mesh_desc.vertex_bytes = usize::MAX;
+        expect(
+            w3d_mesh_create(a, &mesh_desc, &mut out),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        mesh_desc.vertex_bytes = 36;
+        let normal_only = W3DVertexAttribute {
+            semantic: W3D_VERTEX_SEMANTIC_NORMAL,
+            ..attribute
+        };
+        mesh_desc.attributes = &normal_only;
+        expect(
+            w3d_mesh_create(a, &mesh_desc, &mut out),
+            W3D_STATUS_INVALID_DATA,
+        );
+        // Whole vertices only, inside the mesh.
+        expect(
+            w3d_mesh_update_vertices(a, triangle, 1, vertices.as_ptr().cast(), 24),
+            W3D_STATUS_OK,
+        );
+        expect(
+            w3d_mesh_update_vertices(a, triangle, 2, vertices.as_ptr().cast(), 24),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_mesh_update_vertices(a, mesh, 0, vertices.as_ptr().cast(), 12),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+
+        let pixels = [255u8; 16];
+        let mut texture_desc = W3DTextureDesc {
+            pixels: pixels.as_ptr(),
+            width: 2,
+            height: 2,
+            srgb: 1,
+            mipmaps: 1,
+            reserved: [0; 2],
+            filter: W3D_FILTER_NEAREST,
+            address_mode: W3D_ADDRESS_MODE_CLAMP_TO_EDGE,
+        };
+        let mut texture = 0;
+        expect(
+            w3d_texture_create(a, &texture_desc, &mut texture),
+            W3D_STATUS_OK,
+        );
+        texture_desc.width = 1 << 20;
+        expect(
+            w3d_texture_create(a, &texture_desc, &mut out),
+            W3D_STATUS_INVALID_DATA,
+        );
+        texture_desc.width = 2;
+        texture_desc.filter = 2;
+        expect(
+            w3d_texture_create(a, &texture_desc, &mut out),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+
+        let words = [0u32; 8];
+        let mut buffer = 0;
+        expect(
+            w3d_buffer_create(a, words.as_ptr().cast(), 6, &mut out),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_buffer_create(a, words.as_ptr().cast(), usize::MAX & !3, &mut out),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_buffer_create(a, words.as_ptr().cast(), 32, &mut buffer),
+            W3D_STATUS_OK,
+        );
+        expect(
+            w3d_buffer_update(a, buffer, 28, words.as_ptr().cast(), 8),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_buffer_update(a, buffer, 4, words.as_ptr().cast(), 8),
+            W3D_STATUS_OK,
+        );
+
+        // Shaders: diagnostics come back synchronously.
+        let bad = "fn broken(";
+        let mut shader = 0;
+        expect(
+            w3d_shader_create(a, null(), bad.as_ptr().cast(), bad.len(), &mut shader),
+            W3D_STATUS_SHADER_ERROR,
+        );
+        assert!(last_error().contains("broken") || !last_error().is_empty());
+        expect(
+            w3d_shader_create(a, null(), SHADER.as_ptr().cast(), SHADER.len(), &mut shader),
+            W3D_STATUS_OK,
+        );
+        let mut custom = material_desc(W3D_MATERIAL_KIND_CUSTOM);
+        custom.shader = shader;
+        let block = [0u8; 512];
+        custom.params = block.as_ptr().cast();
+        custom.params_len = 512;
+        expect(
+            w3d_material_create(a, &custom, &mut out),
+            W3D_STATUS_INVALID_DATA,
+        );
+        custom.params_len = 8;
+        expect(
+            w3d_material_create(a, &custom, &mut out),
+            W3D_STATUS_INVALID_DATA,
+        );
+        custom.params_len = 16;
+        let mut custom_material = 0;
+        expect(
+            w3d_material_create(a, &custom, &mut custom_material),
+            W3D_STATUS_OK,
+        );
+        custom.shader = W3D_SHADER_STANDARD;
+        custom.params_len = 32;
+        expect(w3d_material_create(a, &custom, &mut out), W3D_STATUS_OK);
+        expect(
+            w3d_material_set_params(a, custom_material, block.as_ptr().cast(), 300),
+            W3D_STATUS_INVALID_DATA,
+        );
+        expect(
+            w3d_material_set_color(a, custom_material, [1.0f32; 4].as_ptr()),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_shader_destroy(a, W3D_SHADER_UNLIT),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(w3d_shader_destroy(b, shader), W3D_STATUS_INVALID_HANDLE);
+        expect(w3d_shader_destroy(a, shader), W3D_STATUS_OK);
+
+        // Instances: count 0 returns to a single draw; a null array with a count is refused.
+        let instance = W3DInstance {
+            transform: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            tint: [1.0; 4],
+        };
+        expect(w3d_node_set_instances(a, node, &instance, 1), W3D_STATUS_OK);
+        expect(
+            w3d_node_set_instances(a, node, null(), 2),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(w3d_node_set_instances(a, node, null(), 0), W3D_STATUS_OK);
+
+        // Camera: projections are checked; screen-space calls need a tick's view size.
+        expect(
+            w3d_camera_set_perspective(a, 0.0, 0.1, 10.0),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(w3d_camera_set_perspective(a, 1.0, 0.1, 10.0), W3D_STATUS_OK);
+        expect(w3d_orbit_pan(a, 3.0, 4.0), W3D_STATUS_REFUSED);
+        let (mut origin, mut direction) = ([0.0f32; 3], [0.0f32; 3]);
+        expect(
+            w3d_camera_screen_ray(a, 1.0, 1.0, origin.as_mut_ptr(), direction.as_mut_ptr()),
+            W3D_STATUS_REFUSED,
+        );
+        expect(w3d_orbit_zoom(a, -1.0), W3D_STATUS_INVALID_ARGUMENT);
+        expect(w3d_orbit_zoom(a, 2.0), W3D_STATUS_OK);
+        expect(
+            w3d_orbit_set_limits(a, 2.0, 1.0, 0.0, 0.0),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_light_set_directional(a, [0.0f32; 3].as_ptr(), [1.0f32; 3].as_ptr(), 1.0),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_light_set_ambient(a, [1.0f32; 3].as_ptr(), -1.0),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_scene_set_clear_color(a, [0.0f32, 0.0, 0.0, 1.0].as_ptr()),
+            W3D_STATUS_OK,
+        );
+        let mut len = 7;
+        let mut buf = [0 as c_char; 8];
+        expect(
+            w3d_engine_poll_error(a, buf.as_mut_ptr(), buf.len(), &mut len),
+            W3D_STATUS_OK,
+        );
+        assert_eq!(len, 0, "nothing failed on the render thread");
+
+        // Surfaces: unknown ones are refused.
+        let mut result = 9;
+        expect(w3d_surface_detach(0), W3D_STATUS_INVALID_HANDLE);
+        expect(
+            w3d_surface_destroy(0, &mut result),
+            W3D_STATUS_INVALID_HANDLE,
+        );
+        expect(
+            w3d_surface_destroy(12_345, null_mut()),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        assert_eq!(result, 9);
+    }
+
+    // Another thread: refused, with its own message, and nothing changed.
+    let foreign = std::thread::spawn(move || {
+        let status = w3d_node_destroy(a, node);
+        let message = last_error();
+        let engine_status = w3d_engine_destroy(a);
+        let mut created = 0;
+        // SAFETY: valid pointers.
+        let create = unsafe { w3d_engine_create(null(), &mut created) };
+        (status, message, engine_status, create, created)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(foreign.0, W3D_STATUS_WRONG_THREAD);
+    assert!(foreign.1.contains("UI thread"), "{}", foreign.1);
+    assert_eq!(foreign.2, W3D_STATUS_WRONG_THREAD);
+    assert_eq!((foreign.3, foreign.4), (W3D_STATUS_WRONG_THREAD, 0));
+    assert!(
+        !last_error().contains("UI thread"),
+        "each thread has its own message"
+    );
+    expect(w3d_node_destroy(a, node), W3D_STATUS_OK);
+
+    // Engines: destroyed once; their handles and resources are dead afterwards.
+    let mut stats = W3DEngineStats::default();
+    // SAFETY: a valid output.
+    expect(unsafe { w3d_engine_stats(a, &mut stats) }, W3D_STATUS_OK);
+    expect(w3d_engine_destroy(b), W3D_STATUS_OK);
+    expect(w3d_engine_destroy(b), W3D_STATUS_INVALID_HANDLE);
+    expect(w3d_mesh_destroy(b, other_mesh), W3D_STATUS_INVALID_HANDLE);
+    expect(w3d_engine_destroy(a), W3D_STATUS_OK);
+    expect(w3d_material_destroy(a, material), W3D_STATUS_INVALID_HANDLE);
+    // SAFETY: a valid output.
+    expect(
+        unsafe { w3d_engine_stats(a, &mut stats) },
+        W3D_STATUS_INVALID_HANDLE,
+    );
+    let c = engine();
+    assert!(c != a && c != b, "engine handles are never reused");
+    expect(w3d_mesh_destroy(c, mesh), W3D_STATUS_INVALID_HANDLE);
+
+    // Last: a panic is contained, reported, and (on Apple platforms) fails the host for good.
+    crate::guard::PANIC_NEXT.with(|next| next.set(true));
+    expect(w3d_engine_request_frame(c), W3D_STATUS_PANIC);
+    assert!(last_error().contains("panic"));
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut status = W3DHostStatus::default();
+        // SAFETY: a valid output.
+        expect(unsafe { w3d_host_status(&mut status) }, W3D_STATUS_OK);
+        assert_eq!(status.halt, W3D_HALT_FAILED);
+    }
+    expect(w3d_engine_request_frame(c), W3D_STATUS_OK);
+}

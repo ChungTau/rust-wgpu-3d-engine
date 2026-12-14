@@ -1,0 +1,781 @@
+/*
+ * w3d_engine.h — C ABI of rust-wgpu-3d-engine.
+ *
+ * Licensed under either of Apache License, Version 2.0 or MIT license at your option.
+ *
+ * CONVENTIONS
+ * -----------
+ * Threads. Unless a function says otherwise it must be called on the UI thread: on iOS the
+ * main thread, elsewhere the first thread that calls into the host. A call from another
+ * thread changes nothing and returns W3D_STATUS_WRONG_THREAD. No function blocks on the GPU,
+ * on a drawable or on the render thread.
+ *
+ * Handles. Every handle is an opaque 64-bit value; 0 is never a valid handle. A handle that
+ * was destroyed, or never existed, is rejected with W3D_STATUS_INVALID_HANDLE: it is never
+ * undefined behaviour to pass a stale handle.
+ *
+ * Ownership. The library copies every buffer it is given (vertices, indices, pixels, shader
+ * source, parameter blocks) exactly once, before the call returns; the caller may free its
+ * memory immediately. Output parameters are written only when the call returns
+ * W3D_STATUS_OK, unless stated otherwise.
+ *
+ * Errors. Functions return a W3DStatus. After a failure, w3d_last_error_message() returns a
+ * description for the calling thread. A Rust panic never crosses this boundary: it is
+ * reported as W3D_STATUS_PANIC.
+ *
+ * Scene changes are applied asynchronously, in order, by the render thread before it encodes
+ * the next frame. Problems found there (for example a device rejecting a shader) are queued
+ * and read with w3d_engine_poll_error().
+ *
+ * Mathematics. Matrices are column-major float[16] (the layout of simd_float4x4 and of GLSL).
+ * The world is right-handed with +Y up; the camera looks down -Z; angles are radians; colours
+ * are linear RGBA unless a parameter says sRGB; screen positions are in pixels with the
+ * origin at the top-left corner.
+ *
+ * Versioning. w3d_abi_version() returns W3D_ABI_VERSION of the library that was linked.
+ * Compare it with the header's value before calling anything else; a mismatch means the
+ * header and the library do not belong together.
+ */
+
+#ifndef W3D_ENGINE_H
+#define W3D_ENGINE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** ABI revision described by this header. */
+#define W3D_ABI_VERSION 1u
+
+/* ------------------------------------------------------------------------------------------
+ * Handles
+ * ---------------------------------------------------------------------------------------- */
+
+/** A scene with its renderer. Created by w3d_engine_create. */
+typedef uint64_t W3DEngine;
+/** One attachment of an engine to a layer. Never reused. Reported by w3d_engine_tick. */
+typedef uint64_t W3DSurface;
+/** Scene resources. Each belongs to the engine that created it. */
+typedef uint64_t W3DMesh;
+typedef uint64_t W3DTexture;
+typedef uint64_t W3DBuffer;
+typedef uint64_t W3DShader;
+typedef uint64_t W3DMaterial;
+typedef uint64_t W3DNode;
+
+/** The built-in unlit shader (colour x texture x vertex colour x tint). */
+#define W3D_SHADER_UNLIT ((W3DShader)UINT64_C(0xFFFFFFFF00000001))
+/** The built-in lit shader (Lambert, one directional light plus ambient). */
+#define W3D_SHADER_STANDARD ((W3DShader)UINT64_C(0xFFFFFFFF00000002))
+
+/* ------------------------------------------------------------------------------------------
+ * Status codes and enumerations (all are 32-bit)
+ * ---------------------------------------------------------------------------------------- */
+
+typedef enum W3DStatus {
+    W3D_STATUS_OK = 0,
+    /** A handle is zero, stale, or belongs to another engine. */
+    W3D_STATUS_INVALID_HANDLE = 1,
+    /** A pointer is null, a size is inconsistent, or a value is out of range. */
+    W3D_STATUS_INVALID_ARGUMENT = 2,
+    /** Called from a thread other than the UI thread. Nothing was changed. */
+    W3D_STATUS_WRONG_THREAD = 3,
+    /** Not available on this platform or in this build. */
+    W3D_STATUS_UNSUPPORTED = 4,
+    /** The request is valid but cannot be honoured now (see the function's description). */
+    W3D_STATUS_REFUSED = 5,
+    /** WGSL source failed validation. The message has the diagnostic. */
+    W3D_STATUS_SHADER_ERROR = 6,
+    /** Mesh, image or material data failed validation. */
+    W3D_STATUS_INVALID_DATA = 7,
+    /** A panic was caught at the boundary. The host is in a failed state. */
+    W3D_STATUS_PANIC = 8,
+    /** An unexpected internal failure. */
+    W3D_STATUS_INTERNAL = 9
+} W3DStatus;
+
+/** Application phase, as the platform reports it. */
+typedef enum W3DAppPhase {
+    W3D_APP_PHASE_INACTIVE = 0,
+    W3D_APP_PHASE_BACKGROUND = 1,
+    W3D_APP_PHASE_ACTIVE = 2
+} W3DAppPhase;
+
+/** Why GPU submission is being closed. */
+typedef enum W3DCloseReason {
+    /** The application will resign active. */
+    W3D_CLOSE_REASON_RESIGN = 0,
+    /** The application entered the background. */
+    W3D_CLOSE_REASON_BACKGROUND = 1
+} W3DCloseReason;
+
+/** State of the current surface. */
+typedef enum W3DSurfaceState {
+    W3D_SURFACE_STATE_NONE = 0,
+    W3D_SURFACE_STATE_OPENING = 1,
+    W3D_SURFACE_STATE_RUNNING = 2,
+    W3D_SURFACE_STATE_RESIZE_PENDING = 3,
+    W3D_SURFACE_STATE_SURFACE_LOST = 4,
+    W3D_SURFACE_STATE_DEVICE_LOST = 5,
+    W3D_SURFACE_STATE_DETACHING = 6,
+    /** The surface was dropped; w3d_surface_destroy will now retire it. */
+    W3D_SURFACE_STATE_DROPPED = 7,
+    W3D_SURFACE_STATE_DROPPED_WITH_ERROR = 8,
+    /** The surface and its layer are kept for the rest of the process (see W3DHalt). */
+    W3D_SURFACE_STATE_RETAINED = 9
+} W3DSurfaceState;
+
+/** How badly the host has stopped. Only W3D_HALT_NONE renders. */
+typedef enum W3DHalt {
+    W3D_HALT_NONE = 0,
+    /** GPU work is unusually late; rendering resumes by itself when it finishes. */
+    W3D_HALT_QUARANTINED = 1,
+    /** Completion of some GPU work could not be proven; its surface and layer are kept. */
+    W3D_HALT_RETAINED = 2,
+    /** An unrecoverable error. No further rendering in this process. */
+    W3D_HALT_FAILED = 3,
+    /** The render thread panicked. Everything it owned is leaked on purpose. */
+    W3D_HALT_POISONED = 4
+} W3DHalt;
+
+/** Why a tick did not open a surface. */
+typedef enum W3DRefusal {
+    W3D_REFUSAL_NONE = 0,
+    W3D_REFUSAL_ALREADY_OPEN = 1,
+    W3D_REFUSAL_HALTED = 2,
+    W3D_REFUSAL_DETACHING = 3,
+    W3D_REFUSAL_NOT_CLOSED_OUT = 4,
+    /** The application has not been continuously active for the settle interval yet. */
+    W3D_REFUSAL_UNSETTLED = 5,
+    /** The view is not in a window, is hidden, or has no size. */
+    W3D_REFUSAL_NO_VIEW = 6,
+    W3D_REFUSAL_SURFACE_RETRY = 7
+} W3DRefusal;
+
+/** Result of w3d_surface_destroy. */
+typedef enum W3DDestroyResult {
+    /** The surface is still in use; call again on a later tick. */
+    W3D_DESTROY_REFUSED = 0,
+    /** The layer was released. */
+    W3D_DESTROY_RETIRED = 1,
+    /** The layer was released; GPU work of this surface had ended with an error. */
+    W3D_DESTROY_RETIRED_WITH_ERROR = 2
+} W3DDestroyResult;
+
+typedef enum W3DRenderMode {
+    /** One frame per tick. */
+    W3D_RENDER_MODE_CONTINUOUS = 1,
+    /** A frame only when the scene changed or one was requested. Idle scenes submit nothing. */
+    W3D_RENDER_MODE_ON_DEMAND = 2
+} W3DRenderMode;
+
+typedef enum W3DVertexSemantic {
+    W3D_VERTEX_SEMANTIC_POSITION = 0,
+    W3D_VERTEX_SEMANTIC_NORMAL = 1,
+    W3D_VERTEX_SEMANTIC_TANGENT = 2,
+    W3D_VERTEX_SEMANTIC_TEXCOORD = 3,
+    W3D_VERTEX_SEMANTIC_COLOR = 4,
+    /** Application-defined. The engine attaches no meaning to it. */
+    W3D_VERTEX_SEMANTIC_CUSTOM = 5
+} W3DVertexSemantic;
+
+typedef enum W3DVertexFormat {
+    W3D_VERTEX_FORMAT_FLOAT32 = 0,
+    W3D_VERTEX_FORMAT_FLOAT32X2 = 1,
+    W3D_VERTEX_FORMAT_FLOAT32X3 = 2,
+    W3D_VERTEX_FORMAT_FLOAT32X4 = 3,
+    W3D_VERTEX_FORMAT_UINT8X4 = 4,
+    W3D_VERTEX_FORMAT_UNORM8X4 = 5,
+    W3D_VERTEX_FORMAT_SNORM8X4 = 6,
+    W3D_VERTEX_FORMAT_UINT16X2 = 7,
+    W3D_VERTEX_FORMAT_UINT16X4 = 8,
+    W3D_VERTEX_FORMAT_UNORM16X2 = 9,
+    W3D_VERTEX_FORMAT_UNORM16X4 = 10,
+    W3D_VERTEX_FORMAT_SINT16X2 = 11,
+    W3D_VERTEX_FORMAT_SINT16X4 = 12,
+    W3D_VERTEX_FORMAT_UINT32 = 13,
+    W3D_VERTEX_FORMAT_UINT32X2 = 14,
+    W3D_VERTEX_FORMAT_UINT32X3 = 15,
+    W3D_VERTEX_FORMAT_UINT32X4 = 16,
+    W3D_VERTEX_FORMAT_SINT32 = 17,
+    W3D_VERTEX_FORMAT_SINT32X2 = 18,
+    W3D_VERTEX_FORMAT_SINT32X3 = 19,
+    W3D_VERTEX_FORMAT_SINT32X4 = 20,
+    W3D_VERTEX_FORMAT_FLOAT16X2 = 21,
+    W3D_VERTEX_FORMAT_FLOAT16X4 = 22
+} W3DVertexFormat;
+
+typedef enum W3DIndexFormat {
+    W3D_INDEX_FORMAT_NONE = 0,
+    W3D_INDEX_FORMAT_UINT16 = 1,
+    W3D_INDEX_FORMAT_UINT32 = 2
+} W3DIndexFormat;
+
+typedef enum W3DTopology {
+    W3D_TOPOLOGY_POINT_LIST = 0,
+    W3D_TOPOLOGY_LINE_LIST = 1,
+    W3D_TOPOLOGY_LINE_STRIP = 2,
+    W3D_TOPOLOGY_TRIANGLE_LIST = 3,
+    W3D_TOPOLOGY_TRIANGLE_STRIP = 4
+} W3DTopology;
+
+typedef enum W3DMeshUsage {
+    W3D_MESH_USAGE_STATIC = 0,
+    /** The vertices will be updated with w3d_mesh_update_vertices. */
+    W3D_MESH_USAGE_DYNAMIC = 1
+} W3DMeshUsage;
+
+typedef enum W3DPrimitive {
+    /** A unit triangle with red, green and blue corners. No parameters. */
+    W3D_PRIMITIVE_TRIANGLE = 0,
+    /** A quad in the XY plane facing +Z. params: width, height. */
+    W3D_PRIMITIVE_QUAD = 1,
+    /** A plane in the XZ plane facing +Y. params: width, depth, subdivisions. */
+    W3D_PRIMITIVE_PLANE = 2,
+    /** A box. params: width, height, depth. */
+    W3D_PRIMITIVE_CUBOID = 3,
+    /** A UV sphere. params: radius, segments, rings. */
+    W3D_PRIMITIVE_SPHERE = 4,
+    /** A capped cylinder along Y. params: radius, height, segments. */
+    W3D_PRIMITIVE_CYLINDER = 5,
+    /** A torus around Y. params: major radius, minor radius, major segments, minor segments. */
+    W3D_PRIMITIVE_TORUS = 6
+} W3DPrimitive;
+
+typedef enum W3DFilter {
+    W3D_FILTER_LINEAR = 0,
+    W3D_FILTER_NEAREST = 1
+} W3DFilter;
+
+typedef enum W3DAddressMode {
+    W3D_ADDRESS_MODE_REPEAT = 0,
+    W3D_ADDRESS_MODE_CLAMP_TO_EDGE = 1,
+    W3D_ADDRESS_MODE_MIRROR_REPEAT = 2
+} W3DAddressMode;
+
+typedef enum W3DMaterialKind {
+    /** The built-in unlit shader. */
+    W3D_MATERIAL_KIND_UNLIT = 0,
+    /** The built-in lit shader. */
+    W3D_MATERIAL_KIND_LIT = 1,
+    /** A shader created with w3d_shader_create; `params` is its uniform block. */
+    W3D_MATERIAL_KIND_CUSTOM = 2
+} W3DMaterialKind;
+
+typedef enum W3DBlendMode {
+    W3D_BLEND_MODE_OPAQUE = 0,
+    W3D_BLEND_MODE_ALPHA = 1,
+    W3D_BLEND_MODE_PREMULTIPLIED = 2,
+    W3D_BLEND_MODE_ADDITIVE = 3
+} W3DBlendMode;
+
+typedef enum W3DCullMode {
+    W3D_CULL_MODE_BACK = 0,
+    W3D_CULL_MODE_NONE = 1,
+    W3D_CULL_MODE_FRONT = 2
+} W3DCullMode;
+
+/* ------------------------------------------------------------------------------------------
+ * Structures
+ * ---------------------------------------------------------------------------------------- */
+
+/** Process-wide host settings. Zero-initialise for the defaults. */
+typedef struct W3DHostConfig {
+    /** How long the application must stay active before rendering (re)starts. 0 = 50 ms. */
+    uint64_t settle_ns;
+    /** A W3DRenderMode. 0 = continuous. */
+    uint32_t render_mode;
+    uint32_t reserved;
+} W3DHostConfig;
+
+/** Engine settings. Zero-initialise for the defaults. */
+typedef struct W3DEngineConfig {
+    /** MSAA sample count: 1, 2, 4 or 8. 0 = 4. Clamped to what the device supports. */
+    uint32_t sample_count;
+    /** Disable the depth buffer. */
+    bool no_depth;
+    /**
+     * Free mesh and texture bytes after their first upload. Saves memory; such resources
+     * cannot be restored automatically after a device loss.
+     */
+    bool release_cpu_copies;
+    uint8_t reserved[2];
+} W3DEngineConfig;
+
+/** The view that hosts the layer, as seen at this tick. Sizes are pixels, not points. */
+typedef struct W3DViewState {
+    uint32_t width_px;
+    uint32_t height_px;
+    /** Pixels per point. */
+    float scale;
+    /** The view is in a window. */
+    bool in_window;
+    /** The view, or an ancestor, is hidden. */
+    bool hidden;
+    uint8_t reserved[2];
+} W3DViewState;
+
+/** Result of w3d_engine_tick. Written on every call that returns W3D_STATUS_OK. */
+typedef struct W3DTick {
+    /** The surface this tick opened, or 0. */
+    W3DSurface opened;
+    /** The current surface, or 0. */
+    W3DSurface surface;
+    /** A W3DSurfaceState. */
+    uint32_t state;
+    /** A W3DHalt. */
+    uint32_t halt;
+    /** A W3DRefusal: why no surface was opened by this tick. */
+    uint32_t refusal;
+    /**
+     * Keep the display link running. False when nothing needs a tick: on-demand mode with an
+     * idle scene and nothing pending. Resume ticking after any scene change, a call to
+     * w3d_engine_request_frame, a layout change or a lifecycle event.
+     */
+    bool wants_tick;
+    uint8_t reserved[3];
+} W3DTick;
+
+/** Host status. */
+typedef struct W3DHostStatus {
+    W3DSurface surface;
+    /** Frames presented by the current surface. */
+    uint64_t presented;
+    /** Host clock time of the last present, or 0. See w3d_host_now_ns. */
+    uint64_t last_present_ns;
+    /** A W3DSurfaceState. */
+    uint32_t state;
+    /** A W3DHalt. */
+    uint32_t halt;
+    /** GPU submission is currently admitted. */
+    bool live;
+    uint8_t reserved[7];
+} W3DHostStatus;
+
+/**
+ * Counters that let an application, or a test on a real device, check the lifecycle
+ * guarantees. Plain facts; nothing here is graded. Times are host clock nanoseconds; 0 means
+ * "not recorded".
+ */
+typedef struct W3DDiagnostics {
+    /* Totals for the process. */
+    uint64_t devices;
+    uint64_t buffers_created;
+    uint64_t buffers_committed;
+    uint64_t buffers_scheduled;
+    uint64_t buffers_completed;
+    uint64_t buffers_errored;
+    /** Command buffers committed after submission was closed. Must stay 0. */
+    uint64_t commits_after_close;
+    /** Command buffers committed outside an admitted section. Must stay 0. */
+    uint64_t commits_outside_sections;
+    uint64_t created_after_close;
+    /** Frames encoded but not admitted, and therefore dropped uncommitted. */
+    uint64_t frames_dropped;
+    /** Command buffers created on a thread the observer does not watch. Must stay 0. */
+    uint64_t unseen;
+    /** Messages the observed queue forwarded without recording. Must stay 0. */
+    uint64_t forwarded;
+    uint64_t handlers_after_let_go;
+    uint64_t handler_failures;
+    uint64_t admissions_refused;
+    uint64_t device_losses;
+    uint64_t surfaces_dropped;
+    uint64_t surfaces_dropped_with_error;
+    uint64_t surfaces_retained;
+    uint64_t epochs_closed_out;
+    uint64_t acknowledged_epoch;
+    uint64_t closed_out_epoch;
+    /* The most recently closed epoch (all 0 if none was closed yet). */
+    uint64_t last_epoch;
+    uint64_t last_closed_at_ns;
+    uint64_t last_background_at_ns;
+    uint64_t last_acknowledged_at_ns;
+    uint64_t last_closed_out_at_ns;
+    uint64_t last_in_flight_at_close;
+    uint64_t last_committed;
+    uint64_t last_committed_after_close;
+    uint64_t last_scheduled;
+    uint64_t last_finished;
+    uint64_t last_errored;
+    uint64_t last_commit_ns;
+    uint64_t last_scheduled_ns;
+    uint64_t last_finished_ns;
+    uint64_t last_all_finished_at_ns;
+    /** A W3DHalt. */
+    uint32_t halt;
+    /**
+     * 0 if no epoch was closed yet; otherwise 1 = resign, 2 = background (a W3DCloseReason
+     * plus 1), 3 = a detach (w3d_surface_detach).
+     */
+    uint32_t last_close_reason;
+    /** Records currently held by the observer. */
+    uint32_t records_listed;
+    /** 0, or a code for the evidence that is missing (see the documentation). */
+    uint32_t missing_reason;
+    uint32_t frames_in_flight;
+    /** A buffer of the last closed epoch was scheduled after the background was entered. */
+    bool last_scheduled_after_background;
+    /** A buffer of the last closed epoch finished after the background was entered. */
+    bool last_finished_after_background;
+    uint8_t reserved[2];
+} W3DDiagnostics;
+
+/** Per-engine counters of the most recent frame and of the engine's lifetime. */
+typedef struct W3DEngineStats {
+    uint64_t frames_encoded;
+    uint64_t frames_dropped;
+    uint64_t commands_applied;
+    uint64_t errors_queued;
+    uint64_t upload_bytes_total;
+    uint32_t draw_calls;
+    uint32_t instances;
+    uint32_t triangles;
+    uint32_t nodes_drawn;
+    uint32_t sample_count;
+    uint32_t reserved;
+} W3DEngineStats;
+
+/** One attribute of a vertex layout. */
+typedef struct W3DVertexAttribute {
+    /** A W3DVertexSemantic. */
+    uint32_t semantic;
+    /** Set index for TEXCOORD and COLOR; the application's id for CUSTOM; otherwise 0. */
+    uint32_t semantic_index;
+    /** A W3DVertexFormat. */
+    uint32_t format;
+    /** Byte offset inside one vertex. */
+    uint32_t offset;
+    /** @location in the vertex shader. 0..10; 11..15 are reserved for instance data. */
+    uint32_t shader_location;
+} W3DVertexAttribute;
+
+/** Interleaved geometry with an arbitrary vertex layout. */
+typedef struct W3DMeshDesc {
+    const void *vertices;
+    /** Size of `vertices` in bytes: a multiple of `vertex_stride`. */
+    size_t vertex_bytes;
+    /** Bytes per vertex: a multiple of 4. */
+    uint32_t vertex_stride;
+    uint32_t attribute_count;
+    /** `attribute_count` attributes. A FLOAT32X3 position at location 0 is required. */
+    const W3DVertexAttribute *attributes;
+    /** `index_count` indices of `index_format`, or null for non-indexed geometry. */
+    const void *indices;
+    uint32_t index_count;
+    /** A W3DIndexFormat. */
+    uint32_t index_format;
+    /** A W3DTopology. */
+    uint32_t topology;
+    /** A W3DMeshUsage. */
+    uint32_t usage;
+} W3DMeshDesc;
+
+/** The vertex of the standard layout: locations 0 position, 1 normal, 2 uv, 3 colour. */
+typedef struct W3DStandardVertex {
+    float position[3];
+    float normal[3];
+    float uv[2];
+    /** Linear RGBA. */
+    float color[4];
+} W3DStandardVertex;
+
+/** An RGBA8 image, rows top to bottom, 4 bytes per pixel, no row padding. */
+typedef struct W3DTextureDesc {
+    const uint8_t *pixels;
+    uint32_t width;
+    uint32_t height;
+    /** The bytes are sRGB-encoded colour (true for ordinary images). */
+    bool srgb;
+    /** Generate a full mip chain. */
+    bool mipmaps;
+    uint8_t reserved[2];
+    /** A W3DFilter. */
+    uint32_t filter;
+    /** A W3DAddressMode. */
+    uint32_t address_mode;
+} W3DTextureDesc;
+
+/** A material. Zero-initialise, then set what is needed. */
+typedef struct W3DMaterialDesc {
+    /** A W3DMaterialKind. */
+    uint32_t kind;
+    /** A W3DBlendMode. */
+    uint32_t blend;
+    /** A W3DCullMode. */
+    uint32_t cull;
+    /** Number of entries of `buffers` in use (0..4). */
+    uint32_t buffer_count;
+    /** Custom materials only. */
+    W3DShader shader;
+    /** Built-in materials: linear RGBA base colour. Alpha below 1 needs a blend mode. */
+    float base_color[4];
+    /** Texture slots; 0 = none. Built-in materials use slot 0 as the base colour texture. */
+    W3DTexture textures[4];
+    /** Application storage buffers, bound read-only in bind group 2, bindings 0..3. */
+    W3DBuffer buffers[4];
+    /** Custom materials: the uniform block, copied. At most 256 bytes, a multiple of 16. */
+    const void *params;
+    size_t params_len;
+    bool disable_depth_test;
+    bool disable_depth_write;
+    uint8_t reserved[6];
+} W3DMaterialDesc;
+
+/** One instance of an instanced node. */
+typedef struct W3DInstance {
+    /** Column-major, relative to the node's transform. */
+    float transform[16];
+    /** Linear RGBA multiplier. */
+    float tint[4];
+} W3DInstance;
+
+/* ------------------------------------------------------------------------------------------
+ * Library
+ * ---------------------------------------------------------------------------------------- */
+
+/** The ABI revision of the linked library. Any thread. */
+uint32_t w3d_abi_version(void);
+
+/**
+ * Copies the library version (for example "0.1.0") into `buf` as a NUL-terminated string,
+ * truncating if needed. Returns the length of the full string without the terminator.
+ * `buf` may be null if `cap` is 0. Any thread.
+ */
+size_t w3d_version_string(char *buf, size_t cap);
+
+/**
+ * Copies the description of the calling thread's most recent failure into `buf`, as
+ * w3d_version_string does. Returns 0 if this thread has had no failure. Any thread.
+ */
+size_t w3d_last_error_message(char *buf, size_t cap);
+
+/* ------------------------------------------------------------------------------------------
+ * Host: process-wide lifecycle. One surface can be live at a time.
+ * ---------------------------------------------------------------------------------------- */
+
+/**
+ * Sets the host's configuration. Optional; must come before the first w3d_engine_tick.
+ * Returns W3D_STATUS_REFUSED if the host is already configured. `config` may be null.
+ */
+W3DStatus w3d_host_configure(const W3DHostConfig *config);
+
+/**
+ * Closes GPU submission. This MUST be the first statement of the application's
+ * will-resign-active and did-enter-background handlers. Cannot fail on the UI thread.
+ */
+W3DStatus w3d_host_close(W3DCloseReason reason);
+
+/**
+ * Reports the application phase: ACTIVE from did-become-active, INACTIVE from
+ * will-enter-foreground and (after w3d_host_close) from will-resign-active, BACKGROUND
+ * (after w3d_host_close) from did-enter-background.
+ */
+W3DStatus w3d_host_app_phase(W3DAppPhase phase);
+
+/** Reports a memory warning: rebuildable caches are dropped on the render thread. */
+W3DStatus w3d_host_memory_warning(void);
+
+/** Chooses continuous or on-demand rendering. */
+W3DStatus w3d_host_set_render_mode(W3DRenderMode mode);
+
+/** Reads the host's status. */
+W3DStatus w3d_host_status(W3DHostStatus *out);
+
+/**
+ * Reads the lifecycle counters. Returns W3D_STATUS_REFUSED if none have been published yet.
+ */
+W3DStatus w3d_host_diagnostics(W3DDiagnostics *out);
+
+/** The host clock in nanoseconds (monotonic; the time base of every *_ns field). Any thread. */
+uint64_t w3d_host_now_ns(void);
+
+/* ------------------------------------------------------------------------------------------
+ * Engine
+ * ---------------------------------------------------------------------------------------- */
+
+/** Creates an engine with an empty scene. `config` may be null. */
+W3DStatus w3d_engine_create(const W3DEngineConfig *config, W3DEngine *out_engine);
+
+/**
+ * Destroys an engine and every resource it owns. Returns W3D_STATUS_REFUSED while a surface
+ * of this engine exists that w3d_surface_destroy has not retired yet.
+ */
+W3DStatus w3d_engine_destroy(W3DEngine engine);
+
+/**
+ * Drives the engine once per display refresh.
+ *
+ * `layer` is the CAMetalLayer of the hosting view (a `CAMetalLayer *` passed as `void *`); it
+ * must be valid for the duration of the call, and may be null when the view has no layer to
+ * offer. When the conditions hold (application settled, view shown, nothing detaching) the
+ * tick opens a surface on the layer and retains the layer; `out_tick->opened` then names it.
+ * The caller must keep the view alive until w3d_surface_destroy retires that surface, and
+ * must never change the layer's drawable size itself.
+ *
+ * Returns W3D_STATUS_UNSUPPORTED on platforms without CAMetalLayer.
+ */
+W3DStatus w3d_engine_tick(W3DEngine engine, void *layer, const W3DViewState *view,
+                          W3DTick *out_tick);
+
+/** Asks for one more frame (on-demand mode). Scene changes do this automatically. */
+W3DStatus w3d_engine_request_frame(W3DEngine engine);
+
+/**
+ * Starts detaching a surface: closes GPU submission first, then lets the render thread drop
+ * the surface once all of its GPU work has completed. Returns immediately. This must be the
+ * first statement of the handler that learns the view left its window. A stale handle is
+ * ignored and returns W3D_STATUS_INVALID_HANDLE.
+ */
+W3DStatus w3d_surface_detach(W3DSurface surface);
+
+/**
+ * Retires a detached surface and releases its layer on the calling (UI) thread. Until the
+ * render thread has dropped the surface the result is W3D_DESTROY_REFUSED: keep ticking and
+ * call again. `out_result` is written whenever the call returns W3D_STATUS_OK.
+ */
+W3DStatus w3d_surface_destroy(W3DSurface surface, W3DDestroyResult *out_result);
+
+/** Reads the engine's counters. */
+W3DStatus w3d_engine_stats(W3DEngine engine, W3DEngineStats *out);
+
+/**
+ * Removes the oldest queued render-thread error of this engine and copies its message into
+ * `buf` (NUL-terminated, truncated if needed). `*out_len` receives the full length, or 0 if
+ * no error is queued.
+ */
+W3DStatus w3d_engine_poll_error(W3DEngine engine, char *buf, size_t cap, size_t *out_len);
+
+/* ------------------------------------------------------------------------------------------
+ * Scene resources
+ * ---------------------------------------------------------------------------------------- */
+
+/**
+ * Validates WGSL source (`wgsl_len` bytes of UTF-8, no terminator needed) and registers it.
+ * Validation happens before the call returns: W3D_STATUS_SHADER_ERROR carries the diagnostic.
+ * `name` is a NUL-terminated label used in messages; it may be null.
+ */
+W3DStatus w3d_shader_create(W3DEngine engine, const char *name, const char *wgsl, size_t wgsl_len,
+                            W3DShader *out_shader);
+W3DStatus w3d_shader_destroy(W3DEngine engine, W3DShader shader);
+
+/** Creates a mesh from interleaved vertices with an arbitrary layout. */
+W3DStatus w3d_mesh_create(W3DEngine engine, const W3DMeshDesc *desc, W3DMesh *out_mesh);
+
+/**
+ * Creates a mesh in the standard layout. `indices` are 32-bit and may be null. Triangle list.
+ */
+W3DStatus w3d_mesh_create_standard(W3DEngine engine, const W3DStandardVertex *vertices,
+                                   uint32_t vertex_count, const uint32_t *indices,
+                                   uint32_t index_count, W3DMeshUsage usage, W3DMesh *out_mesh);
+
+/**
+ * Creates a procedural mesh in the standard layout. `params` points to `param_count` floats
+ * whose meaning depends on `kind`; missing parameters take sensible defaults.
+ */
+W3DStatus w3d_mesh_create_primitive(W3DEngine engine, W3DPrimitive kind, const float *params,
+                                    uint32_t param_count, W3DMesh *out_mesh);
+
+/**
+ * Overwrites vertices of a DYNAMIC mesh, starting at vertex `first_vertex`. `len` must be a
+ * multiple of the mesh's vertex stride and stay inside the mesh.
+ */
+W3DStatus w3d_mesh_update_vertices(W3DEngine engine, W3DMesh mesh, uint32_t first_vertex,
+                                   const void *bytes, size_t len);
+W3DStatus w3d_mesh_destroy(W3DEngine engine, W3DMesh mesh);
+
+W3DStatus w3d_texture_create(W3DEngine engine, const W3DTextureDesc *desc,
+                             W3DTexture *out_texture);
+W3DStatus w3d_texture_destroy(W3DEngine engine, W3DTexture texture);
+
+/**
+ * Creates an application storage buffer. The engine never interprets its contents; a custom
+ * shader reads it as `var<storage, read>` in bind group 2. `len` must be a non-zero multiple
+ * of 4.
+ */
+W3DStatus w3d_buffer_create(W3DEngine engine, const void *bytes, size_t len,
+                            W3DBuffer *out_buffer);
+/** Overwrites part of a buffer. `offset` and `len` must be multiples of 4. */
+W3DStatus w3d_buffer_update(W3DEngine engine, W3DBuffer buffer, size_t offset, const void *bytes,
+                            size_t len);
+W3DStatus w3d_buffer_destroy(W3DEngine engine, W3DBuffer buffer);
+
+W3DStatus w3d_material_create(W3DEngine engine, const W3DMaterialDesc *desc,
+                              W3DMaterial *out_material);
+/** Built-in materials: replaces the base colour (linear RGBA). */
+W3DStatus w3d_material_set_color(W3DEngine engine, W3DMaterial material, const float rgba[4]);
+/** Custom materials: replaces the uniform block. Same size rules as at creation. */
+W3DStatus w3d_material_set_params(W3DEngine engine, W3DMaterial material, const void *params,
+                                  size_t params_len);
+W3DStatus w3d_material_destroy(W3DEngine engine, W3DMaterial material);
+
+/**
+ * Creates a node that draws `mesh` with `material`. `transform` is a column-major model
+ * matrix; null means identity.
+ */
+W3DStatus w3d_node_create(W3DEngine engine, W3DMesh mesh, W3DMaterial material,
+                          const float transform[16], W3DNode *out_node);
+W3DStatus w3d_node_set_transform(W3DEngine engine, W3DNode node, const float transform[16]);
+W3DStatus w3d_node_set_tint(W3DEngine engine, W3DNode node, const float rgba[4]);
+W3DStatus w3d_node_set_visible(W3DEngine engine, W3DNode node, bool visible);
+W3DStatus w3d_node_set_material(W3DEngine engine, W3DNode node, W3DMaterial material);
+/**
+ * Draws the node's mesh once per instance. `count` 0 (with any `instances`) returns the node
+ * to a single, non-instanced draw.
+ */
+W3DStatus w3d_node_set_instances(W3DEngine engine, W3DNode node, const W3DInstance *instances,
+                                 uint32_t count);
+W3DStatus w3d_node_destroy(W3DEngine engine, W3DNode node);
+
+/* ------------------------------------------------------------------------------------------
+ * Camera, lights, background
+ * ---------------------------------------------------------------------------------------- */
+
+/** Perspective projection. `fov_y` is the vertical field of view in radians. */
+W3DStatus w3d_camera_set_perspective(W3DEngine engine, float fov_y, float near_plane,
+                                     float far_plane);
+/** Orthographic projection. `height` is the visible vertical extent in world units. */
+W3DStatus w3d_camera_set_orthographic(W3DEngine engine, float height, float near_plane,
+                                      float far_plane);
+/** Places the camera directly. Leaves the orbit controller unchanged. */
+W3DStatus w3d_camera_look_at(W3DEngine engine, const float eye[3], const float target[3],
+                             const float up[3]);
+
+/** Sets the orbit controller and applies it to the camera. */
+W3DStatus w3d_orbit_set(W3DEngine engine, const float target[3], float distance, float yaw,
+                        float pitch);
+/** Limits for the orbit controller. */
+W3DStatus w3d_orbit_set_limits(W3DEngine engine, float min_distance, float max_distance,
+                               float min_pitch, float max_pitch);
+/** Rotates around the target by the given angles and applies the result to the camera. */
+W3DStatus w3d_orbit_rotate(W3DEngine engine, float delta_yaw, float delta_pitch);
+/** Moves the target so that it follows a drag of the given number of pixels on screen. */
+W3DStatus w3d_orbit_pan(W3DEngine engine, float delta_x_px, float delta_y_px);
+/** Zooms by a factor: above 1 moves closer. */
+W3DStatus w3d_orbit_zoom(W3DEngine engine, float factor);
+/** Frames a sphere so that it fills the view. */
+W3DStatus w3d_orbit_frame_sphere(W3DEngine engine, const float center[3], float radius);
+
+/**
+ * Computes the world-space ray through a pixel of the view (as of the last tick's size).
+ * Writes the origin and the unit direction.
+ */
+W3DStatus w3d_camera_screen_ray(W3DEngine engine, float x_px, float y_px, float out_origin[3],
+                                float out_direction[3]);
+
+/** `direction` is the direction the light travels. `color` is linear RGB. */
+W3DStatus w3d_light_set_directional(W3DEngine engine, const float direction[3],
+                                    const float color[3], float intensity);
+W3DStatus w3d_light_set_ambient(W3DEngine engine, const float color[3], float intensity);
+/** Linear RGBA. */
+W3DStatus w3d_scene_set_clear_color(W3DEngine engine, const float rgba[4]);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* W3D_ENGINE_H */
