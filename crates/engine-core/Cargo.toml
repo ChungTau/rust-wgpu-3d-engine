@@ -1,0 +1,26 @@
+[package]
+name = "engine-core"
+description = "Platform-independent, GPU-free core of a lightweight wgpu 3D rendering engine: math, camera, geometry data and frame scheduling."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["3d", "rendering", "geometry", "camera", "wgpu"]
+categories = ["graphics", "rendering"]
+
+[lib]
+name = "engine_core"
+
+[features]
+default = []
+# Enables `GltfLoader`, a `ModelLoader` for binary (`.glb`) and embedded (`.gltf`) glTF 2.0 files.
+gltf = ["dep:gltf"]
+
+[dependencies]
+glam = { workspace = true }
+bytemuck = { workspace = true }
+gltf = { version = "1.4", optional = true, default-features = false, features = ["import", "utils", "names"] }
+
+[lints]
+workspace = true

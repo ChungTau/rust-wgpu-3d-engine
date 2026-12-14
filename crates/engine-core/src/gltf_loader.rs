@@ -1,0 +1,663 @@
+//! A [`ModelLoader`] for glTF 2.0 (enabled by the `gltf` cargo feature).
+//!
+//! [`GltfLoader`] loads **static geometry** from binary glTF (`.glb`) and
+//! from self-contained `.gltf` JSON whose buffers and images are embedded as
+//! `data:` URIs:
+//!
+//! * per primitive: `POSITION`, `NORMAL`, `TEXCOORD_0`, `COLOR_0` and
+//!   indices, converted to the [standard vertex layout](crate::VertexLayout::standard)
+//!   with [`MeshBuilder::build_standard`] (missing normals are computed);
+//! * node transforms of the default scene (or the first scene), flattened
+//!   into each [`ModelPrimitive::transform`];
+//! * materials: base colour factor, base colour texture (decoded to
+//!   `Rgba8UnormSrgb`), `doubleSided` and alpha mode;
+//! * topologies: points, lines, line strips, triangles and triangle strips
+//!   map directly; line loops become line strips and triangle fans become
+//!   triangle lists.
+//!
+//! Deliberately **ignored**: skins, joints and weights, animations, morph
+//! targets, cameras, lights, texture coordinate sets other than 0, texture
+//! samplers and transforms, and all other material properties. The engine is
+//! rendering-only and has no animation system by design.
+//!
+//! External resources (URIs that are not `data:` URIs) are rejected with
+//! [`AssetError::ExternalReference`]: the loader works on a byte slice and
+//! never touches the file system.
+
+use glam::Mat4;
+use gltf::mesh::Mode;
+
+use crate::asset::{AlphaMode, AssetError, MaterialDesc, ModelData, ModelLoader, ModelPrimitive};
+use crate::color::{linear_to_srgb, unorm_to_u8, Color};
+use crate::image::{ImageData, PixelFormat};
+use crate::mesh::{Indices, MeshBuilder, PrimitiveTopology};
+
+/// Loads static glTF 2.0 models (`.glb` and embedded `.gltf`). See the
+/// [module docs](self) for what is and is not imported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GltfLoader;
+
+impl GltfLoader {
+    /// Creates a loader.
+    #[inline]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl ModelLoader for GltfLoader {
+    fn load(&self, bytes: &[u8]) -> Result<ModelData, AssetError> {
+        let gltf::Gltf { document, blob } =
+            gltf::Gltf::from_slice(bytes).map_err(|e| AssetError::Parse(e.to_string()))?;
+        let buffers = load_buffers(&document, blob)?;
+        let (images, image_remap) = load_images(&document, &buffers)?;
+        let materials = document
+            .materials()
+            .map(|m| convert_material(&m, &image_remap))
+            .collect();
+        let primitives = load_scene(&document, &buffers)?;
+        let model = ModelData {
+            primitives,
+            materials,
+            images,
+        };
+        model.validate()?;
+        Ok(model)
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &["glb", "gltf"]
+    }
+}
+
+fn is_data_uri(uri: &str) -> bool {
+    uri.starts_with("data:")
+}
+
+/// Resolves every buffer from the GLB `BIN` chunk or an embedded data URI.
+fn load_buffers(
+    document: &gltf::Document,
+    mut blob: Option<Vec<u8>>,
+) -> Result<Vec<gltf::buffer::Data>, AssetError> {
+    let mut buffers = Vec::with_capacity(document.buffers().len());
+    for buffer in document.buffers() {
+        let source = buffer.source();
+        if let gltf::buffer::Source::Uri(uri) = source {
+            if !is_data_uri(uri) {
+                return Err(AssetError::ExternalReference(uri.to_owned()));
+            }
+        }
+        // With no base path, only the BIN chunk and data URIs are resolved;
+        // the file system is never accessed.
+        let data = gltf::buffer::Data::from_source_and_blob(source, None, &mut blob)
+            .map_err(|e| AssetError::Parse(format!("buffer {}: {e}", buffer.index())))?;
+        if data.0.len() < buffer.length() {
+            return Err(AssetError::Parse(format!(
+                "buffer {} has {} bytes but declares {}",
+                buffer.index(),
+                data.0.len(),
+                buffer.length()
+            )));
+        }
+        buffers.push(data);
+    }
+    Ok(buffers)
+}
+
+/// Decodes the images used as base colour textures. Returns the decoded
+/// images and a map from glTF image index to index in the returned list.
+fn load_images(
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+) -> Result<(Vec<ImageData>, Vec<Option<usize>>), AssetError> {
+    let mut remap = vec![None; document.images().len()];
+    let mut images = Vec::new();
+    for material in document.materials() {
+        let Some(info) = material.pbr_metallic_roughness().base_color_texture() else {
+            continue;
+        };
+        let image = info.texture().source();
+        let Some(slot) = remap.get_mut(image.index()) else {
+            continue;
+        };
+        if slot.is_some() {
+            continue;
+        }
+        let base = match image.source() {
+            gltf::image::Source::View { .. } => None,
+            gltf::image::Source::Uri { uri, .. } if is_data_uri(uri) => {
+                // A base path is required by the decoder for URI sources; a
+                // data URI is decoded in memory and never touches it.
+                Some(std::path::Path::new("."))
+            }
+            gltf::image::Source::Uri { uri, .. } => {
+                return Err(AssetError::ExternalReference(uri.to_owned()));
+            }
+        };
+        let decoded = gltf::image::Data::from_source(image.source(), base, buffers)
+            .map_err(|e| AssetError::Parse(format!("image {}: {e}", image.index())))?;
+        *slot = Some(images.len());
+        images.push(convert_image(decoded)?);
+    }
+    Ok((images, remap))
+}
+
+/// Converts a decoded glTF image to `Rgba8UnormSrgb`.
+fn convert_image(data: gltf::image::Data) -> Result<ImageData, AssetError> {
+    use gltf::image::Format;
+
+    #[derive(Clone, Copy)]
+    enum Component {
+        U8,
+        U16,
+        F32,
+    }
+    let (channels, component) = match data.format {
+        Format::R8 => (1, Component::U8),
+        Format::R8G8 => (2, Component::U8),
+        Format::R8G8B8 => (3, Component::U8),
+        Format::R8G8B8A8 => (4, Component::U8),
+        Format::R16 => (1, Component::U16),
+        Format::R16G16 => (2, Component::U16),
+        Format::R16G16B16 => (3, Component::U16),
+        Format::R16G16B16A16 => (4, Component::U16),
+        Format::R32G32B32FLOAT => (3, Component::F32),
+        Format::R32G32B32A32FLOAT => (4, Component::F32),
+    };
+    let component_size = match component {
+        Component::U8 => 1,
+        Component::U16 => 2,
+        Component::F32 => 4,
+    };
+    let pixel_size = channels * component_size;
+    let pixel_count = (data.width as usize).saturating_mul(data.height as usize);
+    let expected = pixel_count.saturating_mul(pixel_size);
+    if data.pixels.len() != expected {
+        return Err(AssetError::Parse(format!(
+            "decoded image has {} bytes, expected {expected}",
+            data.pixels.len()
+        )));
+    }
+
+    let mut pixels = Vec::with_capacity(pixel_count * 4);
+    for px in data.pixels.chunks_exact(pixel_size) {
+        // `is_color` selects sRGB encoding for float data; 8/16-bit data is
+        // already sRGB-encoded as stored in PNG/JPEG.
+        let read = |i: usize, is_color: bool| -> u8 {
+            let at = i * component_size;
+            match component {
+                Component::U8 => px[at],
+                Component::U16 => (u16::from_ne_bytes([px[at], px[at + 1]]) >> 8) as u8,
+                Component::F32 => {
+                    let v = f32::from_ne_bytes([px[at], px[at + 1], px[at + 2], px[at + 3]]);
+                    unorm_to_u8(if is_color { linear_to_srgb(v) } else { v })
+                }
+            }
+        };
+        let rgba = match channels {
+            1 => {
+                let l = read(0, true);
+                [l, l, l, 255]
+            }
+            2 => {
+                let l = read(0, true);
+                [l, l, l, read(1, false)]
+            }
+            3 => [read(0, true), read(1, true), read(2, true), 255],
+            _ => [read(0, true), read(1, true), read(2, true), read(3, false)],
+        };
+        pixels.extend_from_slice(&rgba);
+    }
+    Ok(ImageData::new(
+        data.width,
+        data.height,
+        PixelFormat::Rgba8UnormSrgb,
+        pixels,
+    )?)
+}
+
+fn convert_material(material: &gltf::Material<'_>, image_remap: &[Option<usize>]) -> MaterialDesc {
+    let pbr = material.pbr_metallic_roughness();
+    let base_color_texture = pbr.base_color_texture().and_then(|info| {
+        image_remap
+            .get(info.texture().source().index())
+            .copied()
+            .flatten()
+    });
+    let alpha_mode = match material.alpha_mode() {
+        gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
+        gltf::material::AlphaMode::Mask => AlphaMode::Mask(material.alpha_cutoff().unwrap_or(0.5)),
+        gltf::material::AlphaMode::Blend => AlphaMode::Blend,
+    };
+    MaterialDesc {
+        name: material.name().map(str::to_owned),
+        // glTF base colour factors are linear.
+        base_color: Color::from_array(pbr.base_color_factor()),
+        base_color_texture,
+        double_sided: material.double_sided(),
+        alpha_mode,
+    }
+}
+
+/// Walks the scene graph, flattening node transforms into each primitive.
+fn load_scene(
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+) -> Result<Vec<ModelPrimitive>, AssetError> {
+    let roots: Vec<gltf::Node<'_>> = match document
+        .default_scene()
+        .or_else(|| document.scenes().next())
+    {
+        Some(scene) => scene.nodes().collect(),
+        None => {
+            // No scene: treat every node without a parent as a root.
+            let mut has_parent = vec![false; document.nodes().len()];
+            for node in document.nodes() {
+                for child in node.children() {
+                    if let Some(flag) = has_parent.get_mut(child.index()) {
+                        *flag = true;
+                    }
+                }
+            }
+            document
+                .nodes()
+                .filter(|n| !has_parent.get(n.index()).copied().unwrap_or(false))
+                .collect()
+        }
+    };
+
+    let node_count = document.nodes().len();
+    let mut visits = 0usize;
+    let mut stack: Vec<(gltf::Node<'_>, Mat4)> = roots
+        .into_iter()
+        .rev()
+        .map(|n| (n, Mat4::IDENTITY))
+        .collect();
+    let mut primitives = Vec::new();
+    while let Some((node, parent)) = stack.pop() {
+        // In a valid glTF every node has at most one parent, so a traversal
+        // visits each node at most once; more visits mean a cycle.
+        visits += 1;
+        if visits > node_count {
+            return Err(AssetError::Parse(
+                "node hierarchy contains a cycle or a node with several parents".into(),
+            ));
+        }
+        let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+        if let Some(mesh) = node.mesh() {
+            for primitive in mesh.primitives() {
+                if let Some(mesh_data) = convert_primitive(&primitive, buffers)? {
+                    primitives.push(ModelPrimitive {
+                        mesh: mesh_data,
+                        material: primitive.material().index(),
+                        transform: world,
+                        name: mesh.name().or(node.name()).map(str::to_owned),
+                    });
+                }
+            }
+        }
+        let children: Vec<_> = node.children().collect();
+        stack.extend(children.into_iter().rev().map(|c| (c, world)));
+    }
+    Ok(primitives)
+}
+
+/// Converts one glTF primitive. Returns `Ok(None)` for primitives without
+/// positions (which glTF says should not be rendered).
+fn convert_primitive(
+    primitive: &gltf::Primitive<'_>,
+    buffers: &[gltf::buffer::Data],
+) -> Result<Option<crate::mesh::MeshData>, AssetError> {
+    let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(|d| d.0.as_slice()));
+    let Some(positions) = reader.read_positions() else {
+        return Ok(None);
+    };
+    let positions: Vec<[f32; 3]> = positions.collect();
+    if positions.is_empty() {
+        return Ok(None);
+    }
+    let indices: Option<Vec<u32>> = reader.read_indices().map(|i| i.into_u32().collect());
+
+    let (topology, indices) = match primitive.mode() {
+        Mode::Points => (PrimitiveTopology::PointList, indices),
+        Mode::Lines => (PrimitiveTopology::LineList, indices),
+        Mode::LineStrip => (PrimitiveTopology::LineStrip, indices),
+        Mode::Triangles => (PrimitiveTopology::TriangleList, indices),
+        Mode::TriangleStrip => (PrimitiveTopology::TriangleStrip, indices),
+        Mode::LineLoop => {
+            let mut seq = indices.unwrap_or_else(|| sequence(positions.len()));
+            if let Some(&first) = seq.first() {
+                seq.push(first);
+            }
+            (PrimitiveTopology::LineStrip, Some(seq))
+        }
+        Mode::TriangleFan => {
+            let seq = indices.unwrap_or_else(|| sequence(positions.len()));
+            let list = match seq.split_first() {
+                Some((&centre, rest)) => {
+                    rest.windows(2).flat_map(|w| [centre, w[0], w[1]]).collect()
+                }
+                None => Vec::new(),
+            };
+            (PrimitiveTopology::TriangleList, Some(list))
+        }
+    };
+
+    let mut builder = MeshBuilder::new().positions(&positions).topology(topology);
+    if let Some(normals) = reader.read_normals() {
+        builder = builder.normals(&normals.collect::<Vec<_>>());
+    }
+    if let Some(uvs) = reader.read_tex_coords(0) {
+        builder = builder.uvs(&uvs.into_f32().collect::<Vec<_>>());
+    }
+    if let Some(colors) = reader.read_colors(0) {
+        // glTF vertex colours are linear, like the engine's.
+        builder = builder.colors(&colors.into_rgba_f32().collect::<Vec<_>>());
+    }
+    if let Some(indices) = indices {
+        builder = builder.indices(Indices::from_u32_compact(indices));
+    }
+    Ok(Some(builder.build_standard()?))
+}
+
+fn sequence(n: usize) -> Vec<u32> {
+    (0..n).map(|i| i as u32).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::{IndexFormat, VertexSemantic};
+    use crate::test_util::*;
+    use glam::Vec3;
+
+    // --- Minimal in-memory encoders (test only) ---------------------------
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn adler32(bytes: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in bytes {
+            a = (a + u32::from(x)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        (b << 16) | a
+    }
+
+    /// Encodes an RGBA8 PNG using a stored (uncompressed) deflate block.
+    fn png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let mut typed = kind.to_vec();
+            typed.extend_from_slice(data);
+            out.extend_from_slice(&typed);
+            out.extend_from_slice(&crc32(&typed).to_be_bytes());
+        }
+        let mut raw = Vec::new();
+        for row in rgba.chunks_exact(width as usize * 4) {
+            raw.push(0); // filter: none
+            raw.extend_from_slice(row);
+        }
+        let len = raw.len() as u16;
+        let mut zlib = vec![0x78, 0x01, 0x01];
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        chunk(&mut png, b"IHDR", &ihdr);
+        chunk(&mut png, b"IDAT", &zlib);
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    fn glb(json: &str, bin: &[u8]) -> Vec<u8> {
+        let mut json = json.as_bytes().to_vec();
+        while !json.len().is_multiple_of(4) {
+            json.push(b' ');
+        }
+        let mut bin = bin.to_vec();
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let total = 12 + 8 + json.len() + 8 + bin.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&json);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\0");
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    fn base64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(TABLE[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    const QUAD_POSITIONS: [[f32; 3]; 4] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ];
+
+    fn quad_glb() -> Vec<u8> {
+        let mut bin: Vec<u8> = bytemuck::cast_slice(&QUAD_POSITIONS).to_vec();
+        bin.extend_from_slice(bytemuck::cast_slice(&[0u16, 1, 2, 0, 2, 3]));
+        assert_eq!(bin.len(), 60);
+        let png = png_rgba(2, 1, &[255, 0, 0, 255, 0, 0, 255, 128]);
+        let png_len = png.len();
+        bin.extend_from_slice(&png);
+        let json = format!(
+            r#"{{
+  "asset": {{"version": "2.0"}},
+  "scene": 0,
+  "scenes": [{{"nodes": [0]}}],
+  "nodes": [
+    {{"name": "parent", "translation": [10, 0, 0], "children": [1]}},
+    {{"name": "child", "mesh": 0, "scale": [2, 2, 2]}}
+  ],
+  "meshes": [{{"name": "quad", "primitives": [{{"attributes": {{"POSITION": 0}}, "indices": 1, "material": 0}}]}}],
+  "materials": [{{
+    "name": "painted",
+    "pbrMetallicRoughness": {{"baseColorFactor": [0.5, 0.25, 1.0, 0.8], "baseColorTexture": {{"index": 0}}}},
+    "doubleSided": true,
+    "alphaMode": "MASK",
+    "alphaCutoff": 0.25
+  }}],
+  "textures": [{{"source": 0}}],
+  "images": [{{"bufferView": 2, "mimeType": "image/png"}}],
+  "buffers": [{{"byteLength": {total}}}],
+  "bufferViews": [
+    {{"buffer": 0, "byteOffset": 0, "byteLength": 48, "target": 34962}},
+    {{"buffer": 0, "byteOffset": 48, "byteLength": 12, "target": 34963}},
+    {{"buffer": 0, "byteOffset": 60, "byteLength": {png_len}}}
+  ],
+  "accessors": [
+    {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}},
+    {{"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}}
+  ]
+}}"#,
+            total = bin.len()
+        );
+        glb(&json, &bin)
+    }
+
+    #[test]
+    fn loads_minimal_glb() {
+        let model = GltfLoader::new().load(&quad_glb()).unwrap();
+        assert_eq!(model.primitives.len(), 1);
+        let prim = &model.primitives[0];
+        assert_eq!(prim.name.as_deref(), Some("quad"));
+        assert_eq!(prim.material, Some(0));
+
+        let mesh = &prim.mesh;
+        assert!(mesh.layout.is_standard());
+        assert_eq!(mesh.vertex_count, 4);
+        assert_eq!(mesh.element_count(), 6);
+        assert_eq!(mesh.indices.as_ref().unwrap().format(), IndexFormat::Uint16);
+        assert_eq!(mesh.topology, PrimitiveTopology::TriangleList);
+        let local = mesh.bounds();
+        assert_vec3(local.min, Vec3::ZERO, EPS);
+        assert_vec3(local.max, Vec3::new(1.0, 1.0, 0.0), EPS);
+        // Missing normals were computed from the CCW winding.
+        for n in mesh
+            .read_attribute::<[f32; 3]>(VertexSemantic::Normal)
+            .unwrap()
+        {
+            assert_eq!(n, [0.0, 0.0, 1.0]);
+        }
+
+        // Parent translation and child scale are flattened.
+        let expected =
+            Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)) * Mat4::from_scale(Vec3::splat(2.0));
+        assert_mat4(prim.transform, expected, EPS);
+        let world = model.bounds();
+        assert_vec3(world.min, Vec3::new(10.0, 0.0, 0.0), EPS);
+        assert_vec3(world.max, Vec3::new(12.0, 2.0, 0.0), EPS);
+
+        // Material and embedded texture.
+        assert_eq!(model.materials.len(), 1);
+        let material = &model.materials[0];
+        assert_eq!(material.name.as_deref(), Some("painted"));
+        assert_eq!(material.base_color, Color::new(0.5, 0.25, 1.0, 0.8));
+        assert_eq!(material.base_color_texture, Some(0));
+        assert!(material.double_sided);
+        assert_eq!(material.alpha_mode, AlphaMode::Mask(0.25));
+        assert_eq!(model.images.len(), 1);
+        let image = &model.images[0];
+        assert_eq!((image.width, image.height), (2, 1));
+        assert_eq!(image.format, PixelFormat::Rgba8UnormSrgb);
+        assert_eq!(image.get_pixel(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(image.get_pixel(1, 0), Some([0, 0, 255, 128]));
+        assert!(model.validate().is_ok());
+    }
+
+    #[test]
+    fn loads_embedded_gltf_with_fan_and_colors() {
+        let colors: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 1.0]; 4];
+        let mut bin: Vec<u8> = bytemuck::cast_slice(&QUAD_POSITIONS).to_vec();
+        bin.extend_from_slice(bytemuck::cast_slice(&colors));
+        let json = format!(
+            r#"{{
+  "asset": {{"version": "2.0"}},
+  "nodes": [{{"mesh": 0, "matrix": [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,-3,1]}}],
+  "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0, "COLOR_0": 1}}, "mode": 6}}]}}],
+  "buffers": [{{"byteLength": {len}, "uri": "data:application/octet-stream;base64,{data}"}}],
+  "bufferViews": [
+    {{"buffer": 0, "byteOffset": 0, "byteLength": 48}},
+    {{"buffer": 0, "byteOffset": 48, "byteLength": 64}}
+  ],
+  "accessors": [
+    {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}},
+    {{"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC4"}}
+  ]
+}}"#,
+            len = bin.len(),
+            data = base64(&bin)
+        );
+        let loader = GltfLoader;
+        assert!(loader.supports_extension("gltf"));
+        let model = loader.load(json.as_bytes()).unwrap();
+        assert_eq!(
+            model.primitives.len(),
+            1,
+            "scene-less node is treated as a root"
+        );
+        let prim = &model.primitives[0];
+        assert!(prim.material.is_none());
+        assert!(model.materials.is_empty() && model.images.is_empty());
+        // The fan became a two-triangle list.
+        assert_eq!(prim.mesh.topology, PrimitiveTopology::TriangleList);
+        assert_eq!(
+            prim.mesh
+                .indices
+                .as_ref()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 0, 2, 3]
+        );
+        let c: Vec<[f32; 4]> = prim
+            .mesh
+            .read_attribute(VertexSemantic::Color(0))
+            .unwrap()
+            .collect();
+        assert_eq!(c, colors.to_vec());
+        assert_vec3(model.bounds().min, Vec3::new(0.0, 0.0, -3.0), EPS);
+    }
+
+    #[test]
+    fn rejects_external_references() {
+        let json = r#"{
+  "asset": {"version": "2.0"},
+  "buffers": [{"byteLength": 4, "uri": "geometry.bin"}]
+}"#;
+        match GltfLoader.load(json.as_bytes()) {
+            Err(AssetError::ExternalReference(uri)) => assert_eq!(uri, "geometry.bin"),
+            other => panic!("expected ExternalReference, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert!(matches!(
+            GltfLoader.load(b"not a model"),
+            Err(AssetError::Parse(_))
+        ));
+        assert!(matches!(GltfLoader.load(&[]), Err(AssetError::Parse(_))));
+        // Truncated GLB.
+        let bytes = quad_glb();
+        assert!(matches!(
+            GltfLoader.load(&bytes[..40]),
+            Err(AssetError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn extensions_list() {
+        assert_eq!(GltfLoader.extensions(), &["glb", "gltf"]);
+        assert!(GltfLoader.supports_extension(".GLB"));
+        assert!(!GltfLoader.supports_extension("obj"));
+    }
+}
