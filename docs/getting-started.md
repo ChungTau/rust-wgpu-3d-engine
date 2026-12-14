@@ -5,7 +5,7 @@
 - **Rust.** The workspace pins its toolchain in [`rust-toolchain.toml`](../rust-toolchain.toml) (together with `rustfmt`, `clippy` and the iOS targets), and rustup installs it automatically the first time you run `cargo` in the repository. The workspace manifest declares a minimum supported Rust version (`rust-version`) of 1.87. It is verified with the committed `Cargo.lock`, which pins `ordered-float` to 5.4.0 and `image` to 0.25.9 (newer releases of these two crates need Rust 1.90 and 1.88 respectively, so a build that updates the lock file may need a newer compiler). CI checks the workspace on Rust 1.87.0 with `--locked`; development and the other CI jobs use the pinned toolchain.
 - **A GPU and driver** for a wgpu backend: Metal on macOS and iOS, Vulkan on Linux and Android, DirectX 12 on Windows. Only macOS/Metal has been run (see the [platform table](../README.md#platform-support)).
 - **Linux build dependencies.** The examples use winit. If the build fails on a Linux machine, install the usual windowing headers (for example `pkg-config libxkbcommon-dev libwayland-dev libx11-dev`). Linux builds have only been type-checked, not run.
-- For the Apple host, Xcode and the Rust iOS targets; see [swift-integration.md](swift-integration.md).
+- For building the Apple host or contributing to Rust on `main`, Xcode and the Rust iOS targets; see [swift-integration.md](swift-integration.md). Swift app consumers adding a release tag by URL do not need Rust installed.
 
 ## Building
 

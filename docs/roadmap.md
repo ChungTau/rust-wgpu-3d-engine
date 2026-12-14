@@ -28,7 +28,7 @@ Not implemented today:
 
 ## Swift package and C ABI
 
-- **No prebuilt XCFramework release.** The binary is built locally with `tools/build/build-xcframework.sh` and is not committed, so the Swift package cannot be added by URL. A published, checksummed XCFramework and a URL-based package dependency are open.
+- **Prebuilt XCFramework releases are tag-only.** Starting at `v0.1.0`, version tags ship a checksummed prebuilt `WGPU3DEngineFFI` XCFramework attached to the GitHub release for URL-based SwiftPM dependencies; `main` keeps the local build path (`tools/build/build-xcframework.sh`) for contributors.
 - **iOS 15 to 26 untested.** The deployment target is 15.0 (verified by building); the lowest OS version run is iOS 27.
 - **x86_64 simulator slice built, not run.** iPad not run.
 - **Device loss on hardware never observed.** Recovery has been exercised by simulation only.

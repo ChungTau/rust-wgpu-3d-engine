@@ -17,7 +17,10 @@ The Swift sources compile without warnings under strict concurrency checking (`c
 
 ## Building the XCFramework
 
-The package links the C ABI and the Rust code through a binary target, `WGPU3DEngineFFI`, at `build/WGPU3DEngineFFI.xcframework`. **That binary is not committed, and no prebuilt release exists yet**, so the package cannot be consumed by URL alone: clone the repository, build the XCFramework, and add the repository as a local package.
+The package links the C ABI and the Rust code through a binary target, `WGPU3DEngineFFI`:
+
+- **Release tags (`vX.Y.Z`, consumers):** tagged commits point `WGPU3DEngineFFI` at the checksummed `WGPU3DEngineFFI.xcframework.zip` attached to the GitHub release. No Rust toolchain is needed.
+- **`main` (contributors):** `Package.swift` on `main` uses the local path `build/WGPU3DEngineFFI.xcframework` (never committed), so changes to the Rust crates take effect as soon as you rebuild. Clone the repository and build it before running `swift build`, `swift test`, or opening an app that depends on the local checkout:
 
 ```sh
 git clone https://github.com/ChungTau/rust-wgpu-3d-engine
@@ -42,15 +45,35 @@ The script checks that the tools and Rust targets exist and tells you what to in
 
 | Slice | Contents | Stripped size (release) |
 |---|---|---:|
-| `ios-arm64` | iOS devices | 19.6 MiB |
-| `ios-arm64_x86_64-simulator` | iOS simulator, arm64 and x86_64 | 38.5 MiB |
-| `macos-arm64` | macOS on Apple silicon, for `swift build` / `swift test` rather than for shipping Mac apps | 19.5 MiB |
+| `ios-arm64` | iOS devices | 19.7 MiB |
+| `ios-arm64_x86_64-simulator` | iOS simulator, arm64 and x86_64 | 38.7 MiB |
+| `macos-arm64` | macOS on Apple silicon, for `swift build` / `swift test` rather than for shipping Mac apps | 19.6 MiB |
 
-The `x86_64` simulator slice is built; it has not been run (see [verification.md](verification.md)).
+The `x86_64` simulator slice is built; it has not been run (see [verification.md](verification.md)). Each XCFramework also carries `LICENSES/` (`LICENSE-MIT`, `LICENSE-APACHE` and `THIRD-PARTY-LICENSES.txt`).
 
 ## Adding the package to an app
 
-In Xcode: *File > Add Package Dependencies > Add Local...*, choose the repository folder, and add the `WGPU3DEngine` product to your app target. In a `Package.swift`:
+**Using a release tag by URL (recommended for apps):**
+
+In Xcode: *File > Add Package Dependencies...*, enter `https://github.com/ChungTau/rust-wgpu-3d-engine`, and choose a version rule (while pre-1.0, prefer *Up to Next Minor Version* from `0.1.0`). In a `Package.swift`:
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/ChungTau/rust-wgpu-3d-engine", .upToNextMinor(from: "0.1.0")),
+],
+targets: [
+    .target(name: "MyApp", dependencies: [
+        .product(name: "WGPU3DEngine", package: "rust-wgpu-3d-engine"),
+    ]),
+]
+```
+
+> [!NOTE]
+> Always depend on a version tag, never `branch: "main"`. On `main`, `Package.swift` references a local `build/WGPU3DEngineFFI.xcframework` path that only exists after running `tools/build/build-xcframework.sh`. Because the package is pre-1.0, minor versions may contain breaking changes, so prefer `.upToNextMinor(from:)` over `from:`. The `macos-arm64` slice is Apple silicon only (for `swift build` / `swift test`, not shipping macOS apps).
+
+**Using a local checkout (contributors working on Rust):**
+
+Run `tools/build/build-xcframework.sh` first, then in Xcode use *File > Add Package Dependencies > Add Local...* and choose the repository folder, or in `Package.swift`:
 
 ```swift
 dependencies: [
@@ -77,6 +100,8 @@ targets:
       - package: WGPU3DEngine
         product: WGPU3DEngine
 ```
+
+**Cutting a release (maintainers):** `tools/release/prepare-release.sh <VERSION>` builds the reproducible zip, computes its SHA-256 checksum, and rewrites the `BEGIN/END binary-target` block in `Package.swift` for a detached tag-only commit. Never move or re-push a published tag (fix mistakes with a new patch release), push the tag and create the GitHub release back-to-back so the asset URL does not 404, and upload the exact zip whose checksum is in the manifest. After publishing, verify with `tools/release/verify-release.sh <VERSION>`.
 
 The package links `Metal`, `CoreGraphics`, `Foundation` and `QuartzCore` itself. To let ProMotion iPhones present above 60 Hz, add `CADisableMinimumFrameDurationOnPhone` (true) to the app's Info.plist and ask for it with `preferredFrameRateRange`.
 
