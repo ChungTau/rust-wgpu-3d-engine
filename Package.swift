@@ -27,9 +27,13 @@ let package = Package(
     ],
     targets: [
         // The C ABI (`include/w3d_engine.h`) and the Rust static library, one slice per platform.
-        // BEGIN binary-target: on `main` this is the locally built XCFramework; tagged
-        // releases replace this block with the release download (tools/release/prepare-release.sh).
-        .binaryTarget(name: "WGPU3DEngineFFI", path: "build/WGPU3DEngineFFI.xcframework"),
+        // BEGIN binary-target: release v0.1.1, the XCFramework attached to the GitHub release.
+        // Written by tools/release/prepare-release.sh; on `main` this block is the local build.
+        .binaryTarget(
+            name: "WGPU3DEngineFFI",
+            url: "https://github.com/ChungTau/rust-wgpu-3d-engine/releases/download/v0.1.1/WGPU3DEngineFFI.xcframework.zip",
+            checksum: "e9bb16be7dc17bc4b578b03e843e7064d0b05020db0a74e3be96e148e5beedb0"
+        ),
         // END binary-target
         .target(
             name: "WGPU3DEngine",
