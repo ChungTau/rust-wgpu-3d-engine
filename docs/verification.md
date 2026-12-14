@@ -35,8 +35,9 @@ Dated 2026-12-15. This is a record of what the maintainers ran, on the machines 
 | x86_64 simulator slice at run time | NOT RUN (built only) |
 | Intel Macs | NOT RUN |
 | Linux, Windows, Android, Web at run time | NOT RUN |
-| GitHub Actions workflow | PASS on the first push, except the advisory check (see below) |
+| GitHub Actions workflow | PASS on `main` (including `MSRV (Rust 1.87)` on macOS and Ubuntu), except the advisory check (see below) |
 | MSRV 1.87 | PASS: `cargo check` (`--locked`) on 1.87.0 for macOS, `x86_64-unknown-linux-gnu`, `aarch64-apple-ios` and the `gltf` feature, plus `W3D_REQUIRE_GPU=1 cargo +1.87.0 test --workspace --locked` (453 tests, 0 failures) |
+| `v0.1.0` release consumption (URL) | PASS: asset checksum, clean SwiftPM URL consumer (`macOS` run + `iOS Simulator` build) and anonymous tag clone |
 
 The simulator, device and Swift results in the sections below were initially recorded before the renderer API change of the same day (see [CHANGELOG.md](../CHANGELOG.md)); the Rust, MSRV, Swift, XCFramework, simulator self-test and physical device self-test suites were re-run after the API changes and submodule split under [Re-run after the API changes](#re-run-after-the-api-changes).
 
@@ -65,7 +66,7 @@ The workspace declares `rust-version = "1.87"`. It was checked with a Rust 1.87.
 - `cargo check -p engine-ffi --target aarch64-apple-ios` passed;
 - `W3D_REQUIRE_GPU=1 cargo +1.87.0 test --workspace --locked` passed on macOS with real Metal after the renderer API change and submodule split (453 tests, 0 failures).
 
-Nothing was run on 1.87.0 on Linux. The CI workflow has an `msrv` job that runs the workspace check and the `gltf` check with `--locked` on macOS and Ubuntu; it was added after the first workflow run recorded below, and has not run yet.
+Nothing was run on 1.87.0 on Linux. The CI workflow's `msrv` job (`cargo +1.87.0 check --workspace --all-targets --locked` and `--features gltf --locked`) passed on both `ubuntu-latest` and `macos-latest`.
 
 ### Cross-compilation
 
@@ -108,9 +109,17 @@ Re-run on 2026-12-15 after the renderer API changes, MSRV pins, submodule split 
 - **Swift package:** `swift build && swift test` on macOS passed (19 tests, 0 failures); `xcodebuild test` on the iPhone 18 Pro simulator (iOS 27.0) passed (19 tests, 0 failures, with the documented Thread Performance Checker warning).
 - **iOS demo (simulator and physical device):** Simulator Debug build, generic iOS Release build (`CODE_SIGNING_ALLOWED=NO`), and simulator `--self-test` passed (`W3D-SELFTEST PASS`, 13 steps in 9.12 s; `commitsAfterClose` 0, `commitsOutsideSections` 0, `createdAfterClose` 0, `unseen` 0, `forwarded` 0, `surfacesRetained` 0, `deviceLosses` 0, `buffersErrored` 0, `surfacesDropped` 5). On the physical iPhone 18 Pro (iOS 27.2.1, Debug build), `--self-test` passed (`W3D-SELFTEST PASS`, 13 steps in 9.50 s) followed by 48.00 s of steady continuous rendering at 120.0 fps and 7.00 command buffers per frame (`commitsAfterClose` 0, `commitsOutsideSections` 0, `createdAfterClose` 0, `unseen` 0, `forwarded` 0, `handlerFailures` 0, `surfacesRetained` 0, `deviceLosses` 0, `buffersErrored` 0, `surfacesDropped` 5 across 44 744 committed command buffers and 6 071 presented frames). Manual background/foreground, lock/unlock and rotation sessions were not re-run after the API changes and remain as recorded above.
 
+### Release verification (v0.1.0)
+
+Verified from outside after publishing tag `v0.1.0` and the GitHub release:
+
+- **Asset checksum:** downloading `WGPU3DEngineFFI.xcframework.zip` from the `v0.1.0` GitHub release and running `swift package compute-checksum` produced `7e8664711101807ba2ff19a82e682fb71b312ffd1e76f9d2d9be210afba2640e`, matching `Package.swift` at tag `v0.1.0`.
+- **Clean consumer (`tools/release/verify-release.sh 0.1.0`):** with an isolated SwiftPM cache and `.package(url: "https://github.com/ChungTau/rust-wgpu-3d-engine", exact: "0.1.0")`, `swift run` on macOS printed `OK 0.1.0` and `xcodebuild -scheme ReleaseCheck -destination 'generic/platform=iOS Simulator' build` succeeded.
+- **Anonymous clone:** `GIT_TERMINAL_PROMPT=0 git -c credential.helper= clone --branch v0.1.0 --depth 1 https://github.com/ChungTau/rust-wgpu-3d-engine.git` succeeded and confirmed the tag's `Package.swift` carries the release URL and checksum.
+
 ## Continuous integration
 
-The workflow ran on the first push to `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, and the `cargo-deny` licence, ban and source checks all passed. The separate GPU job passed on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests ran there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.
+The workflow ran on `main` (most recently after the `v0.1.0` documentation updates). Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and the `cargo-deny` licence, ban and source checks all passed. The separate GPU job passed on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests ran there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.
 
 The `cargo-deny` advisory check failed, as expected: `ttf-parser` 0.25.1 is flagged as unmaintained (RUSTSEC-2026-0192). It is a transitive dependency of `winit`, which only the desktop examples use; the engine crates do not depend on it. The check is kept visible and does not block the workflow.
 
