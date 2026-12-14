@@ -11,7 +11,9 @@ A SwiftUI app that shows the engine through the `WGPU3DEngine` Swift package:
   counters, and buttons for the render mode (continuous / on demand), the animation and
   detaching / re-attaching the engine view.
 
-![iOS demo in the simulator](../../docs/images/ios-demo-simulator.png)
+<img src="../../docs/images/ios-demo-simulator.png" width="240" alt="iOS demo in the simulator">
+
+iOS simulator screenshot. Integration guide: [docs/swift-integration.md](../../docs/swift-integration.md); what was run on simulator and device: [docs/verification.md](../../docs/verification.md).
 
 ## Build
 

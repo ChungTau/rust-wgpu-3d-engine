@@ -103,7 +103,7 @@ This section describes `engine-ios`. The host is a process-wide singleton: one r
 6. **Failures stop.** A lost device is rebuilt once per process; a second loss is a failure. A lost surface is recreated at most twice per activation, with backoff. A missing drawable is retried a bounded number of times. The halt level only gets worse, except for a quarantine that ends when its late buffers finish.
 7. **Panics are contained.** A panic on the UI side or in a painter does not unwind through GPU state: the host reports a halt and stops. The crate refuses to build with `panic = "abort"`.
 
-These are properties of the code and its tests with injected time and with a window-less `CAMetalLayer` on macOS. They are not evidence of how iOS behaves when a real app resigns or enters the background; see [swift-integration.md](swift-integration.md) for what has been verified on simulator and device.
+These are properties of the code and its tests with injected time and with a window-less `CAMetalLayer` on macOS. Those tests are not evidence of how iOS behaves when a real app resigns or enters the background; the runs on the iOS simulator and on a physical iPhone (background/foreground, lock/unlock, rotation) are recorded in [verification.md](verification.md), together with what has not been run.
 
 ### States and halts
 

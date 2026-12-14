@@ -13,6 +13,11 @@ The engine draws scenes and nothing else. A scene is plain data (meshes, texture
 
 The images are output of the examples (960x640).
 
+<p>
+  <img src="docs/images/ios-demo-simulator.png" width="240" alt="iOS demo app running in the iOS simulator">
+  <br>iOS simulator screenshot of the demo app in <a href="examples/ios-demo">examples/ios-demo</a>.
+</p>
+
 ## Features
 
 - **Scene model**: a device-free, `Send` `Scene` with generational handles. Stale handles are rejected, never reused for another resource.
@@ -39,10 +44,10 @@ Shadows, physically based shading, skinning and post-processing effects are not 
 | [`engine-render`](crates/engine-render) | The wgpu renderer: `Scene`, `Renderer`, `UploadQueue`, `Material`, frame hooks, `FullscreenPass`, `ComputeTask`, `OffscreenTarget`, `GpuContext`, `RenderSurface` and the `Engine` facade. Shaders live in [`shaders/`](shaders). |
 | [`engine-ios`](crates/engine-ios) | Threaded surface host for Apple platforms: render thread, admission gate, observed Metal command queue, device-loss handling, the `Painter` trait and a painter that draws an `engine-render` scene. |
 | [`engine-ffi`](crates/engine-ffi) | C ABI (`w3d_*`) over the host, declared in [`include/w3d_engine.h`](include/w3d_engine.h). |
-| Swift package | Swift wrapper over the C ABI. |
+| [Swift package](Package.swift) | `WGPU3DEngine`: Swift wrapper over the C ABI, with SwiftUI and UIKit views ([`swift/`](swift)). |
 | [`examples`](examples) | Desktop examples and the benchmark tool (not published). |
 
-Dependency direction: `engine-core` <- `engine-render` <- `engine-ios` <- `engine-ffi` <- Swift package. Status of the C ABI and the Swift package, and the integration steps, are in [docs/swift-integration.md](docs/swift-integration.md). The layering is explained in [docs/architecture.md](docs/architecture.md).
+Dependency direction: `engine-core` <- `engine-render` <- `engine-ios` <- `engine-ffi` <- Swift package. The C ABI and the Swift package, and the integration steps, are in [docs/swift-integration.md](docs/swift-integration.md). The layering is explained in [docs/architecture.md](docs/architecture.md).
 
 The crates are not published on crates.io; use them as git or path dependencies (see [docs/getting-started.md](docs/getting-started.md)).
 
@@ -78,6 +83,27 @@ fn main() -> Result<(), RenderError> {
 
 A windowed program with winit is in [docs/getting-started.md](docs/getting-started.md).
 
+### iOS / Swift
+
+The engine is available to Swift apps through the `WGPU3DEngine` package, which wraps the C ABI. There is no prebuilt binary yet, so build the XCFramework locally and add the checkout as a local package:
+
+```sh
+tools/build/build-xcframework.sh     # needs Xcode and the Rust iOS targets
+```
+
+Then add the repository folder as a local Swift package in Xcode and show a scene:
+
+```swift
+let engine = try Engine()
+let mesh = try engine.makeMesh(.box(width: 1, height: 1, depth: 1))
+let material = try engine.makeMaterial(.lit(color: [0.8, 0.3, 0.2, 1]))
+_ = try engine.makeNode(mesh: mesh, material: material)
+try engine.setOrbit(target: [0, 0, 0], distance: 4, yaw: 0.6, pitch: 0.4)
+// SwiftUI: EngineView(engine: engine)    UIKit: EngineUIView(engine: engine)
+```
+
+Requirements, a full SwiftUI and UIKit example, lifecycle rules and the C ABI are in [docs/swift-integration.md](docs/swift-integration.md). A working app is in [`examples/ios-demo`](examples/ios-demo).
+
 ## Examples
 
 All examples are in [`examples/`](examples) and run with `cargo run -p engine-examples --bin <name>`. The windowed examples accept `--frames N` (present N frames, print a summary, exit), `--screenshot PATH`, `--size WxH` and `--help`; `offscreen-rendering` and `benchmark` have their own options. The per-example READMEs list the rest.
@@ -97,8 +123,8 @@ All examples are in [`examples/`](examples) and run with `cargo run -p engine-ex
 | Platform | Backend | Status |
 |---|---|---|
 | macOS | Metal | Verified by the automated tests (including the GPU tests) and by running every example. Run on Apple silicon; Intel Macs have not been tried. |
-| iOS simulator | Metal | See [docs/swift-integration.md](docs/swift-integration.md) |
-| iOS device | Metal | See [docs/swift-integration.md](docs/swift-integration.md) |
+| iOS simulator | Metal | Demo app and Swift package tests run on an iPhone 18 Pro simulator (iOS 27.0, arm64). The x86_64 simulator slice is built but not run. See [docs/verification.md](docs/verification.md). |
+| iOS device | Metal | Demo app self-test, background/foreground cycles, lock/unlock and rotation run on an iPhone 18 Pro (iOS 27.2.1); the binaries target iOS 15.0, but iOS versions below 27 and iPad have not been run. See [docs/verification.md](docs/verification.md). |
 | Linux | Vulkan | Compiles (`cargo check`); not runtime-tested |
 | Windows | DirectX 12 | Not tested |
 | Android | Vulkan | Not tested |
@@ -117,7 +143,8 @@ CI also runs `cargo check -p engine-core --target wasm32-unknown-unknown`, which
 | [docs/resource-lifecycle.md](docs/resource-lifecycle.md) | Handles, CPU copies and GPU realisation, deferred uploads, device loss, trimming, and the Apple surface lifecycle guarantees. |
 | [docs/coordinate-systems.md](docs/coordinate-systems.md) | Handedness, axes, depth range, winding, matrices, colour spaces, conversion from other conventions. |
 | [docs/performance.md](docs/performance.md) | Performance-relevant design decisions and measured results. |
-| [docs/swift-integration.md](docs/swift-integration.md) | C ABI and Swift package integration. |
+| [docs/swift-integration.md](docs/swift-integration.md) | C ABI and Swift package integration: building the XCFramework, SwiftUI and UIKit examples, scene API, lifecycle, diagnostics, the demo app, troubleshooting. |
+| [docs/verification.md](docs/verification.md) | Dated record of what was run, on which machines, with PASS / NOT RUN status. |
 | [docs/roadmap.md](docs/roadmap.md) | Known limitations and candidate next steps. |
 | [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) | Project policy files. |
 

@@ -134,7 +134,7 @@ Scenes are edited from the UI thread through a `SceneClient`. The client allocat
 - **Mathematics.** Column-major `float[16]` matrices, right-handed, +Y up, camera looking down -Z, radians, linear RGBA colours (unless a parameter says sRGB), screen positions in pixels with a top-left origin.
 - **Versioning.** `w3d_abi_version()` returns the revision of the linked library; compare it with `W3D_ABI_VERSION` before calling anything else.
 
-The status of the ABI implementation and of the Swift package is in [swift-integration.md](swift-integration.md).
+Using the ABI directly, and the Swift package built on it, are described in [swift-integration.md](swift-integration.md).
 
 ## Extension points
 

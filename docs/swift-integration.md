@@ -1,0 +1,353 @@
+# Swift and C integration
+
+The engine is usable from Swift through the `WGPU3DEngine` Swift package, which wraps the C ABI in [`include/w3d_engine.h`](../include/w3d_engine.h). Non-Swift hosts can call the C ABI directly (see [The C ABI](#the-c-abi)). What has been run and on what is recorded in [verification.md](verification.md); this page says what to do, not what was proven.
+
+Contents: [Requirements](#requirements), [Building the XCFramework](#building-the-xcframework), [Adding the package](#adding-the-package-to-an-app), [SwiftUI](#minimal-swiftui-app), [UIKit](#minimal-uikit-view-controller), [Scene API tour](#scene-api-tour), [Threading](#threading), [Lifecycle](#lifecycle), [Diagnostics](#diagnostics), [The C ABI](#the-c-abi), [The demo app](#the-demo-app), [Troubleshooting](#troubleshooting).
+
+## Requirements
+
+| | |
+|---|---|
+| Xcode, Swift | Built and tested with Xcode 27.2 and Swift 6.4.2. The package manifest declares `swift-tools-version: 5.9`; toolchains other than the one above have not been tried. |
+| Rust | The toolchain pinned in [`rust-toolchain.toml`](../rust-toolchain.toml) (installed by rustup on first use). It lists the three iOS targets `aarch64-apple-ios`, `aarch64-apple-ios-sim` and `x86_64-apple-ios`. The macOS slice also needs `aarch64-apple-darwin`, which is the host target on an Apple silicon Mac. |
+| Deployment targets | iOS 15.0 and macOS 12.0 (declared in `Package.swift`, and the default of the build script). Verified by building: the device binary reports `minos 15.0`. The lowest OS version on which anything was actually run is iOS 27; running on iOS 15 to 26 is untested. |
+| Hardware | An Apple silicon Mac to build. The macOS slice is arm64 only. |
+
+The Swift sources compile without warnings under strict concurrency checking (`complete`) and in Swift 6 language mode.
+
+## Building the XCFramework
+
+The package links the C ABI and the Rust code through a binary target, `WGPU3DEngineFFI`, at `build/WGPU3DEngineFFI.xcframework`. **That binary is not committed, and no prebuilt release exists yet**, so the package cannot be consumed by URL alone: clone the repository, build the XCFramework, and add the repository as a local package.
+
+```sh
+git clone https://github.com/ChungTau/rust-wgpu-3d-engine
+cd rust-wgpu-3d-engine
+tools/build/build-xcframework.sh
+```
+
+Options (`tools/build/build-xcframework.sh --help` prints them):
+
+| Option | Effect |
+|---|---|
+| `--release` | Optimised build (default). |
+| `--debug` | Debug build, no stripping. |
+| `--ios-only` | Skip the macOS slice. Without the macOS slice, `swift build` and `swift test` cannot run on the Mac. |
+| `--deployment-target X.Y` | Minimum iOS version of the Rust code (default 15.0, or `IPHONEOS_DEPLOYMENT_TARGET`). |
+| `--no-strip` | Keep debug symbols in release builds. |
+| `--zip` | Also write `build/WGPU3DEngineFFI.xcframework.zip` and print its SwiftPM checksum. |
+
+Environment: `CARGO_TARGET_DIR` (default `<repo>/target`) and `MACOSX_DEPLOYMENT_TARGET` (default 12.0).
+
+The script checks that the tools and Rust targets exist and tells you what to install if not. Slices of the result:
+
+| Slice | Contents | Stripped size (release) |
+|---|---|---:|
+| `ios-arm64` | iOS devices | 19.6 MiB |
+| `ios-arm64_x86_64-simulator` | iOS simulator, arm64 and x86_64 | 38.5 MiB |
+| `macos-arm64` | macOS on Apple silicon, for `swift build` / `swift test` rather than for shipping Mac apps | 19.5 MiB |
+
+The `x86_64` simulator slice is built; it has not been run (see [verification.md](verification.md)).
+
+## Adding the package to an app
+
+In Xcode: *File > Add Package Dependencies > Add Local...*, choose the repository folder, and add the `WGPU3DEngine` product to your app target. In a `Package.swift`:
+
+```swift
+dependencies: [
+    .package(path: "../rust-wgpu-3d-engine"),
+],
+targets: [
+    .target(name: "MyApp", dependencies: [
+        .product(name: "WGPU3DEngine", package: "rust-wgpu-3d-engine"),
+    ]),
+]
+```
+
+With [xcodegen](https://github.com/yonaskolb/XcodeGen), as the [demo](../examples/ios-demo/project.yml) does:
+
+```yaml
+packages:
+  WGPU3DEngine:
+    path: ../..
+targets:
+  MyApp:
+    type: application
+    platform: iOS
+    dependencies:
+      - package: WGPU3DEngine
+        product: WGPU3DEngine
+```
+
+The package links `Metal`, `CoreGraphics`, `Foundation` and `QuartzCore` itself. To let ProMotion iPhones present above 60 Hz, add `CADisableMinimumFrameDurationOnPhone` (true) to the app's Info.plist and ask for it with `preferredFrameRateRange`.
+
+On macOS the package builds and its tests run, but `EngineView` and `EngineUIView` are UIKit-only, and no AppKit view wrapper is provided. `Engine`, `EngineHost` and `Engine.tick(layer:view:)` are available there.
+
+## Minimal SwiftUI app
+
+```swift
+import SwiftUI
+import simd
+import WGPU3DEngine
+
+@MainActor
+final class SceneModel: ObservableObject {
+    let engine: Engine?
+    let cube: Node?
+    @Published var error: String?
+
+    init() {
+        do {
+            let engine = try Engine()
+            try engine.setClearColor([0.05, 0.05, 0.07, 1])
+            try engine.setDirectionalLight(direction: [-0.4, -1, -0.3], intensity: 2)
+            try engine.setAmbientLight(color: [0.4, 0.45, 0.5], intensity: 0.4)
+            try engine.setPerspective(fovY: 50 * .pi / 180, near: 0.1, far: 100)
+            try engine.setOrbit(target: [0, 0, 0], distance: 4, yaw: 0.6, pitch: 0.4)
+            let mesh = try engine.makeMesh(.box(width: 1, height: 1, depth: 1))
+            let material = try engine.makeMaterial(.lit(color: [0.8, 0.3, 0.2, 1]))
+            cube = try engine.makeNode(mesh: mesh, material: material)
+            self.engine = engine
+        } catch {
+            self.engine = nil
+            self.cube = nil
+            self.error = "\(error)"
+        }
+    }
+
+    func spin(_ time: Double) {
+        guard let engine, let cube else { return }
+        let c = Float(cos(time)), s = Float(sin(time))
+        let rotationY = simd_float4x4(columns: ([c, 0, -s, 0], [0, 1, 0, 0],
+                                                [s, 0, c, 0], [0, 0, 0, 1]))
+        try? engine.setTransform(rotationY, of: cube)
+    }
+}
+
+@main
+struct CubeApp: App {
+    @StateObject private var model = SceneModel()
+
+    var body: some Scene {
+        WindowGroup {
+            if let engine = model.engine {
+                EngineView(engine: engine)
+                    .cameraControls(true)
+                    .onFrame { [model] frame in model.spin(frame.timestamp) }
+                    .ignoresSafeArea()
+            } else {
+                Text(model.error ?? "No engine")
+            }
+        }
+    }
+}
+```
+
+This is a sketch assembled from the package API and the structure of the demo ([`ContentView.swift`](../examples/ios-demo/Sources/ContentView.swift), [`DemoModel.swift`](../examples/ios-demo/Sources/DemoModel.swift), [`DemoScene.swift`](../examples/ios-demo/Sources/DemoScene.swift)); the demo itself is what has been built and run. Keep the `Engine` alive for as long as the view is shown.
+
+## Minimal UIKit view controller
+
+```swift
+import UIKit
+import WGPU3DEngine
+
+final class CubeViewController: UIViewController {
+    private var engine: Engine?
+    private var engineView: EngineUIView?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        do {
+            let engine = try Engine()
+            try engine.setPerspective(fovY: 50 * .pi / 180, near: 0.1, far: 100)
+            try engine.setOrbit(target: [0, 0, 0], distance: 4, yaw: 0.6, pitch: 0.4)
+            let mesh = try engine.makeMesh(.box(width: 1, height: 1, depth: 1))
+            let material = try engine.makeMaterial(.lit(color: [0.8, 0.3, 0.2, 1]))
+            _ = try engine.makeNode(mesh: mesh, material: material)
+
+            let view = EngineUIView(engine: engine)
+            view.frame = self.view.bounds
+            view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.onStateChange = { state in print(state.surfaceState, state.refusal) }
+            self.view.addSubview(view)
+            self.engine = engine
+            self.engineView = view
+        } catch {
+            print("engine setup failed: \(error)")
+        }
+    }
+}
+```
+
+`EngineUIView` ticks the engine from a display link, opens a surface on its layer once the app is active, the view is in a window and sized, and detaches the surface when the view leaves its window. Call `tearDown()` before discarding a view that is still in a window.
+
+## Scene API tour
+
+All scene calls are methods of `Engine`. They validate their arguments before returning and throw `EngineError`; the render thread applies the change before the next frame. In on-demand mode every successful change also wakes the hosting views, so one frame follows.
+
+**Meshes.** `makeMesh(_ primitive:)` creates a procedural mesh: `.triangle`, `.quad`, `.plane`, `.box`, `.sphere`, `.cylinder`, `.torus`. `makeMesh(vertices: [StandardVertex], indices:usage:)` takes the standard layout (location 0 position, 1 normal, 2 uv, 3 colour). Custom vertex layouts go through `makeMesh(vertices:attributes:indices:topology:usage:)`, which accepts an array of trivial structs (or raw bytes or `Data`) and a `[VertexAttribute]`. A `.float32x3` position at location 0 is required; locations 0...10 are available and 11...15 belong to instance data:
+
+```swift
+struct FieldVertex { var x, y, z, weight: Float }
+
+let mesh = try engine.makeMesh(
+    vertices: vertices,
+    attributes: [
+        VertexAttribute(.position, format: .float32x3, offset: 0, shaderLocation: 0),
+        VertexAttribute(.custom(id: 1), format: .float32,
+                        offset: MemoryLayout<FieldVertex>.offset(of: \.weight) ?? 12,
+                        shaderLocation: 5),
+    ],
+    indices: .uint32(indices), usage: .dynamic)
+```
+
+Use `usage: .dynamic` for meshes that will be rewritten with `updateVertices(of:startingAt:with:)`.
+
+**Textures.** `makeTexture(rgba8:width:height:options:)` takes RGBA8 pixels (rows top to bottom, no padding) as `Data` or a raw buffer. `makeTexture(cgImage:options:)` converts a `CGImage` to RGBA8 in sRGB. `TextureOptions` sets `srgb`, `mipmaps`, `filter` and `addressMode`. Mip chains are generated on the CPU at creation.
+
+**Materials.** `makeMaterial(_ descriptor: MaterialDescriptor)`. The built-in kinds are `.unlit(color:texture:)` and `.lit(color:texture:)` (Lambert: one directional light plus ambient). A descriptor also carries up to four textures and four storage buffers, `blend` (`.opaque`, `.alpha`, `.premultiplied`, `.additive`), `cull`, `depthTest` and `depthWrite`. `setColor(_:of:)` changes a built-in material's colour afterwards.
+
+**Custom WGSL and storage buffers.** `makeShader(wgsl:name:)` validates the source before returning and throws `EngineError` with code `.shaderError` and the diagnostic otherwise. The engine prepends nothing: start the source with `ShaderSource.prelude`, the prelude custom shaders are compiled with (frame globals, instance inputs, helpers). A custom material takes a uniform block of at most 256 bytes (a multiple of 16) in `@group(1) @binding(0)` and up to four read-only application storage buffers in bind group 2:
+
+```swift
+let buffer = try engine.makeStorageBuffer([SIMD4<Float>(0, 0, 0, 1)])
+let shader = try engine.makeShader(wgsl: ShaderSource.prelude + mySource, name: "field")
+var descriptor = MaterialDescriptor.custom(
+    shader: shader, parameters: SIMD4<Float>(1, 1, 1, 1), buffers: [buffer])
+descriptor.cull = .none
+let material = try engine.makeMaterial(descriptor)
+
+try engine.updateStorageBuffer(buffer, with: [SIMD4<Float>(time, 0, 0, 1)])  // every frame
+try engine.setParameters(SIMD4<Float>(1, 0.5, 0.5, 1), of: material)
+```
+
+The demo's [`DemoScene.swift`](../examples/ios-demo/Sources/DemoScene.swift) contains a complete custom shader that reads a storage buffer and a custom vertex attribute. Built-in shaders are `Shader.unlit` and `Shader.standard`.
+
+**Nodes and instancing.** `makeNode(mesh:material:transform:)`, then `setTransform`, `setTint`, `setVisible`, `setMaterial`. `setInstances(_:of:)` draws the node's mesh once per `Instance(transform:tint:)`, relative to the node's transform; an empty array returns the node to a single draw. Transforms are `simd_float4x4` (column-major). Instances with the same mesh and material are batched into one draw call.
+
+**Camera.** The world is right-handed with +Y up and the camera looks down -Z. `setPerspective(fovY:near:far:)`, `setOrthographic(height:near:far:)`, `lookAt(eye:target:up:)`. The orbit controller: `setOrbit(target:distance:yaw:pitch:)`, `setOrbitLimits`, `orbitRotate`, `orbitPan`, `orbitZoom`, `frameSphere(center:radius:)`. `screenRay(atPixel:)` returns a world-space `Ray` for picking. `orbitPan`, `frameSphere` and `screenRay` need the view's size and throw `.refused` before the first tick with a sized view.
+
+**Gestures.** `EngineUIView` and `EngineView` install built-in gestures that drive the orbit controller: one finger orbits, two fingers pan, pinch zooms. Turn them off with `.cameraControls(false)` (SwiftUI) or `cameraControls = false` (UIKit), and call the orbit methods yourself.
+
+**Lights and background.** `setDirectionalLight(direction:color:intensity:)`, `setAmbientLight(color:intensity:)`, `setClearColor(_:)`. Colours are linear.
+
+**Render modes.** `EngineHost.renderMode` is `.continuous` (a frame per display refresh) or `.onDemand` (a frame only when the scene changed or `requestFrame()` was called; an idle scene submits nothing and the display link pauses). It is process-wide. Choose the initial one with `HostConfiguration(renderMode:)`.
+
+**Per-frame updates.** `EngineView.onFrame { frame in ... }` and `EngineUIView.onFrame` run on the main thread once per tick, before the engine is ticked, so changes made there are drawn in that tick's frame. `FrameInfo` has `index`, `timestamp`, `targetTimestamp`, `deltaTime` and `hostTime`. In on-demand mode the display link pauses while the scene is idle, so a callback that animates must change the scene (which resumes it) or call `requestFrame()`.
+
+**Errors.** Every throwing method throws `EngineError`, with a `code` (`.invalidHandle`, `.invalidArgument`, `.wrongThread`, `.unsupported`, `.refused`, `.shaderError`, `.invalidData`, `.panic`, `.internal`), the library's `message` and the `rawStatus`. A handle that was destroyed, or belongs to another engine, throws `.invalidHandle`; it is never undefined behaviour. Problems that only the render thread can find (for example a device rejecting a pipeline) are queued; read them with `engine.drainErrors()`, which returns the messages oldest first. The demo polls it four times a second.
+
+**Cleanup.** `destroy(_:)` exists for every resource type. Releasing the last reference to an `Engine` destroys it and everything it owns; if one of its surfaces is still being retired, the destruction waits for the retirement.
+
+## Threading
+
+Everything in the package that talks to the library is `@MainActor`: `Engine`, `EngineHost`, `EngineView`, `EngineUIView`. The C ABI requires the UI thread (on iOS the main thread) and answers any other thread with `W3D_STATUS_WRONG_THREAD`, changing nothing. The exceptions that may be used from any thread are `EngineHost.abiVersion`, `headerABIVersion`, `version`, `now` and `verifyABI()`. Calls never block on the GPU, a drawable or the render thread. The engine has one render thread of its own, which applies scene changes in order before it encodes a frame.
+
+## Lifecycle
+
+**The package does this for you (iOS):**
+
+- `Engine.init` installs a process-wide lifecycle observer, once. On will-resign-active it closes GPU submission as the first statement, then reports the inactive phase; on did-enter-background it closes submission as the first statement, then reports the background phase; on will-enter-foreground it reports inactive; on did-become-active it reports active and wakes every view; memory warnings are forwarded. The observer seeds the host with the current application state when it is installed. Rendering restarts only after the app has been continuously active for a settle interval (50 ms by default).
+- When an `EngineUIView` leaves its window (or SwiftUI dismantles it), it detaches its surface as the very first step. The surface, with strong references to its view and engine, moves to a process-wide reaper: a main run loop timer that ticks the engine without a layer and polls `w3d_surface_destroy` until the render thread has dropped the surface after all of its GPU work finished. Only then is the layer released. Putting a view back opens a new surface after that.
+- Views pause their display link in on-demand mode while idle and resume it on scene changes, layout changes, `isHidden` changes and lifecycle events. Hiding an ancestor is not observed; call `setNeedsTick()` after showing it again.
+- `EngineHost.configure(_:)` is optional. If you use it, call it once, before creating views; a second call throws `.refused`. Otherwise the package configures defaults.
+
+**The app must not:**
+
+- set or read the layer's `drawableSize`, or otherwise drive the `CAMetalLayer` itself: the render thread owns it;
+- host two live engine views at the same time. Only one surface can be live per process. A second view waits (its `state.isWaitingForAnotherView` is true and its refusal is `.noView`) until the first view has left its window and its surface has retired; then it opens its own;
+- discard a view that is still in a window without `tearDown()`;
+- build the application with `panic = "abort"` in a Rust profile of its own (the host requires unwinding panics).
+
+If you drive the lifecycle yourself (a custom host, or macOS), see the doc comments of `EngineHost.close(_:)`, `setAppPhase(_:)`, `detach(_:)` and `destroy(_:)`, and [resource-lifecycle.md](resource-lifecycle.md#apple-surface-lifecycle) for the guarantees and the obligations.
+
+`EngineHost.onLifecycleEvent` and `onSurfaceEvent` report every lifecycle notification the observer handles and every surface opened, detached or retired, for logging. They must not call `close` or `setAppPhase`.
+
+## Diagnostics
+
+**`EngineHost.status`** (`HostStatus`): the current `surface` handle, `presented` (frames presented by it), `lastPresentNanoseconds`, `state` (`SurfaceState`: `none`, `opening`, `running`, `resizePending`, `surfaceLost`, `deviceLost`, `detaching`, `dropped`, `droppedWithError`, `retained`), `halt` and `live` (GPU submission is admitted). Only `Halt.none` renders; `quarantined`, `retained`, `failed` and `poisoned` are progressively worse.
+
+**`EngineHost.diagnostics`** (`Diagnostics?`, nil until the render thread has published): plain counters for checking the lifecycle guarantees. The ones to watch:
+
+| Counter | Meaning | Expected |
+|---|---|---|
+| `commitsAfterClose` | Command buffers committed after submission was closed | 0 |
+| `commitsOutsideSections` | Command buffers committed outside an admitted section | 0 |
+| `unseen` | Command buffers created on a thread the observer does not watch | 0 |
+| `forwarded` | Messages the observed queue forwarded without recording | 0 |
+| `createdAfterClose` | Command buffers created after submission was closed | 0 |
+| `handlerFailures` | Failures in the observer's completion handlers | 0 |
+| `surfacesRetained` | Surfaces kept for the rest of the process because completion could not be proven | 0 |
+| `buffersErrored` | Command buffers whose GPU work ended with an error | 0 |
+| `deviceLosses` | Lost devices | 0 in normal operation |
+
+The first four must stay 0 whatever the app does. `framesDropped` counts frames that were encoded but not admitted and so dropped uncommitted; that happens once at every resign and is not an error. The `last*` fields describe the most recently closed epoch (committed, scheduled, finished, timings, close reason) and let a test audit a background entry after the fact. `diagnostics.jsonString`, `status.jsonString` and `engine.stats.jsonString` give one line of JSON each.
+
+`engine.stats` (`EngineStats`) has per-engine counters: `framesEncoded`, `framesDropped`, `commandsApplied`, `errorsQueued`, `uploadBytesTotal`, and for the most recent frame `drawCalls`, `instances`, `triangles`, `nodesDrawn`, plus the MSAA `sampleCount` in use.
+
+## The C ABI
+
+The header [`include/w3d_engine.h`](../include/w3d_engine.h) is authoritative; it compiles as C99 and as C++, and is imported by Swift as the module `WGPU3DEngineFFI` (module map: [`include/module.modulemap`](../include/module.modulemap)). Its conventions:
+
+- **Threads.** Unless a function says otherwise it must be called on the UI thread: on iOS the main thread, elsewhere the first thread that calls into the host. A call from another thread changes nothing and returns `W3D_STATUS_WRONG_THREAD`. No function blocks on the GPU, on a drawable or on the render thread.
+- **Handles.** Opaque 64-bit values; 0 is never valid. A destroyed or unknown handle is rejected with `W3D_STATUS_INVALID_HANDLE`.
+- **Ownership.** The library copies every buffer it is given (vertices, indices, pixels, shader source, parameter blocks) once, before the call returns. Output parameters are written only when the call returns `W3D_STATUS_OK`, unless stated otherwise.
+- **Errors.** Functions return a `W3DStatus`. After a failure `w3d_last_error_message` describes it for the calling thread. A Rust panic never crosses the boundary; it is reported as `W3D_STATUS_PANIC`. Errors found later on the render thread are read with `w3d_engine_poll_error`.
+- **Mathematics.** Column-major `float[16]` matrices, right-handed, +Y up, camera looking down -Z, radians, linear RGBA colours unless stated, screen positions in pixels from the top-left corner.
+- **Versioning.** `w3d_abi_version()` returns the revision of the linked library (this header: `W3D_ABI_VERSION` 1). Compare before calling anything else; a mismatch means the header and the library do not belong together. `Engine.init` does this check in Swift.
+
+Calling sequence for a host that does not use the Swift package:
+
+1. Compare `w3d_abi_version()` with `W3D_ABI_VERSION`.
+2. Optionally `w3d_host_configure` (a second call is refused).
+3. Report the application phase with `w3d_host_app_phase` at launch and on every change. On will-resign-active and did-enter-background call `w3d_host_close` as the very first statement, then report the phase. Memory warnings go to `w3d_host_memory_warning`.
+4. `w3d_engine_create`, then create resources and nodes.
+5. On every display refresh call `w3d_engine_tick` with the view's `CAMetalLayer` and a `W3DViewState` (size in pixels, scale, in-window, hidden). A tick opens a surface when the conditions hold and reports it in `W3DTick.opened`; `wants_tick` says whether to keep ticking. Never change the layer's drawable size.
+6. When the view leaves its window, call `w3d_surface_detach` as the first statement, keep the view alive, and keep ticking.
+7. Poll `w3d_surface_destroy` on later ticks until it returns `W3D_DESTROY_RETIRED` or `W3D_DESTROY_RETIRED_WITH_ERROR`; `W3D_DESTROY_REFUSED` means the render thread has not dropped the surface yet.
+8. `w3d_engine_destroy` returns `W3D_STATUS_REFUSED` while a surface of the engine is not retired yet; retry later.
+
+The Swift package implements exactly this sequence in `EngineUIView`, `LifecycleObserver` and `SurfaceArbiter`; reading them is the quickest way to see it in code.
+
+## The demo app
+
+[`examples/ios-demo`](../examples/ios-demo) is a SwiftUI app that uses the package (scene, custom shader, storage buffer, instancing, gestures, an overlay of status and diagnostics, a self-test). Its [README](../examples/ios-demo/README.md) has the details. In short:
+
+```sh
+tools/build/build-xcframework.sh          # from the repository root
+cd examples/ios-demo
+xcodegen generate
+```
+
+Simulator:
+
+```sh
+xcodebuild -project WGPU3DDemo.xcodeproj -scheme WGPU3DDemo \
+    -destination 'platform=iOS Simulator,name=<simulator name>' -derivedDataPath build build
+xcrun simctl install booted build/Build/Products/Debug-iphonesimulator/WGPU3DDemo.app
+xcrun simctl launch --console-pty booted org.example.wgpu3d.demo --self-test
+```
+
+Device. The bundle identifier in the project is a placeholder and no team is set; pass your own on the command line:
+
+```sh
+xcodebuild -project WGPU3DDemo.xcodeproj -scheme WGPU3DDemo \
+    -destination 'platform=iOS,id=<device id>' -derivedDataPath build \
+    -allowProvisioningUpdates DEVELOPMENT_TEAM=<team id> \
+    PRODUCT_BUNDLE_IDENTIFIER=<your.bundle.id> build
+```
+
+Launch arguments: `--self-test` runs the 13-step automated self-test and prints `W3D-SELFTEST PASS {...}` or `W3D-SELFTEST FAIL {...}`; `--log-diagnostics` appends one JSON record per line to `Documents/w3d-diagnostics.jsonl` in the app's container and prints it to stdout with the prefix `W3D-DIAG ` (on by default in Debug builds); `--no-log-diagnostics` turns it off. The app enables file sharing, so the log is visible in the Files app and in Finder, or can be copied with `xcrun devicectl device copy from --domain-type appDataContainer ...`.
+
+## Troubleshooting
+
+**`no such module 'WGPU3DEngineFFI'`** (or a missing binary target path). The XCFramework has not been built: run `tools/build/build-xcframework.sh` from the repository root. `swift build` and `swift test` on the Mac additionally need the macOS slice, so do not pass `--ios-only`.
+
+**The build script reports missing Rust targets.** Install what it prints, for example `rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin`. It also needs `cargo`, `rustup`, `xcodebuild`, `xcrun`, `lipo` and `strip` on the path.
+
+**Signing errors when building the demo for a device.** The project ships with no development team and a placeholder bundle identifier. Pass `DEVELOPMENT_TEAM=<team id>` and `PRODUCT_BUNDLE_IDENTIFIER=<your.bundle.id>` (with `-allowProvisioningUpdates`), or set them in Xcode under *Signing & Capabilities*.
+
+**`EngineError` with code `.unsupported` mentioning ABI revisions.** The linked library and the header differ: rebuild the XCFramework from the same checkout.
+
+**A second engine view shows nothing.** Only one surface can be live per process; the second view waits until the first has left its window and its surface has retired (see [Lifecycle](#lifecycle)).
+
+**The view stays black.** Read `EngineUIView.state` (or the demo overlay): `refusal` says why no surface opened (`.unsettled`: the app has not been active long enough; `.noView`: not in a window, hidden, no size, or another view holds the surface; `.halted`: see `halt`), and `engine.drainErrors()` returns problems found on the render thread.

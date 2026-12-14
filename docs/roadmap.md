@@ -16,7 +16,7 @@ Not implemented today:
 ## Platform status
 
 - **macOS (Apple silicon):** verified by the automated tests, including the GPU tests, and by running every example. Intel Macs have not been tried.
-- **iOS simulator and device:** see [swift-integration.md](swift-integration.md). The lifecycle logic is covered by unit tests with injected time and by a window-less Metal layer on macOS, which is not evidence of behaviour on iOS itself.
+- **iOS simulator and device:** the demo app and the Swift package were run on an iPhone 18 Pro simulator (iOS 27.0) and on a physical iPhone 18 Pro (iOS 27.2.1), including background/foreground cycles, lock/unlock and rotation. See [verification.md](verification.md) for exactly what ran. Not run: iOS versions below 27 (the binaries target iOS 15.0), iPad, the x86_64 simulator slice at run time, a system-generated memory warning (only the API path) and a real device loss (only simulated, on macOS, never observed on hardware).
 - **Linux, Windows, Android, Web:** other platforms are not runtime-tested. Linux compiles (`cargo check` of the library crates); nothing has been run there, and the build uses wgpu, which supports those backends, but this project has not exercised them. `engine-core` also checks for `wasm32-unknown-unknown`.
 - **Not on crates.io.** Use a git dependency ([getting-started.md](getting-started.md#using-the-crates-as-dependencies)).
 - **MSRV.** `rust-version = 1.87` is declared in the workspace manifest, but CI builds with the pinned toolchain only; the declared MSRV is not checked.
@@ -26,6 +26,16 @@ Not implemented today:
 - **One attached surface per process.** The host has a single render thread and one attached generation. Two views cannot be shown at the same time.
 - **wgpu is pinned to an exact version (`=30.0.2`) in the Apple host.** The host depends on wgpu-hal internals: it substitutes an observing object for the Metal command queue that wgpu-hal uses, in order to prove GPU completion. Upgrading wgpu means redoing that integration. A checklist is at the top of `crates/engine-ios/src/observer.rs`, and a test fails unless the resolved wgpu version is the pinned one, so an accidental upgrade cannot pass CI unnoticed.
 - `panic = "unwind"` is required in the application's profile; the crate refuses `abort`.
+
+## Swift package and C ABI
+
+- **No prebuilt XCFramework release.** The binary is built locally with `tools/build/build-xcframework.sh` and is not committed, so the Swift package cannot be added by URL. A published, checksummed XCFramework and a URL-based package dependency are open.
+- **iOS 15 to 26 untested.** The deployment target is 15.0 (verified by building); the lowest OS version run is iOS 27.
+- **x86_64 simulator slice built, not run.** iPad not run.
+- **Device loss on hardware never observed.** Recovery has been exercised by simulation only.
+- **No AppKit view.** On macOS the package builds and its tests run, but `EngineView` and `EngineUIView` are UIKit-only; a macOS app must drive `Engine.tick(layer:view:)` itself.
+- **One live surface per process.** A second engine view waits until the first has left its window and retired its surface.
+- **7 command buffers per presented frame** are committed by the Apple host. All of them come from wgpu's submit and present paths ([performance.md](performance.md)); reducing the count needs a change in wgpu.
 
 ## Rough edges
 
@@ -43,5 +53,5 @@ These are behaviours that work as designed but are likely to surprise:
 
 ## Documentation and measurements
 
-- Performance numbers exist for one macOS machine only; iOS simulator and device numbers have not been measured ([performance.md](performance.md)).
-- The Swift package and C ABI are documented separately in [swift-integration.md](swift-integration.md).
+- Benchmark numbers exist for one macOS machine only; on iOS there are observations from the demo app's log, not benchmarks ([performance.md](performance.md)).
+- What has been run, and what has not, is in [verification.md](verification.md). The Swift package and C ABI are documented in [swift-integration.md](swift-integration.md).

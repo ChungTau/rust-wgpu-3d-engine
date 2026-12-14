@@ -93,8 +93,14 @@ Options: `--warmup N` (default 20), `--samples M` (150), `--cold-samples K` (10)
 
 ### iOS simulator
 
-Not measured yet.
+The simulator was used for functional verification only. No timings were taken.
 
 ### iOS device
 
-Not measured yet.
+These are observations from the demo app's diagnostics log on one iPhone 18 Pro (iOS 27.2.1, Debug build), not benchmarks. No benchmark was run on a device.
+
+- In continuous mode, the demo scene (8 draw calls, 79 instances, 9 786 triangles, MSAA 4) was presented at 120 frames per second (ProMotion), which is the display's refresh rate.
+- In on-demand mode an idle scene committed no command buffers.
+- In a session of about 4.3 minutes that included app switches, a lock and unlock and a rotation, 26 018 frames were presented and 182 126 command buffers were committed, with none ending in an error.
+
+> **7 command buffers per presented frame.** The Apple host commits 7 Metal command buffers for every presented frame, on macOS, in the simulator and on the device. All seven are created by wgpu 30.0.2 for one render pass, one set of uploads, one submit and one present: the render pass itself, wgpu-core's barrier buffer inserted before a pass, one buffer for all of the frame's queue writes (however many there are), a transition buffer per submitted command buffer, a signal buffer that ends the submit, a second, empty submit made at present time for the surface texture's transition, and the buffer that presents the drawable. None is created by this engine beyond the single render pass and the single upload step, so the count cannot be reduced without changing wgpu. Its cost was not measured.
