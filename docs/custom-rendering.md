@@ -230,6 +230,28 @@ scene.set_node_immediates(node, Some(ImmediateData::new(vec![0u8; 16])?))?;
 
 Immediate data has been run on Metal (macOS, the iOS simulator and an iPhone). Other backends that wgpu supports it on have not been tested with the engine.
 
+### Choosing between immediate data, tints, storage buffers and materials
+
+Immediate data costs one draw call per node. When many nodes share a mesh and material, the ways that keep them in one instanced draw are cheaper:
+
+- **Up to 16 bytes per node (a colour, four scalars):** use the node tint (`Node::tint`, `@location(15)` in the instance input). Nodes with the same mesh and material still merge.
+- **More per node, thousands of nodes:** put the data in a storage buffer and index it with `@builtin(instance_index)` from one instanced node.
+- **More than 16 bytes per node, up to a few thousand nodes, or nodes that draw separately anyway** (different meshes or materials): immediate data, with no buffer or indexing to manage.
+- **Avoid one material per node** for per-node values, especially values that change every frame.
+
+Measured with a scratch benchmark of N small quads sharing one mesh, each with its own colour (1280x1280 offscreen target, 4x MSAA, median of 200 frames after 20 warm-up frames, each frame waiting for the GPU, so the time includes the scene changes, encoding and GPU work). On an iPhone 18 Pro (iOS 27.2.1, release build):
+
+| N | Colours | Tint (1 draw) | Storage buffer (1 draw) | Immediate data (N draws) | Material per node (N draws) |
+|---|---|---|---|---|---|
+| 100 | changed every frame | 0.22 ms | 0.24 ms | 0.23 ms | 0.52 ms |
+| 1 000 | unchanged | 0.24 ms | 0.22 ms | 0.37 ms | 0.61 ms |
+| 1 000 | changed every frame | 0.22 ms | 0.22 ms | 0.38 ms | 4.27 ms |
+| 4 000 | changed every frame | 0.30 ms | 0.27 ms | 0.94 ms | 16.0 ms |
+| 10 000 | unchanged | 0.44 ms | 0.34 ms | 1.80 ms | 5.07 ms |
+| 10 000 | changed every frame | 0.48 ms | 0.45 ms | 2.00 ms | 42.3 ms |
+
+An Apple M5 Pro Mac (macOS 27.3) showed the same ordering (10 000 nodes changed every frame: 0.43, 0.38, 2.52 and 53.7 ms). These are synthetic scenes without lighting or large meshes, short runs without thermal monitoring; measure your own scene before relying on the numbers.
+
 ## Raw bind groups
 
 When four read-only buffers are not enough (uniform buffers, textures of your own, write access), build `@group(2)` yourself:
