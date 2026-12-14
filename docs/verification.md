@@ -141,7 +141,7 @@ Re-run on 2026-12-15 on macOS 27.3 after vendoring `wgpu-hal` 31.0.1 with the up
 - **XCFramework (`tools/build/build-xcframework.sh --release`):** `ios-arm64`, `ios-arm64_x86_64-simulator` (38.8 MiB) and `macos-arm64` (19.7 MiB) built, total 79 MiB, each with 56 exported `_w3d_` symbols and 0 local home-path strings.
 - **Swift package:** `swift build && swift test` on macOS passed (19 tests, 0 failures). `xcodebuild test` passed on the iPhone 18 Pro simulator (iOS 27.2) and on an iPhone 17 Pro simulator (iOS 26.5): 19 tests, 0 failures on each.
 - **iOS demo:** the simulator Debug build and the generic iOS Release build (`CODE_SIGNING_ALLOWED=NO`) succeeded. On the iPhone 18 Pro simulator (iOS 27.2), `--self-test` passed (`W3D-SELFTEST PASS`, 13 steps in 9.11 s, 253 presented frames, 4 568 committed command buffers; `commitsAfterClose` 0, `commitsOutsideSections` 0, `createdAfterClose` 0, `unseen` 0, `forwarded` 0, `surfacesRetained` 0, `deviceLosses` 0, `buffersErrored` 0).
-- **Physical device:** not re-run; the iPhone was not connected. The change is compiled only for simulator targets (`target_abi = "sim"`), so device binaries differ from the 31.0.1 device run above only in the version string.
+- **Physical iPhone 18 Pro (iOS 27.2.1, Debug build of the demo against the XCFramework published as `v0.1.1`, library version `0.1.1`):** `--self-test` passed (`W3D-SELFTEST PASS`, 13 steps in 9.39 s), followed by 48.00 s of steady continuous rendering on the same surface at 119.98 fps and 8.00 command buffers per frame (5 759 frames, 0 dropped in that window). Totals across the run: 6 195 presented frames, 52 120 committed command buffers, `commitsAfterClose` 0, `commitsOutsideSections` 0, `createdAfterClose` 0, `unseen` 0, `forwarded` 0, `handlerFailures` 0, `handlersAfterLetGo` 0, `surfacesRetained` 0, `deviceLosses` 0, `buffersErrored` 0, `admissionsRefused` 0, `surfacesDropped` 5 (0 with error), `halt` none. Manual background/foreground, lock/unlock and rotation sessions were not re-run.
 
 ### Release verification (v0.1.1)
 
@@ -175,4 +175,3 @@ Under `xcodebuild test` on the simulator, Xcode's Thread Performance Checker pri
 - Linux, Windows, Android and Web at run time.
 - Rust 1.87.0 on Linux beyond `cargo check`.
 - Manual background/foreground, lock/unlock and rotation sessions on the physical device after the API changes (the automated self-test and continuous run were re-run).
-- The physical device with the 0.1.1 binaries (the 31.0.1 device self-test above was run before the simulator fix, which does not change device code).
