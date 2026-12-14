@@ -36,19 +36,19 @@ Dated 2026-12-15. This is a record of what the maintainers ran, on the machines 
 | Intel Macs | NOT RUN |
 | Linux, Windows, Android, Web at run time | NOT RUN |
 | GitHub Actions workflow | PASS on the first push, except the advisory check (see below) |
-| MSRV 1.87 | PASS: `cargo check` on 1.87.0 for macOS, `x86_64-unknown-linux-gnu`, `aarch64-apple-ios` and the `gltf` feature; tests on 1.87.0 were run before the renderer API change (see below) |
+| MSRV 1.87 | PASS: `cargo check` (`--locked`) on 1.87.0 for macOS, `x86_64-unknown-linux-gnu`, `aarch64-apple-ios` and the `gltf` feature, plus `W3D_REQUIRE_GPU=1 cargo +1.87.0 test --workspace --locked` (453 tests, 0 failures) |
 
-The simulator, device and Swift results in this record predate the renderer API change of the same day (see [CHANGELOG.md](../CHANGELOG.md)). Their re-run is recorded under [Re-run after the API changes](#re-run-after-the-api-changes) when available.
+The simulator, device and Swift results in the sections below were initially recorded before the renderer API change of the same day (see [CHANGELOG.md](../CHANGELOG.md)); the Rust, MSRV, Swift, XCFramework, simulator self-test and physical device self-test suites were re-run after the API changes and submodule split under [Re-run after the API changes](#re-run-after-the-api-changes).
 
 ## Evidence
 
 ### Rust, macOS (real Metal)
 
-`W3D_REQUIRE_GPU=1 cargo test --workspace`: 448 tests, all passed.
+`W3D_REQUIRE_GPU=1 cargo test --workspace`: 453 tests, all passed.
 
-- engine-core: 137 unit tests and 5 doc tests.
+- engine-core: 137 unit tests (142 with `--features gltf`) and 5 doc tests.
 - engine-render: 64 unit tests, 39 GPU integration tests in 5 files (`gpu_api` 8, `gpu_custom` 8, `gpu_deferred_uploads` 1, `gpu_lifecycle` 10, `gpu_render` 12) and 1 doc test.
-- engine-ios: 175 unit tests and 1 real-Metal lifecycle scenario.
+- engine-ios: 180 unit tests and 1 real-Metal lifecycle scenario.
 - engine-ffi: 4 unit tests, 5 header-conformance tests and 1 real-Metal end-to-end test through the C ABI.
 - examples: 9 unit tests and 7 scene regression tests.
 
@@ -63,7 +63,7 @@ The workspace declares `rust-version = "1.87"`. It was checked with a Rust 1.87.
 - `cargo check --workspace --all-targets --locked` passed for macOS and for `x86_64-unknown-linux-gnu`;
 - `cargo check -p engine-examples --features gltf` passed;
 - `cargo check -p engine-ffi --target aarch64-apple-ios` passed;
-- the full test suite passed on macOS with real Metal on 1.87.0, before the renderer API change (437 tests at that point). After the API change the 1.87.0 runs were `cargo check` only; the 448-test run above used the pinned toolchain (1.98.1).
+- `W3D_REQUIRE_GPU=1 cargo +1.87.0 test --workspace --locked` passed on macOS with real Metal after the renderer API change and submodule split (453 tests, 0 failures).
 
 Nothing was run on 1.87.0 on Linux. The CI workflow has an `msrv` job that runs the workspace check and the `gltf` check with `--locked` on macOS and Ubuntu; it was added after the first workflow run recorded below, and has not run yet.
 
@@ -99,7 +99,14 @@ The built-in self-test passed (13 steps): reach running; 120 presented frames; o
 
 ### Re-run after the API changes
 
-Pending.
+Re-run on 2026-12-15 after the renderer API changes, MSRV pins, submodule split and release-tooling additions:
+
+- **Rust (1.98.1):** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p engine-examples --all-targets --features gltf -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, `cargo build --workspace --release` and `cargo check --workspace --all-targets --target x86_64-unknown-linux-gnu` all passed. `W3D_REQUIRE_GPU=1 cargo test --workspace` passed all 453 tests (including +5 recursive source-scan tests in `engine-ios`), and `cargo test -p engine-core --features gltf` passed 142 unit tests and 5 doc tests.
+- **MSRV (1.87.0, `--locked`):** `cargo +1.87.0 check --workspace --all-targets --locked` passed for macOS (0 warnings, 0 errors), `x86_64-unknown-linux-gnu`, `engine-examples --features gltf` and `engine-ffi --target aarch64-apple-ios`. `W3D_REQUIRE_GPU=1 cargo +1.87.0 test --workspace --locked` passed all 453 tests.
+- **Supply chain (`cargo deny check`):** `bans`, `licenses` and `sources` passed; `advisories` failed only on the known `RUSTSEC-2026-0192` (`ttf-parser` 0.25.1 via `winit`, examples only).
+- **XCFramework and release tooling:** `tools/build/build-xcframework.sh --release --zip` produced `ios-arm64` (19.7 MiB), `ios-arm64_x86_64-simulator` (38.7 MiB) and `macos-arm64` (19.6 MiB), total 79 MiB, archive 19.2 MiB, with 56 exported `_w3d_` symbols and 0 local home-path strings across all three slices and `THIRD-PARTY-LICENSES.txt`. Two builds produced identical SHA-256 checksums. `tools/release/verify-release.sh 0.1.0 --local-xcframework` passed on macOS (`swift run` -> `OK 0.1.0`) and `generic/platform=iOS Simulator` (`xcodebuild`). `shellcheck` is not installed (`NOT RUN`; `bash -n` passed on all four scripts).
+- **Swift package:** `swift build && swift test` on macOS passed (19 tests, 0 failures); `xcodebuild test` on the iPhone 18 Pro simulator (iOS 27.0) passed (19 tests, 0 failures, with the documented Thread Performance Checker warning).
+- **iOS demo (simulator and physical device):** Simulator Debug build, generic iOS Release build (`CODE_SIGNING_ALLOWED=NO`), and simulator `--self-test` passed (`W3D-SELFTEST PASS`, 13 steps in 9.12 s; `commitsAfterClose` 0, `commitsOutsideSections` 0, `createdAfterClose` 0, `unseen` 0, `forwarded` 0, `surfacesRetained` 0, `deviceLosses` 0, `buffersErrored` 0, `surfacesDropped` 5). On the physical iPhone 18 Pro (iOS 27.2.1, Debug build), `--self-test` passed (`W3D-SELFTEST PASS`, 13 steps in 9.50 s) followed by 48.00 s of steady continuous rendering at 120.0 fps and 7.00 command buffers per frame (`commitsAfterClose` 0, `commitsOutsideSections` 0, `createdAfterClose` 0, `unseen` 0, `forwarded` 0, `handlerFailures` 0, `surfacesRetained` 0, `deviceLosses` 0, `buffersErrored` 0, `surfacesDropped` 5 across 44 744 committed command buffers and 6 071 presented frames). Manual background/foreground, lock/unlock and rotation sessions were not re-run after the API changes and remain as recorded above.
 
 ## Continuous integration
 
@@ -120,4 +127,5 @@ Under `xcodebuild test` on the simulator, Xcode's Thread Performance Checker pri
 - The x86_64 simulator slice at run time.
 - Intel Macs.
 - Linux, Windows, Android and Web at run time.
-- Tests on Rust 1.87.0 after the renderer API change (only `cargo check` was run on 1.87.0 after it), and Rust 1.87.0 on Linux beyond `cargo check`.
+- Rust 1.87.0 on Linux beyond `cargo check`.
+- Manual background/foreground, lock/unlock and rotation sessions on the physical device after the API changes (the automated self-test and continuous run were re-run).
