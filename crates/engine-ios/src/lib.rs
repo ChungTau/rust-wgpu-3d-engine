@@ -187,3 +187,7 @@ pub use scene_painter::{ScenePainter, COMMANDS_PER_CALL, MAX_DEFERRED_BYTES};
 #[cfg(test)]
 #[path = "scan_tests.rs"]
 mod scan_tests;
+
+#[cfg(test)]
+#[path = "render_scan_tests.rs"]
+mod render_scan_tests;

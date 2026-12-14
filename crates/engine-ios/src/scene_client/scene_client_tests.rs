@@ -1,6 +1,13 @@
+//! The client and the inbox together: ids, validation, ordering, the error queue and requests.
+use super::ids::KIND_SHIFT;
 use super::*;
-use engine_core::glam::{Vec2, Vec3};
-use engine_core::{primitives, PixelFormat, VertexFormat, VertexLayout, VertexSemantic};
+use engine_core::glam::{Mat4, Vec2, Vec3};
+use engine_core::{
+    primitives, Camera, Color, ImageData, MeshData, PixelFormat, Projection, VertexFormat,
+    VertexLayout, VertexSemantic,
+};
+use engine_render::{InstanceTransform, MeshUsage, ResourceRetention, TextureOptions};
+use std::sync::atomic::Ordering;
 
 fn pair() -> (SceneInbox, SceneClient) {
     scene_channel(ResourceRetention::KeepCpuCopies)

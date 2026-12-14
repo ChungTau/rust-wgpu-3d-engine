@@ -49,6 +49,9 @@ pub(crate) struct Wgpu {
 }
 
 /// The devices kept, current and parked.
+// Used only by the assertion below, which Rust 1.87 does not count as a use: without this it
+// reports the alias as dead code. (Spelling the type out instead is too complex for clippy.)
+#[allow(dead_code)]
 type Kept<'a> = (
     &'a Option<ManuallyDrop<Device>>,
     &'a Vec<ManuallyDrop<Device>>,

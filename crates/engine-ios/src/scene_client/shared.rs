@@ -1,0 +1,139 @@
+//! What a client and its inbox share: [`SceneStats`] as published, the atomics behind them, and
+//! the bounded error queue that the render thread only ever `try_lock`s.
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use super::MAX_QUEUED_ERRORS;
+
+/// Counters of a scene drawn through the host, as last published by the render thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SceneStats {
+    /// Frames encoded, whether submitted or dropped.
+    pub frames_encoded: u64,
+    /// Encoded frames that were dropped instead of submitted.
+    pub frames_dropped: u64,
+    /// Commands applied to the scene.
+    pub commands_applied: u64,
+    /// Errors handed to the UI thread's queue.
+    pub errors_queued: u64,
+    /// Errors dropped because the queue was full.
+    pub errors_dropped: u64,
+    /// Bytes written to the GPU by admitted frames.
+    pub upload_bytes_total: u64,
+    /// Bytes of dropped frames that were kept and written with a later frame.
+    pub deferred_bytes_total: u64,
+    /// Draw calls of the last frame.
+    pub draw_calls: u32,
+    /// Instances of the last frame.
+    pub instances: u32,
+    /// Triangles of the last frame.
+    pub triangles: u64,
+    /// Nodes drawn by the last frame.
+    pub nodes_drawn: u32,
+    /// The MSAA sample count in use.
+    pub sample_count: u32,
+    /// Live GPU meshes.
+    pub gpu_meshes: u32,
+    /// Live GPU textures.
+    pub gpu_textures: u32,
+    /// Live GPU storage buffers.
+    pub gpu_buffers: u32,
+    /// Compiled shader modules.
+    pub gpu_shaders: u32,
+    /// Realised materials.
+    pub gpu_materials: u32,
+    /// Cached render pipelines.
+    pub gpu_pipelines: u32,
+    /// Length of the renderer's mirror tables (bounded under churn).
+    pub gpu_mirror_slots: u32,
+    /// Commands sent, plus frame requests.
+    pub requested: u64,
+    /// Of those, the ones that an admitted frame drew.
+    pub satisfied: u64,
+}
+
+/// Shared between a client and its inbox (or painter): atomics, and the error queue.
+#[derive(Debug, Default)]
+pub(crate) struct Shared {
+    /// Commands and frame requests sent; raised before each send.
+    pub(crate) requested: AtomicU64,
+    /// Of those, the ones covered by the last admitted frame.
+    pub(crate) satisfied: AtomicU64,
+    pub(crate) frames_encoded: AtomicU64,
+    pub(crate) frames_dropped: AtomicU64,
+    pub(crate) commands_applied: AtomicU64,
+    pub(crate) errors_queued: AtomicU64,
+    pub(crate) errors_dropped: AtomicU64,
+    pub(crate) upload_bytes: AtomicU64,
+    pub(crate) deferred_bytes: AtomicU64,
+    pub(crate) draw_calls: AtomicU64,
+    pub(crate) instances: AtomicU64,
+    pub(crate) triangles: AtomicU64,
+    pub(crate) nodes_drawn: AtomicU64,
+    pub(crate) sample_count: AtomicU64,
+    pub(crate) gpu: [AtomicU64; 7],
+    pub(super) errors: Mutex<VecDeque<String>>,
+}
+
+fn load(value: &AtomicU64) -> u64 {
+    value.load(Ordering::Relaxed)
+}
+
+fn load32(value: &AtomicU64) -> u32 {
+    u32::try_from(load(value)).unwrap_or(u32::MAX)
+}
+
+impl Shared {
+    pub(super) fn stats(&self) -> SceneStats {
+        SceneStats {
+            frames_encoded: load(&self.frames_encoded),
+            frames_dropped: load(&self.frames_dropped),
+            commands_applied: load(&self.commands_applied),
+            errors_queued: load(&self.errors_queued),
+            errors_dropped: load(&self.errors_dropped),
+            upload_bytes_total: load(&self.upload_bytes),
+            deferred_bytes_total: load(&self.deferred_bytes),
+            draw_calls: load32(&self.draw_calls),
+            instances: load32(&self.instances),
+            triangles: load(&self.triangles),
+            nodes_drawn: load32(&self.nodes_drawn),
+            sample_count: load32(&self.sample_count),
+            gpu_meshes: load32(&self.gpu[0]),
+            gpu_textures: load32(&self.gpu[1]),
+            gpu_buffers: load32(&self.gpu[2]),
+            gpu_shaders: load32(&self.gpu[3]),
+            gpu_materials: load32(&self.gpu[4]),
+            gpu_pipelines: load32(&self.gpu[5]),
+            gpu_mirror_slots: load32(&self.gpu[6]),
+            requested: self.requested.load(Ordering::Acquire),
+            satisfied: self.satisfied.load(Ordering::Acquire),
+        }
+    }
+
+    /// Render thread: hands `backlog` over if the UI thread is not reading the queue just now.
+    pub(super) fn hand_over(&self, backlog: &mut Vec<String>) {
+        if backlog.is_empty() {
+            return;
+        }
+        let Ok(mut queue) = self.errors.try_lock() else {
+            return;
+        };
+        for message in backlog.drain(..) {
+            if queue.len() < MAX_QUEUED_ERRORS {
+                queue.push_back(message);
+                self.errors_queued.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.errors_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// UI thread: the oldest error. The lock is held for one pop.
+    pub(super) fn pop_error(&self) -> Option<String> {
+        self.errors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+    }
+}

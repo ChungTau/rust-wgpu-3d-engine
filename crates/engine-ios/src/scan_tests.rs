@@ -4,13 +4,17 @@
 //! (`queue.rs`, between its two marker lines), where each takes the section that admits it.
 //! Some calls are banned everywhere. Tests are left out of the scan and must come last in a file.
 //!
-//! The `engine-render` modules that run on the render thread inside a painter are scanned too:
-//! their only queue calls are the writes of `UploadQueue::flush`, which a painter calls with the
-//! upload sink's queue.
+//! The `engine-render` modules that run on the render thread inside a painter are scanned too,
+//! with the same lists of banned calls, by `render_scan_tests.rs`: their only queue calls are the
+//! writes of `UploadQueue::flush`, which a painter calls with the upload sink's queue.
+//!
+//! Every file is named by its path relative to its crate's `src/`, with `/` between the parts
+//! (`gate/admission.rs`). A rule that names a file names exactly that path: a file of a directory
+//! module never takes the exemption of a top-level file that has the same base name.
 use std::path::Path;
 
 /// Banned in every source, the queue module included.
-const NOWHERE: [&str; 10] = [
+pub(super) const NOWHERE: [&str; 10] = [
     "on_submitted_work_done",
     "map_async",
     "map_buffer_on_submit",
@@ -24,7 +28,7 @@ const NOWHERE: [&str; 10] = [
 ];
 
 /// Allowed only in the queue module.
-const IN_THE_QUEUE_MODULE: [&str; 20] = [
+pub(super) const IN_THE_QUEUE_MODULE: [&str; 20] = [
     ".submit(",
     ".present(",
     ".poll(",
@@ -57,25 +61,55 @@ const THROUGH_THE_SINK: [&str; 3] = [
     "mapped_at_creation: false",
 ];
 
-/// The sources of the crate, as they are now and as any later file adds to them.
+/// Every `.rs` file under `folder`, at any depth, named by its path relative to `root` with `/`
+/// between the parts, and sorted by that name. Anything else that is not a folder is skipped.
+pub(super) fn rust_files(root: &Path, folder: &Path) -> std::io::Result<Vec<(String, String)>> {
+    let mut files = Vec::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            if !path.extension().is_some_and(|extension| extension == "rs") {
+                continue;
+            }
+            let relative = path.strip_prefix(root).expect("under the root");
+            let parts: Vec<_> = relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            files.push((parts.join("/"), std::fs::read_to_string(&path)?));
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// The sources of the crate, in every folder, as they are now and as any later file adds to them.
 fn sources() -> Vec<(String, String)> {
-    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
-    let mut sources: Vec<_> = std::fs::read_dir(folder)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .inspect(|path| assert!(path.is_file(), "a subfolder is not scanned"))
-        .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
-        .map(|path| {
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            (name, std::fs::read_to_string(path).unwrap())
-        })
-        .collect();
-    sources.sort();
-    sources
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    rust_files(&folder, &folder).unwrap()
 }
 
 fn test_path_attr(line: &str) -> Option<&str> {
     line.strip_prefix("#[path = \"")?.strip_suffix("\"]")
+}
+
+/// The file that `#[path = "target"]` in the file `name` names. Outside an inline module (the
+/// only place this crate puts one) the path is relative to the folder of the file that holds it.
+fn linked_file(name: &str, target: &str) -> String {
+    match name.rsplit_once('/') {
+        Some((folder, _)) => format!("{folder}/{target}"),
+        None => target.to_owned(),
+    }
+}
+
+/// A file name without its folder.
+fn base_name(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
 }
 
 fn is_mod_decl(line: &str) -> bool {
@@ -94,7 +128,7 @@ fn is_test_mod_header(lines: &[&str], index: usize) -> bool {
 }
 
 /// Where a file's tests begin; the rules apply before.
-fn tests_begin(lines: &[&str]) -> usize {
+pub(super) fn tests_begin(lines: &[&str]) -> usize {
     (0..lines.len())
         .find(|i| is_test_mod_header(lines, *i))
         .unwrap_or(lines.len())
@@ -165,40 +199,59 @@ fn faults(name: &str, text: &str) -> Vec<String> {
     faults
 }
 
-#[test]
-fn the_sources_follow_the_rules() {
-    let (test_files, sources): (Vec<_>, Vec<_>) = sources()
-        .into_iter()
+/// What is wrong with a tree of sources: each source's faults, code that refers to a test file,
+/// and a test file (`*_tests.rs`, in any folder) that no source links by `#[path]` from the tests
+/// at its end. Test files are not scanned themselves.
+fn tree_faults(files: &[(String, String)]) -> Vec<String> {
+    let (test_files, sources): (Vec<_>, Vec<_>) = files
+        .iter()
         .partition(|(name, _)| name.ends_with("_tests.rs"));
-    assert!(sources.len() >= 16, "{}", sources.len());
+    let mut found = Vec::new();
     let mut linked = std::collections::BTreeSet::new();
     for (name, text) in &sources {
-        assert_eq!(faults(name, text), [""; 0]);
+        found.extend(faults(name, text));
         let lines: Vec<&str> = text.lines().collect();
         let end = tests_begin(&lines);
         for line in &lines[end..] {
             if let Some(target) = test_path_attr(line) {
-                linked.insert(target.to_owned());
+                linked.insert(linked_file(name, target));
             }
         }
         for (test_name, _) in &test_files {
-            let stem = test_name.trim_end_matches(".rs");
+            let stem = base_name(test_name).trim_end_matches(".rs");
             for (index, line) in lines[..end].iter().enumerate() {
                 let code = line.split("//").next().unwrap_or_default();
-                assert!(
-                    !code.contains(stem),
-                    "{name}:{}: code refers to the test file {test_name}",
-                    index + 1
-                );
+                if code.contains(stem) {
+                    found.push(format!(
+                        "{name}:{}: code refers to the test file {test_name}",
+                        index + 1
+                    ));
+                }
             }
         }
     }
     for (test_name, _) in &test_files {
-        assert!(
-            linked.contains(test_name),
-            "{test_name}: not linked by #[path]"
-        );
+        if !linked.contains(test_name) {
+            found.push(format!("{test_name}: not linked by #[path]"));
+        }
     }
+    found
+}
+
+#[test]
+fn the_sources_follow_the_rules() {
+    let sources = sources();
+    let scanned = sources
+        .iter()
+        .filter(|(name, _)| !name.ends_with("_tests.rs"))
+        .count();
+    assert!(scanned >= 16, "{scanned}");
+    // The directory modules are scanned, every file of them.
+    for folder in ["gate/", "scene_client/"] {
+        let inside = sources.iter().filter(|(name, _)| name.starts_with(folder));
+        assert!(inside.count() >= 2, "{folder} is not scanned");
+    }
+    assert_eq!(tree_faults(&sources), [""; 0]);
 }
 
 #[test]
@@ -268,191 +321,116 @@ fn the_scan_finds_each_of_them() {
     );
 }
 
-/// The `engine-render` modules that a [`ScenePainter`](crate::ScenePainter) runs on the render
-/// thread: the renderer and everything it uses. (`engine.rs`, `offscreen.rs`, `context.rs` and
-/// `surface.rs` own a device and a queue of their own, and the host never calls them.)
-const RENDER_THREAD_MODULES: [&str; 16] = [
-    "renderer.rs",
-    "pipeline.rs",
-    "target.rs",
-    "upload.rs",
-    "texture.rs",
-    "postfx.rs",
-    "hooks.rs",
-    "scene.rs",
-    "material.rs",
-    "draw_list.rs",
-    "uniforms.rs",
-    "shader.rs",
-    "convert.rs",
-    "handle.rs",
-    "scope.rs",
-    "error.rs",
-];
-
-/// Where the renderer's queue writes live: the body of `UploadQueue::flush`, which a painter
-/// calls with the upload sink's queue inside the admitted section.
-const FLUSH: &str = "    pub fn flush(&mut self, queue: &wgpu::Queue) -> UploadStats {";
-
-/// Allowed in `scope.rs`: popping an error scope. In wgpu 30.0.2 (`backend/wgpu_core.rs`,
-/// `CoreDevice::pop_error_scope`) the pop takes the scope from the device's per-thread scope
-/// stack and returns a future that is already ready; no queue, command buffer or GPU wait is
-/// involved, so blocking on it returns at once.
-const POP_ERROR_SCOPE: [&str; 3] = [
-    "pollster::block_on(validation.pop())",
-    "pollster::block_on(oom.pop())",
-    "pollster::block_on(internal.pop())",
-];
-
-/// What is wrong with one render-thread module of `engine-render`: everything the host's own
-/// modules may not do (the queue module's calls included), any naming of the queue and any
-/// blocking, except the queue writes of `UploadQueue::flush` and the error-scope pops.
-fn render_thread_faults(name: &str, text: &str) -> Vec<String> {
-    let mut faults = Vec::new();
-    let lines: Vec<&str> = text.lines().collect();
-    let end = tests_begin(&lines);
-    let mut in_flush = false;
-    let mut flushes = 0;
-    for (index, line) in lines[..end].iter().enumerate() {
-        if name == "upload.rs" && *line == FLUSH {
-            in_flush = true;
-            flushes += 1;
-            continue;
-        }
-        if in_flush && *line == "    }" {
-            in_flush = false;
-            continue;
-        }
-        let mut code = line.split("//").next().unwrap_or_default().to_owned();
-        code = code.replace("mapped_at_creation: false", "");
-        if name == "scope.rs" {
-            for pop in POP_ERROR_SCOPE {
-                code = code.replace(pop, "");
-            }
-        }
-        let mut forbid = |words: &[&str]| {
-            for word in words.iter().filter(|word| code.contains(**word)) {
-                faults.push(format!("{name}:{}: {word}", index + 1));
-            }
-        };
-        forbid(&NOWHERE);
-        forbid(&["block_on", "as_hal", "on_uncaptured_error"]);
-        if in_flush {
-            let rest = IN_THE_QUEUE_MODULE
-                .iter()
-                .filter(|w| !["write_buffer", "write_texture"].contains(*w));
-            forbid(&rest.copied().collect::<Vec<_>>());
-        } else {
-            forbid(&IN_THE_QUEUE_MODULE);
-            let word = |c: char| !c.is_alphanumeric() && c != '_';
-            if code
-                .split(word)
-                .any(|word| word == "Queue" || word == "queue")
-            {
-                forbid(&["Queue", "queue"]);
-            }
-        }
-    }
-    let expected = usize::from(name == "upload.rs");
-    if flushes != expected || in_flush {
-        faults.push(format!("{name}: {flushes} flushes"));
-    }
-    faults
-}
-
-fn render_thread_sources() -> Vec<(String, String)> {
-    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine-render/src");
-    RENDER_THREAD_MODULES
-        .iter()
-        .map(|name| {
-            let path = Path::new(folder).join(name);
-            let text = std::fs::read_to_string(&path)
-                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            ((*name).to_owned(), text)
-        })
-        .collect()
-}
-
+/// The files of a directory module follow the rules of every other file: none of them takes the
+/// exemption of `observer.rs` or `queue.rs` by its base name, and a banned call in any of them is
+/// found and reported with its path.
 #[test]
-fn the_renderer_follows_the_rules_on_the_render_thread() {
-    for (name, text) in render_thread_sources() {
-        assert_eq!(render_thread_faults(&name, &text), [""; 0]);
-    }
-    // Every module that these modules use is one of them (or is above the queue: engine_core).
-    for (name, text) in render_thread_sources() {
-        for used in text.split("crate::").skip(1) {
-            let module: String = used
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            let file = format!("{module}.rs");
+fn the_scan_finds_each_of_them_in_a_directory_module() {
+    let names = [
+        "gate/admission.rs",
+        "gate/mod.rs",
+        "scene_client/client.rs",
+        "scene_client/mod.rs",
+        "gate/observer.rs",
+        "scene_client/queue.rs",
+        "a/b/c.rs",
+    ];
+    for name in names {
+        for word in NOWHERE.iter().chain(&IN_THE_QUEUE_MODULE) {
+            let found = faults(name, &format!("fn f() {{ x{word} }}"));
             assert!(
-                module.is_empty()
-                    || module.chars().next().is_some_and(char::is_uppercase)
-                    || RENDER_THREAD_MODULES.contains(&file.as_str()),
-                "{name} uses crate::{module}, which is not scanned"
+                found.iter().any(|f| *f == format!("{name}:1: {word}")),
+                "{name}: {word}: {found:?}"
             );
         }
+        for line in [
+            "queue.submit(x)",
+            "device.poll(",
+            "x.as_hal()",
+            "x: wgpu::Queue",
+            "open_observed(",
+        ] {
+            assert!(!faults(name, line).is_empty(), "{name}: {line}");
+        }
+        let marked = format!("{BEGIN}\nfn f() {{}}\n{END}");
+        assert_eq!(faults(name, &marked), [format!("{name}: 2 marks")]);
+        let after = "#[cfg(test)]\nmod tests {\n}\nfn f() {}\n";
+        assert_eq!(faults(name, after), [format!("{name}:4: after the tests")]);
     }
+    // Every real file of both directory modules, with a banned call put first, and in a tree.
+    let all = sources();
+    let mut checked = 0;
+    for (index, (name, text)) in all.iter().enumerate() {
+        let nested = name.starts_with("gate/") || name.starts_with("scene_client/");
+        if !nested || name.ends_with("_tests.rs") {
+            continue;
+        }
+        for line in [
+            "fn f(queue: &Q) { queue.submit(x); }",
+            "fn g() { device.poll(x); }",
+        ] {
+            let bad = format!("{line}\n{text}");
+            let found = faults(name, &bad);
+            assert!(
+                found.iter().any(|f| f.starts_with(&format!("{name}:1: "))),
+                "{name}: {found:?}"
+            );
+            let mut tree = all.clone();
+            tree[index].1 = bad;
+            assert!(!tree_faults(&tree).is_empty(), "{name}");
+        }
+        checked += 1;
+    }
+    assert!(checked >= 10, "{checked}");
 }
 
+/// A test file in a folder is linked only by `#[path]` from a file of the same folder, and must
+/// be linked; code may not refer to it, wherever it is.
 #[test]
-fn the_renderer_scan_finds_each_of_them() {
-    let upload = render_thread_sources()
-        .into_iter()
-        .find(|(name, _)| name == "upload.rs")
-        .unwrap()
-        .1;
-    let banned = NOWHERE.iter().chain(&IN_THE_QUEUE_MODULE).chain(&[
-        "block_on",
-        "as_hal",
-        " queue.",
-        "wgpu::Queue",
-    ]);
-    for word in banned {
-        let text = format!("fn f() {{ x{word} }}");
-        let found = render_thread_faults("renderer.rs", &text);
-        assert!(!found.is_empty(), "{word}: {found:?}");
-    }
+fn test_files_in_folders_are_linked_from_their_own_folder() {
+    assert_eq!(linked_file("lib.rs", "scan_tests.rs"), "scan_tests.rs");
     assert_eq!(
-        render_thread_faults("renderer.rs", "// queue.write_buffer("),
-        [""; 0]
+        linked_file("gate/admission.rs", "admission_tests.rs"),
+        "gate/admission_tests.rs"
     );
+    assert_eq!(linked_file("a/b/mod.rs", "x_tests.rs"), "a/b/x_tests.rs");
+    let file = |name: &str, text: &str| (name.to_owned(), text.to_owned());
+    let link = "fn f() {}\n#[cfg(test)]\n#[path = \"x_tests.rs\"]\nmod tests;\n";
+    let linked = [
+        file("gate/x.rs", link),
+        file("gate/x_tests.rs", "fn t() {}"),
+    ];
+    assert_eq!(tree_faults(&linked), [""; 0]);
+    let elsewhere = [file("other/x.rs", link), file("gate/x_tests.rs", "")];
     assert_eq!(
-        render_thread_faults("renderer.rs", "mapped_at_creation: false,"),
-        [""; 0]
+        tree_faults(&elsewhere),
+        ["gate/x_tests.rs: not linked by #[path]"]
     );
+    let alone = [
+        file("gate/x.rs", "fn f() {}\n"),
+        file("gate/x_tests.rs", ""),
+    ];
     assert_eq!(
-        render_thread_faults("renderer.rs", "mapped_at_creation: true,").len(),
-        1
+        tree_faults(&alone),
+        ["gate/x_tests.rs: not linked by #[path]"]
     );
-    // Writes are allowed in the flush only; a submit is not allowed even there.
-    let inside = upload.replacen(
-        FLUSH,
-        &format!(
-            "{FLUSH}
-        queue.submit([x]);"
+    let named = [
+        file(
+            "gate/x.rs",
+            &format!("const T: &str = \"x_tests\";\n{link}"),
         ),
-        1,
-    );
-    assert_eq!(render_thread_faults("upload.rs", &inside).len(), 1);
-    let outside = upload.replacen(
-        FLUSH,
-        &format!(
-            "    fn g(q: &wgpu::Queue) {{}}
-{FLUSH}"
-        ),
-        1,
-    );
-    assert!(!render_thread_faults("upload.rs", &outside).is_empty());
-    // Popping an error scope is allowed in the scope module only.
-    let pop = POP_ERROR_SCOPE[0];
-    assert_eq!(render_thread_faults("scope.rs", pop), [""; 0]);
-    assert_eq!(render_thread_faults("renderer.rs", pop).len(), 1);
+        file("gate/x_tests.rs", ""),
+    ];
     assert_eq!(
-        render_thread_faults("scope.rs", "pollster::block_on(device.poll())").len(),
-        2
+        tree_faults(&named),
+        ["gate/x.rs:1: code refers to the test file gate/x_tests.rs"]
     );
+    // A test file's own text is not scanned; a banned call in a source of the tree is.
+    let banned = [
+        file("gate/x.rs", &format!("fn g() {{ q.submit(x); }}\n{link}")),
+        file("gate/x_tests.rs", "fn t() { q.submit(x); }"),
+    ];
+    assert_eq!(tree_faults(&banned), ["gate/x.rs:1: .submit("]);
 }
 
 /// A simulated loss marks the device first: from the mark on, nothing is admitted on it, so no
