@@ -135,9 +135,10 @@ impl Gpu for Wgpu {
             self.adapter = Some(ManuallyDrop::new(adapter));
         }
         let adapter = self.adapter.as_ref().ok_or("no adapter")?;
-        let config = surface
+        let mut config = surface
             .get_default_config(adapter, 1, 1)
             .ok_or("no compatible surface format")?;
+        config.format = prefer_srgb(config.format, &surface.get_capabilities(adapter).formats);
         if self.format != Some(config.format) {
             self.format = Some(config.format);
             self.stamp += 1;
@@ -275,5 +276,35 @@ impl Gpu for Wgpu {
         if let Some(device) = self.device.take() {
             self.parked.push(device);
         }
+    }
+}
+
+/// The sRGB variant of the surface's default format when the surface supports it (on Metal,
+/// `Bgra8UnormSrgb` for `Bgra8Unorm`), so that blending happens on linear values as on the
+/// desktop; otherwise the default.
+fn prefer_srgb(
+    default: wgpu::TextureFormat,
+    supported: &[wgpu::TextureFormat],
+) -> wgpu::TextureFormat {
+    let srgb = default.add_srgb_suffix();
+    if supported.contains(&srgb) {
+        srgb
+    } else {
+        default
+    }
+}
+
+#[cfg(test)]
+mod srgb_tests {
+    use super::prefer_srgb;
+    use wgpu::TextureFormat as F;
+
+    #[test]
+    fn the_srgb_variant_is_chosen_when_supported() {
+        let metal = [F::Bgra8Unorm, F::Bgra8UnormSrgb, F::Rgba16Float];
+        assert_eq!(prefer_srgb(F::Bgra8Unorm, &metal), F::Bgra8UnormSrgb);
+        assert_eq!(prefer_srgb(F::Bgra8UnormSrgb, &metal), F::Bgra8UnormSrgb);
+        assert_eq!(prefer_srgb(F::Bgra8Unorm, &[F::Bgra8Unorm]), F::Bgra8Unorm);
+        assert_eq!(prefer_srgb(F::Rgba16Float, &metal), F::Rgba16Float);
     }
 }

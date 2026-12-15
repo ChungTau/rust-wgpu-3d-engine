@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Breaking (appearance): the iOS host renders into the sRGB variant of the surface's default format (`Bgra8UnormSrgb` on Metal instead of `Bgra8Unorm`), so blended draws blend linear values and look as on the desktop; opaque draws are unchanged. Native Metal passes see the new format in `W3DNativeDeviceInfo::output_format` (Swift `NativeDeviceInfo.outputFormat`) and must write linear colour there.
 - Breaking for code that builds these structs with literals or matches `BlendMode` exhaustively: `GpuConfig` and `GpuCapabilities` have new public fields and `BlendMode` has the new variant `Programmable`.
 - Breaking for code that builds these structs with literals or matches `SceneError` exhaustively: `GpuConfig`, `GpuCapabilities`, `ShaderInfo`, `Node`, `RenderStats` and `engine_ios::HostConfig` have new public fields, and `SceneError` has the new variant `InvalidImmediateData`.
 - Shader validation accepts `var<immediate>`. A shader whose immediate block the device cannot hold is reported as `ShaderError::Interface` before its module is created, and a material whose shader has no module now reports "could not be created on this device" instead of "failed to compile".
