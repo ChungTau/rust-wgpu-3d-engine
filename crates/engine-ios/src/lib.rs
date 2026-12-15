@@ -94,34 +94,50 @@
 //!   `diagnostics()` as it needs.
 //!
 //! What it draws comes from painters (`Painter`), registered from any thread with
-//! `register_painter`. Every call to a painter is made on the render thread. A painter's encode
-//! returns the frame's command buffers (usually one), which the render thread submits with one
-//! submit; the painter's writes go through the `UploadSink` that it is given inside the frame's
-//! admitted section. The host itself never hands a painter the queue.
+//! `register_painter`. Every call to a painter is made on the render thread. A painter records
+//! the frame's command buffers (usually one) into encoders the host owns (`PaintFrame::record`),
+//! which the render thread submits with one submit; the painter's writes go through the
+//! `UploadSink` that it is given inside the frame's admitted section. The host itself never hands
+//! a painter the queue.
 //!
-//! ## Trusted extensions
+//! ## Extension tiers
 //!
 //! The guarantees above (one word admits all GPU work, nothing committed after a close, release
-//! only on proof) hold for the work the host submits. Two kinds of code reach the GPU:
+//! only on proof) hold for the work the host submits. In wgpu 31 every wgpu object leads back to
+//! its device and that device's queue in safe Rust, so what extension code may do depends on
+//! whether it is handed wgpu objects. There are three tiers:
 //!
-//! * **Restricted**: an application that only edits scenes, through [`SceneClient`], the C ABI
-//!   of `engine-ffi` or the Swift package's scene API, and installs no frame hooks, no painter of
-//!   its own and no native Metal stages. Everything it causes is submitted by the host, inside
-//!   admitted sections.
-//! * **Trusted**: a custom `Painter`, frame hooks (`engine_render::FrameHooks`, installed with
-//!   [`SceneClient::set_frame_hooks`]) and native Metal stages (`NativeMetal`, with the
-//!   `experimental-metal` feature). These are given the `wgpu::Device` (or the Metal device),
-//!   and with it the queue: wgpu 31 returns it from `Device::queue`. Such code must keep to the
-//!   painter's contract (encode and stage writes only; never submit, present, poll, wait, map or
-//!   keep the device beyond a call). The host does not and cannot enforce that contract: work
-//!   that trusted code submits by itself is outside the gate, can happen during or after a close,
-//!   and is not reliably told apart by the observer's counters, so none of the guarantees above
-//!   covers it.
+//! * **Owner**: the host itself (it opens the device and keeps it and its queue for good, and is
+//!   the gate) and the code that made a device of its own (`engine_render::Engine`, ...).
+//! * **Restricted** (the default): a `Painter`, and frame hooks (`engine_render::FrameHooks`,
+//!   installed with [`SceneClient::set_frame_hooks`]), written in safe Rust. They are given
+//!   `engine_render::ext` handles only: `ext::Gpu` creates resources, `ext::Recorder` records into
+//!   encoders the host owns, `ext::Staging` and the `UploadSink` stage writes, and resources are
+//!   opaque handles whose wgpu object is reached only through `unsafe` calls. None is, or leads
+//!   to, a device or a queue, so such code cannot reach the host's device or queue, and cannot
+//!   submit, present, write the queue, poll or wait on them outside the host's admitted
+//!   sections. Restricted is not a sandbox: it can still create invalid resources (a device
+//!   error, on which the host fails), panic, take a lot of time, or make a Metal command queue
+//!   or a wgpu device of its own (and wrap that device's objects with the safe
+//!   `ext::Gpu::adopt_*`, a device mismatch); the host does not police work on queues it does
+//!   not own.
+//!   An application that only edits scenes through [`SceneClient`], the C ABI of `engine-ffi` or
+//!   the Swift package's scene API, and installs no native Metal stages, is in this tier too.
+//! * **Trusted**: code that opts into raw wgpu with `unsafe` (`PaintFrame::trusted`,
+//!   `engine_render::FrameContext::trusted`, the `as_raw` of an `ext` handle), and native Metal
+//!   stages (`NativeMetal`, an `unsafe trait`, with the `experimental-metal` feature; from C,
+//!   `w3d_engine_set_native_hooks`), which are given the Metal device. Such code must keep the
+//!   contract of `PaintFrame::trusted` (create and drop resources, encode and stage writes only,
+//!   also with what is reached from the objects; never submit, present, write the queue, poll,
+//!   wait or map; keep no queue, and keep the device or resources beyond a call only to use them
+//!   under the same contract in later calls, never after `Painter::device_lost`). The host does not and cannot enforce that contract: work that trusted
+//!   code submits by itself is outside the gate, can happen during or after a close, and is not
+//!   reliably told apart by the observer's counters, so none of the guarantees above covers it.
+//!   In this crate, only `ScenePainter` (which needs the device for `engine_render::Renderer`) and
+//!   `NativeMetalHooks` are trusted.
 //!
-//! The `UploadSink` gives out no queue, and a sink cannot be built outside this crate, so a
-//! painter that keeps to the sink cannot reach a queue through it (its documentation has the
-//! compile-fail examples). A restricted extension path, one that never exposes a device, is
-//! planned for a later breaking release.
+//! The `UploadSink` gives out no queue, and neither a sink nor a `PaintFrame` can be built
+//! outside this crate; their documentation has the compile-fail examples.
 //!
 //! ## The host application's contract
 //!
@@ -219,7 +235,7 @@ pub use native::{
     NativeDevice, NativeFrameInfo, NativeMetal, NativeMetalCaps, NativeMetalHooks, NativePass,
 };
 #[cfg(target_vendor = "apple")]
-pub use painter::{PaintTarget, Painter};
+pub use painter::{PaintFrame, PaintTarget, Painter, TrustedPaint};
 #[cfg(target_vendor = "apple")]
 pub use queue::UploadSink;
 #[cfg(target_vendor = "apple")]

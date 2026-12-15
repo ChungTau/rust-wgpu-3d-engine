@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use common::*;
+use engine_render::ext::{self, BindEntry, Gpu};
 use engine_render::prelude::*;
 use engine_render::{
     ComputeTask, FullscreenPass, FullscreenPassDesc, RawBindGroup, RenderSettings, SceneError,
@@ -147,22 +148,22 @@ impl FrameHooks for ComputeHook {
     fn before_main_pass(&mut self, ctx: &mut FrameContext<'_>) {
         if self.task.is_none() {
             self.task = Some(
-                ComputeTask::new(ctx.device, "recolor", RECOLOR_WGSL, "recolor", None)
+                ComputeTask::new(ctx.gpu, "recolor", RECOLOR_WGSL, "recolor", None)
                     .expect("compute"),
             );
         }
         let (Some(task), Some(buffer)) = (&self.task, ctx.storage_buffer(self.palette)) else {
             return;
         };
-        let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("recolor"),
-            layout: &task.bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
-        });
-        task.dispatch(ctx.encoder, &[&group], [1, 1, 1]);
+        let group = ctx
+            .gpu
+            .create_bind_group(
+                Some("recolor"),
+                &task.bind_group_layout(0),
+                &[BindEntry::buffer(0, buffer)],
+            )
+            .expect("bind group");
+        task.dispatch(&mut ctx.encoder, &[(&group).into()], [1, 1, 1]);
         self.runs.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -193,7 +194,7 @@ fn compute_hook_writes_a_buffer_consumed_by_the_main_pass() {
 #[derive(Default)]
 struct InvertHook {
     pass: Option<FullscreenPass>,
-    sampler: Option<wgpu::Sampler>,
+    sampler: Option<ext::Sampler>,
     /// `FrameContext::scene_color_generation` of every frame.
     generations: Vec<u64>,
 }
@@ -218,7 +219,7 @@ impl FrameHooks for InvertHook {
         self.generations.push(ctx.scene_color_generation);
         let pass = self.pass.get_or_insert_with(|| {
             FullscreenPass::new(
-                ctx.device,
+                ctx.gpu,
                 &FullscreenPassDesc {
                     label: "invert",
                     fragment_wgsl: INVERT_WGSL,
@@ -230,27 +231,23 @@ impl FrameHooks for InvertHook {
             )
             .expect("fullscreen pass")
         });
-        let sampler = self.sampler.get_or_insert_with(|| {
-            ctx.device
-                .create_sampler(&wgpu::SamplerDescriptor::default())
-        });
-        let group = pass.bind_group(ctx.scene_color_generation, |pass| {
-            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("invert"),
-                layout: pass.bind_group_layout(0).expect("group 0"),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(ctx.scene_color),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    },
-                ],
+        let sampler = self
+            .sampler
+            .get_or_insert_with(|| ctx.gpu.create_sampler(&wgpu::SamplerDescriptor::default()));
+        let group = pass
+            .bind_group(ctx.scene_color_generation, |pass| {
+                ctx.gpu.create_bind_group(
+                    Some("invert"),
+                    &pass.bind_group_layout(0).expect("group 0"),
+                    &[
+                        BindEntry::texture_view(0, ctx.scene_color),
+                        BindEntry::sampler(1, sampler),
+                    ],
+                )
             })
-        });
-        pass.draw_to_output(ctx, &[&group], None).expect("draw");
+            .expect("bind group");
+        pass.draw_to_output(ctx, &[(&group).into()], None)
+            .expect("draw");
     }
 }
 
@@ -408,16 +405,17 @@ fn invalid_wgsl_is_reported_not_panicked() {
 
     let Some(context) = context() else { return };
     let device = context.device();
-    assert!(ComputeTask::new(device, "broken", "fn (", "main", None).is_err());
+    let gpu = Gpu::new(device, ext::next_generation());
+    assert!(ComputeTask::new(gpu, "broken", "fn (", "main", None).is_err());
     assert!(matches!(
         ComputeTask::new(
-            device,
+            gpu,
             "missing",
             "@compute @workgroup_size(1) fn other() {}",
             "main",
             None
         ),
-        Err(ShaderError::MissingEntryPoint { .. })
+        Err(RenderError::Shader(ShaderError::MissingEntryPoint { .. }))
     ));
     let desc = FullscreenPassDesc {
         label: "broken",
@@ -428,8 +426,8 @@ fn invalid_wgsl_is_reported_not_panicked() {
         bind_group_layouts: None,
     };
     assert!(matches!(
-        FullscreenPass::new(device, &desc),
-        Err(ShaderError::Parse { .. })
+        FullscreenPass::new(gpu, &desc),
+        Err(RenderError::Shader(ShaderError::Parse { .. }))
     ));
     assert!(context.errors().take().is_empty());
 }
@@ -509,29 +507,30 @@ fn device_validation_errors_are_captured() {
     assert!(engine.take_errors().is_empty());
 
     // Explicit layouts that do not match the shader.
-    let layout = engine
-        .device()
-        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
+    let layout = engine.gpu().create_bind_group_layout(
+        None,
+        &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    );
     let result = ComputeTask::new(
-        engine.device(),
+        engine.gpu(),
         "recolor",
         RECOLOR_WGSL,
         "recolor",
-        Some(&[&layout]),
+        Some(&[(&layout).into()]),
     );
-    assert!(matches!(result, Err(ShaderError::Device { .. })));
+    assert!(matches!(
+        result,
+        Err(RenderError::Shader(ShaderError::Device { .. }))
+    ));
 
     // Unaligned staging is rejected before it reaches the queue.
     let mut uploads = UploadQueue::new();
@@ -593,10 +592,7 @@ fn storage_bind_group(device: &wgpu::Device, size: u64) -> RawBindGroup {
             resource: buffer.as_entire_binding(),
         }],
     });
-    RawBindGroup {
-        layout: Arc::new(layout),
-        group: Arc::new(group),
-    }
+    RawBindGroup::new(Arc::new(layout), Arc::new(group))
 }
 
 /// Reads `tint[0]` from a storage array of four `vec4<f32>` (64 bytes) at

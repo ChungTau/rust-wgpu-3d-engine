@@ -8,9 +8,10 @@ use engine_core::{FrameDecision, FramePacing, FrameScheduler, ImageData, RenderM
 
 use crate::context::{GpuConfig, GpuContext};
 use crate::error::RenderError;
+use crate::ext;
 use crate::hooks::{FrameHooks, NoHooks};
 use crate::offscreen::OffscreenTarget;
-use crate::renderer::{RenderSettings, RenderStats, Renderer};
+use crate::renderer::{EffectiveFeatures, RenderSettings, RenderStats, Renderer};
 use crate::scene::Scene;
 use crate::surface::{AcquireOutcome, RenderSurface, SurfaceConfig};
 use crate::target::FrameTarget;
@@ -267,6 +268,31 @@ impl Engine {
             .unwrap_or_else(|| self.renderer.settings().sample_count.max(1))
     }
 
+    /// What the last rendered frame ran: each optional feature's status
+    /// (in effect, or why not although requested) and the MSAA sample count
+    /// requested and in use; see [`Renderer::effective_features`]. `None`
+    /// until a frame was rendered, and again after new settings, new hooks
+    /// ([`Engine::set_hooks`], [`Engine::take_hooks`]) or a device recovery
+    /// until the next frame.
+    ///
+    /// The requested sample count is the engine's request
+    /// ([`EngineConfig::render`]), before the engine clamped it to what the
+    /// device supports ([`Engine::sample_count`]), so
+    /// [`EffectiveFeatures::sample_count_lowered`] tells whether the frame
+    /// has fewer samples than asked for. Settings given to the renderer
+    /// directly ([`Engine::renderer_mut`]) are reported as the renderer saw
+    /// them.
+    pub fn effective_features(&self) -> Option<EffectiveFeatures> {
+        let mut features = self.renderer.effective_features()?;
+        // The renderer was given the clamped request: report the engine's.
+        let mut request = self.config.render;
+        request.sample_count = self.renderer.settings().sample_count;
+        if request == self.renderer.settings() {
+            features.requested_sample_count = self.config.render.sample_count;
+        }
+        Some(features)
+    }
+
     /// The current scene time in seconds (see [Scene time](Engine#scene-time)).
     pub fn time(&self) -> f64 {
         self.time
@@ -314,6 +340,15 @@ impl Engine {
     /// The queue.
     pub fn queue(&self) -> &wgpu::Queue {
         self.context.queue()
+    }
+
+    /// The device as a restricted [`ext::Gpu`], of the device generation
+    /// the installed hooks get ([`Renderer::device_generation`]): resources
+    /// made with it before a frame (for example by code that sets up hooks)
+    /// are accepted by the hooks' [`ext::Recorder`] and [`ext::Staging`]
+    /// until [`Engine::recover_device`].
+    pub fn gpu(&self) -> ext::Gpu<'_> {
+        ext::Gpu::new(self.context.device(), self.renderer.device_generation())
     }
 
     /// The frame scheduler.
@@ -408,6 +443,7 @@ impl Engine {
     /// [`Engine::hooks_mut`].
     pub fn set_hooks(&mut self, hooks: Box<dyn FrameHooks>) {
         self.hooks = hooks;
+        self.renderer.forget_effective_features();
         self.apply_sample_count();
         self.scheduler.request_frame();
     }
@@ -436,6 +472,7 @@ impl Engine {
     /// `Box<dyn Any>` upcasting.
     pub fn take_hooks(&mut self) -> Box<dyn FrameHooks> {
         let hooks = std::mem::replace(&mut self.hooks, Box::new(NoHooks));
+        self.renderer.forget_effective_features();
         self.apply_sample_count();
         self.scheduler.request_frame();
         hooks
@@ -739,7 +776,9 @@ impl Engine {
     /// increments [`Engine::device_generation`].
     ///
     /// The GPU objects the application made on the old device are its own
-    /// to re-create: those of its hooks, and every
+    /// to re-create: those of its hooks (their [`ext`] handles are refused
+    /// from now on, [`RenderError::Extension`], rather than reaching the new
+    /// device), and every
     /// [`RawBindGroup`](crate::RawBindGroup) in the scene (replace it with
     /// [`Scene::set_material`]; until then the scene keeps the old device's
     /// objects alive). A frame that draws such a material fails validation
@@ -781,7 +820,8 @@ impl Engine {
     /// for the device the engine was created with. GPU objects the
     /// application made (raw bind groups, hook resources) belong to the
     /// generation they were made in; compare it to know when to re-create
-    /// them.
+    /// them. (Hooks compare [`ext::Gpu::generation`] instead: a
+    /// process-unique value that also changes with the device.)
     pub fn device_generation(&self) -> u64 {
         self.device_generation
     }

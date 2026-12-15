@@ -104,8 +104,9 @@ pub trait Example: Sized + 'static {
 
     /// Frame hooks to install (called once, after `build`). The hooks stay
     /// installed for the engine's lifetime, device loss included: hooks
-    /// that own device objects re-create them when `FrameContext::device`
-    /// changes. Reach them again with `Engine::hooks_mut`.
+    /// that own GPU resources re-create them when
+    /// `FrameContext::gpu.generation()` changes. Reach them again with
+    /// `Engine::hooks_mut`.
     fn hooks(&mut self) -> Option<Box<dyn FrameHooks>> {
         None
     }
@@ -321,8 +322,8 @@ impl<E: Example> App<E> {
             Ok(outcome) => outcome,
             Err(RenderError::DeviceLost) => {
                 eprintln!("[{}] device lost, recreating it", self.info.name);
-                // The installed hooks stay: they re-create their device
-                // objects when they see the new device.
+                // The installed hooks stay: they re-create their GPU
+                // resources when they see the new device generation.
                 if let Err(e) = run.engine.recover_device() {
                     self.fail(event_loop, format!("device recovery failed: {e}"));
                 }

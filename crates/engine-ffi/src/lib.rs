@@ -30,7 +30,16 @@
 //! Every function exists in every build. What a build has compiled in (native Metal, MSL
 //! fragment stages, order-independent transparency) is `w3d_library_capabilities`, independent
 //! of `W3D_ABI_VERSION`; an experimental entry point without its capability answers
-//! `W3D_STATUS_UNSUPPORTED` or null (the header's "Experimental features" table).
+//! `W3D_STATUS_UNSUPPORTED` or null (the header's "Experimental features" table). Whether a
+//! requested render feature ran, and why not, is `w3d_engine_effective_render_features`.
+//!
+//! # Extension trust tiers
+//!
+//! The header's "Extension trust tiers": the scene functions are the restricted tier (no device,
+//! queue or object that leads to one is handed out; C has no restricted hook of its own); native
+//! Metal hooks (`w3d_engine_set_native_hooks`, `w3d_native_pass_*`) are trusted, since an
+//! `MTLDevice` can make command queues of its own; MSL fragment stages are trusted input, passed
+//! to Metal unchecked.
 //!
 //! # State
 //!

@@ -306,6 +306,23 @@ constants! {
     W3D_LIGHT_KIND_POINT: u32 = 0;
     /// `W3DLightKind`: a spot light, shining in a cone.
     W3D_LIGHT_KIND_SPOT: u32 = 1;
+
+    /// `W3DFeatureStatus`: not requested, not in effect.
+    W3D_FEATURE_STATUS_OFF: u32 = 0;
+    /// `W3DFeatureStatus`: requested and in effect.
+    W3D_FEATURE_STATUS_ON: u32 = 1;
+    /// `W3DFeatureStatus`: not requested, in effect because another feature in effect needs it.
+    W3D_FEATURE_STATUS_IMPLIED: u32 = 2;
+    /// `W3DFeatureStatus`: requested; this build does not include it.
+    W3D_FEATURE_STATUS_UNSUPPORTED_BUILD: u32 = 3;
+    /// `W3DFeatureStatus`: requested; the device cannot run it.
+    W3D_FEATURE_STATUS_UNSUPPORTED_DEVICE: u32 = 4;
+    /// `W3DFeatureStatus`: requested; the engine has no depth buffer.
+    W3D_FEATURE_STATUS_NO_DEPTH_BUFFER: u32 = 5;
+    /// `W3DFeatureStatus`: requested; frame hooks with an intermediate format own the output.
+    W3D_FEATURE_STATUS_OVERRIDDEN: u32 = 6;
+    /// `W3DFeatureStatus`: requested; a feature it needs is not in effect.
+    W3D_FEATURE_STATUS_MISSING_PREREQUISITE: u32 = 7;
 }
 
 /// Process-wide host settings.
@@ -542,6 +559,36 @@ pub struct W3DRenderStats {
     pub light_tiles: u32,
     /// Draw calls that added to the order-independent transparency sums.
     pub transparency_draw_calls: u32,
+    /// Zero.
+    pub reserved: [u32; 7],
+}
+
+/// Requested and effective render features of an engine.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct W3DRenderFeatureReport {
+    /// `frames_encoded` of the engine when the report was read; 0 while no frame is reported.
+    pub frame: u64,
+    /// The `W3DRenderFeature` mask last set (the UI thread's view).
+    pub requested: u32,
+    /// The mask the reported frame was encoded with.
+    pub resolved: u32,
+    /// The mask in effect in that frame (on or implied).
+    pub effective: u32,
+    /// 1 while the latest request has not been through a frame.
+    pub pending: u32,
+    /// `W3DFeatureStatus` per `W3DRenderFeature` bit index (0..3); the others 0.
+    pub status: [u32; 8],
+    /// The MSAA sample count requested.
+    pub requested_sample_count: u32,
+    /// The MSAA sample count of the reported frame; 0 while no frame is reported.
+    pub sample_count: u32,
+    /// `W3DFeatureStatus` of the scene's ambient occlusion.
+    pub ambient_occlusion: u32,
+    /// `W3DFeatureStatus` of the scene's bloom.
+    pub bloom: u32,
+    /// `W3DFeatureStatus` of tone mapping.
+    pub tone_mapping: u32,
     /// Zero.
     pub reserved: [u32; 7],
 }
@@ -829,6 +876,10 @@ layouts! {
         occlusion_culled_draws, occlusion_tested_instances, local_lights, light_tiles,
         transparency_draw_calls, reserved,
     }
+    W3DRenderFeatureReport {
+        frame, requested, resolved, effective, pending, status, requested_sample_count,
+        sample_count, ambient_occlusion, bloom, tone_mapping, reserved,
+    }
     W3DVertexAttribute { semantic, semantic_index, format, offset, shader_location }
     W3DMeshDesc {
         vertices, vertex_bytes, vertex_stride, attribute_count, attributes, indices,
@@ -885,4 +936,5 @@ pub const ALL_ENUMS: &[&str] = &[
     "W3DRenderFeature",
     "W3DLightKind",
     "W3DCapability",
+    "W3DFeatureStatus",
 ];

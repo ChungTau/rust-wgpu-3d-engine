@@ -222,6 +222,14 @@ impl App {
         stats
     }
 
+    fn features(&self) -> W3DRenderFeatureReport {
+        let mut report = W3DRenderFeatureReport::default();
+        // SAFETY: a valid output.
+        ok(unsafe { w3d_engine_effective_render_features(self.engine, &mut report) });
+        assert_eq!(report.reserved, [0; 7]);
+        report
+    }
+
     fn poll_error(&self) -> Option<String> {
         let mut buf = [0 as c_char; 512];
         let mut len = 0;
@@ -507,17 +515,55 @@ fn passes_step(app: &mut App, engine: W3DEngine, target: W3DNode, coarse: W3DMes
         ok(unsafe { w3d_light_create(engine, &desc, &mut light) });
         light
     });
-    ok(w3d_engine_set_render_features(
-        engine,
-        W3D_RENDER_FEATURE_DEPTH_PREPASS
-            | W3D_RENDER_FEATURE_OCCLUSION_CULLING
-            | W3D_RENDER_FEATURE_TILED_LIGHTING
-            | W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY,
-    ));
+    let all = W3D_RENDER_FEATURE_DEPTH_PREPASS
+        | W3D_RENDER_FEATURE_OCCLUSION_CULLING
+        | W3D_RENDER_FEATURE_TILED_LIGHTING
+        | W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY;
+    ok(w3d_engine_set_render_features(engine, all));
+    // Echoed at once; resolved only by a frame of the render thread.
+    let sent = app.features();
+    assert_eq!(sent.requested, all);
+    assert!(sent.pending == 1 || sent.resolved == all, "{sent:?}");
     let before = status().presented;
     app.until("the optional passes", |_, s| s.presented >= before + 5);
     let on = app.render_stats();
     println!("render stats: {on:?}");
+    // The report agrees with the counters: the same frame decisions.
+    let report = app.features();
+    println!("render features: {report:?}");
+    assert_eq!(
+        (report.pending, report.requested, report.resolved),
+        (0, all, all)
+    );
+    assert!(report.frame >= 1 && report.frame <= app.stats().frames_encoded);
+    let oit = if cfg!(not(feature = "experimental-metal")) {
+        W3D_FEATURE_STATUS_UNSUPPORTED_BUILD
+    } else if cfg!(target_arch = "aarch64") {
+        W3D_FEATURE_STATUS_ON
+    } else {
+        W3D_FEATURE_STATUS_UNSUPPORTED_DEVICE
+    };
+    let on_ = W3D_FEATURE_STATUS_ON;
+    assert_eq!(
+        report.status,
+        [on_, on_, on_, oit, 0, 0, 0, 0],
+        "{report:?}"
+    );
+    assert_eq!(report.ambient_occlusion, on_);
+    assert_eq!(report.bloom, W3D_FEATURE_STATUS_OFF);
+    assert_eq!(report.tone_mapping, W3D_FEATURE_STATUS_OFF);
+    let oit_bit = if oit == on_ {
+        W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY
+    } else {
+        0
+    };
+    assert_eq!(
+        report.effective,
+        all & !W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY | oit_bit
+    );
+    assert_eq!(on.transparency_draw_calls > 0, oit == on_, "{on:?}");
+    assert_eq!(report.requested_sample_count, 4);
+    assert_eq!(report.sample_count, app.stats().sample_count);
     assert!(on.prepass_draw_calls >= 1, "{on:?}");
     assert_eq!(on.ambient_occlusion_passes, 2, "{on:?}");
     assert_eq!(on.nodes_lod_reduced, 1, "{on:?}");
@@ -579,6 +625,14 @@ fn passes_step(app: &mut App, engine: W3DEngine, target: W3DNode, coarse: W3DMes
         W3DRenderStats::default(),
         "every counter back to 0: {off:?}"
     );
+    let report = app.features();
+    assert_eq!(
+        (report.pending, report.requested, report.resolved),
+        (0, 0, 0)
+    );
+    assert_eq!(report.effective, 0, "{report:?}");
+    assert_eq!(report.status, [0; 8]);
+    assert_eq!(report.ambient_occlusion, W3D_FEATURE_STATUS_OFF);
     assert_eq!(app.poll_error(), None);
 }
 
@@ -917,6 +971,17 @@ fn an_application_drives_the_engine_through_the_c_abi_on_metal() {
     assert_eq!(stats.instances, 8);
     assert!(stats.triangles > 1000);
     assert_eq!(app.poll_error(), None);
+    // No feature requested, and the frames ran none.
+    let report = app.features();
+    assert_eq!(
+        (report.pending, report.requested, report.effective),
+        (0, 0, 0),
+        "{report:?}"
+    );
+    assert!(report.frame >= 1 && report.frame <= app.stats().frames_encoded);
+    assert_eq!(report.status, [0; 8]);
+    assert_eq!(report.requested_sample_count, 4);
+    assert_eq!(report.sample_count, stats.sample_count);
 
     native_step(&mut app, engine);
     passes_step(&mut app, engine, moving, sphere);

@@ -4,7 +4,7 @@ import WGPU3DEngineFFI
 /// Optional passes of an engine's renderer (`W3DRenderFeature`). All are off by default; set them
 /// in ``EngineConfiguration/renderFeatures`` or with ``Engine/setRenderFeatures(_:)``. A feature
 /// the device or the build cannot run is ignored, not refused: its counter in ``RenderStats``
-/// stays 0.
+/// stays 0, and ``Engine/effectiveRenderFeatures`` says why it did not run.
 public struct RenderFeatures: OptionSet, Hashable, Sendable {
     public let rawValue: UInt32
 
@@ -120,6 +120,154 @@ public struct RenderStats: Equatable, Sendable, Codable {
     public var jsonString: String { encodeJSONLine(self) }
 }
 
+/// Whether a render feature was in effect in a frame and, if it was requested but not in effect,
+/// why (`W3DFeatureStatus`). The raw values are those of the C constants and are stable.
+public enum RenderFeatureStatus: RawRepresentable, Sendable, Hashable {
+    /// Not requested, not in effect.
+    case off
+    /// Requested and in effect.
+    case on
+    /// Not requested, but in effect because another feature in effect needs it (ambient
+    /// occlusion, occlusion culling and tiled lighting run the depth prepass).
+    case implied
+    /// Requested; this build does not include it (order-independent transparency without
+    /// ``LibraryCapabilities/orderIndependentTransparency``).
+    case unsupportedBuild
+    /// Requested; the device cannot run it (its limits, features or GPU), or its pipeline could
+    /// not be made.
+    case unsupportedDevice
+    /// Requested; the engine has no depth buffer (``EngineConfiguration/depthBuffer`` off).
+    case noDepthBuffer
+    /// Requested; frame hooks with an intermediate format own the output, so the renderer does
+    /// not tone map (nor bloom) for them.
+    case overridden
+    /// Requested; a feature it needs is not in effect (bloom without tone mapping).
+    case missingPrerequisite
+    /// Requested, not in effect, for a reason a later library added (its C value): the header
+    /// says to treat a value this version does not know so.
+    case unknown(UInt32)
+
+    /// The C value (`W3DFeatureStatus`).
+    public var rawValue: UInt32 {
+        switch self {
+        case .off: return W3D_FEATURE_STATUS_OFF.rawValue
+        case .on: return W3D_FEATURE_STATUS_ON.rawValue
+        case .implied: return W3D_FEATURE_STATUS_IMPLIED.rawValue
+        case .unsupportedBuild: return W3D_FEATURE_STATUS_UNSUPPORTED_BUILD.rawValue
+        case .unsupportedDevice: return W3D_FEATURE_STATUS_UNSUPPORTED_DEVICE.rawValue
+        case .noDepthBuffer: return W3D_FEATURE_STATUS_NO_DEPTH_BUFFER.rawValue
+        case .overridden: return W3D_FEATURE_STATUS_OVERRIDDEN.rawValue
+        case .missingPrerequisite: return W3D_FEATURE_STATUS_MISSING_PREREQUISITE.rawValue
+        case .unknown(let code): return code
+        }
+    }
+
+    /// The status of a C value; one this version does not know is ``unknown(_:)``. Never `nil`.
+    public init?(rawValue: UInt32) {
+        self.init(code: rawValue)
+    }
+
+    /// Whether the feature was in effect: ``on`` or ``implied``. A status this version does not
+    /// know (``unknown(_:)``) is requested and not in effect.
+    public var isEffective: Bool { self == .on || self == .implied }
+
+    /// Whether the feature was requested but is not in effect: every reason, ``unknown(_:)``
+    /// included.
+    public var isRefused: Bool { !isEffective && self != .off }
+
+    /// The status of a C value; a value a later library adds reads as ``unknown(_:)``
+    /// (requested, not in effect).
+    init(code: UInt32) {
+        switch code {
+        case W3D_FEATURE_STATUS_OFF.rawValue: self = .off
+        case W3D_FEATURE_STATUS_ON.rawValue: self = .on
+        case W3D_FEATURE_STATUS_IMPLIED.rawValue: self = .implied
+        case W3D_FEATURE_STATUS_UNSUPPORTED_BUILD.rawValue: self = .unsupportedBuild
+        case W3D_FEATURE_STATUS_UNSUPPORTED_DEVICE.rawValue: self = .unsupportedDevice
+        case W3D_FEATURE_STATUS_NO_DEPTH_BUFFER.rawValue: self = .noDepthBuffer
+        case W3D_FEATURE_STATUS_OVERRIDDEN.rawValue: self = .overridden
+        case W3D_FEATURE_STATUS_MISSING_PREREQUISITE.rawValue: self = .missingPrerequisite
+        default: self = .unknown(code)
+        }
+    }
+}
+
+/// The render features an engine's most recent frame ran, against those requested
+/// (``Engine/effectiveRenderFeatures``, `w3d_engine_effective_render_features`).
+///
+/// "Effective" is what the settings, the scene, the build and the device allow; it does not say
+/// that the frame had work for a feature (order-independent transparency is ``RenderFeatureStatus/on``
+/// in a frame without blended materials). What each pass did is ``RenderStats``.
+public struct EffectiveRenderFeatures: Equatable, Sendable {
+    /// The features last set (``Engine/setRenderFeatures(_:)``).
+    public let requested: RenderFeatures
+    /// The features the reported frame was encoded with; empty while no frame is reported.
+    public let resolved: RenderFeatures
+    /// The features in effect in the reported frame, requested or implied.
+    public let effective: RenderFeatures
+    /// The latest request has not been through a frame yet: no frame since it (no view attached,
+    /// nothing drawn yet, a device being rebuilt), or the render thread has not applied it.
+    /// While pending with no frame, ``effective`` is empty and every status is ``RenderFeatureStatus/off``
+    /// except what needs no device (``RenderFeatureStatus/unsupportedBuild`` and
+    /// ``RenderFeatureStatus/noDepthBuffer``).
+    public let isPending: Bool
+    /// The engine's encoded-frame count when the report was read: the reported frame is that one
+    /// or an earlier one. 0 while no frame is reported.
+    public let frame: UInt64
+    /// The MSAA sample count requested (``EngineConfiguration/sampleCount``).
+    public let requestedSampleCount: Int
+    /// The MSAA sample count of the reported frame, below ``requestedSampleCount`` when the
+    /// device does not support that; 0 while no frame is reported.
+    public let sampleCount: Int
+    /// The scene's ambient occlusion (``Engine/setAmbientOcclusion(_:)``): requested while its
+    /// intensity is above 0.
+    public let ambientOcclusion: RenderFeatureStatus
+    /// The scene's bloom (not settable through this API yet: ``RenderFeatureStatus/off``).
+    public let bloom: RenderFeatureStatus
+    /// Tone mapping (not settable through this API yet: ``RenderFeatureStatus/off``).
+    public let toneMapping: RenderFeatureStatus
+    /// The status of each ``RenderFeatures`` bit, in bit order.
+    private let statuses: [RenderFeatureStatus]
+
+    /// The order of ``statuses``: the C report's `status` index.
+    private static let order: [RenderFeatures] = [
+        .depthPrepass, .occlusionCulling, .tiledLighting, .orderIndependentTransparency,
+    ]
+
+    init(_ r: W3DRenderFeatureReport) {
+        requested = RenderFeatures(rawValue: r.requested)
+        resolved = RenderFeatures(rawValue: r.resolved)
+        effective = RenderFeatures(rawValue: r.effective)
+        isPending = r.pending != 0
+        frame = r.frame
+        requestedSampleCount = Int(r.requested_sample_count)
+        sampleCount = Int(r.sample_count)
+        ambientOcclusion = RenderFeatureStatus(code: r.ambient_occlusion)
+        bloom = RenderFeatureStatus(code: r.bloom)
+        toneMapping = RenderFeatureStatus(code: r.tone_mapping)
+        let s = r.status
+        statuses = [s.0, s.1, s.2, s.3].map(RenderFeatureStatus.init(code:))
+    }
+
+    /// The status of one feature; ``RenderFeatureStatus/off`` for a set of none or several.
+    public func status(of feature: RenderFeatures) -> RenderFeatureStatus {
+        guard let index = Self.order.firstIndex(of: feature) else { return .off }
+        return statuses[index]
+    }
+
+    /// Whether the reported frame used fewer MSAA samples than requested.
+    public var isSampleCountLowered: Bool {
+        !isPending && sampleCount > 0 && sampleCount < requestedSampleCount
+    }
+
+    /// Nothing known: pending, no frame, every status off.
+    public static let pending: EffectiveRenderFeatures = {
+        var report = W3DRenderFeatureReport()
+        report.pending = 1
+        return EffectiveRenderFeatures(report)
+    }()
+}
+
 extension Engine {
     /// Turns the optional passes of the engine's renderer on and off, from the next frame on.
     /// The scene is kept; attachments and pipelines are made again as needed.
@@ -133,6 +281,22 @@ extension Engine {
         var out = W3DRenderStats()
         guard w3d_engine_render_stats(rawHandle, &out) == W3D_STATUS_OK else { return .zero }
         return RenderStats(out)
+    }
+
+    /// Which render features the most recent frame ran, and for each requested one it did not
+    /// run, why. ``EffectiveRenderFeatures/isPending`` until a frame with the latest request
+    /// was encoded: a change of ``setRenderFeatures(_:)`` shows once the render thread has drawn
+    /// a frame with it (with a view attached, the next frame, also on demand). The report is
+    /// cleared when the render thread applies new render features, native hooks or a new device,
+    /// when it removes native hooks that failed, and when it gives up the writes of dropped frames
+    /// and starts its renderer over; a frame that fails otherwise keeps the last report.
+    /// ``EffectiveRenderFeatures/pending`` if the engine cannot be read.
+    public var effectiveRenderFeatures: EffectiveRenderFeatures {
+        var out = W3DRenderFeatureReport()
+        guard w3d_engine_effective_render_features(rawHandle, &out) == W3D_STATUS_OK else {
+            return .pending
+        }
+        return EffectiveRenderFeatures(out)
     }
 
     /// Sets the scene's screen-space ambient occlusion; `nil` turns it off (the default).

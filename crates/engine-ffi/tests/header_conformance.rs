@@ -190,7 +190,106 @@ fn every_function_is_defined_and_every_definition_declared() {
     assert!(missing.is_empty(), "declared, not defined: {missing:?}");
     assert!(extra.is_empty(), "defined, not declared: {extra:?}");
     println!("{} functions", declared.len());
-    assert_eq!(declared.len(), 71, "the header's function count");
+    assert_eq!(declared.len(), 72, "the header's function count");
+}
+
+#[test]
+fn the_feature_report_has_its_documented_layout() {
+    let (_, size, align, fields) = ALL_LAYOUTS
+        .iter()
+        .find(|layout| layout.0 == "W3DRenderFeatureReport")
+        .expect("W3DRenderFeatureReport");
+    assert_eq!((*size, *align), (104, 8), "104 bytes, 8-byte aligned");
+    let offsets: Vec<(&str, usize)> = fields.to_vec();
+    assert_eq!(
+        offsets,
+        [
+            ("frame", 0),
+            ("requested", 8),
+            ("resolved", 12),
+            ("effective", 16),
+            ("pending", 20),
+            ("status", 24),
+            ("requested_sample_count", 56),
+            ("sample_count", 60),
+            ("ambient_occlusion", 64),
+            ("bloom", 68),
+            ("tone_mapping", 72),
+            ("reserved", 76),
+        ]
+    );
+}
+
+#[test]
+fn the_feature_statuses_are_the_renderers() {
+    use engine_render::{FeatureStatus, RenderFeatures};
+    let constant = |name: &str| {
+        ALL_CONSTANTS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .unwrap_or_else(|| panic!("{name}"))
+            .1
+    };
+    let statuses = [
+        ("W3D_FEATURE_STATUS_OFF", FeatureStatus::Off),
+        ("W3D_FEATURE_STATUS_ON", FeatureStatus::On),
+        ("W3D_FEATURE_STATUS_IMPLIED", FeatureStatus::Implied),
+        (
+            "W3D_FEATURE_STATUS_UNSUPPORTED_BUILD",
+            FeatureStatus::UnsupportedBuild,
+        ),
+        (
+            "W3D_FEATURE_STATUS_UNSUPPORTED_DEVICE",
+            FeatureStatus::UnsupportedDevice,
+        ),
+        (
+            "W3D_FEATURE_STATUS_NO_DEPTH_BUFFER",
+            FeatureStatus::NoDepthBuffer,
+        ),
+        ("W3D_FEATURE_STATUS_OVERRIDDEN", FeatureStatus::Overridden),
+        (
+            "W3D_FEATURE_STATUS_MISSING_PREREQUISITE",
+            FeatureStatus::MissingPrerequisite,
+        ),
+    ];
+    for (name, status) in statuses {
+        let value = constant(name);
+        assert_eq!(value, status as u64, "{name}");
+        assert_eq!(
+            FeatureStatus::from_u32(value as u32),
+            Some(status),
+            "{name}"
+        );
+    }
+    // Every status of this version has its constant.
+    let listed = ALL_CONSTANTS
+        .iter()
+        .filter(|(name, _)| name.starts_with("W3D_FEATURE_STATUS_"))
+        .count();
+    assert_eq!(listed, statuses.len());
+    assert_eq!(FeatureStatus::from_u32(statuses.len() as u32), None);
+    // The report's status index is the bit index of W3DRenderFeature, whose bits are the
+    // renderer's.
+    for (name, feature) in [
+        (
+            "W3D_RENDER_FEATURE_DEPTH_PREPASS",
+            RenderFeatures::DEPTH_PREPASS,
+        ),
+        (
+            "W3D_RENDER_FEATURE_OCCLUSION_CULLING",
+            RenderFeatures::OCCLUSION_CULLING,
+        ),
+        (
+            "W3D_RENDER_FEATURE_TILED_LIGHTING",
+            RenderFeatures::TILED_LIGHTING,
+        ),
+        (
+            "W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY",
+            RenderFeatures::ORDER_INDEPENDENT_TRANSPARENCY,
+        ),
+    ] {
+        assert_eq!(constant(name), u64::from(feature.bits()), "{name}");
+    }
 }
 
 #[test]

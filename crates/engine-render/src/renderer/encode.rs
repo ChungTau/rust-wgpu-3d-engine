@@ -7,6 +7,7 @@ use engine_core::color::linear_to_srgb;
 use engine_core::{Color, Frustum};
 
 use super::bloom::Bloomer;
+use super::features::{self, FeatureInputs, FeatureStatus};
 use super::light_tiles::{self, LightTiles};
 use super::mirrors::{Group2Bind, MeshMirror};
 use super::occlusion::{self, List, Occlusion};
@@ -20,6 +21,7 @@ use super::{lights, shadows};
 use super::{RenderStats, Renderer, ToneMapping};
 use crate::draw_list;
 use crate::error::{RenderError, SceneError};
+use crate::ext;
 use crate::hooks::{FrameContext, FrameHooks, FrameStage};
 use crate::pipeline::TargetKey;
 use crate::scene::Scene;
@@ -266,7 +268,15 @@ impl Renderer {
         // rolled back, a pending one refuses this frame.
         self.resolve_batches(scene)?;
         if self.device.as_ref() != Some(device) {
+            // A device given after `invalidate_device` keeps the generation
+            // that call made (owners may have stamped resources with it);
+            // replacing a device makes a new one.
+            let released = self.device.is_none();
+            let generation = self.device_generation;
             self.invalidate_device();
+            if released {
+                self.device_generation = generation;
+            }
             self.device = Some(device.clone());
         }
         // Taken now, so a failed encode drops the request.
@@ -281,30 +291,43 @@ impl Renderer {
         self.sync_resources(device, scene, uploads);
 
         let hook_intermediate = hooks.intermediate_format();
+        let ambient_occlusion = scene
+            .ambient_occlusion()
+            .copied()
+            .filter(|o| o.intensity > 0.0);
+        let scene_bloom = scene.bloom().copied().filter(|b| b.intensity > 0.0);
+        // Which optional passes this frame runs, decided in one place: the
+        // renderer reports the same value (`Renderer::effective_features`).
+        let mut features = features::resolve(&FeatureInputs {
+            settings: self.settings,
+            ambient_occlusion_wanted: ambient_occlusion.is_some(),
+            bloom_wanted: scene_bloom.is_some(),
+            hook_intermediate: hook_intermediate.is_some(),
+            occlusion_supported: occlusion::supported(device),
+            tiles_supported: light_tiles::supported(device),
+            oit_in_build: oit::in_build(),
+            // Asked only when it matters: the adapter info allocates.
+            oit_on_device: self.settings.order_independent_transparency
+                && oit::in_build()
+                && oit::on_device(device),
+        });
         // Tone mapping is the renderer's only when the hooks leave the
         // output to it.
-        let tone_mapping = match hook_intermediate {
-            Some(_) => ToneMapping::None,
-            None => self.settings.tone_mapping,
+        let tone_mapping = if features.tone_mapping.is_effective() {
+            self.settings.tone_mapping
+        } else {
+            ToneMapping::None
         };
         let intermediate = self.intermediate_format(hook_intermediate);
         let main_format = intermediate.unwrap_or(target.format);
         // Ambient occlusion reads the depth prepass's depth buffer.
-        let occlusion = scene
-            .ambient_occlusion()
-            .copied()
-            .filter(|o| o.intensity > 0.0 && self.settings.depth_format.is_some());
+        let occlusion = ambient_occlusion.filter(|_| features.ambient_occlusion.is_effective());
         // Occlusion culling tests against the prepass's depth.
-        let culling = self.settings.occlusion_culling
-            && self.settings.depth_format.is_some()
-            && occlusion::supported(device);
+        let culling = features.occlusion_culling.is_effective();
         // Tiled lighting bounds its tiles by the prepass's depth.
-        let tiled = self.settings.tiled_lighting
-            && self.settings.depth_format.is_some()
-            && light_tiles::supported(device);
-        let prepass_on = self.settings.depth_prepass || occlusion.is_some() || culling || tiled;
-        let mut transparency =
-            self.settings.order_independent_transparency && oit::supported(device);
+        let tiled = features.tiled_lighting.is_effective();
+        let prepass_on = features.depth_prepass.is_effective();
+        let mut transparency = features.order_independent_transparency.is_effective();
         let attachment_key = AttachmentKey {
             width: target.width,
             height: target.height,
@@ -372,9 +395,10 @@ impl Renderer {
         } else {
             None
         };
-        if composite.is_none() {
+        if composite.is_none() && transparency {
             transparency = false;
             target_key.oit = false;
+            features.order_independent_transparency = FeatureStatus::UnsupportedDevice;
         }
 
         let mut stats = RenderStats {
@@ -391,10 +415,7 @@ impl Renderer {
                 Some(ToneMapper::new(device, target.format).map_err(RenderError::Shader)?);
         }
         // Bloom needs the floating-point scene colour of tone mapping.
-        let bloom = scene
-            .bloom()
-            .copied()
-            .filter(|b| b.intensity > 0.0 && tone_mapping != ToneMapping::None);
+        let bloom = scene_bloom.filter(|_| features.bloom.is_effective());
         if bloom.is_some() && self.bloomer.is_none() {
             self.bloomer = Some(Bloomer::new(device).map_err(RenderError::Shader)?);
         }
@@ -581,27 +602,39 @@ impl Renderer {
         let time_seconds = self.time_seconds;
         let frame_index = self.frame_index;
         let mirrors = &self.mirrors;
-        macro_rules! context {
-            ($encoder:expr) => {
-                FrameContext {
-                    device,
-                    encoder: $encoder,
-                    uploads,
-                    output_view: target.color_view,
+        let generation = self.device_generation;
+        let (errors, dropped_errors) = (&mut self.errors, &mut self.dropped_errors);
+        // Runs a hook with a restricted context over `$encoder`, then
+        // records what the context refused and the hook did not take.
+        macro_rules! with_context {
+            ($encoder:expr, |$ctx:ident| $call:expr) => {{
+                let mut $ctx = FrameContext {
+                    gpu: ext::Gpu::new(device, generation),
+                    encoder: ext::Recorder::new($encoder, generation),
+                    uploads: uploads.staging(generation),
+                    output_view: ext::TextureViewRef::new(target.color_view, generation),
                     output_format: target.format,
                     width: target.width,
                     height: target.height,
-                    scene_color,
+                    scene_color: ext::TextureViewRef::new(scene_color, generation),
                     scene_color_format: main_format,
                     scene_color_generation,
-                    frame_globals: &core.frame_group,
-                    frame_globals_layout: &core.frame_layout,
+                    frame_globals: ext::BindGroupRef::new(&core.frame_group, generation),
+                    frame_globals_layout: ext::BindGroupLayoutRef::new(
+                        &core.frame_layout,
+                        generation,
+                    ),
                     scene,
                     time_seconds,
                     frame_index,
                     mirrors,
+                };
+                let result = $call;
+                for refused in $ctx.take_refusals().into_iter().flatten() {
+                    super::record_into(errors, dropped_errors, refused);
                 }
-            };
+                result
+            }};
         }
         // Ends the frame's buffer so far and records the stage into a buffer
         // of its own. The frame's encoder is created lazily by wgpu: one
@@ -612,14 +645,13 @@ impl Renderer {
                     let before = std::mem::replace(&mut encoder, new_encoder("engine frame"));
                     commands.push(finish(device, before)?);
                     let mut own = new_encoder("engine frame stage");
-                    hooks
-                        .encode_stage($stage, &mut context!(&mut own))
+                    with_context!(&mut own, |ctx| hooks.encode_stage($stage, &mut ctx))
                         .map_err(RenderError::Hook)?;
                     commands.push(finish(device, own)?);
                 }
             };
         }
-        hooks.before_main_pass(&mut context!(&mut encoder));
+        with_context!(&mut encoder, |ctx| hooks.before_main_pass(&mut ctx));
         stage!(FrameStage::BeforeMainPass);
 
         let shadow_map = match (&shadow, &self.shadow_map) {
@@ -1151,7 +1183,7 @@ impl Renderer {
         }
 
         stage!(FrameStage::AfterMainPass);
-        hooks.after_main_pass(&mut context!(&mut encoder));
+        with_context!(&mut encoder, |ctx| hooks.after_main_pass(&mut ctx));
         stage!(FrameStage::AfterFrame);
         if !stages.contains(FrameStage::AfterFrame) {
             commands.push(finish(device, encoder)?);
@@ -1162,6 +1194,8 @@ impl Renderer {
             self.scratch_growth += 1;
         }
         self.frame_index += 1;
+        features.sample_count = stats.sample_count;
+        self.effective_features = Some(features);
         stats.encode_time = started.elapsed();
         Ok(EncodedFrames { commands, stats })
     }

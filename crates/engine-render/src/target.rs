@@ -70,6 +70,7 @@ pub(crate) struct Attachments {
     pub generation: u64,
 }
 
+/// A texture's default view; see [`create_texture_with`].
 fn create_view(
     device: &wgpu::Device,
     label: &str,
@@ -79,14 +80,24 @@ fn create_view(
     samples: u32,
     usage: wgpu::TextureUsages,
 ) -> (wgpu::TextureView, Option<String>) {
-    let (texture, error) = create_texture(device, label, width, height, format, samples, usage);
-    (
-        texture.create_view(&wgpu::TextureViewDescriptor::default()),
-        error,
+    create_texture_with(
+        device,
+        label,
+        width,
+        height,
+        format,
+        samples,
+        usage,
+        |texture| texture.create_view(&wgpu::TextureViewDescriptor::default()),
     )
 }
 
-fn create_texture(
+/// Creates a texture and what `views` makes of it, all inside one error
+/// scope: views of a texture the device rejected are invalid too, and must
+/// not raise errors outside the scope (an MSAA probe the device rejects
+/// would otherwise reach the uncaptured-error handler).
+#[allow(clippy::too_many_arguments)]
+fn create_texture_with<R>(
     device: &wgpu::Device,
     label: &str,
     width: u32,
@@ -94,9 +105,10 @@ fn create_texture(
     format: wgpu::TextureFormat,
     samples: u32,
     usage: wgpu::TextureUsages,
-) -> (wgpu::Texture, Option<String>) {
+    views: impl FnOnce(&wgpu::Texture) -> R,
+) -> (R, Option<String>) {
     scope::capture(device, || {
-        device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width,
@@ -110,7 +122,8 @@ fn create_texture(
             usage,
             view_formats: &[],
             texture_binding_view_dimension: None,
-        })
+        });
+        views(&texture)
     })
 }
 
@@ -192,7 +205,10 @@ impl Attachments {
             }
             let mut depth_sampled = None;
             if let (false, Some(format)) = (failed, key.depth) {
-                let (texture, err) = create_texture(
+                let sampled = key
+                    .depth_usage
+                    .contains(wgpu::TextureUsages::TEXTURE_BINDING);
+                let ((view, sampled_view), err) = create_texture_with(
                     device,
                     "engine depth",
                     key.width,
@@ -200,19 +216,21 @@ impl Attachments {
                     format,
                     samples,
                     key.depth_usage,
+                    |texture| {
+                        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                        let sampled_view = sampled.then(|| {
+                            texture.create_view(&wgpu::TextureViewDescriptor {
+                                label: Some("engine depth (sampled)"),
+                                aspect: wgpu::TextureAspect::DepthOnly,
+                                ..Default::default()
+                            })
+                        });
+                        (view, sampled_view)
+                    },
                 );
                 failed |= err.is_some();
-                depth = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
-                if key
-                    .depth_usage
-                    .contains(wgpu::TextureUsages::TEXTURE_BINDING)
-                {
-                    depth_sampled = Some(texture.create_view(&wgpu::TextureViewDescriptor {
-                        label: Some("engine depth (sampled)"),
-                        aspect: wgpu::TextureAspect::DepthOnly,
-                        ..Default::default()
-                    }));
-                }
+                depth = Some(view);
+                depth_sampled = sampled_view;
             }
             if !failed {
                 self.msaa = msaa;

@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use engine_render::EffectiveFeatures;
+
 use super::{SceneCommand, MAX_QUEUED_ERRORS};
 
 /// Counters of a scene drawn through the host, as last published by the render thread.
@@ -103,6 +105,10 @@ pub(crate) struct Shared {
     /// `prepass_draw_calls` to `transparency_draw_calls`.
     pub(crate) passes: [AtomicU64; 9],
     pub(crate) gpu: [AtomicU64; 7],
+    /// What the last encoded frame ran, [`EffectiveFeatures::pack`]ed; 0 while unknown (no frame
+    /// yet, or new settings, frame hooks or device since). One atomic, so a reader sees one
+    /// frame's whole report.
+    features: AtomicU64,
     /// Commands sent and not yet applied, and the bytes they take up (raised by the client
     /// before each send, lowered by the inbox as it takes each one), and the most bytes ever.
     pub(super) queued_commands: AtomicU64,
@@ -156,6 +162,19 @@ impl Shared {
             queued_bytes: self.queued_bytes.load(Ordering::Acquire),
             peak_queued_bytes: load(&self.peak_queued_bytes),
         }
+    }
+
+    /// Render thread: publishes what the frame just encoded ran, or that it is unknown
+    /// (`None`).
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    pub(crate) fn publish_features(&self, features: Option<EffectiveFeatures>) {
+        let bits = features.map_or(0, |features| features.pack());
+        self.features.store(bits, Ordering::Release);
+    }
+
+    /// What the render thread published last ([`Shared::publish_features`]).
+    pub(super) fn features(&self) -> Option<EffectiveFeatures> {
+        EffectiveFeatures::unpack(self.features.load(Ordering::Acquire))
     }
 
     /// Client: a command of `bytes` is about to be sent (see [`Queued`]).
@@ -239,5 +258,45 @@ impl std::fmt::Debug for Queued {
             .field("command", &self.command)
             .field("bytes", &self.bytes)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use engine_render::{EffectiveFeatures, FeatureStatus, RenderFeatures, ResourceRetention};
+
+    use super::super::scene_channel;
+
+    /// A report as the render thread packs it: the depth prepass on, ambient occlusion on,
+    /// order-independent transparency not in the build, 4x MSAA of 8 requested.
+    fn report() -> EffectiveFeatures {
+        let statuses = [1u64, 0, 0, 3, 1, 0, 0];
+        let bits = statuses
+            .iter()
+            .enumerate()
+            .fold(1 << 63, |bits, (i, s)| bits | (s << (4 * i)));
+        EffectiveFeatures::unpack(bits | (4 << 28) | (8 << 36)).expect("a report")
+    }
+
+    #[test]
+    fn published_features_reach_the_client_whole() {
+        let (inbox, client) = scene_channel(ResourceRetention::KeepCpuCopies);
+        assert_eq!(client.effective_features(), None, "nothing before a frame");
+        let features = report();
+        inbox.shared().publish_features(Some(features));
+        let read = client.effective_features().expect("published");
+        assert_eq!(read, features);
+        assert_eq!(read.depth_prepass, FeatureStatus::On);
+        assert_eq!(
+            read.order_independent_transparency,
+            FeatureStatus::UnsupportedBuild
+        );
+        assert_eq!(
+            read.requested(),
+            RenderFeatures::DEPTH_PREPASS.with(RenderFeatures::ORDER_INDEPENDENT_TRANSPARENCY)
+        );
+        assert!(read.sample_count_lowered());
+        inbox.shared().publish_features(None);
+        assert_eq!(client.effective_features(), None, "cleared");
     }
 }

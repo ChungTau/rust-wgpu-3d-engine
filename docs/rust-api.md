@@ -25,7 +25,7 @@ let mut engine = Engine::with_surface(window, (width, height), &GpuConfig::defau
 
 The main loop methods are `resize(w, h)`, `render_frame(now)`, `needs_frame()`, `request_frame()`, `pause()`/`resume()`, `scene()`/`scene_mut()`, `take_errors()`, `recover_device()` and `replace_surface(surface)`. `now` is a monotonic `Duration`; when `render_frame` actually renders, it also becomes the scene time that shaders see.
 
-Read-only state: `config()` returns the `EngineConfig` as changed by `set_render_mode` and `set_pacing` (its `render.sample_count` is the requested count), `render_mode()` the current mode, and `sample_count()` the MSAA sample count frames are rendered with. The count is resolved against the device when the engine is created, so it is known before the first frame and is never 0; it can change after `replace_surface`, `set_hooks` (a different intermediate format) or `recover_device`. The scene time is `time()` (seconds) and `set_time(seconds)`; see [Offscreen rendering](#offscreen-rendering).
+Read-only state: `config()` returns the `EngineConfig` as changed by `set_render_mode` and `set_pacing` (its `render.sample_count` is the requested count), `render_mode()` the current mode, and `sample_count()` the MSAA sample count frames are rendered with. The count is resolved against the device when the engine is created, so it is known before the first frame and is never 0; it can change after `replace_surface`, `set_hooks` (a different intermediate format) or `recover_device`. Which optional features the last frame ran, against those requested, is `effective_features()` ([requested and effective features](#requested-and-effective-features)). The scene time is `time()` (seconds) and `set_time(seconds)`; see [Offscreen rendering](#offscreen-rendering).
 
 Engines are built from a context when you need to create the device yourself: `Engine::from_context`, `GpuContext::from_parts`.
 
@@ -477,6 +477,45 @@ client.destroy_light(lamp)?;
 
 `set_render_settings` replaces the whole `RenderSettings` (the client does not keep them), so pass every field you want, sample count and depth format included. `LodSpec` describes a `Lod` with the client's `MeshId`s; the client checks the meshes and the distances before it sends anything and refuses them with `ClientError::InvalidArgument` or `InvalidHandle`, as `set_ambient_occlusion` does for an out-of-range value and `set_lod_bias` for a bias that is not positive and finite. `create_light`, `set_light` and `destroy_light` add, replace and remove [local lights](#lights-and-clear-colour) by `LightId`; the inbox maps each id to the scene's `LightHandle` (`SceneInbox::light_handle`). The client refuses, before sending, a non-finite position, a negative or non-finite colour or intensity, a range that is not positive and finite (unlike `Scene::add_light`, the host takes only bounded lights) and a spot light whose direction is zero or not finite or whose angles are not `0 <= inner <= outer <= pi/2`; it normalises a spot light's direction. `LocalLight::shadows` is passed through, so a light casts shadows when the painter's `RenderSettings::local_shadow_map_size` is non-zero (the C ABI and Swift always send `false`). `SceneStats` (from `client.stats()`) has the counters of the most recent frame: `prepass_draw_calls`, `ambient_occlusion_passes`, `nodes_lod_reduced`, `nodes_lod_culled`, `occlusion_culled_draws`, `occlusion_tested_instances`, `local_lights` (the lights shaded with: at most 16, or 256 with tiled lighting, of those whose range reaches the view), `light_tiles` and `transparency_draw_calls`. The C ABI and Swift wrap the same calls: see [Swift and C integration](swift-integration.md#scene-api-tour).
 
+## Requested and effective features
+
+A requested feature does not always run: the build or the device may not support it, it may need a depth buffer the settings do not have, or hooks may own the output. `effective_features()` says what the last encoded frame actually ran, and why a requested feature did not:
+
+```rust
+use engine_render::{FeatureStatus, RenderFeatures};
+
+engine.render_frame(now)?;
+if let Some(features) = engine.effective_features() {
+    match features.status(RenderFeatures::OCCLUSION_CULLING) {
+        FeatureStatus::Off | FeatureStatus::On => {}
+        FeatureStatus::UnsupportedDevice => eprintln!("this GPU cannot cull occluded instances"),
+        other => eprintln!("occlusion culling not in effect: {other:?}"),
+    }
+    if features.sample_count_lowered() {
+        eprintln!("MSAA {}x instead of {}x", features.sample_count, features.requested_sample_count);
+    }
+}
+```
+
+`EffectiveFeatures` has a `FeatureStatus` for each optional feature: `depth_prepass`, `occlusion_culling`, `tiled_lighting`, `order_independent_transparency` (the four `RenderFeatures` bits, which match the C `W3DRenderFeature` values), `ambient_occlusion` and `bloom` (requested while the scene's intensity is above 0) and `tone_mapping` (requested unless `ToneMapping::None`); `requested_sample_count` and `sample_count` (the count of the frame's attachments, as in `RenderStats::sample_count`). `requested()`, `effective()` and `status(feature)` read the four bits as sets; `sample_count_lowered()` tells whether the device gave fewer samples than asked for.
+
+| Status | Meaning |
+|---|---|
+| `Off` | Not requested, not in effect. |
+| `On` | Requested and in effect. |
+| `Implied` | Not requested, but in effect because a feature in effect needs it: the depth prepass under ambient occlusion, occlusion culling or tiled lighting. |
+| `UnsupportedBuild` | This build does not include it: order-independent transparency without the `experimental-metal` feature, or in the iOS simulator. |
+| `UnsupportedDevice` | The device cannot run it (limits, features, GPU), or its pipeline could not be created. |
+| `NoDepthBuffer` | `RenderSettings::depth_format` is `None`: the depth prepass, occlusion culling, tiled lighting and ambient occlusion. |
+| `Overridden` | Hooks with an intermediate format own the output, so the renderer neither tone maps nor blooms. |
+| `MissingPrerequisite` | Bloom without tone mapping. |
+
+`FeatureStatus::is_effective` is true for `On` and `Implied`, `is_requested` for every status but `Off` and `Implied`. The enum is `#[non_exhaustive]` (later versions may add reasons) and its values are stable (`from_u32`); `EffectiveFeatures::pack` and `unpack` turn a report into one `u64` and back, which is also how tests build one.
+
+The renderer decides each frame's passes from this same value, so it is exactly what was encoded. "In effect" is not "had work": order-independent transparency is `On` in a frame without blended surfaces, and occlusion culling `On` in a frame with nothing to test. What each pass did is counted in `RenderStats`.
+
+When it is known: `Renderer::effective_features` is `None` before the first encoded frame and again from `Renderer::set_settings` (new settings) or `Renderer::invalidate_device` (or an encode with another device) until the next frame is encoded, so it never answers for other settings or another device; a failed encode keeps the previous value, and a change of the scene or the hooks shows with the next frame. `Engine::effective_features` is the same, also cleared by `Engine::set_hooks`, `take_hooks` and `recover_device`; its requested sample count is the engine's request (`EngineConfig::render`) before the engine clamped it, so `sample_count_lowered` shows the clamp. On the Apple host, `SceneClient::effective_features` reads what the render thread published (one atomic, any thread): `None` from the moment the render thread applies new render settings or frame hooks, or loses its device, until it encodes the next frame. Settings sent but not applied yet still show the previous report, so to know whether a report answers your latest `set_render_settings`, compare `requested()` and `requested_sample_count` with what you sent. The C ABI and Swift add a `pending` flag that does this for you ([swift-integration.md](swift-integration.md#scene-api-tour)).
+
 ## Render modes and frame scheduling
 
 ```rust
@@ -567,7 +606,7 @@ context.queue().submit([encoded.commands]);
 
 Each frame's writes are a batch that must be completed before the next `encode`, with this queue or another: flushed, handed on with `UploadQueue::defer_into`, or discarded (`UploadQueue::discard`, or dropping the queue); otherwise `encode` returns `RenderError::PendingUploads`. Discard the uploads of a frame you do not submit, including one whose `encode` failed: the next encode re-creates only what those writes created or updated (see [deferred uploads](resource-lifecycle.md#deferred-uploads)). A frame whose commands fail validation (a raw bind group that does not fit its shader, or hooks that record invalid commands) returns `RenderError::Validation` and no command buffer; the raw-bind-group materials it drew are then reported and skipped until they change, so the next frame draws the rest.
 
-`Renderer::sample_count()` returns the MSAA count of the last encoded frame, or the one found by `resolve_sample_count`, and `None` if neither is known yet. `Renderer::resolve_sample_count(&mut self, &Device, TextureFormat) -> u32` finds the count for a target format without rendering (the requested count stepped down while the device rejects the format). `Engine` calls it for you when it is created.
+`Renderer::sample_count()` returns the MSAA count of the last encoded frame, or the one found by `resolve_sample_count`, and `None` if neither is known yet; `Renderer::effective_features()` has it next to the requested count (`EffectiveFeatures::sample_count_lowered`). `Renderer::resolve_sample_count(&mut self, &Device, TextureFormat) -> u32` finds the count for a target format without rendering (the requested count stepped down while the device rejects the format). `Engine` calls it for you when it is created.
 
 ## Errors
 
@@ -576,7 +615,7 @@ Each frame's writes are a batch that must be completed before the next `encode`,
 | `GpuError` | Adapter, device and surface creation (`NoAdapter`, `RequestDevice`, `CreateSurface`, `SurfaceUnsupported`). |
 | `SceneError` | Scene mutations: `StaleHandle`, `ForeignHandle` (a `Scoped` handle of another scene), `InvalidMesh`, `InvalidImage`, `ReservedLocation`, `NotDynamic`, `OutOfRange`, `Unaligned`, `InvalidMaterial`, `BuiltinShader`. |
 | `ShaderError` | WGSL validation: `Parse`, `Validation`, `MissingEntryPoint`, `Interface`, `Device`. |
-| `RenderError` | Encoding, submission and readback; wraps the three above (`Gpu`, `Scene`, `Shader`) and adds `InvalidTarget`, `PendingUploads`, `Unaligned`, `DeviceLost`, `SurfaceLost`, `SurfaceFatal`, `Validation`, `ResourceUnavailable`, `Readback`, `Hook` (a frame stage failed, or `encode` was given hooks with stages). |
+| `RenderError` | Encoding, submission and readback; wraps the three above (`Gpu`, `Scene`, `Shader`) and adds `InvalidTarget`, `PendingUploads`, `Unaligned`, `DeviceLost`, `SurfaceLost`, `SurfaceFatal`, `Validation`, `ResourceUnavailable`, `Readback`, `Hook` (a frame stage failed, or `encode` was given hooks with stages), `Extension` (an operation of the restricted extension API refused: a handle of an earlier device, or a write the queue would reject; see [custom-rendering.md](custom-rendering.md#restricted-by-default)). |
 | `MeshError`, `ImageError`, `AssetError` | `engine-core`: invalid geometry, images and model data. |
 
 All implement `std::error::Error`. `?` converts `GpuError`, `SceneError` and `ShaderError` into `RenderError`, and `MeshError` and `ImageError` into `SceneError`, but there is no direct conversion from `MeshError` or `ImageError` to `RenderError`. A function that calls `MeshBuilder::build` or `ImageData::checkerboard` and also returns `RenderError` needs a `map_err`; returning `Box<dyn std::error::Error>` is simpler.
@@ -597,4 +636,4 @@ match engine.render_frame(now) {
 }
 ```
 
-`recover_device` requests a new adapter and device, drops every GPU object of the renderer (re-created from the scene's CPU copies on the next frame), reconfigures the surface and requests a frame. GPU objects that your hooks or raw bind groups own must be re-created by the application: `Engine::device_generation()` counts the recoveries (0 for the first device), so compare it with the generation you built them in. A raw bind group left from the old device is refused when its pipeline is made (`ShaderError::Device`) or, at the latest, when the frame is finished (`RenderError::Validation`, that frame not submitted): either way its material is reported once and skipped until you replace it with `Scene::set_material`, and the rest is drawn. With `ResourceRetention::ReleaseAfterUpload` (`scene.set_retention(...)`, which frees CPU copies after their first upload), released resources cannot be re-realised and are reported as `ResourceUnavailable` until you replace them. See [resource-lifecycle.md](resource-lifecycle.md#device-loss).
+`recover_device` requests a new adapter and device, drops every GPU object of the renderer (re-created from the scene's CPU copies on the next frame), reconfigures the surface and requests a frame. GPU objects that your hooks or raw bind groups own must be re-created by the application. Two counters tell when, and they are not interchangeable: `Engine::device_generation()` counts the recoveries (0 for the first device), for owner code such as raw bind groups; hooks compare `ctx.gpu.generation()` (`ext::Gpu::generation`), a value unique in the process that changes with every new device and is stamped on every `ext` handle, so a handle of an earlier device is refused (`RenderError::Extension`) rather than used. `Engine::gpu()` returns the `ext::Gpu` the hooks get, and `Renderer::device_generation()` its generation. A raw bind group left from the old device is refused when its pipeline is made (`ShaderError::Device`) or, at the latest, when the frame is finished (`RenderError::Validation`, that frame not submitted): either way its material is reported once and skipped until you replace it with `Scene::set_material`, and the rest is drawn. With `ResourceRetention::ReleaseAfterUpload` (`scene.set_retention(...)`, which frees CPU copies after their first upload), released resources cannot be re-realised and are reported as `ResourceUnavailable` until you replace them. See [resource-lifecycle.md](resource-lifecycle.md#device-loss).

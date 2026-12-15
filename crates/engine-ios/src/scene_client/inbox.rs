@@ -499,7 +499,7 @@ fn node_set(set: Result<bool, SceneError>) -> Result<(), String> {
 impl Drop for SceneInbox {
     /// What still waits in the channel is dropped with the inbox, on this thread, and no longer
     /// counts against the client's queue limit. A command sent while the inbox drops is dropped
-    /// with the channel, or refused, and its count undone either way ([`Queued`]).
+    /// with the channel, or refused, and its count undone either way (see `Queued`).
     fn drop(&mut self) {
         // Each envelope taken is dropped at once, which undoes its count.
         while self.receiver.try_recv().is_ok() {}

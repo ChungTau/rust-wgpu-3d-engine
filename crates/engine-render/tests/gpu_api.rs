@@ -8,6 +8,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
+use engine_render::ext::{self, BindEntry, Gpu, Recorder};
 use engine_render::prelude::*;
 use engine_render::shader::SHADER_PRELUDE;
 use engine_render::{
@@ -393,8 +394,10 @@ fn fullscreen_pass_displays_the_same_colours_on_srgb_and_unorm_targets() {
     let Some(context) = context() else { return };
     let device = context.device();
     let queue = context.queue();
+    // Owner code: it holds the device, so it may wrap it (and its objects).
+    let gpu = Gpu::new(device, ext::next_generation());
     let mut pass = FullscreenPass::new(
-        device,
+        gpu,
         &FullscreenPassDesc {
             label: "solid",
             fragment_wgsl: SOLID_WGSL,
@@ -413,17 +416,17 @@ fn fullscreen_pass_displays_the_same_colours_on_srgb_and_unorm_targets() {
         mapped_at_creation: false,
     });
     queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&linear));
+    let buffer = gpu.adopt_buffer(buffer);
     // One bind group, made once, for both formats' pipelines.
-    let group = pass.bind_group(0, |pass| {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("colour"),
-            layout: pass.bind_group_layout(0).expect("group 0"),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
+    let group = pass
+        .bind_group(0, |pass| {
+            gpu.create_bind_group(
+                Some("colour"),
+                &pass.bind_group_layout(0).expect("group 0"),
+                &[BindEntry::buffer(0, &buffer)],
+            )
         })
-    });
+        .expect("bind group");
     let mut images = Vec::new();
     for format in [
         wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -431,16 +434,19 @@ fn fullscreen_pass_displays_the_same_colours_on_srgb_and_unorm_targets() {
         wgpu::TextureFormat::Bgra8Unorm,
     ] {
         let target = OffscreenTarget::new(device, 8, 8, format).expect("target");
+        let view = gpu.adopt_texture_view(target.view().clone());
         let mut encoder = device.create_command_encoder(&Default::default());
+        let mut recorder = Recorder::new(&mut encoder, gpu.generation());
         pass.draw(
-            device,
-            &mut encoder,
-            target.view(),
+            gpu,
+            &mut recorder,
+            (&view).into(),
             format,
-            &[&group],
+            &[(&group).into()],
             Some(wgpu::Color::BLACK),
         )
         .expect("draw");
+        assert!(recorder.take_error().is_none());
         queue.submit([encoder.finish()]);
         images.push(target.read_pixels(device, queue).expect("readback"));
     }

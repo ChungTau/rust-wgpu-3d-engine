@@ -7,7 +7,8 @@
 //! Metal device, and that the observer sees every command buffer wgpu makes.
 //!
 //! The second half draws an `engine-render` scene through the host with the standard
-//! [`ScenePainter`], edited from this thread by its [`SceneClient`].
+//! [`ScenePainter`], edited from this thread by its [`SceneClient`], which also reports what the
+//! frames ran ([`SceneClient::effective_features`]).
 #![cfg(target_vendor = "apple")]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,13 +25,13 @@ use engine_ios::{
     app_phase, close, configure, destroy, detach, diagnostics, memory_warning, now,
     register_painter, request_frame, set_render_mode, simulate_device_loss, status, tick,
     unregister_painter, CloseReason, Destroyed, Diagnostics, HostConfig, LodLevelSpec, LodSpec,
-    MaterialSpec, Nanos, PaintError, PaintTarget, Painter, PainterId, Phase, RenderMode,
+    MaterialSpec, Nanos, PaintError, PaintFrame, Painter, PainterId, Phase, RenderMode,
     SceneClient, ScenePainter, ScenePainterConfig, SceneStats, State, Status, Ticked, UploadSink,
     View,
 };
 use engine_render::{
-    AmbientOcclusion, BlendMode, FrameHooks, MeshUsage, RenderSettings, RenderState,
-    ResourceRetention, TextureOptions,
+    ext, AmbientOcclusion, BlendMode, FeatureStatus, FrameHooks, MeshUsage, RenderFeatures,
+    RenderSettings, RenderState, ResourceRetention, TextureOptions,
 };
 use objc2::msg_send;
 use objc2::rc::Retained;
@@ -58,9 +59,9 @@ struct Counting {
 }
 
 impl Painter for Counting {
-    fn device_ready(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    fn device_ready(&mut self, gpu: ext::Gpu<'_>, format: wgpu::TextureFormat) {
         self.counts.ready.fetch_add(1, Ordering::Relaxed);
-        self.inner.device_ready(device, format);
+        self.inner.device_ready(gpu, format);
     }
 
     fn device_lost(&mut self) {
@@ -71,13 +72,9 @@ impl Painter for Counting {
         self.inner.wants_frame()
     }
 
-    fn encode(
-        &mut self,
-        device: &wgpu::Device,
-        target: &PaintTarget<'_>,
-    ) -> Result<wgpu::CommandBuffer, PaintError> {
+    fn encode(&mut self, frame: &mut PaintFrame<'_>) -> Result<(), PaintError> {
         self.counts.encoded.fetch_add(1, Ordering::Relaxed);
-        self.inner.encode(device, target)
+        self.inner.encode(frame)
     }
 
     fn upload(&mut self, sink: &UploadSink<'_>) {
@@ -107,9 +104,9 @@ struct Held {
 }
 
 impl Painter for Held {
-    fn device_ready(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    fn device_ready(&mut self, gpu: ext::Gpu<'_>, format: wgpu::TextureFormat) {
         self.ready.fetch_add(1, Ordering::Relaxed);
-        self.inner.device_ready(device, format);
+        self.inner.device_ready(gpu, format);
     }
 
     fn device_lost(&mut self) {
@@ -120,21 +117,8 @@ impl Painter for Held {
         self.inner.wants_frame()
     }
 
-    fn encode(
-        &mut self,
-        device: &wgpu::Device,
-        target: &PaintTarget<'_>,
-    ) -> Result<wgpu::CommandBuffer, PaintError> {
-        self.inner.encode(device, target)
-    }
-
-    fn encode_all(
-        &mut self,
-        device: &wgpu::Device,
-        target: &PaintTarget<'_>,
-        commands: &mut Vec<wgpu::CommandBuffer>,
-    ) -> Result<(), PaintError> {
-        let encoded = self.inner.encode_all(device, target, commands);
+    fn encode(&mut self, frame: &mut PaintFrame<'_>) -> Result<(), PaintError> {
+        let encoded = self.inner.encode(frame);
         if self.armed.swap(false, Ordering::AcqRel) {
             // Encoded and not yet admitted: the UI thread closes the gate meanwhile.
             let _ = self.held.send(());
@@ -245,10 +229,12 @@ mod stages {
 
     pub(super) const KIND: &str = "wgpu";
 
+    /// Restricted hooks: they record through `ext` only, with no `unsafe`.
     struct Wgpu {
         counts: Arc<StageCounts>,
         fail: bool,
-        device: Option<engine_render::wgpu::Device>,
+        /// The device generation last seen (`ext::Gpu::generation`).
+        device: Option<u64>,
     }
 
     pub(super) fn hooks(counts: Arc<StageCounts>, fail: bool) -> Box<dyn FrameHooks + Send> {
@@ -269,8 +255,9 @@ mod stages {
             stage: FrameStage,
             ctx: &mut FrameContext<'_>,
         ) -> Result<(), String> {
-            if self.device.as_ref() != Some(ctx.device) {
-                self.device = Some(ctx.device.clone());
+            let generation = ctx.gpu.generation();
+            if self.device != Some(generation) {
+                self.device = Some(generation);
                 self.counts.ready.fetch_add(1, Ordering::Relaxed);
             }
             self.counts.encoded.fetch_add(1, Ordering::Relaxed);
@@ -279,26 +266,21 @@ mod stages {
             }
             match stage {
                 FrameStage::AfterMainPass => {
-                    let _pass =
-                        ctx.encoder
-                            .begin_render_pass(&engine_render::wgpu::RenderPassDescriptor {
-                                label: Some("test stage"),
-                                color_attachments: &[Some(
-                                    engine_render::wgpu::RenderPassColorAttachment {
-                                        view: ctx.scene_color,
-                                        depth_slice: None,
-                                        resolve_target: None,
-                                        ops: engine_render::wgpu::Operations {
-                                            load: engine_render::wgpu::LoadOp::Load,
-                                            store: engine_render::wgpu::StoreOp::Store,
-                                        },
-                                    },
-                                )],
-                                ..Default::default()
-                            });
+                    let _pass = ctx.encoder.render_pass(&ext::RenderPassDesc {
+                        label: Some("test stage"),
+                        color: &[Some(ext::ColorAttachment {
+                            view: ctx.scene_color,
+                            resolve_target: None,
+                            ops: engine_render::wgpu::Operations {
+                                load: engine_render::wgpu::LoadOp::Load,
+                                store: engine_render::wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil: None,
+                    });
                 }
                 FrameStage::BeforeMainPass | FrameStage::AfterFrame => {
-                    let _pass = ctx.encoder.begin_compute_pass(&Default::default());
+                    let _pass = ctx.encoder.compute_pass(None);
                 }
             }
             Ok(())
@@ -722,6 +704,16 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
     assert_eq!(stats.gpu_meshes, 1);
     assert!(stats.upload_bytes_total > 0);
     assert_eq!(client.poll_error(), None);
+    // What the frames ran, as the render thread published it: nothing optional, with the
+    // default settings' sample count.
+    let features = client.effective_features().expect("a frame was encoded");
+    assert_eq!(features.requested(), RenderFeatures::NONE, "{features:?}");
+    assert_eq!(features.effective(), RenderFeatures::NONE, "{features:?}");
+    assert_eq!(
+        features.requested_sample_count,
+        ScenePainterConfig::default().render.sample_count
+    );
+    assert_eq!(features.sample_count, stats.sample_count, "{features:?}");
 
     // 12a. The optional passes, switched on through the client while the scene runs, then off:
     // a coarser level of detail for the cube, ambient occlusion, the depth prepass, occlusion
@@ -796,6 +788,29 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
         assert!(passes.transparency_draw_calls >= 1, "{passes:?}");
     }
     assert_eq!(client.poll_error(), None);
+    // The new settings' report, of the frame that drew them, agrees with the counters.
+    let features = client
+        .effective_features()
+        .expect("the new settings' frame");
+    println!("effective features: {features:?}");
+    assert_eq!(features.requested(), RenderFeatures::ALL, "{features:?}");
+    assert_eq!(features.depth_prepass, FeatureStatus::On);
+    assert_eq!(features.occlusion_culling, FeatureStatus::On);
+    assert_eq!(features.tiled_lighting, FeatureStatus::On);
+    assert_eq!(features.ambient_occlusion, FeatureStatus::On);
+    assert_eq!(features.tone_mapping, FeatureStatus::Off);
+    let transparency = features.order_independent_transparency;
+    assert_eq!(
+        transparency.is_effective(),
+        passes.transparency_draw_calls >= 1,
+        "{features:?} {passes:?}"
+    );
+    if !cfg!(feature = "experimental-metal") {
+        assert_eq!(transparency, FeatureStatus::UnsupportedBuild);
+    } else if cfg!(target_arch = "aarch64") {
+        assert_eq!(transparency, FeatureStatus::On);
+    }
+    assert_eq!(features.sample_count, passes.sample_count);
     // A light moved behind the camera (culled by its range) and one removed: one left.
     client
         .set_light(
@@ -850,6 +865,12 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
     assert_eq!(counters, [0; 9], "{off:?}");
     assert_eq!((off.draw_calls, off.triangles), (1, 12), "{off:?}");
     assert_eq!(client.poll_error(), None);
+    let features = client
+        .effective_features()
+        .expect("the default settings' frame");
+    assert_eq!(features.requested(), RenderFeatures::NONE, "{features:?}");
+    assert_eq!(features.effective(), RenderFeatures::NONE, "{features:?}");
+    assert_eq!(features.ambient_occlusion, FeatureStatus::Off);
 
     let scene_buffers = buffers_per_frame(&mut app, 30);
     println!("command buffers per frame: triangle {triangle_buffers:.2}, scene {scene_buffers:.2}");

@@ -27,6 +27,14 @@ beyond the generic plumbing:
    view (`FullscreenPass::bind_group` keyed by
    `FrameContext::scene_color_generation`), not every frame.
 
+Both passes are *restricted* extension code: the hooks create their
+pipelines, sampler and bind groups through `FrameContext::gpu`, record
+through `FrameContext::encoder` and bind engine resources
+(`FrameContext::storage_buffer`, `FrameContext::scene_color`) as opaque
+`engine_render::ext` handles. They hold no wgpu object and take no trusted opt-in,
+so they cannot reach the device or its queue; they re-create their
+resources when `FrameContext::gpu.generation()` changes (device loss).
+
 The hooks are installed once and stay owned by the engine; the key
 handlers change them through `Engine::hooks_mut::<FieldHooks>()`, which also
 requests the frame that shows the change.

@@ -2,6 +2,13 @@
 //! render thread, inside the frame's encode, before its admission (see `engine_ios::NativeMetal`
 //! for the contract and how the host's gate and ledger stay whole).
 //!
+//! Native hooks are the **trusted** extension tier: they are handed the `id<MTLDevice>` and
+//! Metal encoders, and a Metal device can make a command queue of its own, which the host cannot
+//! prevent. The hooks run through `engine_ios::NativeMetalHooks`, which reaches the raw frame
+//! with `engine_render::FrameContext::trusted` and keeps its contract; the C callbacks' share is
+//! the contract in the header. An application that installs no native hooks stays restricted:
+//! everything its scene causes is submitted by the host, inside admitted sections.
+//!
 //! A pass is handed to `encode` as an opaque pointer, valid during that call on that thread only.
 //! It is a one-time cookie, not an address (`crate::lease`): the accessors use the pass only if
 //! the pointer is the cookie of the call in progress on the calling thread, and answer null for

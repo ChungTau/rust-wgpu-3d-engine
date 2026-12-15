@@ -260,6 +260,12 @@ pub enum RenderError {
     /// [`Renderer::encode_frame`](crate::Renderer::encode_frame)). The frame
     /// is not produced.
     Hook(String),
+    /// A restricted extension operation was refused (see
+    /// [`ext`](crate::ext#device-generations)): a handle of an earlier
+    /// device, kept across device loss, or a write or range the GPU would
+    /// reject. Nothing was recorded or staged for it; the frame is still
+    /// produced. The message names the handle.
+    Extension(String),
 }
 
 impl fmt::Display for RenderError {
@@ -283,6 +289,7 @@ impl fmt::Display for RenderError {
             RenderError::ResourceUnavailable(msg) => write!(f, "resource unavailable: {msg}"),
             RenderError::Readback(msg) => write!(f, "readback failed: {msg}"),
             RenderError::Hook(msg) => write!(f, "frame hook failed: {msg}"),
+            RenderError::Extension(msg) => write!(f, "extension operation refused: {msg}"),
         }
     }
 }

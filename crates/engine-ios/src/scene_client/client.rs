@@ -9,8 +9,8 @@ use engine_core::glam::Mat4;
 use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, LocalLight, MeshData};
 use engine_render::shader::{ValidatedShader, MATERIAL_BUFFER_SLOTS};
 use engine_render::{
-    AmbientOcclusion, FrameHooks, ImmediateData, InstanceTransform, Material, MeshUsage,
-    RenderSettings, ResourceRetention, Scene, ShaderHandle, TextureOptions,
+    AmbientOcclusion, EffectiveFeatures, FrameHooks, ImmediateData, InstanceTransform, Material,
+    MeshUsage, RenderSettings, ResourceRetention, Scene, ShaderHandle, TextureOptions,
 };
 
 use super::command::{instance_bytes, mesh_bytes, queued, shader_bytes};
@@ -169,6 +169,11 @@ impl SceneClient {
     /// Replaces the frame hooks of the painter that draws the scene; `None` removes them. They
     /// take effect in the order sent, after the commands sent before, and every call to them is
     /// made on the render thread, which also drops them.
+    ///
+    /// Hooks are restricted extensions by default: their `FrameContext` hands out
+    /// `engine_render::ext` handles, none of which leads to the device or the queue. Hooks that
+    /// call `unsafe` `FrameContext::trusted` (as `NativeMetalHooks` does) are trusted and must keep
+    /// its contract: see the crate's documentation, "Extension tiers".
     pub fn set_frame_hooks(&mut self, hooks: Option<Box<dyn FrameHooks + Send>>) {
         self.send(SceneCommand::SetFrameHooks(hooks.map(SceneHooks)));
     }
@@ -829,5 +834,24 @@ impl SceneClient {
     /// Takes the oldest error that the render thread queued, if any.
     pub fn poll_error(&self) -> Option<String> {
         self.shared.pop_error()
+    }
+
+    /// What the last frame the render thread encoded ran, as it published it: each optional
+    /// feature's status (in effect, or why not although requested) and the MSAA sample count
+    /// requested and in use (see
+    /// [`Renderer::effective_features`](engine_render::Renderer::effective_features)).
+    ///
+    /// `None` until a frame was encoded, and again from the moment the render thread applies
+    /// new render settings ([`SceneClient::set_render_settings`]) or frame hooks
+    /// ([`SceneClient::set_frame_hooks`]), drops frame hooks after their error
+    /// ([`RenderError::Hook`](engine_render::RenderError::Hook)), loses its device, or gives up
+    /// the writes of dropped frames over its limit (the renderer starts over, as after a loss),
+    /// until it encodes the next frame: never the report of other settings, hooks or device. A
+    /// frame that fails for another reason keeps the report of the last frame encoded, as
+    /// [`Renderer::effective_features`](engine_render::Renderer::effective_features) does. Settings sent but not applied yet still show
+    /// the previous report: compare [`EffectiveFeatures::requested`] with what was sent to tell.
+    /// Reads one atomic; any thread that holds the client may call it.
+    pub fn effective_features(&self) -> Option<EffectiveFeatures> {
+        self.shared.features()
     }
 }

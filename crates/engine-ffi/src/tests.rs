@@ -626,6 +626,61 @@ fn every_entry_point_checks_ownership_input_and_thread() {
             W3D_STATUS_INVALID_HANDLE,
         );
 
+        // Effective render features: no frame was drawn, so the request is pending and echoed,
+        // with what the build alone decides.
+        expect(w3d_engine_set_render_features(a, all), W3D_STATUS_OK);
+        let mut report = W3DRenderFeatureReport {
+            frame: 9,
+            effective: 9,
+            reserved: [9; 7],
+            ..W3DRenderFeatureReport::default()
+        };
+        expect(
+            w3d_engine_effective_render_features(a, &mut report),
+            W3D_STATUS_OK,
+        );
+        assert_eq!((report.requested, report.pending), (all, 1));
+        assert_eq!((report.frame, report.resolved, report.effective), (0, 0, 0));
+        assert_eq!((report.requested_sample_count, report.sample_count), (4, 0));
+        let oit = if w3d_library_capabilities() & W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY != 0
+        {
+            W3D_FEATURE_STATUS_OFF
+        } else {
+            W3D_FEATURE_STATUS_UNSUPPORTED_BUILD
+        };
+        assert_eq!(report.status, [0, 0, 0, oit, 0, 0, 0, 0]);
+        assert_eq!(report.reserved, [0; 7]);
+        expect(w3d_engine_set_render_features(a, 0), W3D_STATUS_OK);
+        expect(
+            w3d_engine_effective_render_features(a, &mut report),
+            W3D_STATUS_OK,
+        );
+        assert_eq!(
+            (report.requested, report.pending, report.status),
+            (0, 1, [0; 8])
+        );
+        let before = report;
+        expect(
+            w3d_engine_effective_render_features(a, null_mut()),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_engine_effective_render_features(0, &mut report),
+            W3D_STATUS_INVALID_HANDLE,
+        );
+        expect(
+            w3d_engine_effective_render_features(a.wrapping_add(1 << 40), &mut report),
+            W3D_STATUS_INVALID_HANDLE,
+        );
+        assert_eq!(report, before, "nothing written on failure");
+        let foreign = std::thread::spawn(move || {
+            let mut report = W3DRenderFeatureReport::default();
+            w3d_engine_effective_render_features(a, &mut report)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(foreign, W3D_STATUS_WRONG_THREAD);
+
         // Local lights: checked descriptions; handles of the engine that made them.
         let point = W3DLightDesc {
             kind: W3D_LIGHT_KIND_POINT,

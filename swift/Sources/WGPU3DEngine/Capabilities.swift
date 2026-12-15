@@ -9,7 +9,11 @@ import WGPU3DEngineFFI
 /// Without a capability the matching API still exists: ``Engine/setNativeHooks(_:)`` and
 /// ``Engine/makeShader(wgsl:mslFragment:name:)`` throw
 /// ``EngineError/Code-swift.enum/unsupported``, and
-/// ``RenderFeatures/orderIndependentTransparency`` is accepted and ignored.
+/// ``RenderFeatures/orderIndependentTransparency`` is accepted and ignored
+/// (``Engine/effectiveRenderFeatures`` reports it ``RenderFeatureStatus/unsupportedBuild``).
+///
+/// ``nativeMetal`` and ``mslFragment`` are the trusted tiers of the engine's extensions (see
+/// "Trust tier" in ``NativeMetalHooks``).
 public struct LibraryCapabilities: OptionSet, Hashable, Sendable {
     public let rawValue: UInt32
 

@@ -117,6 +117,136 @@ fn capabilities_follow_the_build() {
     assert_eq!(w3d_abi_version(), 1);
 }
 
+/// A report as the render thread publishes it: the seven statuses in field order (depth prepass,
+/// occlusion culling, tiled lighting, order-independent transparency, ambient occlusion, bloom,
+/// tone mapping) and the sample counts in use and requested.
+fn published(statuses: [u64; 7], samples: u64, requested: u64) -> engine_render::EffectiveFeatures {
+    let bits = statuses
+        .iter()
+        .enumerate()
+        .fold(1 << 63, |bits, (i, status)| bits | (status << (4 * i)));
+    engine_render::EffectiveFeatures::unpack(bits | (samples << 28) | (requested << 36))
+        .expect("a report")
+}
+
+#[test]
+fn the_feature_report_before_a_frame_says_only_what_needs_no_device() {
+    use crate::engine::feature_report;
+    use engine_render::RenderSettings;
+    let defaults = RenderSettings::default();
+    let report = feature_report(&defaults, None, 0, 0);
+    assert_eq!(
+        report,
+        W3DRenderFeatureReport {
+            pending: 1,
+            requested_sample_count: 4,
+            ..W3DRenderFeatureReport::default()
+        }
+    );
+
+    // Everything requested: only the build decides order-independent transparency.
+    let all = RenderSettings {
+        depth_prepass: true,
+        occlusion_culling: true,
+        tiled_lighting: true,
+        order_independent_transparency: true,
+        ..defaults
+    };
+    let lacking = feature_report(&all, None, 7, 0);
+    assert_eq!(
+        (lacking.requested, lacking.pending, lacking.frame),
+        (15, 1, 0)
+    );
+    assert_eq!(
+        (lacking.resolved, lacking.effective, lacking.sample_count),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        lacking.status,
+        [0, 0, 0, W3D_FEATURE_STATUS_UNSUPPORTED_BUILD, 0, 0, 0, 0]
+    );
+    let having = feature_report(&all, None, 7, W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY);
+    assert_eq!(having.status, [0; 8], "the device decides the rest");
+
+    // Without a depth buffer the prepass and what reads its depth cannot run, on any device.
+    let no_depth = RenderSettings {
+        depth_format: None,
+        ..all
+    };
+    let report = feature_report(
+        &no_depth,
+        None,
+        0,
+        W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY,
+    );
+    let none = W3D_FEATURE_STATUS_NO_DEPTH_BUFFER;
+    assert_eq!(report.status, [none, none, none, 0, 0, 0, 0, 0]);
+    assert_eq!(report.reserved, [0; 7]);
+}
+
+#[test]
+fn the_feature_report_of_a_frame_is_pending_until_it_has_the_latest_request() {
+    use crate::engine::feature_report;
+    use engine_render::RenderSettings;
+    let settings = RenderSettings {
+        occlusion_culling: true,
+        order_independent_transparency: true,
+        ..RenderSettings::default()
+    };
+    // Occlusion culling on (implying the prepass), OIT unsupported by the device, ambient
+    // occlusion on, 2 samples of the 4 requested.
+    let frame = published([2, 1, 0, 4, 1, 0, 0], 2, 4);
+    let report = feature_report(&settings, Some(frame), 12, 0);
+    assert_eq!(
+        report,
+        W3DRenderFeatureReport {
+            frame: 12,
+            requested: W3D_RENDER_FEATURE_OCCLUSION_CULLING
+                | W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY,
+            resolved: W3D_RENDER_FEATURE_OCCLUSION_CULLING
+                | W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY,
+            effective: W3D_RENDER_FEATURE_DEPTH_PREPASS | W3D_RENDER_FEATURE_OCCLUSION_CULLING,
+            pending: 0,
+            status: [
+                W3D_FEATURE_STATUS_IMPLIED,
+                W3D_FEATURE_STATUS_ON,
+                W3D_FEATURE_STATUS_OFF,
+                W3D_FEATURE_STATUS_UNSUPPORTED_DEVICE,
+                0,
+                0,
+                0,
+                0,
+            ],
+            requested_sample_count: 4,
+            sample_count: 2,
+            ambient_occlusion: W3D_FEATURE_STATUS_ON,
+            bloom: W3D_FEATURE_STATUS_OFF,
+            tone_mapping: W3D_FEATURE_STATUS_OFF,
+            reserved: [0; 7],
+        }
+    );
+
+    // Sent, not applied yet: the previous frame's report, pending.
+    let newer = RenderSettings {
+        tiled_lighting: true,
+        ..settings
+    };
+    let stale = feature_report(&newer, Some(frame), 12, 0);
+    assert_eq!(stale.pending, 1);
+    assert_eq!(
+        stale.requested,
+        report.requested | W3D_RENDER_FEATURE_TILED_LIGHTING
+    );
+    assert_eq!(stale.resolved, report.resolved);
+    assert_eq!(stale.status, report.status);
+    // Another sample count is another request too.
+    let samples = RenderSettings {
+        sample_count: 8,
+        ..settings
+    };
+    assert_eq!(feature_report(&samples, Some(frame), 12, 0).pending, 1);
+}
+
 #[test]
 fn the_getters_without_a_status_answer_without_a_host() {
     let mut buf = [0x7f as c_char; 64];
@@ -152,7 +282,7 @@ fn every_constant_is_listed_once() {
     let count = names.len();
     names.dedup();
     assert_eq!(names.len(), count);
-    assert_eq!(ALL_LAYOUTS.len(), 19);
+    assert_eq!(ALL_LAYOUTS.len(), 20);
 }
 
 /// The functions of a source file: `(name, is extern "C", body)`, the body running from the
