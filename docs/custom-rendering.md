@@ -75,7 +75,9 @@ struct FrameGlobals {
 // Tiled lighting: five texels per 16x16-pixel tile (bits of the lights that
 // reach the tile between its nearest and farthest prepass depth, bits of
 // those that reach it at any depth, and those depths); a 1x1 placeholder
-// without tiled lighting. Read it through `light_tile` and `light_word`.
+// without tiled lighting. Read it through `light_tile` and `light_word`;
+// it is filled only in frames with tiled lights (frame.local_light_count.y
+// above 0), and the helpers read it only then.
 @group(3) @binding(7) var light_tiles: texture_2d<u32>;
 // The tiled lights (up to MAX_TILED_LIGHTS, 256), nearest first; the first
 // ones are `frame.local_lights`.

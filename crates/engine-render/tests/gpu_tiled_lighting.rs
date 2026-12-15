@@ -257,6 +257,30 @@ fn tiled_lighting_follows_resizes_settings_and_device_recovery() {
         scene.remove_light(lights[4]).expect("remove");
     });
     pair.frame("lights changed");
+    // Without lights the culling pass is skipped and the tiles keep the
+    // previous frame's bits, which no shader reads; they are culled again
+    // as soon as a light returns.
+    let lights: Vec<_> = pair
+        .tiled
+        .scene()
+        .lights()
+        .map(|(handle, _)| handle)
+        .collect();
+    pair.edit(|scene| {
+        for &light in &lights {
+            scene.remove_light(light).expect("remove");
+        }
+    });
+    let stats = pair.frame("no lights");
+    assert_eq!((stats.light_tiles, stats.local_lights), (5 * 3, 0));
+    pair.edit(|scene| {
+        scene.add_light(
+            LocalLight::point(Vec3::new(1.0, -1.0, 2.0), Color::rgb(1.0, 0.5, 0.2), 4.0)
+                .with_range(3.0),
+        );
+    });
+    let stats = pair.frame("a light again");
+    assert_eq!((stats.light_tiles, stats.local_lights), (5 * 3, 1));
     // Off, and without a depth buffer, nothing is tiled.
     let mut settings = pair.tiled.renderer().settings();
     settings.tiled_lighting = false;

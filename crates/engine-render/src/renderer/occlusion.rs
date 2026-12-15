@@ -53,6 +53,8 @@ const BOUNDS_WORD: usize = 16;
 const NOT_CULLED: u32 = 0x7fff_ffff;
 /// Threads per cull workgroup.
 const WORKGROUP: u32 = 64;
+/// Pixels across and down a workgroup of `build_halves`.
+const HALVES_WORKGROUP: u32 = 16;
 /// Counters after the last batch: instances tested, drawn by the first
 /// prepass phase, by the second and by the main pass.
 pub(crate) const COUNTERS: usize = 4;
@@ -82,6 +84,14 @@ struct CullParams {
 
 /// The pyramid build; `SOURCE` and `LOAD` are replaced for the depth
 /// buffer (single or multisampled) and for the previous level.
+///
+/// `build` makes any level from the one above it (or the depth buffer),
+/// one thread per texel. `build_halves` makes the same level 0 from a depth
+/// buffer of even width and height, where every texel covers exactly the
+/// 2 x 2 pixels under it, with one thread per pixel: neighbouring threads
+/// then read neighbouring pixels, which reads a multisampled depth buffer
+/// much faster on Apple GPUs (on an M5 Pro at 1206 x 2622 with 4 samples,
+/// about 170 instead of 415 microseconds).
 const BUILD_WGSL: &str = "
 @group(0) @binding(0) var source: SOURCE;
 @group(0) @binding(1) var destination: texture_storage_2d<r32float, write>;
@@ -108,6 +118,33 @@ fn build(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     textureStore(destination, id.xy, vec4<f32>(farthest, 0.0, 0.0, 0.0));
+}
+
+// The farthest depth of each pixel of a 16 x 16 block.
+var<workgroup> pixels: array<f32, 256>;
+
+@compute @workgroup_size(16, 16)
+fn build_halves(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_id) local: vec3<u32>,
+    @builtin(local_invocation_index) index: u32,
+) {
+    var depth = 0.0;
+    if (all(id.xy < textureDimensions(source))) {
+        depth = load(vec2<i32>(id.xy));
+    }
+    pixels[index] = depth;
+    workgroupBarrier();
+    // The source is twice the destination: the thread of each texel's
+    // top-left pixel combines its 2 x 2 pixels.
+    let texel = id.xy / 2u;
+    if (all(local.xy % 2u == vec2<u32>(0u)) && all(texel < textureDimensions(destination))) {
+        let farthest = max(
+            max(pixels[index], pixels[index + 1u]),
+            max(pixels[index + 16u], pixels[index + 17u]),
+        );
+        textureStore(destination, texel, vec4<f32>(farthest, 0.0, 0.0, 0.0));
+    }
 }
 ";
 
@@ -339,6 +376,9 @@ pub(super) fn supported(device: &wgpu::Device) -> bool {
 struct Pyramid {
     /// Target size.
     size: (u32, u32),
+    /// Whether level 0 is exactly half the target size (even width and
+    /// height), so `build_halves` can make it.
+    halves: bool,
     /// Level sizes, from half the target size down to 1 × 1.
     levels: Vec<(u32, u32)>,
     /// Storage views of each level.
@@ -394,6 +434,8 @@ pub(super) struct Plan {
 
 pub(super) struct Occlusion {
     build: [ComputeTask; 3],
+    /// `build_halves` from the single and multisampled depth buffer.
+    halves: [ComputeTask; 2],
     build_layouts: [wgpu::BindGroupLayout; 3],
     first: ComputeTask,
     second: ComputeTask,
@@ -465,6 +507,22 @@ impl Occlusion {
                 Some(&[&build_layouts[2]]),
             )?,
         ];
+        let halves = [
+            ComputeTask::new(
+                device,
+                "engine hi-z build",
+                &sources[0].wgsl(),
+                "build_halves",
+                Some(&[&build_layouts[0]]),
+            )?,
+            ComputeTask::new(
+                device,
+                "engine hi-z build",
+                &sources[1].wgsl(),
+                "build_halves",
+                Some(&[&build_layouts[1]]),
+            )?,
+        ];
         let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -519,6 +577,7 @@ impl Occlusion {
         let storage_usage = wgpu::BufferUsages::STORAGE;
         Ok(Self {
             build,
+            halves,
             build_layouts,
             first,
             second,
@@ -611,6 +670,9 @@ impl Occlusion {
         let all = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.pyramid = Some(Pyramid {
             size,
+            halves: size.0.is_multiple_of(2)
+                && size.1.is_multiple_of(2)
+                && levels[0] == (size.0 / 2, size.1 / 2),
             levels,
             storage,
             level_groups,
@@ -795,14 +857,30 @@ impl Occlusion {
                 label: Some("engine hi-z build"),
                 timestamp_writes: None,
             });
-            for (level, (w, h)) in pyramid.levels.iter().enumerate() {
-                let (task, group) = match level {
-                    0 => (&self.build[variant], depth_group),
-                    _ => (&self.build[2], &pyramid.level_groups[level - 1]),
+            for (level, &(w, h)) in pyramid.levels.iter().enumerate() {
+                let (task, group, groups) = match level {
+                    0 if pyramid.halves => (
+                        &self.halves[variant],
+                        depth_group,
+                        (
+                            pyramid.size.0.div_ceil(HALVES_WORKGROUP),
+                            pyramid.size.1.div_ceil(HALVES_WORKGROUP),
+                        ),
+                    ),
+                    0 => (
+                        &self.build[variant],
+                        depth_group,
+                        (w.div_ceil(8), h.div_ceil(8)),
+                    ),
+                    _ => (
+                        &self.build[2],
+                        &pyramid.level_groups[level - 1],
+                        (w.div_ceil(8), h.div_ceil(8)),
+                    ),
                 };
                 pass.set_pipeline(task.pipeline());
                 pass.set_bind_group(0, Some(group), &[]);
-                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                pass.dispatch_workgroups(groups.0, groups.1, 1);
             }
         }
         self.dispatch(encoder, plan, &self.second);
@@ -876,5 +954,238 @@ mod tests {
         validate_wgsl_with_info("cull", CULL_WGSL).unwrap();
         assert_eq!(std::mem::size_of::<CullParams>(), 224);
         assert_eq!(INSTANCE_STRIDE, 80);
+    }
+
+    /// Writes a different depth to every sample of every pixel.
+    const FILL_WGSL: &str = "
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.5, 1.0);
+}
+
+@fragment
+fn fs_main(
+    @builtin(position) p: vec4<f32>,
+    @builtin(sample_index) sample: u32,
+) -> @builtin(frag_depth) f32 {
+    var h = (u32(p.x) * 73856093u) ^ (u32(p.y) * 19349663u) ^ (sample * 83492791u);
+    h = (h ^ (h >> 16u)) * 0x45d9f3bu;
+    h = (h ^ (h >> 16u)) * 0x45d9f3bu;
+    h = h ^ (h >> 16u);
+    return f32(h >> 8u) / 16777216.0;
+}
+";
+
+    /// Level 0 of `depth` built by `task`, read back.
+    fn level_zero(
+        context: &crate::GpuContext,
+        task: &ComputeTask,
+        layout: &wgpu::BindGroupLayout,
+        depth: &wgpu::TextureView,
+        size: (u32, u32),
+        groups: (u32, u32),
+    ) -> Vec<f32> {
+        let device = context.device();
+        let (width, height) = (size.0 / 2, size.1 / 2);
+        let level = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("level 0"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = level.create_view(&wgpu::TextureViewDescriptor::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+            ],
+        });
+        let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row * height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(task.pipeline());
+            pass.set_bind_group(0, Some(&group), &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, 1);
+        }
+        encoder.copy_texture_to_buffer(
+            level.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            level.size(),
+        );
+        context.queue().submit([encoder.finish()]);
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |result| result.expect("map"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let bytes = readback.slice(..).get_mapped_range().expect("mapped");
+        (0..height)
+            .flat_map(|y| {
+                let start = (y * row) as usize;
+                bytemuck::cast_slice::<u8, f32>(&bytes[start..start + width as usize * 4]).to_vec()
+            })
+            .collect()
+    }
+
+    /// `build_halves` makes exactly the level 0 that `build` makes, from
+    /// single and multisampled depth, for sizes that are and are not
+    /// multiples of its 16-pixel workgroup.
+    #[test]
+    fn the_pixel_build_matches_the_texel_build() {
+        let context = match crate::GpuContext::new_headless(&crate::GpuConfig::default()) {
+            Ok(context) => context,
+            Err(error) => {
+                if std::env::var("W3D_REQUIRE_GPU").is_ok_and(|v| v == "1") {
+                    panic!("W3D_REQUIRE_GPU=1 but no GPU is available: {error}");
+                }
+                eprintln!("SKIPPED (no GPU adapter): {error}");
+                return;
+            }
+        };
+        let device = context.device();
+        let occlusion = Occlusion::new(device).expect("occlusion");
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(FILL_WGSL.into()),
+        });
+        for samples in [1, 4] {
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: samples,
+                    ..Default::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            for size in [(70, 46), (64, 32), (2, 2)] {
+                let depth = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("depth"),
+                    size: wgpu::Extent3d {
+                        width: size.0,
+                        height: size.1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Depth32Float,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+                let mut encoder = device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(&pipeline);
+                    pass.draw(0..3, 0..1);
+                }
+                context.queue().submit([encoder.finish()]);
+                let variant = usize::from(samples > 1);
+                let layout = &occlusion.build_layouts[variant];
+                let texels = level_zero(
+                    &context,
+                    &occlusion.build[variant],
+                    layout,
+                    &view,
+                    size,
+                    ((size.0 / 2).div_ceil(8), (size.1 / 2).div_ceil(8)),
+                );
+                let pixels = level_zero(
+                    &context,
+                    &occlusion.halves[variant],
+                    layout,
+                    &view,
+                    size,
+                    (
+                        size.0.div_ceil(HALVES_WORKGROUP),
+                        size.1.div_ceil(HALVES_WORKGROUP),
+                    ),
+                );
+                assert_eq!(texels.len(), (size.0 / 2 * size.1 / 2) as usize);
+                // Not the clear value, and not all alike: the fill ran.
+                assert!(texels.iter().all(|&d| d < 1.0), "{samples}x {size:?}");
+                assert!(
+                    texels.len() == 1 || texels.iter().any(|&d| d != texels[0]),
+                    "{samples}x {size:?}"
+                );
+                let differing = texels
+                    .iter()
+                    .zip(&pixels)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(differing, 0, "{samples}x {size:?}");
+            }
+        }
     }
 }
