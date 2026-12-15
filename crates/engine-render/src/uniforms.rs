@@ -82,7 +82,9 @@ pub struct FrameGlobals {
     /// Directional light colour × intensity (rgb).
     pub light_color: [f32; 4],
     /// x = time in seconds (wraps hourly), y = 1 when shaders must encode
-    /// sRGB themselves, z = frame counter (wraps at 2^24), w = 0.
+    /// sRGB themselves, z = frame counter (wraps at 2^24), w = 1 when the
+    /// screen-space ambient occlusion map is bound (`@group(3)
+    /// @binding(6)`).
     pub params: [f32; 4],
     /// x = number of valid entries in `local_lights`; y, z, w = 0.
     pub local_light_count: [u32; 4],
@@ -165,6 +167,8 @@ pub(crate) struct FrameGlobalsInput<'a> {
     pub environment: Option<EnvironmentGlobals>,
     /// Local light shadows, when the frame has any.
     pub local_shadow: Option<&'a LocalShadowGlobals>,
+    /// Whether the frame has screen-space ambient occlusion.
+    pub ambient_occlusion: bool,
 }
 
 impl FrameGlobals {
@@ -197,7 +201,7 @@ impl FrameGlobals {
                 input.time_seconds,
                 if input.encode_srgb { 1.0 } else { 0.0 },
                 (input.frame_index % (1 << 24)) as f32,
-                0.0,
+                if input.ambient_occlusion { 1.0 } else { 0.0 },
             ],
             local_light_count: [count as u32, 0, 0, 0],
             local_lights,
@@ -380,8 +384,10 @@ mod tests {
             shadow: None,
             environment: None,
             local_shadow: None,
+            ambient_occlusion: true,
         });
         assert_eq!(g.viewport, [200.0, 100.0, 0.005, 0.01]);
+        assert_eq!(g.params[3], 1.0);
         assert_eq!(g.local_light_count, [1, 0, 0, 0]);
         assert_eq!(g.local_lights[0].position_range, [1.0, 2.0, 3.0, 0.0]);
         assert_eq!(g.local_lights[0].color_cone_scale, [2.0, 2.0, 2.0, 0.0]);
@@ -403,7 +409,7 @@ mod tests {
         assert_eq!(g.ambient[..3], [0.25, 0.25, 0.25]);
         assert_eq!(g.light_direction[..3], [0.0, 1.0, 0.0]);
         assert_eq!(g.light_color[..3], [2.0, 0.0, 0.0]);
-        assert_eq!(g.params, [1.5, 1.0, 7.0, 0.0]);
+        assert_eq!(g.params, [1.5, 1.0, 7.0, 1.0]);
         assert_eq!(g.camera_position, [0.0, 0.0, 5.0, 1.0]);
         let vp = Mat4::from_cols_array_2d(&g.view_proj);
         let inv = Mat4::from_cols_array_2d(&g.inv_view_proj);

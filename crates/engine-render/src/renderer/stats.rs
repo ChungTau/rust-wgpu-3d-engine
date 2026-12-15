@@ -62,6 +62,13 @@ pub struct RenderStats {
     /// Nodes drawn into the shadow map, each counted once however many
     /// cascades it is drawn into.
     pub shadow_casters: u32,
+    /// Draw calls of the depth prepass (0 without it, see
+    /// [`RenderSettings::depth_prepass`](crate::RenderSettings::depth_prepass)).
+    pub prepass_draw_calls: u32,
+    /// Screen-space ambient occlusion passes recorded (2 with
+    /// [`Scene::set_ambient_occlusion`](crate::Scene::set_ambient_occlusion),
+    /// otherwise 0).
+    pub ambient_occlusion_passes: u32,
     /// Pipeline changes in the main pass.
     pub pipeline_switches: u32,
     /// Immediate data writes (`set_immediates` calls). A draw that needs
@@ -93,7 +100,9 @@ pub struct RenderStats {
     /// a device with [`wgpu::Features::TIMESTAMP_QUERY`], once a reading has
     /// arrived; `None` otherwise, and always from [`Renderer::encode`] (see
     /// [`Renderer::write_main_pass_timestamps`]). The main pass is the
-    /// scene's draws; frame hooks and stages are not part of it.
+    /// scene's draws, from the start of the depth prepass and the ambient
+    /// occlusion passes when they run; frame hooks and stages are not part
+    /// of it.
     pub gpu_main_pass_time: Option<Duration>,
 }
 

@@ -140,6 +140,7 @@ pub(super) fn resolve_pipeline(
                             plan: &plan,
                             state: &key.state,
                             target: &key.target,
+                            depth_only: key.depth_only,
                         },
                     )
                 });

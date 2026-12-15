@@ -29,6 +29,9 @@ pub(crate) struct DrawItem {
     pub blended: bool,
     /// Whether the node has its own immediate data.
     pub immediates: bool,
+    /// The depth-only pipeline drawing the item in the depth prepass, if
+    /// it is drawn there.
+    pub prepass: Option<u32>,
 }
 
 /// One draw call after batching.
@@ -41,6 +44,8 @@ pub(crate) struct Batch {
     pub instance_count: u32,
     /// Node slot index whose immediate data this draw uses, if any.
     pub immediates: Option<u32>,
+    /// The depth-only pipeline of the depth prepass, if the draw is in it.
+    pub prepass: Option<u32>,
 }
 
 const FIELD_BITS: u32 = 21;
@@ -91,6 +96,7 @@ pub(crate) fn batches(items: &[DrawItem]) -> impl Iterator<Item = Batch> + '_ {
             first_instance: next_instance,
             instance_count: first.instances,
             immediates: first.immediates.then_some(first.node),
+            prepass: first.prepass,
         };
         i += 1;
         while let Some(next) = items.get(i) {
@@ -98,6 +104,7 @@ pub(crate) fn batches(items: &[DrawItem]) -> impl Iterator<Item = Batch> + '_ {
                 || next.material != batch.material
                 || next.mesh != batch.mesh
                 || next.blended != first.blended
+                || next.prepass != first.prepass
                 || first.immediates
                 || next.immediates
             {
@@ -126,6 +133,7 @@ mod tests {
             instances: 1,
             blended: false,
             immediates: false,
+            prepass: None,
         }
     }
 
@@ -140,6 +148,7 @@ mod tests {
             instances: 1,
             blended: true,
             immediates: false,
+            prepass: None,
         }
     }
 

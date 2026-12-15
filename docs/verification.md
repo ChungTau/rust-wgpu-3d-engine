@@ -463,6 +463,65 @@ Local lights with `LocalLight::shadows` cast when `RenderSettings::local_shadow_
   - Local lights are not exposed through the C ABI. This run covers the placeholder at `@group(3)` binding 5 and the 2 848-byte frame block on the device, not local shadows themselves.
 - **Not run:** local light shadows on iOS (not exposed through the C ABI); GitHub Actions.
 
+### Depth prepass and ambient occlusion (branch `feat/depth-prepass-ssao`, on top of `feat/local-shadows`, not released)
+
+`RenderSettings::depth_prepass` draws the depth of eligible opaque nodes before the main pass, which loads it. `Scene::set_ambient_occlusion` turns the prepass on, estimates screen-space occlusion from its depth (16 samples, then a depth-aware 4×4 blur) and lets the standard and PBR shaders darken ambient and environment light with it.
+
+- **Tests:** 4 GPU tests in `gpu_depth_prepass.rs`, 13 in `gpu_ambient_occlusion.rs`, a timing test in `gpu_timing.rs` and unit tests of the setting, the shaders and the frame block:
+  - With 1 and 4 samples, a scene of overlapping lit, PBR and unlit nodes renders to identical pixels with and without the prepass. The scene also holds a blended material with depth writes requested, a cut-out, a non-writing, a `<`-compared and a custom-shader material, none of which may take part. Exactly the 4 eligible draws are in the prepass.
+  - The prepass needs the setting and a depth buffer. Materials leave it when they gain a cutoff or blending and return without them. Toggling it and device recovery keep the pixels identical.
+  - GPU timing still measures with the prepass.
+  - Ambient occlusion darkens the floor at a cube's base by at least 8%, while open floor and the cube's top keep their pixels. This holds with 1 and 4 samples, perspective and orthographic cameras, and the standard and PBR shaders.
+  - A flat floor (also seen far away at a grazing angle) and the cube's convex top edges are unchanged.
+  - Direct light is not occluded. Intensity 0 and no depth buffer run no passes.
+  - Occlusion runs the prepass without the setting.
+  - A surface in front of a crease, whether left out of the prepass or in it, is not darkened by the crease, at its edges either.
+  - A large bias removes the occlusion of a shallow valley that bias 0 shows.
+  - Custom shaders read the result through `screen_ambient_occlusion`.
+  - Size changes and device recovery work.
+
+  Mutations that made tests fail:
+  - prepass eligibility without the blending, cutoff, depth-compare, depth-write or built-in-shader condition;
+  - no depth-buffer check;
+  - batches losing their prepass pipeline;
+  - the standard or PBR shader without occlusion;
+  - occlusion applied to direct light;
+  - no depth match in the shader;
+  - no radius limit;
+  - no bias;
+  - a reversed normal;
+  - the orthographic flag lost;
+  - a blur that ignores depth;
+  - a stale depth bind group;
+  - the `@group(3)` cache not keyed on the occlusion map;
+  - the frame flag never set.
+
+  Survivors with no visible effect in these scenes:
+  - the main pass clearing depth instead of loading it (it redraws every surface, so only GPU time shows it);
+  - skipping pixels without a surface;
+  - ignoring samples outside the image;
+  - always taking the forward neighbour for the normal (it matters only at silhouettes, which these scenes do not stress).
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 612 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 233 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test.
+- **Measurements:** two new benchmark rows are "1 000 static nodes, PBR, 16 point lights, depth prepass" and "1 000 static nodes, PBR, ambient occlusion". They ran in the verification run on a machine shared with other work, so no numbers are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.6 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 65 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - Neither feature is exposed through the C ABI. This run covers the built-in shaders with `@invariant` positions and the placeholder at `@group(3)` binding 6 on the device, not the prepass or the occlusion themselves.
+- **Not run:**
+  - the depth prepass and ambient occlusion on iOS (not exposed through the C ABI);
+  - a look at the occlusion at a phone's resolution;
+  - GitHub Actions.
+
 ## Continuous integration
 
 The workflow runs on `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) pass. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.

@@ -375,6 +375,17 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
                             class: naga::ImageClass::Depth { multi: false },
                         }
                     ),
+                    6 => matches!(
+                        inner,
+                        naga::TypeInner::Image {
+                            dim: naga::ImageDimension::D2,
+                            arrayed: false,
+                            class: naga::ImageClass::Sampled {
+                                kind: naga::ScalarKind::Float,
+                                multi: false,
+                            },
+                        }
+                    ),
                     _ => false,
                 };
                 if !ok {
@@ -384,8 +395,9 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
                             "{at}: group 3 only has the shadow map (texture_depth_2d_array) at binding 0, \
                              its sampler_comparison at 1, the environment's specular cube \
                              (texture_cube<f32>) at 2, its BRDF table (texture_2d<f32>) at 3 \
-                             and their sampler at 4, and the local lights' shadow map \
-                             (texture_depth_2d_array) at 5"
+                             and their sampler at 4, the local lights' shadow map \
+                             (texture_depth_2d_array) at 5 and the ambient occlusion map \
+                             (texture_2d<f32>) at 6"
                         ),
                     ));
                 }

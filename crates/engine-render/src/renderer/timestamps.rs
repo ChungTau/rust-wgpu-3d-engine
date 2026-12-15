@@ -10,12 +10,18 @@ pub(super) struct Destination {
 }
 
 impl Destination {
-    /// The main pass's timestamp writes.
-    pub(super) fn pass_writes(&self) -> wgpu::RenderPassTimestampWrites<'_> {
+    /// The timestamp writes of a pass that starts the timed span (`start`)
+    /// and/or ends it (`end`). With a depth prepass the span runs from the
+    /// prepass's start to the main pass's end.
+    pub(super) fn pass_writes(
+        &self,
+        start: bool,
+        end: bool,
+    ) -> wgpu::RenderPassTimestampWrites<'_> {
         wgpu::RenderPassTimestampWrites {
             query_set: &self.queries,
-            beginning_of_pass_write_index: Some(self.first),
-            end_of_pass_write_index: Some(self.first + 1),
+            beginning_of_pass_write_index: start.then_some(self.first),
+            end_of_pass_write_index: end.then_some(self.first + 1),
         }
     }
 }

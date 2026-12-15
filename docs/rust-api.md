@@ -330,6 +330,32 @@ When the environment, its texture's pixels or `cube_size` change (or on a new de
 
 `RenderStats::environment_bakes` is 1 on frames that bake. The bake is recorded at the start of that frame's commands; code that drives a `Renderer` itself and drops a frame's commands while keeping its uploads (`UploadQueue::defer_into`) calls `Renderer::frame_dropped`, so the next frame bakes again. `intensity` (a multiplier for lighting and sky alike) and `skybox` apply without baking. A split-sum BRDF table (64 × 64, computed once per process) completes the specular term. The standard shader adds the diffuse light to the ambient light. The PBR shader adds diffuse light × diffuse colour, plus the prefiltered radiance along the reflected view direction × (F0 × scale + bias), both × occlusion. With `skybox` on (the default), the environment cube is drawn first in the main pass, without depth testing or writing, so the scene covers it; otherwise the clear colour stays. Without an environment (the default), frames are unchanged. Memory is about `cube_size² × 64` bytes for the environment cube plus 1.3 MiB for the specular cube at 128. If the source texture is removed, the scene is drawn as without an environment until `set_environment` gives it a new one. `set_environment` refuses environments with a negative or non-finite intensity, a cube size outside 16..=2048, an invalid gradient or a texture the scene does not hold.
 
+### Ambient occlusion
+
+`Scene::set_ambient_occlusion` darkens the ambient and environment light where nearby surfaces block it: creases, the ground under and around objects, the inside of corners.
+
+```rust
+use engine_render::AmbientOcclusion;
+
+scene.set_ambient_occlusion(Some(AmbientOcclusion { radius: 0.5, intensity: 1.0, ..AmbientOcclusion::default() }));
+```
+
+It is screen-space: each frame, after the [depth prepass](#depth-prepass) (which runs for it whether or not `RenderSettings::depth_prepass` is set), a full-resolution pass rebuilds each pixel's position and normal from the depth buffer (sample 0 of a multisampled one) and takes 16 depth samples on a spiral of `radius` world units. A sample occludes by how far it rises above the surface's tangent plane, less `bias`, over its distance, fading out at the radius (the normal-oriented estimator of the Alchemy algorithm, McGuire et al. 2011). A 4×4 blur that skips neighbours at another depth removes the per-pixel rotation pattern. `intensity` (0 to 4, default 1) scales the result; 0 turns the passes off.
+
+The standard and PBR shaders multiply their ambient and environment light by the result (in PBR, together with the material's occlusion texture); direct light from the directional and local lights is not affected. Only nodes in the prepass (built-in shader, opaque, depth tested and written with `<=`, no alpha cutoff) cast occlusion, and the result is applied only to a fragment at the depth it was computed for, so a blended, cut-out or custom-shader surface in front of a crease is not darkened by it. Custom shaders read it with `screen_ambient_occlusion` from the [prelude](custom-rendering.md#the-prelude). Only what is on screen occludes, so occlusion fades near the image's edges and behind objects that leave the view.
+
+It needs a depth buffer. The depth buffer is then stored and sampled rather than memoryless, and two `Rg16Float` textures of the target's size are added (8 bytes per pixel). `RenderStats::ambient_occlusion_passes` is 2 on frames that compute it. `set_ambient_occlusion` refuses a radius that is not positive and finite, an intensity outside 0..=4 and a negative or non-finite bias. It is not yet configurable through the C ABI or Swift.
+
+## Depth prepass
+
+`RenderSettings::depth_prepass` (off by default) draws the depth of opaque nodes in a pass of its own before the main pass:
+
+```rust
+let settings = RenderSettings { depth_prepass: true, ..RenderSettings::default() };
+```
+
+The main pass then loads that depth, so each pixel is shaded once, by the surface in front, however the opaque draws are ordered. It pays when fragments are expensive (many lights, shadows, PBR) and opaque surfaces overlap on screen; otherwise it adds a second geometry pass for nothing, so measure (see [performance.md](performance.md)). Nodes take part when they use a built-in shader and their material is opaque, depth tested and written with `<=` (the default) and has no alpha cutoff, since then the vertex stage alone gives their depth; the built-in shaders mark their position `@invariant` so both passes compute the same depth. Every other node is drawn by the main pass alone, as without the prepass. The prepass uses the main pass's batches and depth-only variants of their pipelines; `RenderStats::prepass_draw_calls` counts its draw calls. The depth buffer is stored between the passes instead of being memoryless. GPU timing then measures from the start of the prepass to the end of the main pass. The setting needs a depth buffer and does not change any pixel.
+
 ## Render modes and frame scheduling
 
 ```rust

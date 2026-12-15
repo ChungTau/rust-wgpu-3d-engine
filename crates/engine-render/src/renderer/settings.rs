@@ -46,11 +46,20 @@ pub struct RenderSettings {
     /// layers per frame. Clamped like `shadow_map_size`; 512 to 1024 is
     /// typical.
     pub local_shadow_map_size: u32,
+    /// Draws the depth of opaque nodes in a pass of its own before the main
+    /// pass, so the main pass shades each pixel's front surface only
+    /// (counted in [`RenderStats::prepass_draw_calls`]). Off by default:
+    /// it pays when shading is expensive (many lights, shadows, PBR) and
+    /// opaque surfaces overlap. Nodes drawn with a built-in shader, opaque,
+    /// depth tested and written with `<=` and without an alpha cutoff take
+    /// part; the others are drawn by the main pass alone, as before. Needs
+    /// a depth buffer.
+    pub depth_prepass: bool,
 }
 
 impl Default for RenderSettings {
     /// 4× MSAA with a `Depth32Float` depth buffer, frustum culling on, no
-    /// tone mapping, no shadows.
+    /// tone mapping, no shadows, no depth prepass.
     fn default() -> Self {
         Self {
             sample_count: 4,
@@ -59,6 +68,7 @@ impl Default for RenderSettings {
             tone_mapping: ToneMapping::None,
             shadow_map_size: 0,
             local_shadow_map_size: 0,
+            depth_prepass: false,
         }
     }
 }
@@ -76,5 +86,6 @@ mod tests {
         assert_eq!(s.tone_mapping, ToneMapping::None);
         assert_eq!(s.shadow_map_size, 0);
         assert_eq!(s.local_shadow_map_size, 0);
+        assert!(!s.depth_prepass);
     }
 }

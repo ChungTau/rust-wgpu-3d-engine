@@ -3,8 +3,8 @@
 use engine_core::glam::{Mat4, Quat, Vec3};
 use engine_core::{primitives, Camera, Color, ImageData, LocalLight, MeshData, SkyGradient};
 use engine_render::{
-    Bloom, Environment, EnvironmentSource, InstanceTransform, Material, MaterialHandle, MeshHandle,
-    Node, NodeHandle, PbrMaterial, Scene, TextureHandle,
+    AmbientOcclusion, Bloom, Environment, EnvironmentSource, InstanceTransform, Material,
+    MaterialHandle, MeshHandle, Node, NodeHandle, PbrMaterial, Scene, TextureHandle,
 };
 use examples_common::{style, ExampleError};
 
@@ -78,6 +78,14 @@ pub fn pbr_shadowed_lights_nodes(scene: &mut Scene) -> Result<(), ExampleError> 
         };
         scene.add_light(light.with_range(14.0).with_shadows(true));
     }
+    Ok(())
+}
+
+/// The scene of [`pbr_nodes`] with the default screen-space ambient
+/// occlusion.
+pub fn pbr_occluded_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
+    pbr_nodes(scene)?;
+    scene.set_ambient_occlusion(Some(AmbientOcclusion::default()));
     Ok(())
 }
 

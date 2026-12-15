@@ -32,7 +32,8 @@ struct FrameGlobals {
     light_direction: vec4<f32>,    // xyz = unit vector from surfaces towards the directional light
     light_color: vec4<f32>,        // rgb = directional light colour x intensity (linear)
     params: vec4<f32>,             // x = time (s, wraps every hour), y = 1 if the shader must
-                                   // sRGB-encode its output, z = frame counter, w = 0
+                                   // sRGB-encode its output, z = frame counter, w = 1 with
+                                   // the ambient occlusion map bound
     local_light_count: vec4<u32>,  // x = number of valid local lights
     local_lights: array<LocalLight, MAX_LOCAL_LIGHTS>, // point and spot lights, nearest first
     shadow_view_proj: array<mat4x4<f32>, MAX_SHADOW_CASCADES>, // clip-from-world per cascade
@@ -66,6 +67,9 @@ struct FrameGlobals {
 // The local lights' shadow map, read with `shadow_sampler`; a 1x1
 // placeholder without local shadows.
 @group(3) @binding(5) var local_shadow_map: texture_depth_2d_array;
+// Screen-space ambient occlusion per pixel (r = visibility, g = view depth of
+// the surface it belongs to); a 1x1 placeholder without it.
+@group(3) @binding(6) var ambient_occlusion_map: texture_2d<f32>;
 
 struct InstanceInput {             // vertex buffer 1, step mode instance
     @location(11) model_0: vec4<f32>,
@@ -90,6 +94,7 @@ and these helper functions:
 | `directional_shadow(world_position, normal) -> f32` | How much of the directional light reaches a surface point, from 0 (in shadow) to 1 (lit): a 3×3 percentage-closer filter of the cascade covering the point's view depth (blended with the next cascade near its end), looked up from the point moved along `normal` (unit, the geometric normal facing the viewer) by that cascade's normal bias. Always 1 without shadows and beyond the last cascade. Multiply the directional light by it. |
 | `shadow_cascade(c, world_position, normal) -> f32` | The same lookup in cascade `c` only; 1 outside its layer. |
 | `local_light_shadow(i, world_position, normal) -> f32` | How much of local light `i` reaches a surface point, from 0 to 1: a 3×3 percentage-closer filter of the light's layer (the cube face facing the point, for point lights), looked up from the point moved along `normal` and towards the light by the biases. Always 1 for lights without shadows. Multiply `local_light_sample(i, ..).radiance` by it. |
+| `screen_ambient_occlusion(frag_position, world_position) -> f32` | Visibility of ambient light at a fragment from the [screen-space ambient occlusion](rust-api.md#ambient-occlusion), 0 to 1: pass the fragment's `@builtin(position)` and world position. 1 without it, and for a fragment that is not the surface the occlusion was computed for (custom-shader surfaces are not in the depth prepass, so a custom surface drawn over a built-in one reads that one's occlusion only if it lies at the same depth). Multiply the ambient and environment terms by it. |
 | `environment_enabled() -> bool` | Whether an [environment](rust-api.md#environment-lighting-and-skybox) lights the scene. |
 | `environment_irradiance(n) -> vec3<f32>` | The environment's light reflected by a white Lambert surface with unit normal `n` (from its spherical harmonics, times the intensity): add `diffuse colour × this` to the ambient term. 0 without an environment. |
 | `environment_radiance(r, roughness) -> vec3<f32>` | The environment's radiance around direction `r`, filtered by the GGX lobe of perceptual `roughness` (0..1), times the intensity. 0 without an environment. |

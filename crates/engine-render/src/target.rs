@@ -38,6 +38,9 @@ pub(crate) struct AttachmentKey {
     pub color: wgpu::TextureFormat,
     pub requested_samples: u32,
     pub depth: Option<wgpu::TextureFormat>,
+    /// Usage of the depth attachment: [`TRANSIENT`] unless a pass before
+    /// the main pass writes it (the depth prepass) or reads it.
+    pub depth_usage: wgpu::TextureUsages,
     /// Format of the engine-owned intermediate colour texture, if used.
     pub intermediate: Option<wgpu::TextureFormat>,
 }
@@ -52,7 +55,13 @@ pub(crate) struct Attachments {
     pub samples: u32,
     pub msaa: Option<wgpu::TextureView>,
     pub depth: Option<wgpu::TextureView>,
+    /// The depth buffer's depth aspect, for sampling (only when its usage
+    /// includes `TEXTURE_BINDING`).
+    pub depth_sampled: Option<wgpu::TextureView>,
     pub intermediate: Option<wgpu::TextureView>,
+    /// Counts reallocations (kept across [`Attachments::clear`]), so bind
+    /// groups of the attachments can tell they are stale.
+    pub generation: u64,
 }
 
 fn create_view(
@@ -64,8 +73,24 @@ fn create_view(
     samples: u32,
     usage: wgpu::TextureUsages,
 ) -> (wgpu::TextureView, Option<String>) {
+    let (texture, error) = create_texture(device, label, width, height, format, samples, usage);
+    (
+        texture.create_view(&wgpu::TextureViewDescriptor::default()),
+        error,
+    )
+}
+
+fn create_texture(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    samples: u32,
+    usage: wgpu::TextureUsages,
+) -> (wgpu::Texture, Option<String>) {
     scope::capture(device, || {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width,
@@ -79,14 +104,13 @@ fn create_view(
             usage,
             view_formats: &[],
             texture_binding_view_dimension: None,
-        });
-        texture.create_view(&wgpu::TextureViewDescriptor::default())
+        })
     })
 }
 
 /// Usage of attachments that are never sampled, copied or stored:
 /// memoryless on tile-based GPUs.
-const TRANSIENT: wgpu::TextureUsages =
+pub(crate) const TRANSIENT: wgpu::TextureUsages =
     wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::TRANSIENT_ATTACHMENT);
 
 /// The MSAA sample count the device accepts for a colour attachment of
@@ -136,8 +160,10 @@ impl Attachments {
         }
         self.msaa = None;
         self.depth = None;
+        self.depth_sampled = None;
         self.intermediate = None;
         self.key = None;
+        self.generation += 1;
 
         let mut samples = normalize_sample_count(key.requested_samples);
         loop {
@@ -157,22 +183,34 @@ impl Attachments {
                 failed |= err.is_some();
                 msaa = Some(view);
             }
+            let mut depth_sampled = None;
             if let (false, Some(format)) = (failed, key.depth) {
-                let (view, err) = create_view(
+                let (texture, err) = create_texture(
                     device,
                     "engine depth",
                     key.width,
                     key.height,
                     format,
                     samples,
-                    TRANSIENT,
+                    key.depth_usage,
                 );
                 failed |= err.is_some();
-                depth = Some(view);
+                depth = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+                if key
+                    .depth_usage
+                    .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                {
+                    depth_sampled = Some(texture.create_view(&wgpu::TextureViewDescriptor {
+                        label: Some("engine depth (sampled)"),
+                        aspect: wgpu::TextureAspect::DepthOnly,
+                        ..Default::default()
+                    }));
+                }
             }
             if !failed {
                 self.msaa = msaa;
                 self.depth = depth;
+                self.depth_sampled = depth_sampled;
                 break;
             }
             if samples == 1 {
@@ -206,7 +244,10 @@ impl Attachments {
     }
 
     pub(crate) fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            generation: self.generation,
+            ..Self::default()
+        };
     }
 }
 

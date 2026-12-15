@@ -53,6 +53,8 @@ pub(crate) struct PipelineKey {
     pub state: RenderState,
     pub group2: Group2Key,
     pub target: TargetKey,
+    /// The depth prepass variant: the vertex stage only, no colour target.
+    pub depth_only: bool,
 }
 
 /// Bytes of the constant-attribute buffer bound at vertex slot 2:
@@ -214,6 +216,8 @@ pub(crate) struct PipelineDesc<'a> {
     pub plan: &'a VertexPlan,
     pub state: &'a RenderState,
     pub target: &'a TargetKey,
+    /// Leave out the fragment stage and the colour target (depth prepass).
+    pub depth_only: bool,
 }
 
 /// Creates a material render pipeline (callers wrap this in an error
@@ -266,20 +270,24 @@ pub(crate) fn create_render_pipeline(
             mask: !0,
             alpha_to_coverage_enabled: false,
         },
-        fragment: match desc.msl_fragment {
-            Some(module) => Some((module, crate::shader::MSL_FRAGMENT_ENTRY)),
-            None => desc
-                .info
-                .fragment_entry
-                .as_deref()
-                .map(|entry| (desc.module, entry)),
-        }
-        .map(|(module, entry)| wgpu::FragmentState {
-            module,
-            entry_point: Some(entry),
-            compilation_options: Default::default(),
-            targets: &targets,
-        }),
+        fragment: if desc.depth_only {
+            None
+        } else {
+            match desc.msl_fragment {
+                Some(module) => Some((module, crate::shader::MSL_FRAGMENT_ENTRY)),
+                None => desc
+                    .info
+                    .fragment_entry
+                    .as_deref()
+                    .map(|entry| (desc.module, entry)),
+            }
+            .map(|(module, entry)| wgpu::FragmentState {
+                module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets: &targets,
+            })
+        },
         multiview_mask: None,
         cache: None,
     })
@@ -386,6 +394,7 @@ mod tests {
                 depth: Some(wgpu::TextureFormat::Depth32Float),
                 samples,
             },
+            depth_only: false,
         }
     }
 
@@ -416,6 +425,10 @@ mod tests {
             },
             PipelineKey {
                 group2: Group2Key::Buffers(2),
+                ..a.clone()
+            },
+            PipelineKey {
+                depth_only: true,
                 ..a.clone()
             },
         ];

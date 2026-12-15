@@ -10,6 +10,7 @@ use super::bloom::Bloomer;
 use super::mirrors::{Group2Bind, Mirrors};
 use super::samples::SampleKey;
 use super::shared::create_buffer;
+use super::ssao::Ssao;
 use super::tone_map::{BloomInput, ToneMapper};
 use super::{lights, shadows};
 use super::{RenderStats, Renderer, ToneMapping};
@@ -195,12 +196,27 @@ impl Renderer {
         };
         let intermediate = self.intermediate_format(hook_intermediate);
         let main_format = intermediate.unwrap_or(target.format);
+        // Ambient occlusion reads the depth prepass's depth buffer.
+        let occlusion = scene
+            .ambient_occlusion()
+            .copied()
+            .filter(|o| o.intensity > 0.0 && self.settings.depth_format.is_some());
+        let prepass_on = self.settings.depth_prepass || occlusion.is_some();
         let attachment_key = AttachmentKey {
             width: target.width,
             height: target.height,
             color: main_format,
             requested_samples: self.settings.sample_count,
             depth: self.settings.depth_format,
+            // The depth prepass leaves its depth for the main pass (and
+            // the occlusion pass), so the buffer cannot be memoryless then.
+            depth_usage: if occlusion.is_some() {
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+            } else if prepass_on {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+            } else {
+                crate::target::TRANSIENT
+            },
             intermediate,
         };
         let reallocated = self
@@ -232,7 +248,7 @@ impl Renderer {
             ..RenderStats::default()
         };
         let aspect = target.width as f32 / target.height as f32;
-        self.build_draws(device, scene, target_key, aspect, &mut stats);
+        self.build_draws(device, scene, target_key, aspect, prepass_on, &mut stats);
         draw_list::sort(&mut self.draws);
 
         if tone_mapping != ToneMapping::None && self.tone_mapper.is_none() {
@@ -246,6 +262,9 @@ impl Renderer {
             .filter(|b| b.intensity > 0.0 && tone_mapping != ToneMapping::None);
         if bloom.is_some() && self.bloomer.is_none() {
             self.bloomer = Some(Bloomer::new(device).map_err(RenderError::Shader)?);
+        }
+        if occlusion.is_some() && self.ssao.is_none() {
+            self.ssao = Some(Ssao::new(device).map_err(RenderError::Shader)?);
         }
 
         let shadow = self.prepare_shadows(device, scene, aspect, &mut stats);
@@ -352,6 +371,7 @@ impl Renderer {
                 .map(|(cascades, size)| cascades.globals(scene.shadows(), *size)),
             environment: environment_globals,
             local_shadow: local_shadow.as_ref().map(|p| &p.globals),
+            ambient_occlusion: occlusion.is_some(),
         });
         uploads.stage_buffer(&core.frame_buffer, 0, bytemuck::bytes_of(&globals))?;
 
@@ -448,7 +468,12 @@ impl Renderer {
             }
             _ => None,
         };
+        let occlusion_target = match (occlusion, self.ssao.as_mut()) {
+            (Some(_), Some(ssao)) => Some(ssao.prepare(device, (target.width, target.height))),
+            _ => None,
+        };
         let ids = (
+            occlusion_target.as_ref().map_or(0, |t| t.id),
             shadow_map.map_or(0, |m| m.id),
             self.environment
                 .as_ref()
@@ -458,7 +483,7 @@ impl Renderer {
         );
         if self.group3.as_ref().is_none_or(|(k, _)| *k != ids) {
             let (cube, flat) = &core.environment_placeholders;
-            let baked = self.environment.as_ref().filter(|_| ids.1 != 0);
+            let baked = self.environment.as_ref().filter(|_| ids.2 != 0);
             let group = shadows::group3(
                 device,
                 &core.shadow_layout,
@@ -472,11 +497,119 @@ impl Renderer {
                         _ => flat,
                     },
                     sampler: &core.environment_sampler,
+                    ambient_occlusion: occlusion_target.as_ref().map_or(flat, |t| t.view),
                 },
             );
             self.group3 = Some((ids, group));
         }
         let shadow_group = self.group3.as_ref().map(|(_, g)| g);
+
+        // The depth prepass: the opaque draws that take part write the
+        // depth buffer first, so the main pass shades only the surface in
+        // front at each pixel. Instance ranges are the main pass's.
+        let prepass = self
+            .attachments
+            .depth
+            .as_ref()
+            .filter(|_| occlusion.is_some() || self.draws.iter().any(|d| d.prepass.is_some()));
+        if let Some(depth) = prepass {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("engine depth prepass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: timestamp_destination
+                    .as_ref()
+                    .map(|d| d.pass_writes(true, false)),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, Some(&core.frame_group), &[]);
+            pass.set_bind_group(3, shadow_group, &[]);
+            if main_instance_bytes > 0 {
+                pass.set_vertex_buffer(1, core.instances.slice(..main_instance_bytes));
+            }
+            let mut current_pipeline = u32::MAX;
+            let mut current_material = u32::MAX;
+            let mut current_mesh = u32::MAX;
+            for batch in draw_list::batches(&self.draws) {
+                let Some(prepass_pipeline) = batch.prepass else {
+                    continue;
+                };
+                let (Some(Some(pipeline)), Some(Some(material)), Some(Some(mesh))) = (
+                    self.pipelines
+                        .entries
+                        .get(prepass_pipeline as usize)
+                        .filter(|e| e.immediate_size == 0)
+                        .map(|e| e.pipeline.as_ref().map(|p| (p, e.needs_defaults))),
+                    self.mirrors
+                        .materials
+                        .get(batch.material as usize)
+                        .map(|m| m.as_ref().and_then(|m| m.gpu.as_ref())),
+                    self.mirrors
+                        .meshes
+                        .get(batch.mesh as usize)
+                        .map(Option::as_ref),
+                ) else {
+                    continue;
+                };
+                if prepass_pipeline != current_pipeline {
+                    pass.set_pipeline(pipeline.0);
+                    if pipeline.1 {
+                        pass.set_vertex_buffer(2, core.defaults_buffer.slice(..));
+                    }
+                    current_pipeline = prepass_pipeline;
+                }
+                if batch.material != current_material {
+                    pass.set_bind_group(1, Some(&material.group1), &[]);
+                    match &material.group2 {
+                        Group2Bind::None => {}
+                        Group2Bind::Owned(g) => pass.set_bind_group(2, Some(g), &[]),
+                        Group2Bind::Raw(g) => pass.set_bind_group(2, Some(&**g), &[]),
+                    }
+                    current_material = batch.material;
+                }
+                if batch.mesh != current_mesh {
+                    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                    if let Some((buffer, format)) = &mesh.index {
+                        pass.set_index_buffer(buffer.slice(..), *format);
+                    }
+                    current_mesh = batch.mesh;
+                }
+                let instances = batch.first_instance..batch.first_instance + batch.instance_count;
+                if mesh.index.is_some() {
+                    pass.draw_indexed(0..mesh.element_count, 0, instances);
+                } else {
+                    pass.draw(0..mesh.element_count, instances);
+                }
+                stats.prepass_draw_calls += 1;
+            }
+        }
+        if let (Some(settings), Some(ssao), Some(depth)) = (
+            occlusion,
+            self.ssao.as_mut(),
+            self.attachments.depth_sampled.as_ref(),
+        ) {
+            let camera = scene.camera();
+            ssao.encode(
+                device,
+                &mut encoder,
+                uploads,
+                depth,
+                self.attachments.samples,
+                self.attachments.generation,
+                camera.projection_matrix(aspect),
+                camera.projection.is_orthographic(),
+                &settings,
+            )?;
+            stats.ambient_occlusion_passes = 2;
+        }
 
         {
             let (view, resolve_target, store) = match &self.attachments.msaa {
@@ -498,13 +631,19 @@ impl Renderer {
                     wgpu::RenderPassDepthStencilAttachment {
                         view: depth,
                         depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
+                            load: if prepass.is_some() {
+                                wgpu::LoadOp::Load
+                            } else {
+                                wgpu::LoadOp::Clear(1.0)
+                            },
                             store: wgpu::StoreOp::Discard,
                         }),
                         stencil_ops: None,
                     }
                 }),
-                timestamp_writes: timestamp_destination.as_ref().map(|d| d.pass_writes()),
+                timestamp_writes: timestamp_destination
+                    .as_ref()
+                    .map(|d| d.pass_writes(prepass.is_none(), true)),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });

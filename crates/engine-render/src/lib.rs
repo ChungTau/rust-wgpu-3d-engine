@@ -113,8 +113,8 @@ pub use renderer::{
     ResourceCounts, ToneMapping, HDR_FORMAT, MAX_BLOOM_LEVELS, TONE_MAPPING_WGSL,
 };
 pub use scene::{
-    Bloom, Environment, EnvironmentSource, ImmediateData, InstanceTransform, MeshInfo, MeshUsage,
-    Node, ResourceRetention, Scene, ShadowSettings, TextureInfo,
+    AmbientOcclusion, Bloom, Environment, EnvironmentSource, ImmediateData, InstanceTransform,
+    MeshInfo, MeshUsage, Node, ResourceRetention, Scene, ShadowSettings, TextureInfo,
 };
 pub use surface::{
     acquire_action, AcquireAction, AcquireOutcome, AcquireStatus, RenderSurface, SurfaceConfig,

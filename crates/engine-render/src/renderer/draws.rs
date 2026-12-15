@@ -13,13 +13,15 @@ use crate::scene::{MeshUsage, Scene};
 
 impl Renderer {
     /// Builds the unsorted draw list (one item per visible node in view),
-    /// for a target of `aspect` (width / height).
+    /// for a target of `aspect` (width / height), with the depth-only
+    /// pipelines of the depth prepass when `prepass` is set.
     pub(super) fn build_draws(
         &mut self,
         device: &wgpu::Device,
         scene: &Scene,
         target: TargetKey,
         aspect: f32,
+        prepass: bool,
         stats: &mut RenderStats,
     ) {
         self.draws.clear();
@@ -29,6 +31,8 @@ impl Renderer {
             .settings
             .frustum_culling
             .then(|| Frustum::from_view_projection(&camera.view_projection(aspect)));
+        // The depth prepass needs a depth buffer.
+        let prepass = prepass && target.depth.is_some();
         let mut new_errors: Vec<RenderError> = Vec::new();
         let Self {
             draws,
@@ -98,37 +102,49 @@ impl Renderer {
                 gpu.pipelines.clear();
                 gpu.pipelines_epoch = pipelines.epoch;
             }
-            let cached = gpu
-                .pipelines
-                .iter()
-                .find(|(layout, t, _)| *layout == mesh_layout && *t == target)
-                .map(|(_, _, p)| *p);
-            let pipeline = match cached {
-                Some(p) => p,
-                None => {
-                    let key = PipelineKey {
-                        shader: gpu.shader,
-                        mesh_layout,
-                        state: gpu.state,
-                        group2: gpu.group2_key.clone(),
-                        target,
-                    };
-                    let p = resolve_pipeline(
-                        device,
-                        core,
-                        &mirrors.shaders,
-                        pipelines,
-                        key,
-                        stats,
-                        &mut new_errors,
-                    );
-                    gpu.pipelines.push((mesh_layout, target, p));
-                    p
+            let mut pipeline_for = |depth_only: bool| {
+                let cached = gpu
+                    .pipelines
+                    .iter()
+                    .find(|(layout, t, d, _)| {
+                        *layout == mesh_layout && *t == target && *d == depth_only
+                    })
+                    .map(|(_, _, _, p)| *p);
+                match cached {
+                    Some(p) => p,
+                    None => {
+                        let key = PipelineKey {
+                            shader: gpu.shader,
+                            mesh_layout,
+                            state: gpu.state,
+                            group2: gpu.group2_key.clone(),
+                            target,
+                            depth_only,
+                        };
+                        let p = resolve_pipeline(
+                            device,
+                            core,
+                            &mirrors.shaders,
+                            pipelines,
+                            key,
+                            stats,
+                            &mut new_errors,
+                        );
+                        gpu.pipelines.push((mesh_layout, target, depth_only, p));
+                        p
+                    }
                 }
             };
-            let Some(pipeline) = pipeline else {
+            let Some(pipeline) = pipeline_for(false) else {
                 stats.nodes_skipped += 1;
                 continue;
+            };
+            // Without its depth-only variant the node is simply drawn by
+            // the main pass alone.
+            let prepass = if prepass && gpu.prepass {
+                pipeline_for(true)
+            } else {
+                None
             };
             // Immediate data must fit the shader's block (a shader without
             // one has room for none).
@@ -164,6 +180,7 @@ impl Renderer {
                 instances,
                 blended,
                 immediates: node.immediates.is_some(),
+                prepass,
             });
             stats.nodes_drawn += 1;
         }

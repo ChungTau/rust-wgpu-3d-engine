@@ -7,7 +7,8 @@
 //   roughness = roughness x texture 1 green, metalness = metallic x texture 1 blue
 //   normal    = the vertex normal, perturbed by the tangent-space normal map
 //               in texture 2 when the material has one
-//   occlusion = mix(1, texture 3 red, occlusion_strength), ambient light only
+//   occlusion = mix(1, texture 3 red, occlusion_strength)
+//               x screen-space ambient occlusion, ambient light only
 //
 // Direct light (the directional light and each local light): Lambert
 // diffuse plus a GGX microfacet specular term with a height-correlated Smith visibility term and Schlick's Fresnel, scaled so
@@ -60,7 +61,8 @@ struct FrameGlobals {
     // rgb = directional light colour x intensity (linear).
     light_color: vec4<f32>,
     // x = time in seconds (wraps every hour), y = 1 when the shader must
-    // encode sRGB itself (non-sRGB target), z = frame counter, w = 0.
+    // encode sRGB itself (non-sRGB target), z = frame counter, w = 1 when
+    // the screen-space ambient occlusion map is bound.
     params: vec4<f32>,
     // x = number of valid entries in `local_lights`.
     local_light_count: vec4<u32>,
@@ -110,6 +112,10 @@ struct FrameGlobals {
 // The local lights' shadow map (a 1x1 placeholder without local shadows),
 // read with `shadow_sampler`.
 @group(3) @binding(5) var local_shadow_map: texture_depth_2d_array;
+// Screen-space ambient occlusion per pixel: r = visibility of ambient
+// light, g = view depth of the surface it was computed for (-1 for none). A
+// placeholder when `frame.params.w` is 0.
+@group(3) @binding(6) var ambient_occlusion_map: texture_2d<f32>;
 
 struct InstanceInput {
     @location(11) model_0: vec4<f32>,
@@ -324,6 +330,23 @@ fn local_light_shadow(i: u32, world_position: vec3<f32>, normal: vec3<f32>) -> f
     return lit / 9.0;
 }
 
+// Visibility of ambient and environment light at a fragment, from the
+// screen-space ambient occlusion: 1 (unoccluded) without it, and for a
+// fragment in front of the surface the occlusion was computed for (blended,
+// cut-out or custom surfaces, which the depth prepass does not draw).
+// `frag_position` is the fragment's @builtin(position).
+fn screen_ambient_occlusion(frag_position: vec4<f32>, world_position: vec3<f32>) -> f32 {
+    if frame.params.w < 0.5 {
+        return 1.0;
+    }
+    let texel = textureLoad(ambient_occlusion_map, vec2<i32>(frag_position.xy), 0);
+    let depth = -(frame.view * vec4<f32>(world_position, 1.0)).z;
+    if abs(texel.g - depth) > 0.03 * depth + 0.001 {
+        return 1.0;
+    }
+    return texel.r;
+}
+
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
     let low = x * 12.92;
@@ -386,7 +409,8 @@ struct VertexInput {
 };
 
 struct VertexOutput {
-    @builtin(position) clip_position: vec4<f32>,
+    // Invariant, so the depth prepass and the main pass compute the same depth.
+    @invariant @builtin(position) clip_position: vec4<f32>,
     @location(0) world_position: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
@@ -517,7 +541,8 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let occlusion_texel = textureSample(occlusion_texture, occlusion_sampler, in.uv).r;
     let metallic = clamp(material.metallic * mr.b, 0.0, 1.0);
     let roughness = clamp(material.roughness * mr.g, 0.045, 1.0);
-    let occlusion = mix(1.0, occlusion_texel, clamp(material.occlusion_strength, 0.0, 1.0));
+    let occlusion = mix(1.0, occlusion_texel, clamp(material.occlusion_strength, 0.0, 1.0))
+        * screen_ambient_occlusion(in.clip_position, in.world_position);
 
     let flip = select(-1.0, 1.0, front_facing);
     let geometric = safe_normalize(in.world_normal) * flip;

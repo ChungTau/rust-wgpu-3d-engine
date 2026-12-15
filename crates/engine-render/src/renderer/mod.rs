@@ -13,6 +13,7 @@ mod samples;
 mod settings;
 mod shadows;
 mod shared;
+mod ssao;
 mod stats;
 mod sync;
 mod timestamps;
@@ -95,6 +96,8 @@ pub struct Renderer {
     /// The built-in tone-mapping pass, created when first needed.
     tone_mapper: Option<tone_map::ToneMapper>,
     bloomer: Option<bloom::Bloomer>,
+    /// The ambient occlusion passes, created when first needed.
+    ssao: Option<ssao::Ssao>,
     shadow_map: Option<shadows::ShadowMap>,
     /// The local lights' shadow map and its draws.
     local_shadow_map: Option<shadows::ShadowMap>,
@@ -104,7 +107,7 @@ pub struct Renderer {
     environment: Option<ibl::BakedEnvironment>,
     /// The `@group(3)` bind group and the (shadow map, environment) ids it
     /// was built from (0 = placeholder).
-    group3: Option<((u64, u64, u64), wgpu::BindGroup)>,
+    group3: Option<((u64, u64, u64, u64), wgpu::BindGroup)>,
     /// Source of shadow map and environment ids.
     next_group3_id: u64,
     /// Shadow casters of the frame being encoded (reused allocation).
@@ -149,6 +152,7 @@ impl Renderer {
             timestamp_destination: None,
             tone_mapper: None,
             bloomer: None,
+            ssao: None,
             shadow_map: None,
             local_shadow_map: None,
             local_shadow_draws: Vec::new(),
@@ -180,7 +184,8 @@ impl Renderer {
     /// Has the next encoded frame write its main pass's GPU start and end
     /// timestamps into `queries` (a [`wgpu::QueryType::Timestamp`] set of
     /// this renderer's device): the start into query `first`, the end into
-    /// `first + 1`. Resolving and reading them is the caller's, as it needs
+    /// `first + 1`. With the depth prepass (or ambient occlusion, which runs
+    /// it), the start is the prepass's. Resolving and reading them is the caller's, as it needs
     /// the queue: resolve them only after that frame's command buffers have
     /// completed (on Metal the end timestamp is written late), then multiply
     /// the difference by `wgpu::Queue::get_timestamp_period` for nanoseconds.
@@ -263,6 +268,7 @@ impl Renderer {
     /// [`RenderError::ResourceUnavailable`] and skipped.
     pub fn invalidate_device(&mut self) {
         self.bloomer = None;
+        self.ssao = None;
         self.device = None;
         self.core = None;
         self.mirrors = Mirrors::default();
@@ -303,6 +309,9 @@ impl Renderer {
     pub fn trim(&mut self) {
         if let Some(bloomer) = &mut self.bloomer {
             bloomer.trim();
+        }
+        if let Some(ssao) = &mut self.ssao {
+            ssao.trim();
         }
         self.pipelines.clear_pipelines();
         self.pipelines.layouts.clear();

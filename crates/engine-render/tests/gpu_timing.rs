@@ -10,6 +10,10 @@ use engine_render::prelude::*;
 use engine_render::{NoHooks, RenderSettings};
 
 fn timed_engine(gpu_timing: bool) -> Option<Engine> {
+    timed_engine_with(gpu_timing, RenderSettings::default())
+}
+
+fn timed_engine_with(gpu_timing: bool, render: RenderSettings) -> Option<Engine> {
     let gpu = GpuConfig {
         timestamp_queries: true,
         ..GpuConfig::default()
@@ -17,6 +21,7 @@ fn timed_engine(gpu_timing: bool) -> Option<Engine> {
     let config = EngineConfig {
         headless_size: (256, 256),
         gpu_timing,
+        render,
         ..EngineConfig::default()
     };
     engine_from(&gpu, config)
@@ -90,6 +95,32 @@ fn the_engine_reports_its_main_pass_gpu_time() {
     engine.recover_device().expect("recover");
     let again = self::readings(&mut engine, 6);
     assert!(again.iter().flatten().count() >= 3, "{again:?}");
+}
+
+#[test]
+fn the_timed_span_starts_at_the_depth_prepass() {
+    let render = RenderSettings {
+        depth_prepass: true,
+        ..RenderSettings::default()
+    };
+    let Some(mut engine) = timed_engine_with(true, render) else {
+        return;
+    };
+    populate(&mut engine);
+    if !engine.context().capabilities().timestamp_queries {
+        eprintln!("SKIPPED timing (the device has no TIMESTAMP_QUERY)");
+        return;
+    }
+    let readings = readings(&mut engine, 8);
+    assert!(engine.take_errors().is_empty());
+    let measured: Vec<Duration> = readings.iter().flatten().copied().collect();
+    assert!(measured.len() >= 5, "{readings:?}");
+    assert!(
+        measured
+            .iter()
+            .all(|t| *t > Duration::ZERO && *t < Duration::from_secs(1)),
+        "{readings:?}"
+    );
 }
 
 #[test]

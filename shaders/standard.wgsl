@@ -3,10 +3,11 @@
 // light and the environment's diffuse light.
 //
 //   colour = base_color x texture(uv0) x vertex colour x instance tint
-//   lit    = colour.rgb x (ambient + environment irradiance(N)
+//   lit    = colour.rgb x ((ambient + environment irradiance(N)) x occlusion
 //                          + light_color x max(dot(N, L), 0)
 //                          + sum of local radiance x max(dot(N, L_i), 0))
 //
+// `occlusion` is the screen-space ambient occlusion (1 without it).
 // Back faces of double-sided materials are lit with the flipped normal.
 // Fragments with alpha below `alpha_cutoff` are discarded when the cutoff
 // is greater than zero.
@@ -77,7 +78,8 @@ struct FrameGlobals {
     // rgb = directional light colour x intensity (linear).
     light_color: vec4<f32>,
     // x = time in seconds (wraps every hour), y = 1 when the shader must
-    // encode sRGB itself (non-sRGB target), z = frame counter, w = 0.
+    // encode sRGB itself (non-sRGB target), z = frame counter, w = 1 when
+    // the screen-space ambient occlusion map is bound.
     params: vec4<f32>,
     // x = number of valid entries in `local_lights`.
     local_light_count: vec4<u32>,
@@ -127,6 +129,10 @@ struct FrameGlobals {
 // The local lights' shadow map (a 1x1 placeholder without local shadows),
 // read with `shadow_sampler`.
 @group(3) @binding(5) var local_shadow_map: texture_depth_2d_array;
+// Screen-space ambient occlusion per pixel: r = visibility of ambient
+// light, g = view depth of the surface it was computed for (-1 for none). A
+// placeholder when `frame.params.w` is 0.
+@group(3) @binding(6) var ambient_occlusion_map: texture_2d<f32>;
 
 struct InstanceInput {
     @location(11) model_0: vec4<f32>,
@@ -341,6 +347,23 @@ fn local_light_shadow(i: u32, world_position: vec3<f32>, normal: vec3<f32>) -> f
     return lit / 9.0;
 }
 
+// Visibility of ambient and environment light at a fragment, from the
+// screen-space ambient occlusion: 1 (unoccluded) without it, and for a
+// fragment in front of the surface the occlusion was computed for (blended,
+// cut-out or custom surfaces, which the depth prepass does not draw).
+// `frag_position` is the fragment's @builtin(position).
+fn screen_ambient_occlusion(frag_position: vec4<f32>, world_position: vec3<f32>) -> f32 {
+    if frame.params.w < 0.5 {
+        return 1.0;
+    }
+    let texel = textureLoad(ambient_occlusion_map, vec2<i32>(frag_position.xy), 0);
+    let depth = -(frame.view * vec4<f32>(world_position, 1.0)).z;
+    if abs(texel.g - depth) > 0.03 * depth + 0.001 {
+        return 1.0;
+    }
+    return texel.r;
+}
+
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
     let low = x * 12.92;
@@ -380,7 +403,8 @@ struct VertexInput {
 };
 
 struct VertexOutput {
-    @builtin(position) clip_position: vec4<f32>,
+    // Invariant, so the depth prepass and the main pass compute the same depth.
+    @invariant @builtin(position) clip_position: vec4<f32>,
     @location(0) world_normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
@@ -413,8 +437,9 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     }
     let n_dot_l = max(dot(n, frame.light_direction.xyz), 0.0);
     let shadow = directional_shadow(in.world_position, n);
-    var light = frame.ambient.rgb + environment_irradiance(n)
-        + frame.light_color.rgb * (n_dot_l * shadow);
+    let ambient = (frame.ambient.rgb + environment_irradiance(n))
+        * screen_ambient_occlusion(in.clip_position, in.world_position);
+    var light = ambient + frame.light_color.rgb * (n_dot_l * shadow);
     for (var i = 0u; i < local_light_count(); i++) {
         let sample = local_light_sample(i, in.world_position);
         light += sample.radiance

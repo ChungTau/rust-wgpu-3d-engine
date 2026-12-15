@@ -4,7 +4,7 @@ This document lists the design decisions in the renderer that matter for perform
 
 ## Design decisions
 
-**Transient MSAA and depth attachments.** The multisampled colour texture and the depth texture are created with `TRANSIENT_ATTACHMENT` usage and are never stored: the MSAA colour is resolved into the target and stored as `Discard`, and depth is cleared and discarded. On tile-based GPUs (Apple, mobile) such attachments can live in tile memory and cost no bandwidth. They are allocated once and reallocated only when the target size, formats or sample count change. If a device rejects a multisampled format, the sample count steps down (8, 4, 2, 1).
+**Transient MSAA and depth attachments.** The multisampled colour texture and the depth texture are created with `TRANSIENT_ATTACHMENT` usage and are never stored: the MSAA colour is resolved into the target and stored as `Discard`, and depth is cleared and discarded. On tile-based GPUs (Apple, mobile) such attachments can live in tile memory and cost no bandwidth. They are allocated once and reallocated only when the target size, formats or sample count change. The depth prepass and ambient occlusion are the exceptions: with either, depth is stored for the main pass (and, for ambient occlusion, sampled), so the depth texture is an ordinary one. If a device rejects a multisampled format, the sample count steps down (8, 4, 2, 1).
 
 **One instance buffer, written once per frame.** All instance records of the frame (a 4x4 matrix and a tint, in the order of the sorted draw list) are written into a single vertex buffer through the upload queue. The buffer grows geometrically (at least doubling) when a frame needs more and is otherwise reused.
 
@@ -16,6 +16,10 @@ This document lists the design decisions in the renderer that matter for perform
 
 **Opaque pipelines carry no blend state.** `BlendMode::Opaque` creates pipelines without a blend state, because on tile-based GPUs any blend state, even "replace", disables hidden-surface removal. Blended modes are drawn after opaque draws with depth writes off.
 
+**Depth prepass (optional).** With `RenderSettings::depth_prepass`, opaque nodes with built-in shaders and no alpha cutoff are drawn depth-only first, with depth-only variants of their pipelines and the main pass's batches; the main pass loads that depth and shades only the front surface of each pixel. Tile-based GPUs already remove hidden opaque fragments within a tile, so the gain there is smaller than on desktop GPUs, while the geometry is processed twice and the depth buffer is no longer memoryless. It is off by default; the benchmark measures it on the 16-light PBR scene, where shading is the cost.
+
+**Screen-space ambient occlusion (optional).** Two full-resolution fullscreen passes between the prepass and the main pass: 21 depth loads per pixel for the occlusion and 16 texel loads for the blur, into two `Rg16Float` textures (8 bytes per pixel). The material shaders read one texel per fragment.
+
 **Pipeline cache.** Pipelines are cached per shader, mesh layout, render state, bind-group-2 layout and target (formats and sample count). Each material also caches its pipeline per mesh layout and target, so the per-node lookup in the steady state is a short linear scan, not a hash. A pipeline that fails to build is cached as failed and reported once, not every frame.
 
 **Deferred uploads without copies.** `Renderer::encode` stages writes. Mesh, texture and storage-buffer bytes are not copied: the upload queue holds reference-counted handles to the scene's CPU copies until the flush. Partial updates (`update_mesh_vertices`, `update_buffer`) write only the changed byte range. Per-frame data (frame globals, instance records, hook writes) goes into one arena whose capacity is reused. See [resource-lifecycle.md](resource-lifecycle.md).
@@ -26,7 +30,7 @@ This document lists the design decisions in the renderer that matter for perform
 
 **Shader guidance.** Avoid module-scope `var<private>` in WGSL: some backends copy it per invocation. The engine's source records it as a measured hazard on Metal; `engine_render::shader::contains_private_var` detects it, and lookup tables belong in `const` declarations. No numbers about this are published here.
 
-**What the renderer does not do.** There is no occlusion culling, and frustum culling covers only the nodes described above; for the rest, culling is the application's job (`Node::visible`, `Frustum`, `Aabb`, `BoundingSphere`, camera helpers). There is no level-of-detail selection and no GPU-driven rendering. Draw submission is a single render pass on a single thread.
+**What the renderer does not do.** There is no occlusion culling, and frustum culling covers only the nodes described above; for the rest, culling is the application's job (`Node::visible`, `Frustum`, `Aabb`, `BoundingSphere`, camera helpers). There is no level-of-detail selection and no GPU-driven rendering. Draw submission is a single main pass (after the optional depth prepass) on a single thread.
 
 ## Measured results
 

@@ -696,6 +696,21 @@ fn run() -> Result<(), ExampleError> {
     )?;
     steady_state_with(
         &config,
+        "1 000 static nodes, PBR, 16 point lights, depth prepass",
+        scenes::pbr_lit_nodes,
+        false,
+        |s| s.depth_prepass = true,
+        &mut rows,
+    )?;
+    steady_state(
+        &config,
+        "1 000 static nodes, PBR, ambient occlusion",
+        scenes::pbr_occluded_nodes,
+        false,
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
         "1 000 static nodes, PBR, 2048 shadow map, 3 cascades",
         scenes::pbr_nodes,
         false,

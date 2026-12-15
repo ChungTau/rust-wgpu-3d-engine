@@ -47,6 +47,54 @@ impl Bloom {
     }
 }
 
+/// Screen-space ambient occlusion: darkens the ambient and environment
+/// light where nearby surfaces block it (creases, contact with the ground,
+/// the inside of corners). Direct light from the directional and local
+/// lights is not affected.
+///
+/// Needs a depth buffer
+/// ([`RenderSettings::depth_format`](crate::RenderSettings::depth_format)).
+/// The occlusion is computed from the depth of the depth prepass, which runs
+/// for it whether or not
+/// [`RenderSettings::depth_prepass`](crate::RenderSettings::depth_prepass)
+/// is set, so only nodes that take part in the prepass (built-in shader,
+/// opaque, no alpha cutoff) cast occlusion; it is applied to the surface the
+/// prepass saw at each pixel, by the standard and PBR shaders and by custom
+/// shaders that call `screen_ambient_occlusion` from the prelude.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AmbientOcclusion {
+    /// World-space distance within which surfaces occlude each other.
+    pub radius: f32,
+    /// Strength: 0 turns the effect off, 1 is the reference strength, up to
+    /// 4.
+    pub intensity: f32,
+    /// World-space distance a surface must rise above the tangent plane
+    /// before it occludes, against self-occlusion of flat and curved
+    /// surfaces.
+    pub bias: f32,
+}
+
+impl Default for AmbientOcclusion {
+    /// Radius 0.5, intensity 1, bias 0.02.
+    fn default() -> Self {
+        Self {
+            radius: 0.5,
+            intensity: 1.0,
+            bias: 0.02,
+        }
+    }
+}
+
+impl AmbientOcclusion {
+    fn is_valid(&self) -> bool {
+        self.radius.is_finite()
+            && self.radius > 0.0
+            && (0.0..=4.0).contains(&self.intensity)
+            && self.bias.is_finite()
+            && self.bias >= 0.0
+    }
+}
+
 /// Where an [`Environment`]'s light comes from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EnvironmentSource {
@@ -278,6 +326,24 @@ impl Scene {
             return false;
         }
         self.bloom = bloom;
+        self.bump();
+        true
+    }
+
+    /// The ambient occlusion, if any (none by default).
+    #[inline]
+    pub fn ambient_occlusion(&self) -> Option<&AmbientOcclusion> {
+        self.ambient_occlusion.as_ref()
+    }
+
+    /// Replaces the ambient occlusion (`None` turns it off). Returns whether
+    /// it changed; one with a radius that is not positive and finite, an
+    /// intensity outside 0..=4 or a negative or non-finite bias is ignored.
+    pub fn set_ambient_occlusion(&mut self, occlusion: Option<AmbientOcclusion>) -> bool {
+        if occlusion.is_some_and(|o| !o.is_valid()) || self.ambient_occlusion == occlusion {
+            return false;
+        }
+        self.ambient_occlusion = occlusion;
         self.bump();
         true
     }

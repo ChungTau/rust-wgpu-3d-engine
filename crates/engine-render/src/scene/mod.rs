@@ -26,7 +26,7 @@ use crate::handle::{ShaderHandle, Slots};
 use shaders::builtin_entry;
 
 pub(crate) use buffers::BufferEntry;
-pub use environment::{Bloom, Environment, EnvironmentSource, ShadowSettings};
+pub use environment::{AmbientOcclusion, Bloom, Environment, EnvironmentSource, ShadowSettings};
 pub use immediates::ImmediateData;
 pub(crate) use materials::MaterialEntry;
 pub(crate) use meshes::MeshEntry;
@@ -90,6 +90,7 @@ pub struct Scene {
     shadows: ShadowSettings,
     environment: Option<Environment>,
     bloom: Option<Bloom>,
+    ambient_occlusion: Option<AmbientOcclusion>,
     retention: ResourceRetention,
     revision: u64,
     /// Revision of the last resource (non-node) mutation.
@@ -156,6 +157,7 @@ impl Scene {
             shadows: ShadowSettings::default(),
             environment: None,
             bloom: None,
+            ambient_occlusion: None,
             retention: ResourceRetention::default(),
             revision: 1,
             resource_revision: 1,
@@ -228,6 +230,56 @@ mod tests {
     #[test]
     fn scene_is_send() {
         assert_send::<Scene>();
+    }
+
+    #[test]
+    fn ambient_occlusion_is_validated() {
+        let mut scene = Scene::new();
+        assert_eq!(scene.ambient_occlusion(), None);
+        let revision = scene.revision();
+        let good = AmbientOcclusion::default();
+        assert!(scene.set_ambient_occlusion(Some(good)));
+        assert!(scene.revision() > revision);
+        assert!(!scene.set_ambient_occlusion(Some(good)), "unchanged");
+        for bad in [
+            AmbientOcclusion {
+                radius: 0.0,
+                ..good
+            },
+            AmbientOcclusion {
+                radius: f32::INFINITY,
+                ..good
+            },
+            AmbientOcclusion {
+                intensity: -0.1,
+                ..good
+            },
+            AmbientOcclusion {
+                intensity: 4.5,
+                ..good
+            },
+            AmbientOcclusion {
+                intensity: f32::NAN,
+                ..good
+            },
+            AmbientOcclusion {
+                bias: -0.01,
+                ..good
+            },
+            AmbientOcclusion {
+                bias: f32::NAN,
+                ..good
+            },
+        ] {
+            assert!(!scene.set_ambient_occlusion(Some(bad)), "{bad:?}");
+        }
+        assert_eq!(scene.ambient_occlusion(), Some(&good));
+        assert!(scene.set_ambient_occlusion(Some(AmbientOcclusion {
+            intensity: 0.0,
+            ..good
+        })));
+        assert!(scene.set_ambient_occlusion(None));
+        assert_eq!(scene.ambient_occlusion(), None);
     }
 
     #[test]

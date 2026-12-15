@@ -558,6 +558,16 @@ pub(super) fn receive_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     })
 }
@@ -586,6 +596,8 @@ pub(super) struct Group3Views<'a> {
     pub specular: &'a wgpu::TextureView,
     pub brdf: &'a wgpu::TextureView,
     pub sampler: &'a wgpu::Sampler,
+    /// The screen-space ambient occlusion map (a placeholder without it).
+    pub ambient_occlusion: &'a wgpu::TextureView,
 }
 
 /// A `@group(3)` bind group.
@@ -612,6 +624,7 @@ pub(super) fn group3(
             view(3, views.brdf),
             sampler(4, views.sampler),
             view(5, views.local_shadow),
+            view(6, views.ambient_occlusion),
         ],
     })
 }
