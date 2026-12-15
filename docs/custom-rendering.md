@@ -319,6 +319,21 @@ Raw bind groups (`@group(2)` built by the application) take the buffer, texture 
 - The iOS simulator cannot read render targets in a fragment function: the pipeline is rejected ("reading from a rendertarget is not supported"), reported as a render error, and the material skipped. Programmable blending runs on Macs with Apple GPUs and on iPhones.
 - On iOS the host enables passthrough shaders whenever Metal offers them, so nothing needs configuring: register the shader with `Engine.makeShader(wgsl:mslFragment:name:)` in Swift (`w3d_shader_create_with_msl_fragment` in C) and use `BlendMode.programmable` (`W3D_BLEND_MODE_PROGRAMMABLE`).
 
+### Cost
+
+Measured with a scratch benchmark in plain wgpu (not through the engine): N layers covering a 1280x1280 `Rgba8Unorm` target, each blending a constant colour with what is behind it. "Programmable" reads `[[color(0)]]` in an MSL fragment function (difference blend); "copy + sample" is the alternative without framebuffer fetch, which copies the target into a texture before each layer and reads it with `textureLoad` (one render pass per layer; with MSAA the multisampled target is stored and loaded in every pass). Both produced identical pixels. Median of 200 frames after 20 warm-up frames, each frame waiting for the GPU, so the time includes the CPU-GPU round trip. On an iPhone 18 Pro (iOS 27.2.1, release build):
+
+| MSAA | Layers | Fixed-function alpha | Programmable | Copy + sample per layer |
+|---|---|---|---|---|
+| 1x | 1 | 0.22 ms | 0.28 ms | 0.47 ms |
+| 1x | 8 | 0.44 ms | 0.45 ms | 0.99 ms |
+| 1x | 32 | 1.12 ms | 1.13 ms | 3.48 ms |
+| 4x | 1 | 0.21 ms | 0.26 ms | 0.44 ms |
+| 4x | 8 | 0.50 ms | 0.50 ms | 2.22 ms |
+| 4x | 32 | 1.44 ms | 1.48 ms | 8.17 ms |
+
+An Apple M5 Pro Mac (macOS 27.3) showed the same pattern (32 layers: 0.35, 0.34 and 1.74 ms at 1x; 0.57, 0.62 and 3.27 ms at 4x). Reading the target costs about as much as fixed-function blending, while copying it for every overlapping layer costs several times more, most with MSAA. A full-screen effect that needs the target only once (one copy, then a post-processing pass) was not measured, and the gap there would be much smaller. These are one short run per machine of a synthetic scene with trivial shaders and no thermal monitoring; measure your own scene before relying on the numbers.
+
 The iOS demo draws a lens this way: rings that alternate between a difference blend with a gold colour and an inversion of whatever is behind them. On an iPhone 18 Pro (the lens in front of a box and the ground):
 
 <img src="images/programmable-blending-iphone.png" width="240" alt="A disc of rings over a box and the ground; each ring's colour depends on what is behind it">
