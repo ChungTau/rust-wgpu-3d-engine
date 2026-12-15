@@ -2,7 +2,8 @@
 //!
 //! A painter is registered once ([`register_painter`](crate::register_painter)) and named by its
 //! [`PainterId`] when a view is attached. It lives on the render thread from then on: every call
-//! is made there, and [`unregister_painter`](crate::unregister_painter) drops it there. The same
+//! is made there, and [`unregister_painter`](crate::unregister_painter) drops it there (or, if
+//! the render thread has not started yet, on the thread that unregisters it). The same
 //! painter continues across surface losses, re-attachments of a view and device rebuilds; it is
 //! told when a device becomes ready and when one is lost, and creates its GPU resources again.
 //!
@@ -74,6 +75,42 @@ impl std::error::Error for PaintError {}
 pub(crate) enum PainterMail<P> {
     Register(PainterId, P),
     Unregister(PainterId),
+}
+
+/// Removes from `mail` every registration that an unregistration in the same mail cancels, and
+/// that unregistration. Returns what is left, in its order, and the painters removed, for the
+/// caller to drop.
+///
+/// A cancellation is matched in either order: ids are never reused and an unregistration is
+/// always sent after its registration, but mail taken out and sent back while another thread
+/// unregisters can arrive in the opposite order.
+pub(crate) fn settle<P>(mail: Vec<PainterMail<P>>) -> (Vec<PainterMail<P>>, Vec<P>) {
+    let unregistered: Vec<PainterId> = mail
+        .iter()
+        .filter_map(|mail| match mail {
+            PainterMail::Unregister(id) => Some(*id),
+            PainterMail::Register(..) => None,
+        })
+        .collect();
+    let registered: Vec<PainterId> = mail
+        .iter()
+        .filter_map(|mail| match mail {
+            PainterMail::Register(id, _) => Some(*id),
+            PainterMail::Unregister(_) => None,
+        })
+        .collect();
+    let mut kept = Vec::with_capacity(mail.len());
+    let mut removed = Vec::new();
+    for mail in mail {
+        match mail {
+            PainterMail::Register(id, painter) if unregistered.contains(&id) => {
+                removed.push(painter);
+            }
+            PainterMail::Unregister(id) if registered.contains(&id) => {}
+            other => kept.push(other),
+        }
+    }
+    (kept, removed)
 }
 
 /// One registered painter on the render thread.
@@ -204,5 +241,38 @@ mod apple {
 
         /// The system is low on memory: release what can be created again.
         fn trim(&mut self) {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(mail: &[PainterMail<&'static str>]) -> Vec<(bool, u64)> {
+        mail.iter()
+            .map(|mail| match mail {
+                PainterMail::Register(id, _) => (true, id.0),
+                PainterMail::Unregister(id) => (false, id.0),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn settle_drops_a_cancelled_registration_and_keeps_the_rest_in_order() {
+        let mail = vec![
+            PainterMail::Register(PainterId(1), "one"),
+            PainterMail::Register(PainterId(2), "two"),
+            PainterMail::Unregister(PainterId(9)),
+            PainterMail::Register(PainterId(3), "three"),
+            PainterMail::Unregister(PainterId(2)),
+            // Sent back after the unregistration by another thread's settle.
+            PainterMail::Unregister(PainterId(4)),
+            PainterMail::Register(PainterId(4), "four"),
+        ];
+        let (kept, removed) = settle(mail);
+        assert_eq!(removed, vec!["two", "four"]);
+        assert_eq!(ids(&kept), vec![(true, 1), (false, 9), (true, 3)]);
+        let (kept, removed) = settle::<&str>(Vec::new());
+        assert!(kept.is_empty() && removed.is_empty());
     }
 }

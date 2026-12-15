@@ -151,7 +151,7 @@ The host relies on these and cannot check most of them:
 
 ### Rules for painters
 
-A `Painter` is registered once from any thread and then lives on the render thread; every call to it is made there. The same painter continues across surface losses, re-attachments of a view and device rebuilds; it is told when a device becomes ready and when one is lost, and creates its GPU resources again.
+A `Painter` is registered once from any thread and then lives on the render thread; every call to it is made there. `unregister_painter` drops it there, waking the render thread if it sleeps; if the render thread has not started yet, the painter is dropped on the calling thread before `unregister_painter` returns (its destructor may call back into the host, so the host holds no state of its own while it runs). The same painter continues across surface losses, re-attachments of a view and device rebuilds; it is told when a device becomes ready and when one is lost, and creates its GPU resources again.
 
 - It encodes **one command buffer per frame** and returns it. The render thread submits it inside an admitted section, or drops it unsubmitted if the app resigned meanwhile.
 - Its writes go through the `UploadSink` it receives in `upload`, which exists only inside the admitted section. It never sees submit, present or poll.

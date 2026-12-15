@@ -640,7 +640,9 @@ typedef struct W3DNativeHooks {
     /** May be null. The frame last encoded was dropped: none of its stages will run. */
     W3DNativeContextFn frame_dropped;
     /** May be null. Called exactly once, after every other call, when the engine lets go of the
-     *  hooks: on the render thread, or on the calling thread if the engine's scene is gone. */
+     *  hooks: on the render thread; on the calling thread if the engine's scene is gone; or, if
+     *  the render thread has not started when the engine is destroyed, on the thread that calls
+     *  w3d_engine_destroy, before it returns. */
     W3DNativeContextFn release;
 } W3DNativeHooks;
 

@@ -160,8 +160,9 @@ private final class NativeBox {
 
 extension Engine {
     /// Experimental: installs native Metal work into every frame; nil removes it. The hooks
-    /// replaced or removed are released on the render thread after their last call. A stage that
-    /// fails removes its hooks.
+    /// replaced or removed are released on the render thread after their last call (or on the
+    /// main thread, when the engine is released before any view of it opened a surface). A stage
+    /// that fails removes its hooks.
     public func setNativeHooks(_ hooks: (any NativeMetalHooks)?) throws {
         guard let hooks else {
             try check(w3d_engine_set_native_hooks(rawHandle, nil))
