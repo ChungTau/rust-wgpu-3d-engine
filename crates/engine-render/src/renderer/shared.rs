@@ -127,3 +127,61 @@ impl Renderer {
             .clone()
     }
 }
+
+/// The capacity of the instance buffer for `needed` bytes, growing from
+/// `current`: at least doubled, but never past the device's buffer size
+/// `limit`. More than `limit` bytes cannot be drawn at all.
+pub(super) fn instance_capacity(
+    needed: u64,
+    current: u64,
+    limit: u64,
+) -> Result<u64, crate::error::RenderError> {
+    if needed > limit {
+        return Err(crate::error::RenderError::ResourceUnavailable(format!(
+            "{needed} instance bytes exceed the device's buffer limit {limit}"
+        )));
+    }
+    Ok(needed.max(current.saturating_mul(2)).min(limit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::RenderError;
+
+    #[test]
+    fn doubling_stops_at_the_limit() {
+        assert_eq!(instance_capacity(1000, 800, 4096), Ok(1600));
+        assert_eq!(instance_capacity(3000, 2048, 4096), Ok(4096));
+        assert_eq!(instance_capacity(4096, 4000, 4096), Ok(4096));
+        // Doubling the largest capacity does not overflow.
+        assert_eq!(
+            instance_capacity(10, u64::MAX / 2 + 1, u64::MAX),
+            Ok(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn more_than_the_limit_is_an_error() {
+        match instance_capacity(4097, 4096, 4096) {
+            Err(RenderError::ResourceUnavailable(message)) => {
+                assert!(
+                    message.contains("4097") && message.contains("4096"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected ResourceUnavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn growth_never_shrinks() {
+        for (needed, current) in [(1, 1), (5, 4), (100, 64), (65, 64)] {
+            let capacity = instance_capacity(needed, current, 1 << 20).unwrap();
+            assert!(
+                capacity >= needed && capacity >= current,
+                "{needed} {current}"
+            );
+        }
+    }
+}

@@ -65,7 +65,7 @@ impl Renderer {
                 continue;
             }
             let Some(levels) = entry.levels.clone() else {
-                self.errors.push(RenderError::ResourceUnavailable(format!(
+                self.record(RenderError::ResourceUnavailable(format!(
                     "texture {index} was released after upload and cannot be re-created"
                 )));
                 continue;
@@ -254,7 +254,7 @@ impl Renderer {
                 continue;
             }
             let Some(data) = entry.data.clone() else {
-                self.errors.push(RenderError::ResourceUnavailable(format!(
+                self.record(RenderError::ResourceUnavailable(format!(
                     "mesh {index} was released after upload and cannot be re-created"
                 )));
                 continue;

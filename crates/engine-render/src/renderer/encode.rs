@@ -8,7 +8,7 @@ use engine_core::Color;
 
 use super::mirrors::{Group2Bind, Mirrors};
 use super::samples::SampleKey;
-use super::shared::create_buffer;
+use super::shared::{create_buffer, instance_capacity};
 use super::{RenderStats, Renderer};
 use crate::draw_list;
 use crate::error::RenderError;
@@ -227,7 +227,11 @@ impl Renderer {
         let total_instances: u64 = self.draws.iter().map(|d| u64::from(d.instances)).sum();
         let instance_bytes = total_instances * INSTANCE_STRIDE;
         if instance_bytes > core.instance_capacity {
-            let capacity = instance_bytes.max(core.instance_capacity * 2);
+            let capacity = instance_capacity(
+                instance_bytes,
+                core.instance_capacity,
+                device.limits().max_buffer_size,
+            )?;
             core.instances = create_buffer(
                 device,
                 "engine instances",

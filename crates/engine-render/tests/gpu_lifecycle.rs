@@ -617,3 +617,40 @@ fn two_scenes_through_one_renderer_in_turn() {
     assert!(renderer.take_errors().is_empty());
     assert!(context.errors().take().is_empty());
 }
+
+#[test]
+fn missing_resources_do_not_grow_the_error_list_without_bound() {
+    let Some(mut engine) = engine(16, 16) else {
+        return;
+    };
+    let scene = engine.scene_mut();
+    scene.set_retention(ResourceRetention::ReleaseAfterUpload);
+    scene.set_camera(ortho_camera());
+    let texture = scene
+        .add_texture(
+            ImageData::solid(Color::RED, 4, 4).expect("image"),
+            TextureOptions::NEAREST,
+        )
+        .expect("texture");
+    let material = scene
+        .add_material(Material::unlit_textured(Color::WHITE, texture))
+        .expect("material");
+    let mesh = scene.add_mesh(primitives::quad(Vec2::ONE)).expect("mesh");
+    scene.add_node(Node::new(mesh, material));
+    render(&mut engine);
+    assert!(engine.take_errors().is_empty());
+
+    // The CPU copies are gone: every resource sync reports both again.
+    engine.renderer_mut().invalidate_device();
+    for i in 0..200 {
+        let color = Color::rgb(i as f32 / 200.0, 1.0, 1.0);
+        engine
+            .scene_mut()
+            .set_material_color(material, color)
+            .expect("material");
+        render(&mut engine);
+    }
+    let errors = engine.renderer_mut().take_errors();
+    assert!(errors.len() <= 64, "{} errors kept", errors.len());
+    assert!(engine.renderer().dropped_errors() > 0);
+}
