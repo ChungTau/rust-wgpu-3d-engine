@@ -43,6 +43,8 @@ pub(crate) struct AttachmentKey {
     pub depth_usage: wgpu::TextureUsages,
     /// Format of the engine-owned intermediate colour texture, if used.
     pub intermediate: Option<wgpu::TextureFormat>,
+    /// The main pass has the order-independent transparency targets.
+    pub oit: bool,
 }
 
 /// The per-size textures the main pass needs besides the caller's target:
@@ -59,6 +61,10 @@ pub(crate) struct Attachments {
     /// includes `TEXTURE_BINDING`).
     pub depth_sampled: Option<wgpu::TextureView>,
     pub intermediate: Option<wgpu::TextureView>,
+    /// The order-independent transparency targets (colour sum and
+    /// revealage), memoryless where the device allows: they live in tile
+    /// memory for the main pass only.
+    pub oit: Option<(wgpu::TextureView, wgpu::TextureView)>,
     /// Counts reallocations (kept across [`Attachments::clear`]), so bind
     /// groups of the attachments can tell they are stale.
     pub generation: u64,
@@ -162,6 +168,7 @@ impl Attachments {
         self.depth = None;
         self.depth_sampled = None;
         self.intermediate = None;
+        self.oit = None;
         self.key = None;
         self.generation += 1;
 
@@ -237,6 +244,28 @@ impl Attachments {
                 return Err(err);
             }
             self.intermediate = Some(view);
+        }
+        if key.oit {
+            let mut views = [
+                crate::pipeline::OIT_ACCUM_FORMAT,
+                crate::pipeline::OIT_REVEAL_FORMAT,
+            ]
+            .map(|format| {
+                create_view(
+                    device,
+                    "engine transparency sums",
+                    key.width,
+                    key.height,
+                    format,
+                    samples,
+                    TRANSIENT,
+                )
+            });
+            if let Some(err) = views.iter_mut().find_map(|(_, err)| err.take()) {
+                return Err(err);
+            }
+            let [(accum, _), (reveal, _)] = views;
+            self.oit = Some((accum, reveal));
         }
         self.samples = samples;
         self.key = Some(key);

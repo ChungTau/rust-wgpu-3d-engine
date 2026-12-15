@@ -682,6 +682,60 @@ Local lights with `LocalLight::shadows` cast when `RenderSettings::local_shadow_
   - Metal tile shaders: the tiles come from a compute pass, which wgpu can record, rather than from a tile shader inside the main pass, which it cannot;
   - GitHub Actions.
 
+### Order-independent transparency (branch `feat/metal-oit-tile-lights`, after tiled lighting, not released)
+
+`RenderSettings::order_independent_transparency` (experimental, Apple GPUs) uses weighted blended order-independent transparency for blended draws of the built-in shaders. The sums are in two memoryless targets of the main pass, and a full-screen draw in the same pass composites them with framebuffer fetch (an MSL stage).
+
+- **Tests:** 7 GPU tests in `gpu_oit.rs` (Metal on a Mac with an Apple GPU), plus unit tests of the composite's vertex stage and of the state-grouped draw keys.
+  - Three crossing translucent quads (unlit, Lambert, premultiplied) over an opaque one, added in opposite orders, give identical pixels with 1 and 4 samples. Sorted blending of the same scenes differs.
+  - One layer of each built-in shader and blend mode matches sorted blending within 2 levels per channel:
+    - on an sRGB target with 1 and 4 samples;
+    - on a linear target, where the premultiplied quad stays sorted;
+    - with ACES tone mapping.
+  - Two overlapping layers with different alphas and depths give the colour computed from the weights within 2 levels, the nearer layer weighing more.
+  - Opaque, additive and other blended draws give the same pixels as without the setting; an opaque scene is identical and has no composite.
+  - Eight translucent quads of two materials, alternating with distance, are 2 instanced draws and a composite instead of 8 sorted draws.
+  - The setting follows changes and device recovery, works without depth or MSAA, and is ignored (sorted blending, identical pixels) without passthrough shaders.
+
+  Of 21 mutations, 19 made tests fail:
+  - sums or revealage overwritten instead of blended;
+  - targets cleared to the wrong values;
+  - coverage inverted;
+  - no division by the weight sum;
+  - no sRGB encoding in the composite;
+  - weights without alpha, or without depth;
+  - straight instead of premultiplied colour (each built-in shader);
+  - the composite before the sums, or sorted draws before them;
+  - premultiplied draws always summed, or summed as straight alpha;
+  - the setting ignored;
+  - no passthrough check;
+  - summed draws sorted by distance.
+
+  Two survived:
+  - flipping y when unprojecting the fragment: the view depth does not depend on x and y;
+  - dropping the Apple GPU check: every Metal GPU tested is an Apple GPU.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf` and with `experimental-metal`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `cargo test --workspace --locked` (which builds `experimental-metal` through `engine-ffi`'s defaults): 656 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 270 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework built. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test.
+- **Measurements:** two new benchmark rows: "1 000 static translucent nodes, PBR, sorted" and the same with order-independent transparency (built with the examples' `experimental-metal` feature). The second encodes 25 draw calls instead of 983. Timings come from a machine shared with other work, so none are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.7 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 65 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - This covers the restructured built-in shaders on the phone. The setting is not exposed through the C ABI and did not run there.
+- **Not run:**
+  - order-independent transparency on iOS;
+  - Metal GPUs that are not Apple GPUs;
+  - imageblocks: the sums are ordinary memoryless colour attachments read with framebuffer fetch. wgpu cannot declare an imageblock layout for its render passes, and on Apple GPUs memoryless attachments also stay in tile memory;
+  - GitHub Actions.
+
 ## Continuous integration
 
 The workflow runs on `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) pass. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.

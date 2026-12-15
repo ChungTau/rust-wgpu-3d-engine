@@ -502,7 +502,11 @@ impl IblResources {
                     module: &self.sky_module,
                     entry_point: Some("fs_main"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(target.color.into())],
+                    targets: &crate::pipeline::color_targets(
+                        target,
+                        Some(target.color.into()),
+                        false,
+                    ),
                 }),
                 multiview_mask: None,
                 cache: None,

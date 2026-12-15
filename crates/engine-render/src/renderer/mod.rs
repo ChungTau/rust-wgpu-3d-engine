@@ -11,6 +11,7 @@ mod lod;
 mod materials;
 mod mirrors;
 mod occlusion;
+mod oit;
 mod pipeline_cache;
 mod samples;
 mod settings;
@@ -112,6 +113,8 @@ pub struct Renderer {
     /// The tiled light culling pass, created with the first frame that
     /// uses it.
     light_tiles: Option<light_tiles::LightTiles>,
+    /// The order-independent transparency composite pipelines.
+    composite: oit::Composite,
     shadow_map: Option<shadows::ShadowMap>,
     /// The local lights' shadow map and its draws.
     local_shadow_map: Option<shadows::ShadowMap>,
@@ -171,6 +174,7 @@ impl Renderer {
             occlusion: None,
             occlusion_counts: None,
             light_tiles: None,
+            composite: oit::Composite::default(),
             shadow_map: None,
             local_shadow_map: None,
             local_shadow_draws: Vec::new(),
@@ -305,6 +309,7 @@ impl Renderer {
         self.occlusion = None;
         self.occlusion_counts = None;
         self.light_tiles = None;
+        self.composite.clear();
         self.device = None;
         self.core = None;
         self.mirrors = Mirrors::default();

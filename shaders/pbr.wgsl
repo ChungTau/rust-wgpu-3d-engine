@@ -605,8 +605,8 @@ fn shading_normal(in: VertexOutput, geometric: vec3<f32>, flip: f32) -> vec3<f32
     return safe_normalize(t * m.x + b * m.y + geometric * m.z);
 }
 
-@fragment
-fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+// The fragment's linear colour (straight alpha).
+fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     let texel = textureSample(base_texture, base_sampler, in.uv);
     let base = material.base_color * texel * in.color;
     if material.alpha_cutoff > 0.0 && base.a < material.alpha_cutoff {
@@ -652,5 +652,49 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
             * (diffuse_color * environment_irradiance(n) + reflected * (f0 * split.x + split.y));
     }
     let color = direct + ambient + material.emissive.rgb;
-    return encode_output(vec4<f32>(color, base.a));
+    return vec4<f32>(color, base.a);
+}
+
+@fragment
+fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    return encode_output(shade(in, front_facing));
+}
+
+// Order-independent transparency (`RenderSettings::order_independent_transparency`):
+// what a blended fragment adds to the main pass's weighted sums, colour
+// premultiplied by alpha (target 1, summed) and alpha (target 2, which
+// keeps the product of 1 - alpha). The weight falls with view depth, so
+// nearer surfaces count more where layers overlap.
+struct OitOutput {
+    @location(1) accum: vec4<f32>,
+    @location(2) reveal: f32,
+};
+
+fn oit_output(premultiplied: vec4<f32>, frag_position: vec4<f32>) -> OitOutput {
+    let ndc = vec4<f32>(
+        frag_position.x * frame.viewport.z * 2.0 - 1.0,
+        1.0 - frag_position.y * frame.viewport.w * 2.0,
+        frag_position.z,
+        1.0,
+    );
+    let world = frame.inv_view_proj * ndc;
+    let z = abs((frame.view * vec4<f32>(world.xyz / world.w, 1.0)).z);
+    let a = premultiplied.a;
+    let w = a * clamp(10.0 / (1e-5 + pow(z / 5.0, 2.0) + pow(z / 200.0, 6.0)), 1e-2, 3e2);
+    var out: OitOutput;
+    out.accum = vec4<f32>(premultiplied.rgb, a) * w;
+    out.reveal = a;
+    return out;
+}
+
+@fragment
+fn fs_oit(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> OitOutput {
+    let c = shade(in, front_facing);
+    return oit_output(vec4<f32>(c.rgb * c.a, c.a), in.clip_position);
+}
+
+// For materials whose colour is premultiplied by alpha already.
+@fragment
+fn fs_oit_premultiplied(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> OitOutput {
+    return oit_output(shade(in, front_facing), in.clip_position);
 }

@@ -78,12 +78,28 @@ pub struct RenderSettings {
     /// unless they read the tiles themselves (see the custom-rendering
     /// guide). Needs a depth buffer and compute shaders; ignored otherwise.
     pub tiled_lighting: bool,
+    /// **Experimental, Apple GPUs.** Order-independent transparency:
+    /// blended surfaces of the built-in shaders with
+    /// [`BlendMode::AlphaBlend`](crate::BlendMode::AlphaBlend) or
+    /// [`BlendMode::Premultiplied`](crate::BlendMode::Premultiplied) are
+    /// combined by weighted blended order-independent transparency instead
+    /// of being sorted back to front, so intersecting and overlapping
+    /// surfaces need no order. Their colour and alpha are summed, weighted
+    /// by depth, into two extra targets of the main pass that stay in tile
+    /// memory (memoryless), and a draw in the same pass reads them back
+    /// (framebuffer fetch) and blends their average over the scene. The
+    /// result approximates sorted blending: exact for one layer, a
+    /// depth-weighted average where layers overlap. Other blended draws
+    /// stay sorted and come after. Needs the `experimental-metal` feature,
+    /// [`GpuConfig::passthrough_shaders`](crate::GpuConfig::passthrough_shaders)
+    /// and an Apple GPU (not the iOS simulator); ignored otherwise.
+    pub order_independent_transparency: bool,
 }
 
 impl Default for RenderSettings {
     /// 4× MSAA with a `Depth32Float` depth buffer, frustum culling on, no
     /// tone mapping, no shadows, no depth prepass, no occlusion culling, no
-    /// tiled lighting.
+    /// tiled lighting, sorted transparency.
     fn default() -> Self {
         Self {
             sample_count: 4,
@@ -95,6 +111,7 @@ impl Default for RenderSettings {
             depth_prepass: false,
             occlusion_culling: false,
             tiled_lighting: false,
+            order_independent_transparency: false,
         }
     }
 }
@@ -115,5 +132,6 @@ mod tests {
         assert!(!s.depth_prepass);
         assert!(!s.occlusion_culling);
         assert!(!s.tiled_lighting);
+        assert!(!s.order_independent_transparency);
     }
 }

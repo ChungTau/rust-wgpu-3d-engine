@@ -279,6 +279,24 @@ The 256 nearest lights are kept as before (`RenderStats::local_lights` and `loca
 
 The tiles are built by a compute pass rather than by Metal tile shaders, which run inside a render pass: wgpu cannot add them to its passes. The lists are the same, and the pass runs on every backend.
 
+### Order-independent transparency (experimental, Apple GPUs)
+
+Blended surfaces are normally drawn back to front, sorted by the distance of each node's centre. That cannot be right for surfaces that intersect or overlap in depth, and it stops draws of the same mesh and material from being merged. `RenderSettings::order_independent_transparency` (off by default) combines blended surfaces of the built-in shaders with weighted blended order-independent transparency instead:
+
+```rust
+let gpu = GpuConfig { passthrough_shaders: true, ..GpuConfig::default() };
+let settings = RenderSettings { order_independent_transparency: true, ..RenderSettings::default() };
+```
+
+The main pass gets two more colour targets, memoryless, so they live in tile memory only. Each blended fragment adds its premultiplied colour and its alpha, both weighted by view depth (nearer counts more), to the first, and multiplies the second by 1 − alpha. After the last such draw, one full-screen draw in the same pass reads both back with framebuffer fetch and blends the weighted average colour over the scene, with coverage 1 − the product. The sums never reach memory.
+
+- **What it gives.** One layer looks as it does sorted, to within rounding. Where layers overlap, the result is an average weighted towards the nearer layer rather than exact layering, and it does not depend on drawing order. As the order does not matter, these draws are grouped by state like opaque ones, and equal ones merge: in the benchmark's 1 000 translucent nodes, 983 draw calls become 25.
+- **Which draws.** Draws with `BlendMode::AlphaBlend` or `BlendMode::Premultiplied` and a built-in shader are summed, and `RenderStats::transparency_draw_calls` counts them. On targets whose format is not sRGB and not tone mapped, where the shaders encode sRGB themselves, premultiplied draws stay sorted: sorted blending adds their encoded colour, which an average cannot reproduce. Additive, programmable and custom-shader draws stay sorted too, after the composite.
+- **Requirements.** The composite reads colour attachments, which WGSL cannot, so it is a Metal Shading Language stage. The setting needs the `experimental-metal` feature, `GpuConfig::passthrough_shaders`, the Metal backend and an Apple GPU (not the iOS simulator); elsewhere it is ignored and blending stays sorted.
+- **Custom MSL fragment stages.** Under this setting, colour attachments 1 and 2 of the main pass hold the sums, so custom MSL fragment stages must not write them.
+
+`TargetKey::oit` tells pipelines made for the main pass that it has these targets.
+
 ### Shadows
 
 The directional light casts shadows when `RenderSettings::shadow_map_size` is not 0 (it is 0, off, by default):

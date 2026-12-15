@@ -55,7 +55,9 @@
 //!   is Metal Shading Language, passed to Metal unchecked
 //!   (`ValidatedShader::with_msl_fragment`,
 //!   `Scene::add_shader_with_msl_fragment`), for programmable blending on
-//!   Apple GPUs. Experimental APIs are outside the semver guarantees: they
+//!   Apple GPUs, and order-independent transparency on Apple GPUs
+//!   (`RenderSettings::order_independent_transparency`, which needs the
+//!   feature to take effect). Experimental APIs are outside the semver guarantees: they
 //!   may change or go away in any release. Without the feature the rest of
 //!   the API is unchanged ([`BlendMode::Programmable`],
 //!   [`GpuConfig::passthrough_shaders`] and frame stages stay available).

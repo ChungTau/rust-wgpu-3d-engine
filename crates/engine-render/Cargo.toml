@@ -15,7 +15,8 @@ name = "engine_render"
 [features]
 default = []
 # Experimental, Metal-only APIs outside the semver guarantees: shaders with an MSL fragment stage
-# (`Scene::add_shader_with_msl_fragment`, `ValidatedShader::with_msl_fragment`).
+# (`Scene::add_shader_with_msl_fragment`, `ValidatedShader::with_msl_fragment`) and
+# order-independent transparency (`RenderSettings::order_independent_transparency`).
 experimental-metal = []
 
 [package.metadata.docs.rs]
@@ -33,6 +34,10 @@ png = { workspace = true }
 
 [[test]]
 name = "gpu_programmable"
+required-features = ["experimental-metal"]
+
+[[test]]
+name = "gpu_oit"
 required-features = ["experimental-metal"]
 
 [lints]

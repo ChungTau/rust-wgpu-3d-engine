@@ -78,6 +78,12 @@ pub struct RenderStats {
     /// Light tiles built by the tiled light culling pass (0 without it, see
     /// [`RenderSettings::tiled_lighting`](crate::RenderSettings::tiled_lighting)).
     pub light_tiles: u32,
+    /// Draw calls that added to the order-independent transparency sums
+    /// (see
+    /// [`RenderSettings::order_independent_transparency`](crate::RenderSettings::order_independent_transparency)),
+    /// also counted in `draw_calls`. The composite draw is counted in
+    /// `draw_calls` only.
+    pub transparency_draw_calls: u32,
     /// Draws whose instances occlusion culling tested on the GPU (see
     /// [`RenderSettings::occlusion_culling`](crate::RenderSettings::occlusion_culling)),
     /// each drawn indirectly with the visible instances only.

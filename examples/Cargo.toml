@@ -52,6 +52,8 @@ path = "tests/example_scenes.rs"
 default = []
 # Enables `mesh-viewer --model PATH.glb` (glTF 2.0 loading in engine-core).
 gltf = ["engine-core/gltf"]
+# Experimental Metal features: the benchmark's order-independent transparency rows.
+experimental-metal = ["engine-render/experimental-metal"]
 
 [dependencies]
 engine-core = { workspace = true }

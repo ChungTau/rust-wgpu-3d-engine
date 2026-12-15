@@ -3,8 +3,9 @@
 use engine_core::glam::{Mat4, Quat, Vec3};
 use engine_core::{primitives, Camera, Color, ImageData, LocalLight, MeshData, SkyGradient};
 use engine_render::{
-    AmbientOcclusion, Bloom, Environment, EnvironmentSource, InstanceTransform, Lod, LodLevel,
-    Material, MaterialHandle, MeshHandle, Node, NodeHandle, PbrMaterial, Scene, TextureHandle,
+    AmbientOcclusion, BlendMode, Bloom, Environment, EnvironmentSource, InstanceTransform, Lod,
+    LodLevel, Material, MaterialHandle, MeshHandle, Node, NodeHandle, PbrMaterial, Scene,
+    TextureHandle,
 };
 use examples_common::{style, ExampleError};
 
@@ -105,6 +106,22 @@ pub fn pbr_occluded_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
     pbr_nodes(scene)?;
     scene.set_ambient_occlusion(Some(AmbientOcclusion::default()));
     Ok(())
+}
+
+/// The scene of [`pbr_nodes`] with every material alpha blended at alpha
+/// 0.4: 1 000 overlapping translucent nodes.
+pub fn pbr_translucent_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
+    let mut i = 0;
+    nodes_with(scene, move |color| {
+        i += 1;
+        PbrMaterial {
+            metallic: (i % 2) as f32,
+            roughness: 0.2 + 0.1 * (i % 8) as f32,
+            ..PbrMaterial::new(Color::new(color.r, color.g, color.b, 0.4))
+        }
+        .into_material()
+        .with_blend(BlendMode::AlphaBlend)
+    })
 }
 
 /// 1 000 PBR spheres of 9 024 triangles each in the node grid, the scene

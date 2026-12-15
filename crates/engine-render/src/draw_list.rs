@@ -81,6 +81,13 @@ pub(crate) fn blended_key(distance: f32, pipeline: u32) -> u64 {
     BLENDED_BIT | (u64::from(far_first) << 21) | u64::from(pipeline).min(FIELD_MAX)
 }
 
+/// Key of a blended draw whose order does not matter (order-independent
+/// transparency): `1 | pipeline | material | mesh`, after every opaque draw
+/// and grouped by state like them, so equal draws merge.
+pub(crate) fn unordered_blended_key(pipeline: u32, material: u32, mesh: u32) -> u64 {
+    BLENDED_BIT | opaque_key(pipeline, material, mesh)
+}
+
 /// Sorts in place (no allocation). Among draws with equal keys, nodes
 /// without immediate data come first so they can merge.
 pub(crate) fn sort(items: &mut [DrawItem]) {
@@ -244,6 +251,29 @@ mod tests {
         assert_eq!(shape, vec![(0, 3, None), (3, 3, Some(1)), (6, 1, Some(3))]);
         let plain: Vec<DrawItem> = (0..4).map(|s| opaque(s, 0, 1, 1)).collect();
         assert_eq!(super::batches(&plain).count(), 1);
+    }
+
+    #[test]
+    fn unordered_blended_draws_group_by_state_and_merge() {
+        let item = |seq: u32, pipeline: u32, material: u32| DrawItem {
+            key: unordered_blended_key(pipeline, material, 0),
+            pipeline,
+            material,
+            mesh: 0,
+            ..blended(seq, 0.0)
+        };
+        let mut items = vec![
+            item(0, 2, 1),
+            opaque(1, 3, 0, 0),
+            item(2, 1, 0),
+            item(3, 2, 1),
+        ];
+        sort(&mut items);
+        let seqs: Vec<u32> = items.iter().map(|d| d.seq).collect();
+        assert_eq!(seqs, [1, 2, 0, 3], "opaque first, then by state");
+        let batches: Vec<Batch> = batches(&items).collect();
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[2].instance_count, 2);
     }
 
     #[test]

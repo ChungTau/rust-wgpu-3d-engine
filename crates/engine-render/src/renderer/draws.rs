@@ -2,7 +2,7 @@
 //! resolved through the per-material and global pipeline caches.
 
 use super::mirrors::lookup;
-use super::pipeline_cache::resolve_pipeline;
+use super::pipeline_cache::{resolve_pipeline, DrawStage};
 use super::{RenderStats, Renderer};
 use engine_core::{Aabb, Frustum};
 
@@ -173,7 +173,14 @@ impl Renderer {
                 continue;
             }
             let blended = gpu.state.blend.is_blended();
-            let key = if blended {
+            let unordered = pipelines
+                .entries
+                .get(pipeline as usize)
+                .is_some_and(|e| e.stage == DrawStage::Accumulate);
+            let key = if unordered {
+                // Order-independent transparency: grouped by state.
+                draw_list::unordered_blended_key(pipeline, material_index, mesh_index)
+            } else if blended {
                 // Distance along the view direction to the centre of the
                 // node's bounds (its origin when they are unknown).
                 let centre = bounds.map_or(node.transform.w_axis, |b| b.center().extend(1.0));

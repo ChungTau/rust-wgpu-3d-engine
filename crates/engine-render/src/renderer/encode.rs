@@ -10,6 +10,8 @@ use super::bloom::Bloomer;
 use super::light_tiles::{self, LightTiles};
 use super::mirrors::{Group2Bind, MeshMirror, Mirrors};
 use super::occlusion::{self, List, Occlusion};
+use super::oit;
+use super::pipeline_cache::DrawStage;
 use super::samples::SampleKey;
 use super::shared::create_buffer;
 use super::ssao::Ssao;
@@ -233,6 +235,7 @@ impl Renderer {
             && self.settings.depth_format.is_some()
             && light_tiles::supported(device);
         let prepass_on = self.settings.depth_prepass || occlusion.is_some() || culling || tiled;
+        let transparency = self.settings.order_independent_transparency && oit::supported(device);
         let attachment_key = AttachmentKey {
             width: target.width,
             height: target.height,
@@ -249,6 +252,7 @@ impl Renderer {
                 crate::target::TRANSIENT
             },
             intermediate,
+            oit: transparency,
         };
         let reallocated = self
             .attachments
@@ -272,6 +276,7 @@ impl Renderer {
             color: main_format,
             depth: self.settings.depth_format,
             samples: self.attachments.samples,
+            oit: transparency,
         };
 
         let mut stats = RenderStats {
@@ -794,17 +799,53 @@ impl Renderer {
                 Some(msaa) => (msaa, Some(scene_color), wgpu::StoreOp::Discard),
                 None => (scene_color, None, wgpu::StoreOp::Store),
             };
+            let mut color_attachments = vec![Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear_color(scene.clear_color(), encode_srgb)),
+                    store,
+                },
+            })];
+            // The transparency sums start empty (no colour, revealage 1)
+            // and never leave tile memory.
+            if let Some((accum, reveal)) = self.attachments.oit.as_ref().filter(|_| transparency) {
+                for (view, clear) in [
+                    (accum, wgpu::Color::TRANSPARENT),
+                    (reveal, wgpu::Color::WHITE),
+                ] {
+                    color_attachments.push(Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear),
+                            store: wgpu::StoreOp::Discard,
+                        },
+                    }));
+                }
+            }
+            let composite = if transparency {
+                let mut errors = Vec::new();
+                let pipeline = self
+                    .composite
+                    .pipeline(device, &target_key, encode_srgb, &mut errors)
+                    .cloned();
+                for e in errors {
+                    if self.errors.len() < super::MAX_ERRORS {
+                        self.errors.push(e);
+                    } else {
+                        self.dropped_errors += 1;
+                    }
+                }
+                pipeline
+            } else {
+                None
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("engine main pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color(scene.clear_color(), encode_srgb)),
-                        store,
-                    },
-                })],
+                color_attachments: &color_attachments,
                 depth_stencil_attachment: self.attachments.depth.as_ref().map(|depth| {
                     wgpu::RenderPassDepthStencilAttachment {
                         view: depth,
@@ -844,95 +885,134 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
                 stats.draw_calls += 1;
             }
-            for (position, batch) in batches.iter().enumerate() {
-                let (Some(Some(pipeline)), Some(Some(material)), Some(Some(mesh))) = (
-                    self.pipelines
-                        .entries
-                        .get(batch.pipeline as usize)
-                        .map(|e| e.pipeline.as_ref().map(|p| (p, e.needs_defaults))),
-                    self.mirrors
-                        .materials
-                        .get(batch.material as usize)
-                        .map(|m| m.as_ref().and_then(|m| m.gpu.as_ref())),
-                    self.mirrors
-                        .meshes
-                        .get(batch.mesh as usize)
-                        .map(Option::as_ref),
-                ) else {
-                    continue;
-                };
-                if batch.pipeline != current_pipeline {
-                    pass.set_pipeline(pipeline.0);
-                    if pipeline.1 {
-                        pass.set_vertex_buffer(2, core.defaults_buffer.slice(..));
+            // Without order-independent transparency every batch is drawn
+            // in draw-list order. With it, the opaque ones come first, then
+            // the blended ones that add to the sums, the composite of the
+            // sums, and last the other blended ones, back to front.
+            let stages: &[Option<DrawStage>] = if transparency {
+                &[
+                    Some(DrawStage::Opaque),
+                    Some(DrawStage::Accumulate),
+                    Some(DrawStage::Sorted),
+                ]
+            } else {
+                &[None]
+            };
+            for &stage in stages {
+                if stage == Some(DrawStage::Sorted) && stats.transparency_draw_calls > 0 {
+                    if let Some(composite) = &composite {
+                        pass.set_pipeline(composite);
+                        pass.draw(0..3, 0..1);
+                        stats.draw_calls += 1;
+                        current_pipeline = u32::MAX;
                     }
-                    current_pipeline = batch.pipeline;
-                    stats.pipeline_switches += 1;
                 }
-                let immediate_size = self.pipelines.entries[batch.pipeline as usize].immediate_size;
-                if immediate_size > 0
-                    && current_immediates != Some((immediate_size, batch.immediates))
-                {
-                    let data = batch
-                        .immediates
-                        .and_then(|node| scene.nodes.get_by_index(node))
-                        .and_then(|node| node.immediates.as_ref())
-                        .map_or(&[][..], |data| data.as_bytes());
-                    // Every byte of the block must be written before a
-                    // draw; what the node's data does not cover is zero.
-                    let size = immediate_size as usize;
-                    let len = data.len().min(size);
-                    if len > 0 {
-                        pass.set_immediates(0, &data[..len]);
+                for (position, batch) in batches.iter().enumerate() {
+                    if stage.is_some_and(|stage| {
+                        self.pipelines
+                            .entries
+                            .get(batch.pipeline as usize)
+                            .is_none_or(|e| e.stage != stage)
+                    }) {
+                        continue;
                     }
-                    if len < size {
-                        pass.set_immediates(len as u32, &IMMEDIATE_ZEROS[..size - len]);
-                    }
-                    current_immediates = Some((immediate_size, batch.immediates));
-                    stats.immediate_writes += 1;
-                }
-                if batch.material != current_material {
-                    pass.set_bind_group(1, Some(&material.group1), &[]);
-                    match &material.group2 {
-                        Group2Bind::None => {}
-                        Group2Bind::Owned(g) => pass.set_bind_group(2, Some(g), &[]),
-                        Group2Bind::Raw(g) => pass.set_bind_group(2, Some(&**g), &[]),
-                    }
-                    current_material = batch.material;
-                }
-                if batch.mesh != current_mesh {
-                    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-                    if let Some((buffer, format)) = &mesh.index {
-                        pass.set_index_buffer(buffer.slice(..), *format);
-                    }
-                    current_mesh = batch.mesh;
-                }
-                let culled = cull_plan
-                    .as_ref()
-                    .and_then(|plan| plan.slots[position].map(|slot| (plan, slot)))
-                    .zip(self.occlusion.as_ref());
-                let indirect = match culled {
-                    Some(((plan, slot), culler)) => {
-                        pass.set_vertex_buffer(
-                            1,
-                            culler.instances(plan, List::Main, batch.first_instance),
-                        );
-                        direct_bound = false;
-                        Some(culler.args(slot, List::Main))
-                    }
-                    None => {
-                        if !direct_bound && main_instance_bytes > 0 {
-                            pass.set_vertex_buffer(1, core.instances.slice(..main_instance_bytes));
-                            direct_bound = true;
+                    let (Some(Some(pipeline)), Some(Some(material)), Some(Some(mesh))) = (
+                        self.pipelines
+                            .entries
+                            .get(batch.pipeline as usize)
+                            .map(|e| e.pipeline.as_ref().map(|p| (p, e.needs_defaults))),
+                        self.mirrors
+                            .materials
+                            .get(batch.material as usize)
+                            .map(|m| m.as_ref().and_then(|m| m.gpu.as_ref())),
+                        self.mirrors
+                            .meshes
+                            .get(batch.mesh as usize)
+                            .map(Option::as_ref),
+                    ) else {
+                        continue;
+                    };
+                    if batch.pipeline != current_pipeline {
+                        pass.set_pipeline(pipeline.0);
+                        if pipeline.1 {
+                            pass.set_vertex_buffer(2, core.defaults_buffer.slice(..));
                         }
-                        None
+                        current_pipeline = batch.pipeline;
+                        stats.pipeline_switches += 1;
                     }
-                };
-                let instances = batch.first_instance..batch.first_instance + batch.instance_count;
-                draw_mesh(&mut pass, mesh, instances, indirect);
-                stats.draw_calls += 1;
-                stats.instances += batch.instance_count;
-                stats.triangles += mesh.triangles * u64::from(batch.instance_count);
+                    let immediate_size =
+                        self.pipelines.entries[batch.pipeline as usize].immediate_size;
+                    if immediate_size > 0
+                        && current_immediates != Some((immediate_size, batch.immediates))
+                    {
+                        let data = batch
+                            .immediates
+                            .and_then(|node| scene.nodes.get_by_index(node))
+                            .and_then(|node| node.immediates.as_ref())
+                            .map_or(&[][..], |data| data.as_bytes());
+                        // Every byte of the block must be written before a
+                        // draw; what the node's data does not cover is zero.
+                        let size = immediate_size as usize;
+                        let len = data.len().min(size);
+                        if len > 0 {
+                            pass.set_immediates(0, &data[..len]);
+                        }
+                        if len < size {
+                            pass.set_immediates(len as u32, &IMMEDIATE_ZEROS[..size - len]);
+                        }
+                        current_immediates = Some((immediate_size, batch.immediates));
+                        stats.immediate_writes += 1;
+                    }
+                    if batch.material != current_material {
+                        pass.set_bind_group(1, Some(&material.group1), &[]);
+                        match &material.group2 {
+                            Group2Bind::None => {}
+                            Group2Bind::Owned(g) => pass.set_bind_group(2, Some(g), &[]),
+                            Group2Bind::Raw(g) => pass.set_bind_group(2, Some(&**g), &[]),
+                        }
+                        current_material = batch.material;
+                    }
+                    if batch.mesh != current_mesh {
+                        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                        if let Some((buffer, format)) = &mesh.index {
+                            pass.set_index_buffer(buffer.slice(..), *format);
+                        }
+                        current_mesh = batch.mesh;
+                    }
+                    let culled = cull_plan
+                        .as_ref()
+                        .and_then(|plan| plan.slots[position].map(|slot| (plan, slot)))
+                        .zip(self.occlusion.as_ref());
+                    let indirect = match culled {
+                        Some(((plan, slot), culler)) => {
+                            pass.set_vertex_buffer(
+                                1,
+                                culler.instances(plan, List::Main, batch.first_instance),
+                            );
+                            direct_bound = false;
+                            Some(culler.args(slot, List::Main))
+                        }
+                        None => {
+                            if !direct_bound && main_instance_bytes > 0 {
+                                pass.set_vertex_buffer(
+                                    1,
+                                    core.instances.slice(..main_instance_bytes),
+                                );
+                                direct_bound = true;
+                            }
+                            None
+                        }
+                    };
+                    let instances =
+                        batch.first_instance..batch.first_instance + batch.instance_count;
+                    draw_mesh(&mut pass, mesh, instances, indirect);
+                    stats.draw_calls += 1;
+                    if stage == Some(DrawStage::Accumulate) {
+                        stats.transparency_draw_calls += 1;
+                    }
+                    stats.instances += batch.instance_count;
+                    stats.triangles += mesh.triangles * u64::from(batch.instance_count);
+                }
             }
         }
         if let (Some(plan), Some(culler)) = (&cull_plan, self.occlusion.as_ref()) {

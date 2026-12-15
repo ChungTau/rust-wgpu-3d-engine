@@ -486,12 +486,56 @@ fn vs_main(vertex: VertexInput, instance: InstanceInput) -> VertexOutput {
     return out;
 }
 
-@fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+// The fragment's linear colour (straight alpha).
+fn shade(in: VertexOutput) -> vec4<f32> {
     let texel = textureSample(base_texture, base_sampler, in.uv);
     let color = material.base_color * texel * in.color;
     if material.alpha_cutoff > 0.0 && color.a < material.alpha_cutoff {
         discard;
     }
-    return encode_output(color);
+    return color;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return encode_output(shade(in));
+}
+
+// Order-independent transparency (`RenderSettings::order_independent_transparency`):
+// what a blended fragment adds to the main pass's weighted sums, colour
+// premultiplied by alpha (target 1, summed) and alpha (target 2, which
+// keeps the product of 1 - alpha). The weight falls with view depth, so
+// nearer surfaces count more where layers overlap.
+struct OitOutput {
+    @location(1) accum: vec4<f32>,
+    @location(2) reveal: f32,
+};
+
+fn oit_output(premultiplied: vec4<f32>, frag_position: vec4<f32>) -> OitOutput {
+    let ndc = vec4<f32>(
+        frag_position.x * frame.viewport.z * 2.0 - 1.0,
+        1.0 - frag_position.y * frame.viewport.w * 2.0,
+        frag_position.z,
+        1.0,
+    );
+    let world = frame.inv_view_proj * ndc;
+    let z = abs((frame.view * vec4<f32>(world.xyz / world.w, 1.0)).z);
+    let a = premultiplied.a;
+    let w = a * clamp(10.0 / (1e-5 + pow(z / 5.0, 2.0) + pow(z / 200.0, 6.0)), 1e-2, 3e2);
+    var out: OitOutput;
+    out.accum = vec4<f32>(premultiplied.rgb, a) * w;
+    out.reveal = a;
+    return out;
+}
+
+@fragment
+fn fs_oit(in: VertexOutput) -> OitOutput {
+    let c = shade(in);
+    return oit_output(vec4<f32>(c.rgb * c.a, c.a), in.clip_position);
+}
+
+// For materials whose colour is premultiplied by alpha already.
+@fragment
+fn fs_oit_premultiplied(in: VertexOutput) -> OitOutput {
+    return oit_output(shade(in), in.clip_position);
 }

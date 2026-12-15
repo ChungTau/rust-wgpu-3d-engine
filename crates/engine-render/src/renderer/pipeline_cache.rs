@@ -8,6 +8,7 @@ use super::mirrors::{lookup, ShaderMirror};
 use super::shared::Core;
 use super::RenderStats;
 use crate::error::{RenderError, ShaderError};
+use crate::material::BlendMode;
 use crate::pipeline::{self, Group2Key, MeshLayoutKey, PipelineDesc, PipelineKey};
 use crate::scope;
 
@@ -17,6 +18,39 @@ pub(super) struct PipelineEntry {
     /// Bytes of immediate data the pipeline's layout holds (the shader's
     /// `var<immediate>` block; 0 without one).
     pub(super) immediate_size: u32,
+    /// When the main pass draws it.
+    pub(super) stage: DrawStage,
+}
+
+/// When the main pass draws a pipeline's batches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DrawStage {
+    /// First, in draw-list order: opaque draws.
+    Opaque,
+    /// Then, in any order: blended draws adding to the order-independent
+    /// transparency sums, which are then composited.
+    Accumulate,
+    /// Last, in draw-list order (back to front): the other blended draws.
+    Sorted,
+}
+
+/// The fragment entry point of a built-in shader that adds to the
+/// order-independent transparency sums, for a pipeline of `key` that draws
+/// into them.
+fn oit_entry(key: &PipelineKey) -> Option<&'static str> {
+    if !key.target.oit || key.depth_only || !key.shader.is_builtin() || !key.state.color_write {
+        return None;
+    }
+    match key.state.blend {
+        BlendMode::AlphaBlend => Some("fs_oit"),
+        // Where the shaders encode sRGB themselves, sorted premultiplied
+        // blending adds the encoded premultiplied colour, which no average
+        // of linear colours reproduces: such draws stay sorted.
+        BlendMode::Premultiplied if !super::encode::needs_manual_srgb(key.target.color) => {
+            Some("fs_oit_premultiplied")
+        }
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -82,10 +116,16 @@ pub(super) fn resolve_pipeline(
             .map(|_| index);
     }
     let index = pipelines.entries.len() as u32;
+    let oit_entry = oit_entry(&key);
     let mut entry = PipelineEntry {
         pipeline: None,
         needs_defaults: false,
         immediate_size: 0,
+        stage: match (oit_entry, key.state.blend) {
+            (Some(_), _) => DrawStage::Accumulate,
+            (None, blend) if blend.is_blended() => DrawStage::Sorted,
+            (None, _) => DrawStage::Opaque,
+        },
     };
     let shader = lookup(shaders, key.shader.index(), key.shader.generation(), |m| {
         m.generation
@@ -141,6 +181,7 @@ pub(super) fn resolve_pipeline(
                             state: &key.state,
                             target: &key.target,
                             depth_only: key.depth_only,
+                            oit_entry,
                         },
                     )
                 });

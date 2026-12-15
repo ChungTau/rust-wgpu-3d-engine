@@ -391,6 +391,8 @@ fn headless_engine_timed(
     };
     let gpu = GpuConfig {
         timestamp_queries: gpu_timing,
+        // Order-independent transparency needs passthrough shaders.
+        passthrough_shaders: cfg!(feature = "experimental-metal"),
         ..GpuConfig::default()
     };
     Ok(Engine::new_headless(&gpu, engine_config)?)
@@ -716,6 +718,22 @@ fn run() -> Result<(), ExampleError> {
         scenes::pbr_many_lit_nodes,
         false,
         |s| s.tiled_lighting = true,
+        &mut rows,
+    )?;
+    steady_state(
+        &config,
+        "1 000 static translucent nodes, PBR, sorted",
+        scenes::pbr_translucent_nodes,
+        false,
+        &mut rows,
+    )?;
+    #[cfg(feature = "experimental-metal")]
+    steady_state_with(
+        &config,
+        "1 000 static translucent nodes, PBR, order-independent transparency",
+        scenes::pbr_translucent_nodes,
+        false,
+        |s| s.order_independent_transparency = true,
         &mut rows,
     )?;
     steady_state(
