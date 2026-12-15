@@ -56,12 +56,81 @@ final class TypesTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<W3DLodLevel>.size, 16)
         XCTAssertEqual(MemoryLayout<W3DRenderStats>.size, 64)
         XCTAssertEqual(MemoryLayout<W3DLightDesc>.size, 72)
+        XCTAssertEqual(MemoryLayout<W3DRenderFeatureReport>.size, 104)
+        XCTAssertEqual(MemoryLayout<W3DRenderFeatureReport>.alignment, 8)
+        XCTAssertEqual(MemoryLayout<W3DRenderFeatureReport>.offset(of: \.status), 24)
+        XCTAssertEqual(MemoryLayout<W3DRenderFeatureReport>.offset(of: \.tone_mapping), 72)
         let instance = Instance(transform: simd_float4x4(diagonal: [1, 2, 3, 4]), tint: [5, 6, 7, 8])
             .cValue
         XCTAssertEqual(instance.transform.0, 1)
         XCTAssertEqual(instance.transform.5, 2)
         XCTAssertEqual(instance.transform.15, 4)
         XCTAssertEqual(instance.tint.3, 8)
+    }
+
+    func testRenderFeatureStatusesMirrorTheHeader() {
+        let pairs: [(W3DFeatureStatus, RenderFeatureStatus)] = [
+            (W3D_FEATURE_STATUS_OFF, .off),
+            (W3D_FEATURE_STATUS_ON, .on),
+            (W3D_FEATURE_STATUS_IMPLIED, .implied),
+            (W3D_FEATURE_STATUS_UNSUPPORTED_BUILD, .unsupportedBuild),
+            (W3D_FEATURE_STATUS_UNSUPPORTED_DEVICE, .unsupportedDevice),
+            (W3D_FEATURE_STATUS_NO_DEPTH_BUFFER, .noDepthBuffer),
+            (W3D_FEATURE_STATUS_OVERRIDDEN, .overridden),
+            (W3D_FEATURE_STATUS_MISSING_PREREQUISITE, .missingPrerequisite),
+        ]
+        for (status, swift) in pairs {
+            XCTAssertEqual(swift.rawValue, status.rawValue)
+            XCTAssertEqual(RenderFeatureStatus(code: status.rawValue), swift)
+            XCTAssertEqual(swift.isEffective, swift == .on || swift == .implied)
+        }
+        // A reason a later library adds reads as requested, not in effect (the header's
+        // wording), not as off (not requested), and keeps its value.
+        let later = RenderFeatureStatus(code: 99)
+        XCTAssertEqual(later, .unknown(99))
+        XCTAssertNotEqual(later, .off)
+        XCTAssertFalse(later.isEffective)
+        XCTAssertTrue(later.isRefused)
+        XCTAssertEqual(later.rawValue, 99)
+        XCTAssertEqual(RenderFeatureStatus(rawValue: 99), later)
+        XCTAssertFalse(RenderFeatureStatus.off.isRefused)
+        XCTAssertFalse(RenderFeatureStatus.implied.isRefused)
+        XCTAssertTrue(RenderFeatureStatus.noDepthBuffer.isRefused)
+    }
+
+    func testAFeatureReportMapsFieldForField() {
+        var report = W3DRenderFeatureReport()
+        report.frame = 12
+        report.requested = 2 | 8
+        report.resolved = 2 | 8
+        report.effective = 1 | 2
+        report.pending = 0
+        report.status = (W3D_FEATURE_STATUS_IMPLIED.rawValue, W3D_FEATURE_STATUS_ON.rawValue,
+                         W3D_FEATURE_STATUS_OFF.rawValue,
+                         W3D_FEATURE_STATUS_UNSUPPORTED_DEVICE.rawValue, 0, 0, 0, 0)
+        report.requested_sample_count = 4
+        report.sample_count = 2
+        report.ambient_occlusion = W3D_FEATURE_STATUS_ON.rawValue
+        let features = EffectiveRenderFeatures(report)
+        XCTAssertEqual(features.requested, [.occlusionCulling, .orderIndependentTransparency])
+        XCTAssertEqual(features.resolved, features.requested)
+        XCTAssertEqual(features.effective, [.depthPrepass, .occlusionCulling])
+        XCTAssertFalse(features.isPending)
+        XCTAssertEqual(features.frame, 12)
+        XCTAssertEqual(features.status(of: .depthPrepass), .implied)
+        XCTAssertEqual(features.status(of: .occlusionCulling), .on)
+        XCTAssertEqual(features.status(of: .tiledLighting), .off)
+        XCTAssertEqual(features.status(of: .orderIndependentTransparency), .unsupportedDevice)
+        XCTAssertEqual(features.status(of: [.depthPrepass, .tiledLighting]), .off, "not one")
+        XCTAssertEqual(features.ambientOcclusion, .on)
+        XCTAssertEqual(features.bloom, .off)
+        XCTAssertEqual(features.toneMapping, .off)
+        XCTAssertEqual(features.requestedSampleCount, 4)
+        XCTAssertEqual(features.sampleCount, 2)
+        XCTAssertTrue(features.isSampleCountLowered)
+        XCTAssertTrue(EffectiveRenderFeatures.pending.isPending)
+        XCTAssertEqual(EffectiveRenderFeatures.pending.effective, [])
+        XCTAssertFalse(EffectiveRenderFeatures.pending.isSampleCountLowered)
     }
 
     func testDiagnosticsRoundTripThroughJSON() throws {

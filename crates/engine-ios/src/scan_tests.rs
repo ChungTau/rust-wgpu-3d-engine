@@ -58,7 +58,7 @@ pub(super) const IN_THE_QUEUE_MODULE: [&str; 21] = [
 pub(super) const NATIVE_HAL: [&str; 3] = [
     "texture.as_hal::<Metal>()",
     "device.as_hal::<Metal>()",
-    "ctx.encoder.as_hal_mut::<Metal, _, _>(",
+    "trusted.encoder.as_hal_mut::<Metal, _, _>(",
 ];
 
 /// Metal's own ways to make, commit, wait for or watch a command buffer: only the observer, which
@@ -507,6 +507,176 @@ fn test_files_in_folders_are_linked_from_their_own_folder() {
         file("gate/x_tests.rs", "fn t() { q.submit(x); }"),
     ];
     assert_eq!(tree_faults(&banned), ["gate/x.rs:1: .submit("]);
+}
+
+/// The files of the painter's restricted surface: what a painter is given (`PaintFrame`,
+/// `PaintTarget`, the `Painter` trait), the sink it writes through, and the built-in painters.
+const RESTRICTED_SURFACE: [&str; 3] = ["painter.rs", "queue.rs", "painters.rs"];
+
+/// wgpu types that are objects: each leads to its device and queue (or is one), so the
+/// restricted surface must not hand one out (the list of `engine-render`'s scan).
+const WGPU_OBJECTS: [&str; 27] = [
+    "Device",
+    "Queue",
+    "Buffer",
+    "BufferSlice",
+    "Texture",
+    "TextureView",
+    "Sampler",
+    "BindGroup",
+    "BindGroupLayout",
+    "PipelineLayout",
+    "RenderPipeline",
+    "ComputePipeline",
+    "ShaderModule",
+    "CommandEncoder",
+    "CommandBuffer",
+    "RenderPass",
+    "ComputePass",
+    "RenderBundle",
+    "RenderBundleEncoder",
+    "QuerySet",
+    "Surface",
+    "SurfaceTexture",
+    "Adapter",
+    "Instance",
+    "Blas",
+    "Tlas",
+    "ExternalTexture",
+];
+
+/// The first wgpu object type `text` names (`wgpu::Buffer`, not `wgpu::BufferUsages`).
+fn wgpu_object(text: &str) -> Option<&'static str> {
+    text.match_indices("wgpu::").find_map(|(at, prefix)| {
+        let name: String = text[at + prefix.len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        WGPU_OBJECTS.iter().copied().find(|object| *object == name)
+    })
+}
+
+/// What `text`'s public functions and fields name that is a wgpu object, outside its tests,
+/// comments and `// trusted: begin` … `// trusted: end` regions (whose items are `unsafe`).
+fn surface_violations(name: &str, text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut code = String::new();
+    let mut trusted = false;
+    for line in &lines[..tests_begin(&lines)] {
+        match line.trim() {
+            "// trusted: begin" => trusted = true,
+            "// trusted: end" => trusted = false,
+            _ if trusted => {}
+            _ => {
+                code.push_str(line.split("//").next().unwrap_or_default());
+                code.push('\n');
+            }
+        }
+    }
+    let mut violations = Vec::new();
+    for (at, _) in code
+        .match_indices("pub fn ")
+        .chain(code.match_indices("pub unsafe fn "))
+    {
+        let signature = &code[at..];
+        let signature = &signature[..signature.find(['{', ';']).unwrap_or(signature.len())];
+        if let Some(object) = wgpu_object(signature) {
+            violations.push(format!(
+                "{name}: `{}` names wgpu::{object}",
+                signature.trim()
+            ));
+        }
+    }
+    for field in code.lines().map(str::trim) {
+        let Some(rest) = field.strip_prefix("pub ") else {
+            continue;
+        };
+        let ident = rest
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or_default();
+        let is_field = !ident.is_empty()
+            && rest[ident.len()..].starts_with(':')
+            && !rest[ident.len()..].starts_with("::");
+        if let Some(object) = wgpu_object(field).filter(|_| is_field) {
+            violations.push(format!("{name}: `{field}` names wgpu::{object}"));
+        }
+    }
+    violations
+}
+
+#[test]
+fn the_surface_rule_sees_what_it_must() {
+    let bad = "pub fn f(device: &wgpu::Device) {}\npub struct S {\n    pub view: &'a wgpu::TextureView,\n}\n\
+               pub fn g(&self) -> Option<&wgpu::Buffer>;\nfn encode(&mut self, c: &mut Vec<wgpu::CommandBuffer>);\n\
+               pub fn h(x: wgpu::Sampler) -> u32 {}";
+    assert_eq!(surface_violations("painter.rs", bad).len(), 4, "{bad}");
+    let good = "pub fn f(format: wgpu::TextureFormat, d: &wgpu::BufferDescriptor<'_>) {}\n\
+                pub(crate) fn g(device: &wgpu::Device) {}\n    device: &'a wgpu::Device,\n\
+                // trusted: begin\npub unsafe fn raw(&mut self) -> &wgpu::Device {}\n\
+                pub struct T {\n    pub device: &'a wgpu::Device,\n}\n// trusted: end\n\
+                /// pub fn doc(d: &wgpu::Device)\n\
+                #[cfg(test)]\nmod tests {\n    pub fn t(d: &wgpu::Device) {}\n}\n";
+    assert_eq!(surface_violations("painter.rs", good), [""; 0]);
+}
+
+/// What a restricted painter is given, and what the built-in painters use, hands out no wgpu
+/// object outside the `// trusted:` regions (`PaintFrame::trusted` and `TrustedPaint`). This
+/// guards the crate's own API; what a painter can do follows from the types (the compile-fail
+/// examples of `PaintFrame` and `UploadSink`).
+#[test]
+fn the_painter_surface_names_no_wgpu_object() {
+    let sources = sources();
+    let mut public = 0;
+    for file in RESTRICTED_SURFACE {
+        let (_, text) = sources
+            .iter()
+            .find(|(name, _)| name == file)
+            .expect("a restricted surface file");
+        public += text.matches("pub fn ").count() + text.matches("    pub ").count();
+        assert_eq!(surface_violations(file, text), [""; 0]);
+    }
+    assert!(public > 30, "the scan saw the surface ({public} items)");
+    // The trusted region is where the raw frame is, and is marked.
+    let painter = include_str!("painter.rs");
+    let unmarked = painter
+        .replace("// trusted: begin", "")
+        .replace("// trusted: end", "");
+    assert!(surface_violations("painter.rs", &unmarked).len() >= 3);
+}
+
+/// Only the standard painter and the native Metal hooks take the trusted path, once each; the
+/// built-in painters are restricted, with no `unsafe` at all.
+#[test]
+fn only_the_scene_painter_and_native_hooks_are_trusted() {
+    let mut callers = Vec::new();
+    for (name, text) in sources() {
+        if name.ends_with("_tests.rs") {
+            continue;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        for line in &lines[..tests_begin(&lines)] {
+            let code = line.split("//").next().unwrap_or_default();
+            let code = code.trim_start();
+            if code.starts_with("///") || code.is_empty() {
+                continue;
+            }
+            if code.contains(".trusted()") {
+                callers.push(name.clone());
+            }
+        }
+    }
+    assert_eq!(callers, ["native.rs", "scene_painter.rs"]);
+    let painters = include_str!("painters.rs");
+    let code = painters
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !code.contains("unsafe"),
+        "the built-in painters are restricted"
+    );
 }
 
 /// A simulated loss marks the device first: from the mark on, nothing is admitted on it, so no

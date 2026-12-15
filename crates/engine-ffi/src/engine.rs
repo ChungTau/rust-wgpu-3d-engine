@@ -3,7 +3,9 @@ use std::ffi::c_char;
 
 use engine_core::{Camera, OrbitController};
 use engine_ios::ScenePainterConfig;
-use engine_render::{RenderSettings, ResourceRetention};
+use engine_render::{
+    EffectiveFeatures, FeatureStatus, RenderFeatures, RenderSettings, ResourceRetention,
+};
 
 use crate::guard::{bad_handle, copy_string, fail, guard, invalid, ui_thread, Outcome};
 use crate::read::{flag, out_ptr, value, write};
@@ -433,7 +435,8 @@ const RENDER_FEATURES: u32 = W3D_RENDER_FEATURE_DEPTH_PREPASS
 /// that the build or the device cannot run is accepted and ignored, not refused: order-independent
 /// transparency without `W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY`
 /// (`w3d_library_capabilities`), or on a GPU other than an Apple GPU. Its counter in
-/// `W3DRenderStats` stays 0.
+/// `W3DRenderStats` stays 0; [`w3d_engine_effective_render_features`] tells which features a
+/// frame ran, and why the others did not run.
 #[no_mangle]
 pub extern "C" fn w3d_engine_set_render_features(engine: W3DEngine, features: u32) -> W3DStatus {
     guard(|| {
@@ -497,6 +500,110 @@ pub unsafe extern "C" fn w3d_engine_render_stats(
         };
         // SAFETY: checked non-null; writable by the caller's contract.
         unsafe { write(out, c) };
+        Ok(())
+    })
+}
+
+/// The `W3DFeatureStatus` of `status`. The values are the same; a status a later
+/// `engine-render` adds passes through as its own value.
+fn status_code(status: FeatureStatus) -> u32 {
+    status as u32
+}
+
+/// The report of [`w3d_engine_effective_render_features`]: `render` is what the UI thread last
+/// sent, `published` what the render thread published last, `frames_encoded` the engine's frame
+/// counter read after it, and `capabilities` the build's (`w3d_library_capabilities`).
+pub(crate) fn feature_report(
+    render: &RenderSettings,
+    published: Option<EffectiveFeatures>,
+    frames_encoded: u64,
+    capabilities: u32,
+) -> W3DRenderFeatureReport {
+    let requested = RenderFeatures::of(render);
+    let mut report = W3DRenderFeatureReport {
+        requested: requested.bits(),
+        requested_sample_count: render.sample_count,
+        ..W3DRenderFeatureReport::default()
+    };
+    let bits = [
+        RenderFeatures::DEPTH_PREPASS,
+        RenderFeatures::OCCLUSION_CULLING,
+        RenderFeatures::TILED_LIGHTING,
+        RenderFeatures::ORDER_INDEPENDENT_TRANSPARENCY,
+    ];
+    match published {
+        Some(frame) => {
+            report.frame = frames_encoded;
+            report.resolved = frame.requested().bits();
+            report.effective = frame.effective().bits();
+            report.pending = u32::from(
+                frame.requested() != requested
+                    || frame.requested_sample_count != render.sample_count,
+            );
+            for (slot, feature) in report.status.iter_mut().zip(bits) {
+                *slot = status_code(frame.status(feature));
+            }
+            report.sample_count = frame.sample_count;
+            report.ambient_occlusion = status_code(frame.ambient_occlusion);
+            report.bloom = status_code(frame.bloom);
+            report.tone_mapping = status_code(frame.tone_mapping);
+        }
+        None => {
+            // No frame of these settings yet: only what needs no device is known, as the
+            // renderer would decide it.
+            report.pending = 1;
+            let depth = render.depth_format.is_some();
+            let oit_in_build = capabilities & W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY != 0;
+            for (slot, feature) in report.status.iter_mut().zip(bits) {
+                *slot = if !requested.contains(feature) {
+                    W3D_FEATURE_STATUS_OFF
+                } else if feature == RenderFeatures::ORDER_INDEPENDENT_TRANSPARENCY {
+                    if oit_in_build {
+                        W3D_FEATURE_STATUS_OFF
+                    } else {
+                        W3D_FEATURE_STATUS_UNSUPPORTED_BUILD
+                    }
+                } else if !depth {
+                    W3D_FEATURE_STATUS_NO_DEPTH_BUFFER
+                } else {
+                    W3D_FEATURE_STATUS_OFF
+                };
+            }
+        }
+    }
+    report
+}
+
+/// Reads which optional features the engine's most recent frame ran, and why a requested one did
+/// not run. `pending` is 1 until a frame with the latest request was encoded.
+///
+/// # Safety
+///
+/// `out` is null or valid for a write of a `W3DRenderFeatureReport`.
+#[no_mangle]
+pub unsafe extern "C" fn w3d_engine_effective_render_features(
+    engine: W3DEngine,
+    out: *mut W3DRenderFeatureReport,
+) -> W3DStatus {
+    guard(|| {
+        if engine == 0 {
+            return Err(bad_handle("engine"));
+        }
+        out_ptr(out, "out")?;
+        ui_thread()?;
+        let report = with_engine(engine, |engine| {
+            // The report first: the counter read after it is at least the reported frame's.
+            let published = engine.client.effective_features();
+            let frames_encoded = engine.client.stats().frames_encoded;
+            Ok(feature_report(
+                &engine.render,
+                published,
+                frames_encoded,
+                crate::library::capabilities(),
+            ))
+        })?;
+        // SAFETY: checked non-null; writable by the caller's contract.
+        unsafe { write(out, report) };
         Ok(())
     })
 }

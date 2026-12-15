@@ -21,8 +21,12 @@
 //! * Extension points — [`FrameHooks`] run inside the frame's encoder
 //!   before and after the main pass; [`FullscreenPass`] and
 //!   [`ComputeTask`] are the building blocks for post-processing and
-//!   compute. Custom WGSL material shaders follow the interface documented
-//!   in [`shader`] and in the header of the built-in shaders.
+//!   compute. Hooks are *restricted* by default: they work through the
+//!   opaque handles of [`ext`] and are never given a wgpu object, so safe
+//!   hook code cannot reach the device or its queue; raw wgpu is the
+//!   `unsafe` opt-in [`FrameContext::trusted`]. Custom WGSL material
+//!   shaders follow the interface documented in [`shader`] and in the
+//!   header of the built-in shaders.
 //!
 //! ## Example
 //!
@@ -73,6 +77,7 @@ mod convert;
 mod draw_list;
 mod engine;
 mod error;
+pub mod ext;
 mod handle;
 mod hooks;
 mod material;
@@ -102,18 +107,18 @@ pub use handle::{
     BufferHandle, LightHandle, MaterialHandle, MeshHandle, NodeHandle, Scoped, ShaderHandle,
     TextureHandle,
 };
-pub use hooks::{FrameContext, FrameHooks, FrameStage, FrameStages, NoHooks};
+pub use hooks::{FrameContext, FrameHooks, FrameStage, FrameStages, NoHooks, TrustedFrame};
 pub use material::{
     BlendMode, CullMode, DepthCompare, FrontFace, Material, PbrMaterial, RawBindGroup, RenderState,
 };
 pub use offscreen::{padded_bytes_per_row, OffscreenTarget};
 pub use pipeline::TargetKey;
-pub use postfx::{
-    ComputeTask, FullscreenPass, FullscreenPassDesc, FULLSCREEN_OUTPUT_WGSL, FULLSCREEN_VERTEX_WGSL,
-};
+pub use postfx::restricted::{ComputeTask, FullscreenPass, FullscreenPassDesc};
+pub use postfx::{FULLSCREEN_OUTPUT_WGSL, FULLSCREEN_VERTEX_WGSL};
 pub use renderer::{
-    needs_manual_srgb, EncodedFrame, EncodedFrames, RenderSettings, RenderStats, Renderer,
-    ResourceCounts, ToneMapping, HDR_FORMAT, MAX_BLOOM_LEVELS, TONE_MAPPING_WGSL,
+    needs_manual_srgb, EffectiveFeatures, EncodedFrame, EncodedFrames, FeatureStatus,
+    RenderFeatures, RenderSettings, RenderStats, Renderer, ResourceCounts, ToneMapping, HDR_FORMAT,
+    MAX_BLOOM_LEVELS, TONE_MAPPING_WGSL,
 };
 pub use scene::{
     AmbientOcclusion, Bloom, Environment, EnvironmentSource, ImmediateData, InstanceTransform, Lod,
@@ -247,6 +252,7 @@ mod source_rules {
             if [
                 "renderer.rs",
                 "hooks.rs",
+                "ext.rs",
                 "pipeline.rs",
                 "target.rs",
                 "postfx.rs",
@@ -274,6 +280,220 @@ mod source_rules {
             ] {
                 assert!(!code.contains(pattern), "{name} contains `{pattern}`");
             }
+        }
+    }
+
+    /// The files of the restricted extension surface.
+    const RESTRICTED_SURFACE: &[&str] = &["ext.rs", "hooks.rs", "postfx.rs", "material.rs"];
+
+    /// wgpu types that are objects: each leads to its device and queue (or
+    /// is one), so the restricted surface must not hand one out.
+    const WGPU_OBJECTS: &[&str] = &[
+        "Device",
+        "Queue",
+        "Buffer",
+        "BufferSlice",
+        "Texture",
+        "TextureView",
+        "Sampler",
+        "BindGroup",
+        "BindGroupLayout",
+        "PipelineLayout",
+        "RenderPipeline",
+        "ComputePipeline",
+        "ShaderModule",
+        "CommandEncoder",
+        "CommandBuffer",
+        "RenderPass",
+        "ComputePass",
+        "RenderBundle",
+        "RenderBundleEncoder",
+        "QuerySet",
+        "Surface",
+        "SurfaceTexture",
+        "Adapter",
+        "Instance",
+        "Blas",
+        "Tlas",
+        "ExternalTexture",
+    ];
+
+    /// Functions whose *parameters* may name wgpu objects: wrapping a raw
+    /// object is safe (only its holder can), unwrapping is not.
+    const WRAPPING: &[(&str, &str)] = &[
+        ("ext.rs", "new"),
+        ("ext.rs", "adopt_buffer"),
+        ("ext.rs", "adopt_texture_view"),
+        ("ext.rs", "adopt_bind_group"),
+        ("ext.rs", "adopt_bind_group_layout"),
+        ("material.rs", "new"),
+    ];
+
+    /// The first wgpu object type `text` names (`wgpu::Buffer`, not
+    /// `wgpu::BufferUsages`).
+    fn wgpu_object(text: &str) -> Option<&'static str> {
+        text.match_indices("wgpu::").find_map(|(at, prefix)| {
+            let rest = &text[at + prefix.len()..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            WGPU_OBJECTS.iter().copied().find(|object| *object == name)
+        })
+    }
+
+    /// The public function signatures (name, text up to the body) and
+    /// public fields of `text`'s library code, outside `// trusted: begin`
+    /// … `// trusted: end`.
+    fn public_surface(text: &str) -> (Vec<(String, String)>, Vec<String>) {
+        let mut code = String::new();
+        let mut trusted = false;
+        for line in text.split("#[cfg(test)]").next().unwrap_or("").lines() {
+            match line.trim() {
+                "// trusted: begin" => trusted = true,
+                "// trusted: end" => trusted = false,
+                _ if trusted => {}
+                _ => {
+                    code.push_str(line.split("//").next().unwrap_or(""));
+                    code.push('\n');
+                }
+            }
+        }
+        let mut functions = Vec::new();
+        for (at, _) in code
+            .match_indices("pub fn ")
+            .chain(code.match_indices("pub unsafe fn "))
+        {
+            let signature = &code[at..];
+            let end = signature.find(['{', ';']).unwrap_or(signature.len());
+            let signature = &signature[..end];
+            let name = signature
+                .split("fn ")
+                .nth(1)
+                .unwrap_or("")
+                .split(['(', '<'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            functions.push((name, signature.to_owned()));
+        }
+        let fields = code
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                line.strip_prefix("pub ").is_some_and(|rest| {
+                    let ident = rest
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .next()
+                        .unwrap_or("");
+                    !ident.is_empty()
+                        && rest[ident.len()..].starts_with(':')
+                        && !rest[ident.len()..].starts_with("::")
+                })
+            })
+            .map(str::to_owned)
+            .collect();
+        (functions, fields)
+    }
+
+    /// The violations of the restricted surface rule in `file`'s `text`.
+    fn surface_violations(file: &str, text: &str) -> Vec<String> {
+        let (functions, fields) = public_surface(text);
+        let mut violations = Vec::new();
+        for (name, signature) in functions {
+            let checked = if WRAPPING.contains(&(file, name.as_str())) {
+                signature.split("->").nth(1).unwrap_or("")
+            } else {
+                signature.as_str()
+            };
+            if let Some(object) = wgpu_object(checked) {
+                violations.push(format!("{file}: `{signature}` names wgpu::{object}"));
+            }
+        }
+        for field in fields {
+            if let Some(object) = wgpu_object(&field) {
+                violations.push(format!("{file}: `{field}` names wgpu::{object}"));
+            }
+        }
+        violations
+    }
+
+    #[test]
+    fn the_surface_rule_sees_what_it_must() {
+        let bad = "pub fn f(device: &wgpu::Device) {}\npub struct S {\n    pub view: &'a wgpu::TextureView,\n}\n\
+                   pub fn g(&self) -> Option<&wgpu::Buffer>;\npub fn new(x: wgpu::Sampler) -> wgpu::BindGroup {}";
+        assert_eq!(surface_violations("ext.rs", bad).len(), 4, "{bad}");
+        let good = "pub fn f(format: wgpu::TextureFormat, d: &wgpu::BufferDescriptor<'_>) {}\n\
+                    pub(crate) fn g(device: &wgpu::Device) {}\npub(crate) raw: wgpu::Buffer,\n\
+                    pub fn new(device: &'a wgpu::Device) -> Self {}\n\
+                    // trusted: begin\npub unsafe fn raw(&self) -> &wgpu::Buffer {}\n// trusted: end\n\
+                    /// pub fn doc(d: &wgpu::Device)\n";
+        assert_eq!(surface_violations("ext.rs", good), Vec::<String>::new());
+        // The allowance is per file.
+        assert_eq!(
+            surface_violations("hooks.rs", "pub fn new(device: &wgpu::Device) -> Self {}").len(),
+            1
+        );
+    }
+
+    /// The restricted extension surface (`ext`, frame hooks, the postfx
+    /// helpers and materials, which hooks reach through the scene) hands out
+    /// no wgpu object outside the `// trusted:` regions, whose items are
+    /// `unsafe` or take the objects as input. This guards our own API; what
+    /// downstream code can do follows from the types.
+    #[test]
+    fn restricted_surface_names_no_wgpu_object() {
+        let sources = sources();
+        let mut seen = 0;
+        for file in RESTRICTED_SURFACE {
+            let (_, text) = sources
+                .iter()
+                .find(|(name, _)| name == file)
+                .expect("a restricted surface file");
+            let (functions, fields) = public_surface(text);
+            seen += functions.len() + fields.len();
+            let violations = surface_violations(file, text);
+            assert!(violations.is_empty(), "{violations:#?}");
+        }
+        assert!(seen > 80, "the scan saw the surface ({seen} items)");
+    }
+
+    /// The versions of package `name` in the workspace lockfile (`None`
+    /// outside the repository, e.g. in a packaged crate).
+    fn locked(name: &str) -> Option<Vec<String>> {
+        let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let text = std::fs::read_to_string(lock).ok()?;
+        let wanted = format!("name = \"{name}\"");
+        Some(
+            text.split("[[package]]")
+                .filter(|package| package.lines().any(|line| line.trim() == wanted))
+                .filter_map(|package| {
+                    let line = package.lines().find(|l| l.starts_with("version = "))?;
+                    Some(line["version = ".len()..].trim_matches('"').to_owned())
+                })
+                .collect(),
+        )
+    }
+
+    /// The restricted surface is sound because no wgpu object is handed
+    /// out, and the trusted contract is written against what wgpu objects
+    /// can reach (every one reaches the queue in 31.0.1). A new wgpu can add
+    /// routes or close them: re-audit before moving the pin.
+    #[test]
+    fn the_resolved_wgpu_is_the_audited_one() {
+        for name in ["wgpu", "wgpu-core"] {
+            let Some(versions) = locked(name) else {
+                return;
+            };
+            assert_eq!(
+                versions,
+                ["31.0.1"],
+                "{name}: the restricted extension boundary was audited against wgpu 31.0.1 only; \
+                 follow the wgpu upgrade checklist in docs/architecture.md (re-run the route of \
+                 tests/gpu_extension_boundary.rs and re-check the trusted contract) before \
+                 changing the pin"
+            );
         }
     }
 }

@@ -2,7 +2,7 @@
 
 use super::ToneMapping;
 #[cfg(doc)]
-use super::{RenderStats, Renderer};
+use super::{EffectiveFeatures, FeatureStatus, RenderStats, Renderer};
 
 /// Renderer configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,7 +12,9 @@ pub struct RenderSettings {
     /// is reported by [`Renderer::sample_count`] (before the first frame,
     /// once [`Renderer::resolve_sample_count`] ran),
     /// [`Engine::sample_count`](crate::Engine::sample_count) and
-    /// [`RenderStats::sample_count`].
+    /// [`RenderStats::sample_count`]; [`Renderer::effective_features`]
+    /// has both counts of the last frame
+    /// ([`EffectiveFeatures::sample_count_lowered`]).
     pub sample_count: u32,
     /// Depth buffer format (`None` = no depth buffer).
     pub depth_format: Option<wgpu::TextureFormat>,
@@ -54,6 +56,9 @@ pub struct RenderSettings {
     /// depth tested and written with `<=` and without an alpha cutoff take
     /// part; the others are drawn by the main pass alone, as before. Needs
     /// a depth buffer.
+    /// Ambient occlusion, occlusion culling and tiled lighting turn it on
+    /// as well ([`FeatureStatus::Implied`] in
+    /// [`Renderer::effective_features`]).
     ///
     /// Depth masks (opaque materials that write depth but no colour, see
     /// [`RenderState::color_write`](crate::RenderState::color_write)) are
@@ -74,7 +79,9 @@ pub struct RenderSettings {
     /// that becomes visible is drawn in the same frame and no pixel
     /// changes. Pays when much of a scene's geometry is hidden behind other
     /// opaque geometry. Needs a depth buffer and compute shaders; ignored
-    /// otherwise.
+    /// otherwise
+    /// ([`Renderer::effective_features`] reports whether it was in effect,
+    /// and why not).
     pub occlusion_culling: bool,
     /// Tiled lighting: the built-in lit shaders shade with up to
     /// [`MAX_TILED_LIGHTS`](crate::MAX_TILED_LIGHTS) local lights instead of
@@ -84,7 +91,9 @@ pub struct RenderSettings {
     /// tile's lights only. Shadows stay with the `MAX_LOCAL_LIGHTS` nearest
     /// lights, and custom shaders see those in `FrameGlobals::local_lights`
     /// unless they read the tiles themselves (see the custom-rendering
-    /// guide). Needs a depth buffer and compute shaders; ignored otherwise.
+    /// guide). Needs a depth buffer and compute shaders; ignored otherwise
+    /// ([`Renderer::effective_features`] reports whether it was in effect,
+    /// and why not).
     pub tiled_lighting: bool,
     /// **Experimental, Apple GPUs.** Order-independent transparency:
     /// blended surfaces of the built-in shaders with
@@ -100,7 +109,10 @@ pub struct RenderSettings {
     /// depth-weighted average where layers overlap. Other blended draws
     /// stay sorted and come after. Needs the `experimental-metal` feature,
     /// [`GpuConfig::passthrough_shaders`](crate::GpuConfig::passthrough_shaders)
-    /// and an Apple GPU (not the iOS simulator); ignored otherwise.
+    /// and an Apple GPU (not the iOS simulator); ignored otherwise
+    /// ([`Renderer::effective_features`] tells which:
+    /// [`FeatureStatus::UnsupportedBuild`] or
+    /// [`FeatureStatus::UnsupportedDevice`]).
     pub order_independent_transparency: bool,
 }
 

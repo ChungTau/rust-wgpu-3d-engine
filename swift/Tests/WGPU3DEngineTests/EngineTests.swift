@@ -91,6 +91,28 @@ final class EngineTests: XCTestCase {
         }
         XCTAssertEqual(engine.renderFeatures, [.occlusionCulling, .tiledLighting], "unchanged")
         XCTAssertEqual(engine.renderStats, .zero, "no frame yet")
+        // Without a view no frame resolves the request: pending, echoed, nothing in effect.
+        let report = engine.effectiveRenderFeatures
+        XCTAssertTrue(report.isPending)
+        XCTAssertEqual(report.requested, [.occlusionCulling, .tiledLighting])
+        XCTAssertEqual(report.resolved, [])
+        XCTAssertEqual(report.effective, [])
+        XCTAssertEqual(report.frame, 0)
+        XCTAssertEqual(report.requestedSampleCount, 4)
+        XCTAssertEqual(report.sampleCount, 0)
+        XCTAssertEqual(report.status(of: .occlusionCulling), .off, "the device decides")
+        try engine.setRenderFeatures(.orderIndependentTransparency)
+        let oit = engine.effectiveRenderFeatures
+        XCTAssertEqual(oit.requested, .orderIndependentTransparency)
+        XCTAssertEqual(oit.status(of: .orderIndependentTransparency),
+                       EngineHost.capabilities.contains(.orderIndependentTransparency)
+                           ? .off : .unsupportedBuild,
+                       "the build alone decides")
+        try engine.setRenderFeatures([.occlusionCulling, .tiledLighting])
+        let shallow = try Engine(configuration: EngineConfiguration(
+            depthBuffer: false, renderFeatures: .depthPrepass))
+        XCTAssertEqual(shallow.effectiveRenderFeatures.status(of: .depthPrepass), .noDepthBuffer)
+        XCTAssertTrue(shallow.effectiveRenderFeatures.isPending)
 
         try engine.setAmbientOcclusion(AmbientOcclusion(radius: 0.8, intensity: 2, bias: 0.05))
         try engine.setAmbientOcclusion(nil)

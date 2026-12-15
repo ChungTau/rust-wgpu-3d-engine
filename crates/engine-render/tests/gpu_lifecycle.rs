@@ -728,10 +728,7 @@ fn tint_group(device: &wgpu::Device) -> RawBindGroup {
             resource: buffer.as_entire_binding(),
         }],
     });
-    RawBindGroup {
-        layout: std::sync::Arc::new(layout),
-        group: std::sync::Arc::new(group),
-    }
+    RawBindGroup::new(std::sync::Arc::new(layout), std::sync::Arc::new(group))
 }
 
 #[test]

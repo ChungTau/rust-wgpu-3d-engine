@@ -89,7 +89,24 @@
  *     w3d_engine_set_render_features         |   are sorted, and          |   a build that
  *     (W3D_CAPABILITY_ORDER_INDEPENDENT_     |   W3DRenderStats.          |   lacks it (a GPU
  *     TRANSPARENCY)                          |   transparency_draw_calls  |   other than an
- *                                            |   stays 0                  |   Apple GPU)
+ *     query: w3d_engine_effective_render_    |   stays 0; status          |   Apple GPU);
+ *     features                               |   UNSUPPORTED_BUILD        |   status
+ *                                            |                            |   UNSUPPORTED_DEVICE
+ *
+ * Extension trust tiers. What the C ABI lets an application add to the engine's frames falls in
+ * the same tiers as the Rust API's extensions:
+ *  - Restricted: the scene functions (meshes, textures, buffers, WGSL shaders validated before
+ *    the call returns, materials, nodes, lights). They never hand out a GPU device, a command
+ *    queue or any object that leads to one. A C or Swift application that installs no native
+ *    hooks stays in this tier; C has no restricted hook of its own.
+ *  - Trusted: native Metal hooks (w3d_engine_set_native_hooks, W3DNativeHooks and
+ *    w3d_native_pass_*), present only with W3D_CAPABILITY_NATIVE_METAL. They receive the
+ *    id<MTLDevice> and Metal encoders; a device can make command queues of its own, which the
+ *    library cannot prevent. The contract of W3DNativeHooks (no command buffer, queue or
+ *    drawable; no blocking) is the application's to keep; the engine checks only that no stage
+ *    enqueued its command buffer.
+ *  - Trusted input: MSL fragment stages (w3d_shader_create_with_msl_fragment). They receive no
+ *    queue, but Metal Shading Language is passed to Metal unchecked, under its safety contract.
  */
 
 #ifndef W3D_ENGINE_H
@@ -422,6 +439,34 @@ typedef enum W3DCapability {
     W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY = 4
 } W3DCapability;
 
+/**
+ * Whether a render feature was in effect in a frame and, if it was requested but not in effect,
+ * why (W3DRenderFeatureReport). The values are stable; later revisions may add reasons, which an
+ * application should treat as "requested, not in effect".
+ */
+typedef enum W3DFeatureStatus {
+    /** Not requested, not in effect. */
+    W3D_FEATURE_STATUS_OFF = 0,
+    /** Requested and in effect. */
+    W3D_FEATURE_STATUS_ON = 1,
+    /** Not requested, but in effect because another feature in effect needs it (ambient
+     *  occlusion, occlusion culling and tiled lighting run the depth prepass). */
+    W3D_FEATURE_STATUS_IMPLIED = 2,
+    /** Requested; this build does not include it (order-independent transparency without
+     *  W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY). */
+    W3D_FEATURE_STATUS_UNSUPPORTED_BUILD = 3,
+    /** Requested; the device cannot run it (its limits, features or GPU), or its pipeline could
+     *  not be made. */
+    W3D_FEATURE_STATUS_UNSUPPORTED_DEVICE = 4,
+    /** Requested; the engine has no depth buffer (W3DEngineConfig.no_depth). */
+    W3D_FEATURE_STATUS_NO_DEPTH_BUFFER = 5,
+    /** Requested; frame hooks with an intermediate format own the output, so the renderer does
+     *  not tone map (nor bloom) for them. */
+    W3D_FEATURE_STATUS_OVERRIDDEN = 6,
+    /** Requested; a feature it needs is not in effect (bloom without tone mapping). */
+    W3D_FEATURE_STATUS_MISSING_PREREQUISITE = 7
+} W3DFeatureStatus;
+
 /* ------------------------------------------------------------------------------------------
  * Structures
  * ---------------------------------------------------------------------------------------- */
@@ -621,6 +666,48 @@ typedef struct W3DRenderStats {
     /** Zero. Later revisions may fill them. */
     uint32_t reserved[7];
 } W3DRenderStats;
+
+/**
+ * Requested and effective render features of an engine (w3d_engine_effective_render_features).
+ * Filled in by the library. 104 bytes, 8-byte aligned.
+ *
+ * "Effective" is what the settings, the scene, the build and the device allow; it does not say
+ * that the frame had work for a feature (order-independent transparency is ON in a frame
+ * without blended materials). What each pass did is W3DRenderStats.
+ */
+typedef struct W3DRenderFeatureReport {
+    /** W3DEngineStats.frames_encoded when the report was read: the reported frame is that one or
+     *  an earlier one. 0 while no frame is reported. */
+    uint64_t frame;
+    /** The W3DRenderFeature mask last set (w3d_engine_set_render_features). */
+    uint32_t requested;
+    /** The W3DRenderFeature mask the reported frame was encoded with; 0 while no frame is
+     *  reported. */
+    uint32_t resolved;
+    /** The W3DRenderFeature mask in effect in the reported frame (ON or IMPLIED). */
+    uint32_t effective;
+    /** 1 while the latest request has not been through a frame: no frame yet (no view, nothing
+     *  drawn on demand, a device being rebuilt), or one encoded with another request. 0 when the
+     *  report is of a frame encoded with `requested` and requested_sample_count. */
+    uint32_t pending;
+    /** A W3DFeatureStatus per W3DRenderFeature bit index: [0] depth prepass, [1] occlusion
+     *  culling, [2] tiled lighting, [3] order-independent transparency; the others 0. */
+    uint32_t status[8];
+    /** The MSAA sample count requested (W3DEngineConfig.sample_count; 4 for 0). */
+    uint32_t requested_sample_count;
+    /** The MSAA sample count of the reported frame's attachments, below the requested count
+     *  when the device does not support that; 0 while no frame is reported. */
+    uint32_t sample_count;
+    /** W3DFeatureStatus of the scene's ambient occlusion (w3d_scene_set_ambient_occlusion):
+     *  requested while its intensity is above 0. */
+    uint32_t ambient_occlusion;
+    /** W3DFeatureStatus of the scene's bloom (no C function sets it yet: OFF). */
+    uint32_t bloom;
+    /** W3DFeatureStatus of tone mapping (no C function sets it yet: OFF). */
+    uint32_t tone_mapping;
+    /** Zero. Later revisions may fill them. */
+    uint32_t reserved[7];
+} W3DRenderFeatureReport;
 
 /** One attribute of a vertex layout. */
 typedef struct W3DVertexAttribute {
@@ -999,12 +1086,35 @@ W3DStatus w3d_engine_stats(W3DEngine engine, W3DEngineStats *out);
  * Turns the optional passes of the engine's renderer on and off, from the next frame on:
  * `features` is a mask of W3DRenderFeature values, 0 for none (the default). The scene is kept;
  * attachments and pipelines are made again as needed. W3D_STATUS_INVALID_ARGUMENT for an
- * unknown bit. A feature the device cannot run is ignored: its counter in W3DRenderStats stays 0.
+ * unknown bit. A feature the build or the device cannot run is accepted and ignored: its counter
+ * in W3DRenderStats stays 0, and w3d_engine_effective_render_features says why.
  */
 W3DStatus w3d_engine_set_render_features(W3DEngine engine, uint32_t features);
 
 /** Reads the counters of the optional passes of the engine's most recent frame. */
 W3DStatus w3d_engine_render_stats(W3DEngine engine, W3DRenderStats *out);
+
+/**
+ * Reads which render features the engine's most recent frame ran, and for each requested one
+ * that it did not run, why (W3DRenderFeatureReport). Returns W3D_STATUS_OK with a filled report
+ * also while `pending` is 1.
+ *
+ * The report is cleared when the render thread applies new render features, native hooks or a
+ * new device, when it removes native hooks that failed, and when it gives up the writes of
+ * dropped frames and starts its renderer over; it is filled again by the next frame it encodes
+ * (a frame that fails otherwise keeps the report of the last one encoded). While it is cleared,
+ * `pending` is 1, and
+ * `frame`, `resolved`, `effective` and `sample_count` are 0 and every status is OFF except what
+ * needs no device: UNSUPPORTED_BUILD for order-independent transparency without
+ * W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY, and NO_DEPTH_BUFFER for the other three
+ * features of an engine without a depth buffer. Features set but not yet applied by the render
+ * thread show the previous frame's report, with `pending` 1 (`resolved` differs from
+ * `requested`). A change to the scene's ambient occlusion shows from the next frame on and does
+ * not set `pending`. A change of render features makes the render thread draw a frame, also
+ * on demand (W3D_RENDER_MODE_ON_DEMAND), so with a view attached it is resolved by the next
+ * frame.
+ */
+W3DStatus w3d_engine_effective_render_features(W3DEngine engine, W3DRenderFeatureReport *out);
 
 /**
  * Removes the oldest queued render-thread error of this engine and copies its message into

@@ -19,7 +19,7 @@ use engine_core::glam::{Mat4, Vec3};
 use engine_core::{primitives, Camera, Color};
 use engine_ios::{
     app_phase, configure, destroy, detach, now, register_painter, status, tick, wake, ClientError,
-    Destroyed, Halt, HostConfig, MaterialSpec, PaintError, PaintTarget, Painter, PainterId, Phase,
+    Destroyed, Halt, HostConfig, MaterialSpec, PaintError, PaintFrame, Painter, PainterId, Phase,
     RenderMode, SceneCommand, ScenePainter, ScenePainterConfig, State, Status, Ticked, UploadSink,
     View,
 };
@@ -93,10 +93,8 @@ struct Seen {
 struct Probe(Arc<Mutex<Seen>>);
 
 impl Painter for Probe {
-    fn device_ready(&mut self, device: &wgpu::Device, _: wgpu::TextureFormat) {
-        let passthrough = device
-            .features()
-            .contains(wgpu::Features::PASSTHROUGH_SHADERS);
+    fn device_ready(&mut self, gpu: engine_render::ext::Gpu<'_>, _: wgpu::TextureFormat) {
+        let passthrough = gpu.features().contains(wgpu::Features::PASSTHROUGH_SHADERS);
         self.0.lock().unwrap().passthrough = Some(passthrough);
     }
 
@@ -106,21 +104,18 @@ impl Painter for Probe {
         true
     }
 
-    fn encode(
-        &mut self,
-        device: &wgpu::Device,
-        _: &PaintTarget<'_>,
-    ) -> Result<wgpu::CommandBuffer, PaintError> {
+    fn encode(&mut self, frame: &mut PaintFrame<'_>) -> Result<(), PaintError> {
         // Mapping for both reading and writing is invalid without a native-only feature: an
-        // error outside any scope, which the host fails on.
-        let _invalid = device.create_buffer(&wgpu::BufferDescriptor {
+        // error outside any scope, which the host fails on. A restricted painter can still
+        // cause one (restricted is not a sandbox).
+        let _invalid = frame.gpu.create_buffer(&wgpu::BufferDescriptor {
             label: Some("invalid on purpose"),
             size: 16,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE,
             mapped_at_creation: false,
         });
-        let encoder = device.create_command_encoder(&Default::default());
-        Ok(encoder.finish())
+        frame.record("empty", |_| ())?;
+        Ok(())
     }
 
     fn upload(&mut self, _: &UploadSink<'_>) {}

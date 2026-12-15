@@ -171,12 +171,62 @@ impl RenderState {
 ///
 /// Two raw bind groups are equal when they share the same layout and bind
 /// group objects (`Arc` identity).
+///
+/// # Sealed
+///
+/// Making one takes the wgpu objects, so only owner or trusted code can
+/// ([`RawBindGroup::new`]); once made, its objects cannot be read back. A
+/// frame hook sees the scene, and every wgpu object leads to the device's
+/// queue (see [`ext`](crate::ext#why-no-wgpu-object)), so the fields are
+/// private:
+///
+/// ```compile_fail,E0451
+/// use std::sync::Arc;
+/// use engine_render::{wgpu, RawBindGroup};
+///
+/// fn make(layout: Arc<wgpu::BindGroupLayout>, group: Arc<wgpu::BindGroup>) -> RawBindGroup {
+///     RawBindGroup { layout, group }
+/// }
+/// ```
+///
+/// ```
+/// use std::sync::Arc;
+/// use engine_render::{wgpu, RawBindGroup};
+///
+/// fn make(layout: Arc<wgpu::BindGroupLayout>, group: Arc<wgpu::BindGroup>) -> RawBindGroup {
+///     RawBindGroup::new(layout, group)
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use std::sync::Arc;
+/// use engine_render::{wgpu, Material};
+///
+/// fn leak(material: &Material) -> Option<Arc<wgpu::BindGroup>> {
+///     material.raw_bind_group.as_ref().map(|raw| raw.group.clone())
+/// }
+/// ```
+///
+/// ```
+/// use engine_render::{Material, RawBindGroup};
+///
+/// fn keep(material: &Material) -> Option<RawBindGroup> {
+///     material.raw_bind_group.as_ref().map(|raw| raw.clone())
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct RawBindGroup {
     /// Layout the bind group was created with.
-    pub layout: Arc<wgpu::BindGroupLayout>,
+    pub(crate) layout: Arc<wgpu::BindGroupLayout>,
     /// The bind group.
-    pub group: Arc<wgpu::BindGroup>,
+    pub(crate) group: Arc<wgpu::BindGroup>,
+}
+
+impl RawBindGroup {
+    /// A raw bind group of `group`, created with `layout`.
+    pub fn new(layout: Arc<wgpu::BindGroupLayout>, group: Arc<wgpu::BindGroup>) -> Self {
+        Self { layout, group }
+    }
 }
 
 impl PartialEq for RawBindGroup {

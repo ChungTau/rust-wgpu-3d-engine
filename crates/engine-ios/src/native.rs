@@ -253,8 +253,9 @@ pub unsafe trait NativeMetal: Send + 'static {
 /// Runs a [`NativeMetal`] as the frame hooks of a scene (`SceneClient::set_frame_hooks`).
 pub struct NativeMetalHooks<N> {
     native: N,
-    /// The device and formats `device_ready` was last called for.
-    ready: Option<(wgpu::Device, MTLPixelFormat, MTLPixelFormat)>,
+    /// The device generation (`ext::Gpu::generation`) and formats `device_ready` was last
+    /// called for. A generation, not a `wgpu::Device` clone: the hooks keep no device.
+    ready: Option<(u64, MTLPixelFormat, MTLPixelFormat)>,
 }
 
 impl<N> std::fmt::Debug for NativeMetalHooks<N> {
@@ -312,27 +313,9 @@ impl<N: NativeMetal> FrameHooks for NativeMetalHooks<N> {
         stage: FrameStage,
         ctx: &mut FrameContext<'_>,
     ) -> Result<(), String> {
-        let scene_color = raw_texture(ctx.scene_color.texture()).ok_or("not a Metal texture")?;
-        let output = raw_texture(ctx.output_view.texture()).ok_or("not a Metal texture")?;
-        let formats = (scene_color.pixelFormat(), output.pixelFormat());
-        let ready = self
-            .ready
-            .as_ref()
-            .map(|(device, color, out)| (device, (*color, *out)));
-        let same_device = ready.is_some_and(|(device, _)| device == ctx.device);
-        if !same_device || ready.map(|(_, f)| f) != Some(formats) {
-            if !same_device && self.ready.take().is_some() {
-                self.native.device_lost();
-            }
-            let device = raw_device(ctx.device).ok_or("not a Metal device")?;
-            self.native.device_ready(&NativeDevice {
-                device: &device,
-                caps: NativeMetalCaps::of(&device),
-                scene_color_format: formats.0,
-                output_format: formats.1,
-            });
-            self.ready = Some((ctx.device.clone(), formats.0, formats.1));
-        }
+        // Device generations are unique in the process, so the generation tells this device
+        // apart from every earlier one without keeping a `wgpu::Device` here.
+        let generation = ctx.gpu.generation();
         let camera = ctx.scene.camera();
         let aspect = ctx.width as f32 / ctx.height.max(1) as f32;
         let info = NativeFrameInfo {
@@ -344,13 +327,41 @@ impl<N: NativeMetal> FrameHooks for NativeMetalHooks<N> {
             view: columns(camera.view_matrix()),
             projection: columns(camera.projection_matrix(aspect)),
         };
+        // SAFETY: native hooks are the trusted tier. What this function does with the raw
+        // frame keeps the contract of `FrameContext::trusted`: it reads the Metal device and
+        // textures, encodes into the stage's own command buffer and never ends, commits or hands
+        // it out, keeps no wgpu object beyond the call (the device is told apart by its
+        // generation), and calls nothing on a queue. The native code's share of that contract
+        // is `NativeMetal`'s safety section, which its implementor promised.
+        let trusted = unsafe { ctx.trusted() };
+        let scene_color =
+            raw_texture(trusted.scene_color.texture()).ok_or("not a Metal texture")?;
+        let output = raw_texture(trusted.output_view.texture()).ok_or("not a Metal texture")?;
+        let formats = (scene_color.pixelFormat(), output.pixelFormat());
+        let ready = self
+            .ready
+            .map(|(generation, color, out)| (generation, (color, out)));
+        let same_device = ready.is_some_and(|(ready, _)| ready == generation);
+        if !same_device || ready.map(|(_, f)| f) != Some(formats) {
+            if !same_device && self.ready.take().is_some() {
+                self.native.device_lost();
+            }
+            let device = raw_device(trusted.device).ok_or("not a Metal device")?;
+            self.native.device_ready(&NativeDevice {
+                device: &device,
+                caps: NativeMetalCaps::of(&device),
+                scene_color_format: formats.0,
+                output_format: formats.1,
+            });
+            self.ready = Some((generation, formats.0, formats.1));
+        }
         let native = &mut self.native;
         // SAFETY: the encoder is the stage's own, used for nothing else (wgpu's raw mode; it
         // opens the Metal command buffer through wgpu-hal from the observed queue). The command
         // buffer is never ended, committed or handed out here; every encoder made on it is ended
         // before the closure returns; `finish` ends the buffer.
         let encoded = unsafe {
-            ctx.encoder.as_hal_mut::<Metal, _, _>(|hal| {
+            trusted.encoder.as_hal_mut::<Metal, _, _>(|hal| {
                 let buffer = hal
                     .and_then(|hal| hal.raw_command_buffer())
                     .ok_or("no Metal command buffer")?;

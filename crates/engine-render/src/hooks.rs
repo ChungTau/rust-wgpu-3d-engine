@@ -4,6 +4,8 @@
 
 use std::any::Any;
 
+use crate::error::RenderError;
+use crate::ext;
 use crate::handle::{BufferHandle, MeshHandle, TextureHandle};
 use crate::renderer::Mirrors;
 use crate::scene::Scene;
@@ -80,32 +82,44 @@ impl FrameStages {
 
 /// Everything a hook needs to record GPU work for the current frame.
 ///
-/// Buffer and texture writes must go through [`FrameContext::uploads`]
-/// (never the queue directly); they are performed before the frame's
-/// command buffers execute.
+/// # Restricted by default
 ///
-/// # Hooks are trusted code
+/// The context hands out no wgpu object: resources are created through
+/// [`FrameContext::gpu`], commands are recorded through
+/// [`FrameContext::encoder`] (the engine's encoder, which the host finishes
+/// and submits) and buffer/texture writes are staged through
+/// [`FrameContext::uploads`], performed before the frame's command buffers
+/// execute. Engine resources (the output, the scene colour, the frame
+/// globals, scene buffers and textures) are opaque [`ext`] references.
 ///
-/// [`FrameHooks`] are a trusted extension of the renderer, not a sandbox.
-/// The device they are given also gives them its queue (wgpu's
-/// `Device::queue`), so nothing stops a hook from writing or submitting
-/// outside the frame, or from keeping GPU objects past it. The rules above
-/// are a contract the hook keeps; a host's guarantees about what is
-/// submitted when (such as the Apple host's admission gate and its
-/// counters) assume it and do not cover a hook that breaks it. Code that
-/// must not have that power should use the scene API only, without hooks.
+/// This matters because in wgpu every object — a view, a bind group, an
+/// encoder — leads back to its device and that device's queue in safe Rust
+/// (see [`ext`](crate::ext#why-no-wgpu-object)). Safe hook code therefore
+/// cannot reach the engine's device or queue, and cannot submit, present,
+/// write the queue, poll or wait on them outside the host's frame: a host's
+/// guarantees about what is submitted on its queue when (such as the Apple
+/// host's admission gate and its counters) hold for it. It is not a sandbox:
+/// a hook can still create invalid resources (a device error, fatal to a
+/// host), panic, spend GPU time, or make a Metal queue or wgpu device of its
+/// own and wrap that device's objects with the safe `adopt_*` methods (a
+/// device mismatch, a device error), which the host does not police.
+///
+/// Hooks that need raw wgpu opt in with `unsafe {` [`FrameContext::trusted`]
+/// `}` and keep its contract. A crate with `#![forbid(unsafe_code)]` cannot,
+/// so its hooks are restricted by construction.
 pub struct FrameContext<'a> {
-    /// The device (and through it, its queue: see
-    /// [Hooks are trusted code](FrameContext#hooks-are-trusted-code)).
-    pub device: &'a wgpu::Device,
-    /// The command encoder to record into: the frame's, or in
+    /// Creates resources on the engine's device; its
+    /// [`generation`](ext::Gpu::generation) changes with the device (compare
+    /// it to know when to re-create what the hook keeps).
+    pub gpu: ext::Gpu<'a>,
+    /// Records into the frame's command encoder, or in
     /// [`FrameHooks::encode_stage`] a new encoder of the stage alone, whose
     /// command buffer is submitted between the frame's others.
-    pub encoder: &'a mut wgpu::CommandEncoder,
-    /// Staging for buffer/texture writes.
-    pub uploads: &'a mut UploadQueue,
+    pub encoder: ext::Recorder<'a>,
+    /// Stages buffer/texture writes.
+    pub uploads: ext::Staging<'a>,
     /// The final output (the [`FrameTarget`](crate::FrameTarget)'s view).
-    pub output_view: &'a wgpu::TextureView,
+    pub output_view: ext::TextureViewRef<'a>,
     /// Format of `output_view`.
     pub output_format: wgpu::TextureFormat,
     /// Output width in pixels.
@@ -116,7 +130,7 @@ pub struct FrameContext<'a> {
     /// intermediate texture when
     /// [`FrameHooks::intermediate_format`] returns a format (sampleable,
     /// single-sampled; MSAA is resolved into it).
-    pub scene_color: &'a wgpu::TextureView,
+    pub scene_color: ext::TextureViewRef<'a>,
     /// Format of `scene_color`.
     pub scene_color_format: wgpu::TextureFormat,
     /// Identity of `scene_color`: equal values mean the same view, so a
@@ -133,10 +147,10 @@ pub struct FrameContext<'a> {
     /// a different view during the renderer's lifetime.
     pub scene_color_generation: u64,
     /// The frame globals bind group (`@group(0)` of every material).
-    pub frame_globals: &'a wgpu::BindGroup,
+    pub frame_globals: ext::BindGroupRef<'a>,
     /// Layout of `frame_globals`, for application pipelines that want to
     /// read the frame globals (visible to vertex, fragment and compute).
-    pub frame_globals_layout: &'a wgpu::BindGroupLayout,
+    pub frame_globals_layout: ext::BindGroupLayoutRef<'a>,
     /// The scene being rendered.
     pub scene: &'a Scene,
     /// Time passed to [`Renderer::set_time`](crate::Renderer::set_time),
@@ -147,23 +161,157 @@ pub struct FrameContext<'a> {
     pub(crate) mirrors: &'a Mirrors,
 }
 
-impl FrameContext<'_> {
+impl std::fmt::Debug for FrameContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameContext")
+            .field("generation", &self.gpu.generation())
+            .field("output_format", &self.output_format)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("scene_color_format", &self.scene_color_format)
+            .field("scene_color_generation", &self.scene_color_generation)
+            .field("frame_index", &self.frame_index)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> FrameContext<'a> {
     /// The GPU buffer of a scene storage buffer (usage `STORAGE |
     /// COPY_DST`, so compute passes may also write it).
-    pub fn storage_buffer(&self, handle: BufferHandle) -> Option<&wgpu::Buffer> {
-        self.mirrors.buffer(handle)
+    pub fn storage_buffer(&self, handle: BufferHandle) -> Option<ext::BufferRef<'a>> {
+        let generation = self.gpu.generation();
+        self.mirrors
+            .buffer(handle)
+            .map(|raw| ext::BufferRef::new(raw, generation))
     }
 
     /// The view of a scene texture.
-    pub fn texture_view(&self, handle: TextureHandle) -> Option<&wgpu::TextureView> {
-        self.mirrors.texture_view(handle)
+    pub fn texture_view(&self, handle: TextureHandle) -> Option<ext::TextureViewRef<'a>> {
+        let generation = self.gpu.generation();
+        self.mirrors
+            .texture_view(handle)
+            .map(|raw| ext::TextureViewRef::new(raw, generation))
     }
 
     /// The vertex buffer of a scene mesh (usage `VERTEX | COPY_DST`).
-    pub fn vertex_buffer(&self, handle: MeshHandle) -> Option<&wgpu::Buffer> {
+    pub fn vertex_buffer(&self, handle: MeshHandle) -> Option<ext::BufferRef<'a>> {
+        let generation = self.gpu.generation();
+        self.mirrors
+            .vertex_buffer(handle)
+            .map(|raw| ext::BufferRef::new(raw, generation))
+    }
+
+    /// The operations refused while the hook ran that it did not take
+    /// itself (one per [`ext::Recorder`] and [`ext::Staging`]).
+    pub(crate) fn take_refusals(&mut self) -> [Option<RenderError>; 2] {
+        [self.encoder.take_error(), self.uploads.take_error()]
+    }
+
+    // trusted: begin
+    /// The raw wgpu objects of this frame: the trusted extension tier.
+    ///
+    /// # Safety
+    ///
+    /// The returned objects lead to the device and its queue (every wgpu
+    /// object does; see [`ext`](crate::ext#why-no-wgpu-object)). The caller
+    /// promises that, with them and with anything reached from them
+    /// (`as_core`, `get_queue`, `as_hal`), it only creates and drops
+    /// resources, encodes into the encoder and stages writes in the upload
+    /// queue; it never submits, presents, writes the queue, polls, waits or
+    /// maps, during the call or later. It keeps no queue. It may keep the
+    /// device (a `wgpu::Device` clone, as the [`Renderer`](crate::Renderer)
+    /// does) and resources made on it past the call, to use under this same
+    /// contract from later hook calls only, and never after
+    /// [`FrameHooks::device_lost`](crate::FrameHooks::device_lost) or a
+    /// change of [`ext::Gpu::generation`] (another device). A host's unsafe
+    /// code (the Apple host's admission gate, its ledger, its `ManuallyDrop`
+    /// device, which a kept clone cannot drop) relies on it: breaking it is
+    /// outside every guarantee the host makes.
+    ///
+    /// `unsafe` is the opt-in, so a crate with `#![forbid(unsafe_code)]`
+    /// cannot take it:
+    ///
+    /// ```compile_fail
+    /// #![forbid(unsafe_code)]
+    /// fn hook(ctx: &mut engine_render::FrameContext<'_>) {
+    ///     // SAFETY: never compiled.
+    ///     let _frame = unsafe { ctx.trusted() };
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0133
+    /// fn hook(ctx: &mut engine_render::FrameContext<'_>) {
+    ///     let _frame = ctx.trusted();
+    /// }
+    /// ```
+    ///
+    /// ```
+    /// fn hook(ctx: &mut engine_render::FrameContext<'_>) {
+    ///     // SAFETY: only encodes.
+    ///     let frame = unsafe { ctx.trusted() };
+    ///     frame.encoder.insert_debug_marker("trusted");
+    /// }
+    /// ```
+    #[allow(unsafe_code)]
+    pub unsafe fn trusted(&mut self) -> TrustedFrame<'_> {
+        TrustedFrame {
+            device: self.gpu.device,
+            encoder: self.encoder.encoder_mut(),
+            uploads: &mut *self.uploads.uploads,
+            output_view: self.output_view.raw,
+            scene_color: self.scene_color.raw,
+            frame_globals: self.frame_globals.raw,
+            frame_globals_layout: self.frame_globals_layout.raw,
+            mirrors: self.mirrors,
+        }
+    }
+    // trusted: end
+}
+
+// trusted: begin
+/// The raw wgpu objects of a frame ([`FrameContext::trusted`]).
+pub struct TrustedFrame<'a> {
+    /// The device (and through it, its queue: see the contract of
+    /// [`FrameContext::trusted`]).
+    pub device: &'a wgpu::Device,
+    /// The command encoder ([`FrameContext::encoder`]'s).
+    pub encoder: &'a mut wgpu::CommandEncoder,
+    /// The upload queue ([`FrameContext::uploads`]'s).
+    pub uploads: &'a mut UploadQueue,
+    /// [`FrameContext::output_view`].
+    pub output_view: &'a wgpu::TextureView,
+    /// [`FrameContext::scene_color`].
+    pub scene_color: &'a wgpu::TextureView,
+    /// [`FrameContext::frame_globals`].
+    pub frame_globals: &'a wgpu::BindGroup,
+    /// [`FrameContext::frame_globals_layout`].
+    pub frame_globals_layout: &'a wgpu::BindGroupLayout,
+    mirrors: &'a Mirrors,
+}
+
+impl std::fmt::Debug for TrustedFrame<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrustedFrame").finish_non_exhaustive()
+    }
+}
+
+impl<'a> TrustedFrame<'a> {
+    /// [`FrameContext::storage_buffer`], raw.
+    pub fn storage_buffer(&self, handle: BufferHandle) -> Option<&'a wgpu::Buffer> {
+        self.mirrors.buffer(handle)
+    }
+
+    /// [`FrameContext::texture_view`], raw.
+    pub fn texture_view(&self, handle: TextureHandle) -> Option<&'a wgpu::TextureView> {
+        self.mirrors.texture_view(handle)
+    }
+
+    /// [`FrameContext::vertex_buffer`], raw.
+    pub fn vertex_buffer(&self, handle: MeshHandle) -> Option<&'a wgpu::Buffer> {
         self.mirrors.vertex_buffer(handle)
     }
 }
+// trusted: end
 
 /// Application callbacks invoked while a frame is encoded. All methods
 /// have no-op defaults.
@@ -202,9 +350,10 @@ pub trait FrameHooks: Any {
     /// Records `stage` into `ctx.encoder`, a command encoder used for this
     /// stage alone. This is where work recorded outside wgpu's encoding API
     /// goes (for example native Metal through
-    /// [`wgpu::CommandEncoder::as_hal_mut`], which wgpu does not allow on an
-    /// encoder that wgpu calls recorded into). An error drops the whole
-    /// frame: nothing it recorded is submitted.
+    /// [`wgpu::CommandEncoder::as_hal_mut`] on the encoder of
+    /// [`FrameContext::trusted`], which wgpu does not allow on an encoder
+    /// that wgpu calls recorded into). An error drops the whole frame:
+    /// nothing it recorded is submitted.
     fn encode_stage(
         &mut self,
         _stage: FrameStage,

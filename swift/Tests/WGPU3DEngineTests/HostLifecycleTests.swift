@@ -150,6 +150,24 @@ final class HostLifecycleTests: XCTestCase {
         #elseif os(macOS) && arch(arm64)
         XCTAssertGreaterThan(on.transparencyDrawCalls, 0, "\(on)")
         #endif
+        // The frames resolved the request, and the report agrees with the counters.
+        let resolved = try pump(timeout: 5) {
+            _ = try engine.tick(layer: layer, view: shown)
+            return !engine.effectiveRenderFeatures.isPending
+        }
+        let report = engine.effectiveRenderFeatures
+        XCTAssertTrue(resolved, "\(report)")
+        XCTAssertEqual(report.requested, all)
+        XCTAssertEqual(report.resolved, all)
+        XCTAssertTrue(report.effective.contains([.depthPrepass, .occlusionCulling, .tiledLighting]),
+                      "\(report)")
+        XCTAssertEqual(report.ambientOcclusion, .on)
+        XCTAssertGreaterThan(report.frame, 0)
+        XCTAssertEqual(report.effective.contains(.orderIndependentTransparency),
+                       engine.renderStats.transparencyDrawCalls > 0, "\(report)")
+        #if targetEnvironment(simulator)
+        XCTAssertEqual(report.status(of: .orderIndependentTransparency), .unsupportedBuild)
+        #endif
         // A huge bias divides the camera's distance below the level's: full detail again.
         try engine.setLODBias(1e6)
         let unbiased = try pump(timeout: 5) {

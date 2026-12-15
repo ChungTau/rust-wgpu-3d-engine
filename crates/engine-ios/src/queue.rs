@@ -88,6 +88,15 @@ pub(crate) struct Device {
     device: ManuallyDrop<wgpu::Device>,
     queue: ManuallyDrop<wgpu::Queue>,
     errors: Arc<Errors>,
+    /// Its device generation ([`engine_render::ext::next_generation`]): unique in the process,
+    /// stamped on everything painters make on it, so that a handle of an earlier device is
+    /// refused instead of reaching wgpu.
+    generation: u64,
+    /// Where [`UploadSink::write_buffer`] and [`UploadSink::write_texture`] stage each write
+    /// before performing it: empty between writes, and kept so that its capacity is reused
+    /// (the steady state allocates nothing per write). It never asks for a batch ticket, so it
+    /// holds no batch of a renderer's.
+    scratch: Mutex<engine_render::UploadQueue>,
 }
 
 /// Of no other types: nothing here may drop either.
@@ -128,6 +137,8 @@ impl Device {
             device: ManuallyDrop::new(opened.0),
             queue: ManuallyDrop::new(opened.1),
             errors: Arc::default(),
+            generation: engine_render::ext::next_generation(),
+            scratch: Mutex::default(),
         };
         this.errors.install(&this.device);
         Ok(this)
@@ -136,6 +147,11 @@ impl Device {
     /// The device, for creating resources and encoding. It cannot commit anything.
     pub(crate) fn device(&self) -> &wgpu::Device {
         &self.device
+    }
+
+    /// The device generation, for the `ext` handles painters are given.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub(crate) fn reported(&self) -> Option<Reported> {
@@ -172,6 +188,8 @@ impl Device {
     pub(crate) fn sink<'a>(&'a self, section: &'a Section<'_>) -> UploadSink<'a> {
         UploadSink {
             queue: &self.queue,
+            generation: self.generation,
+            scratch: &self.scratch,
             _section: section,
         }
     }
@@ -181,9 +199,10 @@ impl Device {
 /// section; the frame's submit commits what was staged, before the frame's own commands.
 ///
 /// The sink offers writes only: [`write_buffer`](Self::write_buffer),
-/// [`write_texture`](Self::write_texture) and [`flush`](Self::flush). It gives out no queue (the
-/// raw accessor of earlier releases is gone), and code outside this crate can neither build one
-/// nor reach its fields, so a sink, and what it borrows, ends with its section:
+/// [`write_texture`](Self::write_texture) and [`flush`](Self::flush), of opaque
+/// [`ext`](engine_render::ext) handles. It gives out no queue (the raw accessor of earlier
+/// releases is gone), and code outside this crate can neither build one nor reach its fields, so
+/// a sink, and what it borrows, ends with its section:
 ///
 /// ```compile_fail,E0599
 /// fn stage(sink: &engine_ios::UploadSink<'_>) {
@@ -196,7 +215,7 @@ impl Device {
 ///     queue: &'a wgpu::Queue,
 ///     section: &'a engine_ios::Section<'a>,
 /// ) -> engine_ios::UploadSink<'a> {
-///     engine_ios::UploadSink { queue, _section: section }
+///     engine_ios::UploadSink { queue, generation: 1, _section: section }
 /// }
 /// ```
 ///
@@ -208,35 +227,90 @@ impl Device {
 /// }
 /// ```
 ///
-/// This bounds what the sink hands out, not what a painter can do: a [`Painter`](crate::Painter)
-/// is trusted code, given the `wgpu::Device` (from which wgpu 31 recovers the queue with
-/// `Device::queue`). See the crate's documentation, "Trusted extensions".
+/// Its writes take `ext` handles, not wgpu objects, so a restricted painter writes the buffers
+/// it made with [`ext::Gpu`](engine_render::ext::Gpu) without ever holding a `wgpu::Buffer`:
+///
+/// ```compile_fail,E0277
+/// fn stage(sink: &engine_ios::UploadSink<'_>, buffer: &engine_render::wgpu::Buffer) {
+///     let _ = sink.write_buffer(buffer, 0, &[0; 4]);
+/// }
+/// ```
+///
+/// ```
+/// fn stage(sink: &engine_ios::UploadSink<'_>, buffer: &engine_render::ext::Buffer) {
+///     let _ = sink.write_buffer(buffer, 0, &[0; 4]);
+/// }
+/// ```
 pub struct UploadSink<'a> {
     queue: &'a wgpu::Queue,
+    generation: u64,
+    /// The device's reused staging queue ([`Device`]'s `scratch`).
+    scratch: &'a Mutex<engine_render::UploadQueue>,
     _section: &'a Section<'a>,
 }
 
 impl std::fmt::Debug for UploadSink<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UploadSink").finish_non_exhaustive()
+        f.debug_struct("UploadSink")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
     }
 }
 
 impl UploadSink<'_> {
-    /// Stages a write of `data` to `buffer` at `offset`, as [`wgpu::Queue::write_buffer`].
-    pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
-        self.queue.write_buffer(buffer, offset, data);
+    /// The generation of the device the sink writes to ([`engine_render::ext::Gpu::generation`]).
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
-    /// Stages a write to a texture, as [`wgpu::Queue::write_texture`].
+    /// Writes what `body` stages, at once, as [`engine_render::ext::Staging`] checks it. The
+    /// writes go through the device's reused queue, which is empty again when this returns:
+    /// `body` stages all or nothing (a refused write stages nothing), and what it staged is
+    /// flushed here. `body` runs no application code (callers convert their arguments first),
+    /// so the lock is never taken twice.
+    fn stage(
+        &self,
+        body: impl FnOnce(
+            &mut engine_render::ext::Staging<'_>,
+        ) -> Result<(), engine_render::RenderError>,
+    ) -> Result<(), engine_render::RenderError> {
+        let mut uploads = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        let staged = body(&mut uploads.staging(self.generation));
+        // Also after a refusal: performs nothing then, and leaves the queue empty either way.
+        uploads.flush(self.queue);
+        staged
+    }
+
+    /// Writes `data` to `buffer` at `offset`, as [`engine_render::ext::Staging::stage_buffer`]
+    /// checks it. A buffer of an earlier device, a buffer without
+    /// [`wgpu::BufferUsages::COPY_DST`], a write past its end
+    /// ([`RenderError::Extension`](engine_render::RenderError::Extension)) or an offset or length
+    /// that is not a multiple of 4 ([`RenderError::Unaligned`](engine_render::RenderError::Unaligned))
+    /// is refused, and nothing is written.
+    pub fn write_buffer<'b>(
+        &self,
+        buffer: impl Into<engine_render::ext::BufferRef<'b>>,
+        offset: wgpu::BufferAddress,
+        data: &[u8],
+    ) -> Result<(), engine_render::RenderError> {
+        // Before the lock: a conversion the application implements must not run under it.
+        let buffer: engine_render::ext::BufferRef<'_> = buffer.into();
+        self.stage(|staging| staging.stage_buffer(buffer, offset, data))
+    }
+
+    /// Writes texel rows for `region` of `texture` (`bytes_per_row` is the row pitch of
+    /// `data`), as [`engine_render::ext::Staging::stage_texture`] checks it. A texture of an
+    /// earlier device, or a write it could not take, is refused
+    /// ([`RenderError::Extension`](engine_render::RenderError::Extension)) and nothing is
+    /// written.
     pub fn write_texture(
         &self,
-        texture: wgpu::TexelCopyTextureInfo<'_>,
+        texture: &engine_render::ext::Texture,
+        region: engine_render::TextureRegion,
+        bytes_per_row: u32,
         data: &[u8],
-        layout: wgpu::TexelCopyBufferLayout,
-        size: wgpu::Extent3d,
-    ) {
-        self.queue.write_texture(texture, data, layout, size);
+    ) -> Result<(), engine_render::RenderError> {
+        self.stage(|staging| staging.stage_texture(texture, region, bytes_per_row, data))
     }
 
     /// Performs every write staged in `uploads`, as [`UploadQueue::flush`], and returns what it
@@ -313,5 +387,169 @@ mod tests {
         assert_eq!(errors.reported(), Some(Reported::Error));
         let message = errors.message().expect("a description");
         assert!(!message.is_empty());
+    }
+
+    /// The sink's writes take `ext` handles and refuse, without a device error, a handle of
+    /// another device generation and a write the queue would reject. Skipped without an
+    /// adapter, unless `W3D_REQUIRE_GPU` is set.
+    #[test]
+    fn the_sink_refuses_what_the_queue_would_not_take() {
+        use engine_render::{ext, RenderError, TextureRegion};
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()));
+        let Ok(adapter) = adapter else {
+            assert!(
+                std::env::var_os("W3D_REQUIRE_GPU").is_none(),
+                "W3D_REQUIRE_GPU is set but there is no Metal adapter"
+            );
+            return;
+        };
+        // A compressed format, if the adapter has one: its writes must be block-aligned.
+        let compressed = [
+            (
+                wgpu::Features::TEXTURE_COMPRESSION_BC,
+                wgpu::TextureFormat::Bc1RgbaUnorm,
+            ),
+            (
+                wgpu::Features::TEXTURE_COMPRESSION_ETC2,
+                wgpu::TextureFormat::Etc2Rgb8Unorm,
+            ),
+        ]
+        .into_iter()
+        .find(|(feature, _)| adapter.features().contains(*feature));
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: compressed.map_or(wgpu::Features::empty(), |(feature, _)| feature),
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .expect("a device");
+        let errors = Arc::new(Errors::default());
+        errors.install(&device);
+        let (earlier, current) = (
+            engine_render::ext::next_generation(),
+            engine_render::ext::next_generation(),
+        );
+        let gate = crate::Gate::new();
+        let epoch = gate.open().expect("opened");
+        let section = gate.admit(epoch).expect("admitted");
+        let scratch = Mutex::default();
+        let sink = UploadSink {
+            queue: &queue,
+            generation: current,
+            scratch: &scratch,
+            _section: &section,
+        };
+        let buffer = |generation: u64, usage: wgpu::BufferUsages| {
+            ext::Gpu::new(&device, generation).create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sink test"),
+                size: 16,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let writable = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        let refused = |result: Result<(), RenderError>| {
+            matches!(
+                result,
+                Err(RenderError::Extension(_) | RenderError::Unaligned { .. })
+            )
+        };
+        assert_eq!(sink.generation(), current);
+        assert!(sink
+            .write_buffer(&buffer(current, writable), 0, &[7; 16])
+            .is_ok());
+        assert!(refused(sink.write_buffer(
+            &buffer(earlier, writable),
+            0,
+            &[7; 16]
+        )));
+        let read_only = buffer(current, wgpu::BufferUsages::UNIFORM);
+        assert!(refused(sink.write_buffer(&read_only, 0, &[7; 16])));
+        assert!(refused(sink.write_buffer(
+            &buffer(current, writable),
+            8,
+            &[7; 16]
+        )));
+        assert!(refused(sink.write_buffer(
+            &buffer(current, writable),
+            2,
+            &[7; 4]
+        )));
+        let texture = ext::Gpu::new(&device, current).create_texture(&wgpu::TextureDescriptor {
+            label: Some("sink test"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let region = |width: u32| TextureRegion {
+            mip_level: 0,
+            x: 0,
+            y: 0,
+            width,
+            height: 4,
+        };
+        assert!(sink
+            .write_texture(&texture, region(4), 16, &[1; 64])
+            .is_ok());
+        assert!(refused(sink.write_texture(
+            &texture,
+            region(8),
+            32,
+            &[1; 128]
+        )));
+        assert!(refused(sink.write_texture(
+            &texture,
+            region(4),
+            16,
+            &[1; 8]
+        )));
+        if let Some((_, format)) = compressed {
+            let texture =
+                ext::Gpu::new(&device, current).create_texture(&wgpu::TextureDescriptor {
+                    label: Some("sink test, compressed"),
+                    size: wgpu::Extent3d {
+                        width: 8,
+                        height: 8,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+            // A block and a half wide: wgpu would reject it, a fatal device error on the host.
+            let six = TextureRegion {
+                width: 6,
+                ..region(8)
+            };
+            assert!(refused(sink.write_texture(&texture, six, 16, &[0; 32])));
+            assert!(sink
+                .write_texture(&texture, region(8), 16, &[0; 32])
+                .is_ok());
+        }
+        // One reused queue for every write, empty between them.
+        let scratch = scratch.lock().expect("not poisoned");
+        assert_eq!(scratch.pending_bytes(), 0);
+        let calls = if compressed.is_some() { 10 } else { 8 };
+        assert_eq!(scratch.flush_count(), calls);
+        drop(scratch);
+        drop(section);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(errors.reported(), None, "{:?}", errors.message());
     }
 }

@@ -6,7 +6,7 @@ use engine_render::{
     UploadQueue,
 };
 
-use crate::painter::{PaintError, PaintTarget, Painter};
+use crate::painter::{PaintError, PaintFrame, Painter, TrustedPaint};
 use crate::scene_client::{scene_channel, SceneClient, SceneHooks, SceneInbox, ScenePainterConfig};
 use crate::time::Nanos;
 use crate::UploadSink;
@@ -61,7 +61,9 @@ pub const MAX_DEFERRED_BYTES: u64 = 256 << 20;
 ///   dropped frames.
 ///
 /// The painter publishes which of the client's commands the last admitted frame drew, so the UI
-/// thread can tell an idle scene ([`SceneClient::is_idle`]) without asking the render thread.
+/// thread can tell an idle scene ([`SceneClient::is_idle`]) without asking the render thread,
+/// and what each encoded frame ran ([`SceneClient::effective_features`]), cleared when it applies
+/// new render settings or frame hooks and when the device is lost.
 ///
 /// Frame hooks set with [`SceneClient::set_frame_hooks`] run in every frame it encodes, on the
 /// render thread; their stages ([`FrameHooks::stages`]) make the frame several command buffers,
@@ -164,6 +166,11 @@ impl ScenePainter {
         for (slot, value) in shared.passes.iter().zip(passes) {
             store(slot, u64::from(value));
         }
+        shared.publish_features(
+            self.renderer
+                .as_ref()
+                .and_then(Renderer::effective_features),
+        );
         if let Some(renderer) = &self.renderer {
             let counts = renderer.resource_counts();
             let values = [
@@ -188,6 +195,8 @@ impl ScenePainter {
         if let Some(settings) = self.inbox.take_render_settings() {
             if settings != self.settings {
                 self.redraw = true;
+                // The last frame's report is of other settings.
+                self.inbox.shared().publish_features(None);
             }
             self.settings = settings;
             if let Some(renderer) = &mut self.renderer {
@@ -198,6 +207,8 @@ impl ScenePainter {
             // The hooks replaced are dropped here, on the render thread.
             self.hooks = hooks;
             self.redraw = true;
+            // Hooks with an intermediate format change what the frame runs.
+            self.inbox.shared().publish_features(None);
         }
         if self.inbox.take_frame_request() {
             self.redraw = true;
@@ -242,7 +253,7 @@ impl ScenePainter {
 }
 
 impl Painter for ScenePainter {
-    fn device_ready(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) {
+    fn device_ready(&mut self, _: engine_render::ext::Gpu<'_>, _: wgpu::TextureFormat) {
         // The renderer is made, or re-made after a loss, by the next encode, with the device
         // that encode is given.
         self.redraw = true;
@@ -252,6 +263,8 @@ impl Painter for ScenePainter {
         if let Some(renderer) = &mut self.renderer {
             renderer.invalidate_device();
         }
+        // The next device may support other features.
+        self.inbox.shared().publish_features(None);
         if let Some(SceneHooks(hooks)) = &mut self.hooks {
             hooks.device_lost();
         }
@@ -290,27 +303,23 @@ impl Painter for ScenePainter {
         false
     }
 
-    fn encode(
-        &mut self,
-        device: &wgpu::Device,
-        target: &PaintTarget<'_>,
-    ) -> Result<wgpu::CommandBuffer, PaintError> {
-        let mut commands = Vec::with_capacity(1);
-        self.encode_all(device, target, &mut commands)?;
-        match (commands.pop(), commands.is_empty()) {
-            (Some(commands), true) => Ok(commands),
-            _ => Err(PaintError(
-                "the frame hooks record stages: the frame is several command buffers".into(),
-            )),
-        }
-    }
-
-    fn encode_all(
-        &mut self,
-        device: &wgpu::Device,
-        target: &PaintTarget<'_>,
-        commands: &mut Vec<wgpu::CommandBuffer>,
-    ) -> Result<(), PaintError> {
+    fn encode(&mut self, frame: &mut PaintFrame<'_>) -> Result<(), PaintError> {
+        let target = frame.target;
+        // SAFETY: the standard painter is host code of the trusted tier: it needs the device for
+        // `Renderer::encode_frame`. It keeps the contract of `PaintFrame::trusted`: the renderer
+        // only creates and drops resources and records command buffers, which are pushed to the
+        // frame's list here; every write is staged in `self.uploads` and performed by `upload`
+        // through the section's sink; nothing here submits, presents, writes the queue, polls,
+        // waits or maps, and the renderer is given no queue. What it keeps past the call is what
+        // the contract allows: the renderer's clone of the device (a reference count, which
+        // cannot drop the host's `ManuallyDrop` device) and the resources made on it, used by
+        // later calls on the render thread under the same contract, and let go of in
+        // `device_lost` (`Renderer::invalidate_device`).
+        let TrustedPaint {
+            device,
+            view,
+            commands,
+        } = unsafe { frame.trusted() };
         self.apply();
         let covered = self.inbox.received();
         let start = *self.start.get_or_insert(target.time);
@@ -320,7 +329,7 @@ impl Painter for ScenePainter {
             .get_or_insert_with(|| Renderer::new(device, settings));
         renderer.set_time(target.time.since(start) as f64 / 1e9);
         let frame = FrameTarget {
-            color_view: target.view,
+            color_view: view,
             format: target.format,
             width: target.width,
             height: target.height,
@@ -356,6 +365,10 @@ impl Painter for ScenePainter {
                     // Dropped here, on the render thread; the frame without them follows.
                     self.hooks = None;
                     self.redraw = true;
+                    // The last report is of frames with these hooks: cleared, as for new
+                    // hooks. Another failed frame keeps it (settings, hooks and device are
+                    // those it describes), as `Renderer::effective_features` does.
+                    self.inbox.shared().publish_features(None);
                 }
                 let message = format!("encoding a frame: {error}");
                 self.report_encode_error(message.clone());
@@ -409,6 +422,9 @@ impl Painter for ScenePainter {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.invalidate_device();
                 }
+                // As for a device loss: the renderer starts over (and its hooks' device
+                // generation changes), so the last report describes none of what follows.
+                self.inbox.shared().publish_features(None);
                 self.inbox.report(format!(
                     "more than {limit} bytes of dropped frames: the scene is uploaded again"
                 ));
@@ -482,7 +498,7 @@ mod tests {
     }
 
     /// What an encoded frame that the host admitted leaves behind, without a device: the
-    /// bookkeeping of `encode_all` and `upload`.
+    /// bookkeeping of `encode` and `upload`.
     fn draw(painter: &mut ScenePainter) {
         painter.apply();
         painter.encoded = Some(Covered {
@@ -681,6 +697,164 @@ mod tests {
         painter.trim();
         assert_eq!(painter.uploads.flush_count(), 1, "the same queue, shrunk");
         assert!(painter.uploads.is_empty() && painter.deferred.is_empty());
+    }
+
+    #[test]
+    fn the_published_features_are_cleared_by_new_settings_hooks_and_device_loss() {
+        let (mut painter, mut client) = painter();
+        // What a frame publishes (`publish`), without a device.
+        let report = engine_render::EffectiveFeatures::unpack((1 << 63) | (4 << 28) | (4 << 36))
+            .expect("a report");
+        let publish =
+            |painter: &ScenePainter| painter.inbox.shared().publish_features(Some(report));
+        publish(&painter);
+        assert_eq!(client.effective_features(), Some(report));
+
+        // Equal settings keep it.
+        client.set_render_settings(painter.settings).unwrap();
+        painter.apply();
+        assert_eq!(client.effective_features(), Some(report));
+        // New ones clear it, once the render thread applies them.
+        let mut other = painter.settings;
+        other.depth_prepass = !other.depth_prepass;
+        client.set_render_settings(other).unwrap();
+        assert_eq!(client.effective_features(), Some(report), "not applied yet");
+        painter.apply();
+        assert_eq!(client.effective_features(), None);
+
+        publish(&painter);
+        client.set_frame_hooks(None);
+        painter.apply();
+        assert_eq!(client.effective_features(), None, "new hooks");
+
+        publish(&painter);
+        painter.device_lost();
+        assert_eq!(client.effective_features(), None, "a lost device");
+    }
+
+    /// A Metal device for the tests that need one; `None` (skipped) without an adapter, unless
+    /// `W3D_REQUIRE_GPU` is set.
+    fn metal() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()));
+        let Ok(adapter) = adapter else {
+            assert!(
+                std::env::var_os("W3D_REQUIRE_GPU").is_none(),
+                "W3D_REQUIRE_GPU is set but there is no Metal adapter"
+            );
+            return None;
+        };
+        Some(
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("a device"),
+        )
+    }
+
+    fn some_report() -> engine_render::EffectiveFeatures {
+        engine_render::EffectiveFeatures::unpack((1 << 63) | (4 << 28) | (4 << 36))
+            .expect("a report")
+    }
+
+    /// Hooks whose stage fails: the frame fails with `RenderError::Hook` and the painter drops
+    /// them.
+    struct FailingHooks;
+
+    impl engine_render::FrameHooks for FailingHooks {
+        fn stages(&mut self) -> engine_render::FrameStages {
+            engine_render::FrameStages::NONE.with(engine_render::FrameStage::AfterMainPass)
+        }
+
+        fn encode_stage(
+            &mut self,
+            _: engine_render::FrameStage,
+            _: &mut engine_render::FrameContext<'_>,
+        ) -> Result<(), String> {
+            Err("refused on purpose".to_owned())
+        }
+    }
+
+    /// A report of frames with hooks that a failure drops is cleared with them, as new hooks
+    /// clear it. Skipped without a Metal adapter, unless `W3D_REQUIRE_GPU` is set.
+    #[test]
+    fn hooks_dropped_after_their_error_clear_the_published_features() {
+        let Some((device, _queue)) = metal() else {
+            return;
+        };
+        let (mut painter, mut client) = painter();
+        client.set_frame_hooks(Some(Box::new(FailingHooks)));
+        painter.apply();
+        // A frame with these hooks was reported.
+        painter.inbox.shared().publish_features(Some(some_report()));
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("drawable"),
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&Default::default());
+        let mut commands = Vec::new();
+        let mut frame = PaintFrame::new(
+            &device,
+            engine_render::ext::next_generation(),
+            &view,
+            format,
+            (8, 8),
+            1.0,
+            Nanos(1),
+            &mut commands,
+        );
+        let failed = painter.encode(&mut frame);
+        assert!(
+            failed
+                .as_ref()
+                .is_err_and(|e| e.0.contains("refused on purpose")),
+            "{failed:?}"
+        );
+        assert!(painter.hooks.is_none(), "dropped");
+        assert_eq!(client.effective_features(), None);
+    }
+
+    /// Dropped frames over the limit are given up and the renderer starts over, as after a
+    /// device loss: the report is cleared. Skipped without a Metal adapter, unless
+    /// `W3D_REQUIRE_GPU` is set.
+    #[test]
+    fn discarded_dropped_frames_clear_the_published_features() {
+        let Some((device, _queue)) = metal() else {
+            return;
+        };
+        let (mut painter, client) = painter();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("staged"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        painter
+            .uploads
+            .stage_buffer(&buffer, 0, &[0; 16])
+            .expect("staged");
+        painter.set_deferred_limit(0);
+        painter.inbox.shared().publish_features(Some(some_report()));
+        painter.frame_dropped();
+        assert!(painter.deferred.is_empty(), "discarded");
+        assert_eq!(client.effective_features(), None);
+        assert!(client
+            .poll_error()
+            .is_some_and(|e| e.contains("uploaded again")));
     }
 
     #[test]

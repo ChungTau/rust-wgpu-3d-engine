@@ -126,6 +126,23 @@ func matrix(_ tuple: (Float, Float, Float, Float, Float, Float, Float, Float,
 /// Breaking these defeats what keeps GPU work from running in the background and surfaces from
 /// being freed while in use. The engine checks after every stage that its command buffer was not
 /// enqueued.
+///
+/// ## Trust tier
+///
+/// Native hooks are the trusted tier of the engine's extensions. They receive the `MTLDevice`
+/// and Metal encoders, and a device can make command queues of its own: nothing the library does
+/// can prevent that, so the rules above are a contract the hooks keep, not a sandbox. The
+/// extension tiers of the Swift and C APIs:
+///
+/// - Restricted: the scene API (meshes, textures, buffers, WGSL shaders validated before the
+///   call returns, materials, nodes, lights). It never hands out a device, a command queue or
+///   any object that leads to one. An application that installs no native hooks stays in this
+///   tier; there is no restricted hook in Swift or C.
+/// - Trusted: native hooks (``Engine/setNativeHooks(_:)``), present only with
+///   ``LibraryCapabilities/nativeMetal``.
+/// - Trusted input: shaders with an MSL fragment stage
+///   (``Engine/makeShader(wgsl:mslFragment:name:)``). They receive no queue, but their Metal
+///   Shading Language reaches Metal unchecked, under the safety contract of that function.
 public protocol NativeMetalHooks: AnyObject, Sendable {
     /// The stages to encode this frame.
     func stages() -> NativeStages
@@ -162,7 +179,8 @@ extension Engine {
     /// Experimental: installs native Metal work into every frame; nil removes it. The hooks
     /// replaced or removed are released on the render thread after their last call (or on the
     /// main thread, when the engine is released before any view of it opened a surface). A stage
-    /// that fails removes its hooks.
+    /// that fails removes its hooks. Hooks are trusted code (see "Trust tier" in
+    /// ``NativeMetalHooks``).
     public func setNativeHooks(_ hooks: (any NativeMetalHooks)?) throws {
         guard let hooks else {
             try check(w3d_engine_set_native_hooks(rawHandle, nil))

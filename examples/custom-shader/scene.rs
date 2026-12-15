@@ -16,6 +16,10 @@
 //!   sRGB and non-sRGB outputs itself and keeps its bind group until the
 //!   scene colour view changes.
 //!
+//! The hooks are restricted extension code: they use only the opaque
+//! handles of [`engine_render::ext`] (no wgpu object, no trusted opt-in),
+//! so they cannot reach the device or its queue.
+//!
 //! The hooks own their switches; key presses reach them through
 //! [`Engine::hooks_mut`], which also requests the frame that shows the
 //! change.
@@ -23,6 +27,7 @@
 use bytemuck::{Pod, Zeroable};
 use engine_core::glam::Vec3;
 use engine_core::{Camera, Color, MeshBuilder, MeshData, OrbitController, VertexFormat};
+use engine_render::ext::{self, BindEntry};
 use engine_render::shader::SHADER_PRELUDE;
 use engine_render::{
     wgpu, BufferHandle, ComputeTask, Engine, FrameContext, FrameHooks, FullscreenPass,
@@ -160,9 +165,9 @@ pub fn field_mesh() -> Result<MeshData, ExampleError> {
 }
 
 /// The frame hooks: the compute pass before and the post-processing pass
-/// after the main pass, plus their switches. They own device objects,
+/// after the main pass, plus their switches. They own GPU resources,
 /// created lazily from the frame context and re-created when the device
-/// changes (device loss).
+/// generation changes (device loss).
 pub struct FieldHooks {
     /// Post-processing on/off (`V`).
     pub post: bool,
@@ -171,10 +176,10 @@ pub struct FieldHooks {
     pub compute: bool,
     table: BufferHandle,
     lift: BufferHandle,
-    device: Option<wgpu::Device>,
+    generation: Option<u64>,
     compute_task: Option<ComputeTask>,
     post_pass: Option<FullscreenPass>,
-    sampler: Option<wgpu::Sampler>,
+    sampler: Option<ext::Sampler>,
     failed: bool,
 }
 
@@ -186,7 +191,7 @@ impl FieldHooks {
             compute: true,
             table,
             lift,
-            device: None,
+            generation: None,
             compute_task: None,
             post_pass: None,
             sampler: None,
@@ -207,11 +212,11 @@ impl FieldHooks {
         self.failed = true;
     }
 
-    /// Drops every device object if `device` is not the one they were
-    /// made with.
-    fn use_device(&mut self, device: &wgpu::Device) {
-        if self.device.as_ref() != Some(device) {
-            self.device = Some(device.clone());
+    /// Drops every GPU resource if `gpu` is not of the device generation
+    /// they were made with.
+    fn use_device(&mut self, gpu: ext::Gpu<'_>) {
+        if self.generation != Some(gpu.generation()) {
+            self.generation = Some(gpu.generation());
             self.compute_task = None;
             self.post_pass = None;
             self.sampler = None;
@@ -230,12 +235,12 @@ impl FrameHooks for FieldHooks {
     }
 
     fn before_main_pass(&mut self, ctx: &mut FrameContext<'_>) {
-        self.use_device(ctx.device);
+        self.use_device(ctx.gpu);
         if !self.compute {
             return;
         }
         if self.compute_task.is_none() {
-            match ComputeTask::new(ctx.device, "lift", LIFT_WGSL, "update_lift", None) {
+            match ComputeTask::new(ctx.gpu, "lift", LIFT_WGSL, "update_lift", None) {
                 Ok(task) => self.compute_task = Some(task),
                 Err(e) => return self.report("compute pipeline", &e),
             }
@@ -247,22 +252,20 @@ impl FrameHooks for FieldHooks {
         ) else {
             return;
         };
-        let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lift"),
-            layout: &task.bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: table.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: lift.as_entire_binding(),
-                },
-            ],
-        });
+        let group = match ctx.gpu.create_bind_group(
+            Some("lift"),
+            &task.bind_group_layout(0),
+            &[BindEntry::buffer(0, table), BindEntry::buffer(1, lift)],
+        ) {
+            Ok(group) => group,
+            Err(e) => return self.report("compute bind group", &e),
+        };
         let tiles = TILES * TILES;
-        task.dispatch(ctx.encoder, &[&group], [tiles.div_ceil(64), 1, 1]);
+        task.dispatch(
+            &mut ctx.encoder,
+            &[(&group).into()],
+            [tiles.div_ceil(64), 1, 1],
+        );
     }
 
     fn after_main_pass(&mut self, ctx: &mut FrameContext<'_>) {
@@ -272,7 +275,7 @@ impl FrameHooks for FieldHooks {
         if ctx.scene_color_format != SCENE_COLOR_FORMAT {
             return;
         }
-        self.use_device(ctx.device);
+        self.use_device(ctx.gpu);
         if self.post_pass.is_none() {
             // Any output format: the pass makes a pipeline per format and
             // applies the sRGB encode where the format needs it.
@@ -284,13 +287,13 @@ impl FrameHooks for FieldHooks {
                 blend: None,
                 bind_group_layouts: None,
             };
-            match FullscreenPass::new(ctx.device, &desc) {
+            match FullscreenPass::new(ctx.gpu, &desc) {
                 Ok(pass) => self.post_pass = Some(pass),
                 Err(e) => return self.report("post-processing pipeline", &e),
             }
         }
         let sampler = self.sampler.get_or_insert_with(|| {
-            ctx.device.create_sampler(&wgpu::SamplerDescriptor {
+            ctx.gpu.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("grade"),
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
@@ -300,28 +303,23 @@ impl FrameHooks for FieldHooks {
         let Some(pass) = &mut self.post_pass else {
             return;
         };
-        let Some(layout) = pass.bind_group_layout(0).cloned() else {
+        let Some(layout) = pass.bind_group_layout(0) else {
             return self.report("post-processing pass", &"grade.wgsl binds no group 0");
         };
         // Re-created only when the scene colour view is (resize, device
         // loss, …), not every frame.
         let group = pass.bind_group(ctx.scene_color_generation, |_| {
-            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("grade"),
-                layout: &layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(ctx.scene_color),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    },
+            ctx.gpu.create_bind_group(
+                Some("grade"),
+                &layout,
+                &[
+                    BindEntry::texture_view(0, ctx.scene_color),
+                    BindEntry::sampler(1, sampler),
                 ],
-            })
+            )
         });
-        if let Err(e) = pass.draw_to_output(ctx, &[&group], None) {
+        let result = group.and_then(|group| pass.draw_to_output(ctx, &[(&group).into()], None));
+        if let Err(e) = result {
             self.report("post-processing pass", &e);
         }
     }

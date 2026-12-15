@@ -9,7 +9,7 @@ The engine ships three materials (unlit, Lambert-lit and metallic-roughness PBR)
 | Application storage buffers | Read-only tables in `@group(2)`, written from the CPU or by compute. |
 | Raw bind groups | A complete `@group(2)` you build yourself. |
 | MSL fragment stages (experimental, Metal) | Programmable blending: a fragment function that reads the colour already in the target. |
-| Frame hooks | Your own commands in the frame's encoder, before and after the main pass. |
+| Frame hooks | Your own commands in the frame's encoder, before and after the main pass, through the restricted `engine_render::ext` API (raw wgpu only with `unsafe`). |
 | `FullscreenPass` | Post-processing with a fullscreen triangle. |
 | `ComputeTask` | Compute dispatches. |
 
@@ -416,7 +416,7 @@ The iOS demo draws a lens this way: rings that alternate between a difference bl
 
 ## Raw bind groups
 
-When four read-only buffers are not enough (uniform buffers, textures of your own, write access), build `@group(2)` yourself:
+When four read-only buffers are not enough (uniform buffers, textures of your own, write access), build `@group(2)` yourself. This is owner code (it uses the `Engine`'s device), not hook code, and `RawBindGroup::new` takes the raw wgpu objects:
 
 ```rust
 use std::sync::Arc;
@@ -448,7 +448,7 @@ fn add_raw_material(engine: &mut Engine, shader: ShaderHandle) -> Result<(), Box
         layout: &layout,
         entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
     }));
-    let material = Material::custom(shader).with_raw_bind_group(RawBindGroup { layout, group });
+    let material = Material::custom(shader).with_raw_bind_group(RawBindGroup::new(layout, group));
     engine.scene_mut().add_material(material)?;
     Ok(())
 }
@@ -456,7 +456,7 @@ fn add_raw_material(engine: &mut Engine, shader: ShaderHandle) -> Result<(), Box
 
 The layout is part of the pipeline layout, so the shader's `@group(2)` declarations must match it. Unlike storage buffers, a raw bind group cannot be checked against its shader before drawing (sizes, binding types, device: wgpu does not expose what a bind group holds). If a frame that draws it fails validation, `encode` returns `RenderError::Validation` with no command buffer, and every raw-bind-group material that frame drew is reported (`SceneError::InvalidMaterial`) and skipped until it changes (it is quarantined: wgpu cannot say which draw failed), so the next frame draws the rest.
 
-A raw bind group is the one exception to the scene being CPU-only: it belongs to the device it was created on, and the scene keeps that device's objects alive until the material changes. After a device loss ([resource-lifecycle.md](resource-lifecycle.md#device-loss)) you must build new ones and assign them with `Scene::set_material`; `Engine::device_generation()` counts the recoveries (0 for the first device), so compare it with the generation you built them in. Until you do, the old layout is refused when the material's pipeline is made (`ShaderError::Device`) or, at the latest, when the frame is finished (one frame fails validation as above); the material is reported once and skipped, and the rest is drawn. Write to your buffers through the `UploadQueue` when you run inside a host that gates queue access (hooks receive it as `ctx.uploads`); calling `queue.write_buffer` yourself is only appropriate when you own the queue, as with `Engine` on a desktop. A material uses either `buffers` or a raw bind group, not both.
+A raw bind group is the one exception to the scene being CPU-only: it belongs to the device it was created on, and the scene keeps that device's objects alive until the material changes. After a device loss ([resource-lifecycle.md](resource-lifecycle.md#device-loss)) you must build new ones and assign them with `Scene::set_material`; `Engine::device_generation()` counts the recoveries (0 for the first device), so compare it with the generation you built them in. Until you do, the old layout is refused when the material's pipeline is made (`ShaderError::Device`) or, at the latest, when the frame is finished (one frame fails validation as above); the material is reported once and skipped, and the rest is drawn. `RawBindGroup`'s fields are private, so restricted hook code cannot take a wgpu object out of a material through `ctx.scene`. Write to your buffers through the engine's upload path when you run inside a host that gates queue access: hand the hooks an `ext` handle of the buffer (`engine.gpu().adopt_buffer(buffer.clone())`) and stage with `ctx.uploads.stage_buffer`; calling `queue.write_buffer` yourself is only appropriate when you own the queue, as with `Engine` on a desktop. A material uses either `buffers` or a raw bind group, not both.
 
 ## Frame hooks
 
@@ -475,14 +475,122 @@ pub trait FrameHooks: Any {
 }
 ```
 
-**Hooks are trusted code**, not a sandbox: the device they are given also gives them its queue (wgpu's `Device::queue`), so nothing stops a hook from writing or submitting outside the frame or keeping GPU objects past it. The rules below are a contract the hook keeps; a host's guarantees about what is submitted when (such as the Apple host's admission gate and its counters) assume it and do not cover a hook that breaks it. Code that must not have that power should use the scene API only. See [trusted extensions](architecture.md#trusted-extensions).
+### Restricted by default
 
-`FrameContext` gives a hook the device, the command encoder, the `UploadQueue`, the output view and format, the size, the scene colour view and format, the frame-globals bind group and its layout (for application pipelines that want the same globals), the scene, the time and frame index, and accessors for scene buffers, textures and vertex buffers. `scene_color_generation` identifies the scene colour view: equal values mean the same view (see [Post-processing](#post-processing-with-a-fullscreen-pass)).
+**A hook is given no wgpu object.** In wgpu 31 every wgpu object (a view, a bind group, an encoder, not only the device) leads back to its device and that device's queue in safe Rust, so a hook handed any of them could submit, write the queue or poll outside the frame, past a host's admission gate. `FrameContext` therefore hands out the opaque handles of `engine_render::ext` instead:
 
-Rules:
+| Field / method | Type | What for |
+|---|---|---|
+| `gpu` | `ext::Gpu` | Creates resources: `create_shader` (WGSL, validated on the CPU first), `create_buffer`, `create_texture` (and `Texture::create_view`), `create_sampler`, `create_bind_group_layout`, `create_bind_group`, `create_render_pipeline`, `create_compute_pipeline`; reads `features()`, `limits()` and `generation()`. |
+| `encoder` | `ext::Recorder` | Records into the frame's encoder (or a stage's): `render_pass(&ext::RenderPassDesc)`, `compute_pass(label)`, `copy_buffer_to_buffer`, `clear_buffer`, debug groups and markers. The passes set `ext` pipelines, bind groups, vertex and index buffers, viewport, scissor, blend constant and stencil reference, and draw or dispatch. |
+| `uploads` | `ext::Staging` | Stages writes: `stage_buffer(buffer, offset, data)`, `stage_texture(&texture, region, bytes_per_row, data)`. It can only add writes: it cannot flush, discard, defer or take what the engine staged. |
+| `output_view`, `scene_color` | `ext::TextureViewRef` | The final output and the main pass's colour target. |
+| `frame_globals`, `frame_globals_layout` | `ext::BindGroupRef`, `ext::BindGroupLayoutRef` | The frame globals (`@group(0)` of every material), for application pipelines that read them. |
+| `storage_buffer(h)`, `vertex_buffer(h)`, `texture_view(h)` | `ext::BufferRef`, `ext::TextureViewRef` | The GPU side of scene buffers, meshes and textures. |
+| `output_format`, `width`, `height`, `scene_color_format`, `scene_color_generation`, `scene`, `time_seconds`, `frame_index` | plain data, `&Scene` | As before. `scene_color_generation` identifies the scene colour view: equal values mean the same view (see [Post-processing](#post-processing-with-a-fullscreen-pass)). |
 
-- **Writes go through `ctx.uploads`**, never the queue. They are performed before the frame's command buffer executes.
-- **Create GPU objects lazily from `ctx.device`** on first use (as the example does), and recreate them if the device changes.
+Handles the hook creates are owned (`ext::Buffer`, `ext::Sampler`, `ext::RenderPipeline`, …; cloning one is cheap); engine resources are borrowed references (`ext::BufferRef`, …), made from a `&` of an owned handle with `into()`. `ext::BindEntry::buffer`, `texture_view` and `sampler` build bind group entries. None of them has a safe way to its wgpu object, and none is, or leads to, a device or a queue: a crate with `#![forbid(unsafe_code)]` cannot reach either through them, which compile-fail doctests check.
+
+A hook that draws a full-screen triangle over the output with a uniform it updates every frame, without `unsafe`:
+
+```rust
+use engine_render::ext::{self, BindEntry};
+use engine_render::{wgpu, FrameContext, FrameHooks, RenderError};
+
+struct Tint {
+    colour: [f32; 4],
+    generation: Option<u64>,
+    resources: Option<(ext::RenderPipeline, ext::Buffer, ext::BindGroup)>,
+}
+
+const TINT_WGSL: &str = "
+    @group(0) @binding(0) var<uniform> colour: vec4<f32>;
+    @vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+        let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+        return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+    }
+    @fragment fn fs_main() -> @location(0) vec4<f32> { return colour; }";
+
+fn build(gpu: ext::Gpu<'_>, format: wgpu::TextureFormat)
+    -> Result<(ext::RenderPipeline, ext::Buffer, ext::BindGroup), RenderError>
+{
+    let shader = gpu.create_shader("tint", TINT_WGSL)?;
+    let pipeline = gpu.create_render_pipeline(&ext::RenderPipelineDesc {
+        label: Some("tint"),
+        layouts: None, // derived from the shader
+        vertex: (&shader, "vs_main"),
+        fragment: Some((&shader, "fs_main")),
+        vertex_buffers: &[],
+        targets: &[Some(wgpu::ColorTargetState {
+            format,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        })],
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+    })?;
+    let colour = gpu.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("tint colour"),
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let group = gpu.create_bind_group(
+        Some("tint"),
+        &pipeline.bind_group_layout(0),
+        &[BindEntry::buffer(0, &colour)],
+    )?;
+    Ok((pipeline, colour, group))
+}
+
+impl FrameHooks for Tint {
+    fn after_main_pass(&mut self, ctx: &mut FrameContext<'_>) {
+        // Resources belong to one device: make them again when the generation changes.
+        if self.generation != Some(ctx.gpu.generation()) {
+            self.generation = Some(ctx.gpu.generation());
+            self.resources = build(ctx.gpu, ctx.output_format)
+                .inspect_err(|error| eprintln!("tint: {error}"))
+                .ok();
+        }
+        let Some((pipeline, colour, group)) = &self.resources else { return };
+        let bytes: Vec<u8> = self.colour.iter().flat_map(|c| c.to_ne_bytes()).collect();
+        if ctx.uploads.stage_buffer(colour, 0, &bytes).is_err() {
+            return;
+        }
+        let mut pass = ctx.encoder.render_pass(&ext::RenderPassDesc {
+            label: Some("tint"),
+            color: &[Some(ext::ColorAttachment {
+                view: ctx.output_view,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+```
+
+The pipeline is built for `ctx.output_format`; a hook whose output format can change keeps one per format, as `FullscreenPass` does.
+
+**Refused operations.** Every handle carries the generation of the device it was made on, and `ctx.gpu.generation()` is the current one (unique in the process; it changes with every new device). A handle of an earlier device, kept across device loss, is refused instead of reaching wgpu as a device mismatch (which would be a device error, fatal to the Apple host):
+
+- `Gpu::create_bind_group`, `create_render_pipeline` and `create_compute_pipeline` return `RenderError::Extension`; `FullscreenPass` and `ComputeTask` of an earlier device are refused the same way.
+- `Staging::stage_buffer` and `stage_texture` return `RenderError::Extension` and stage nothing. So do writes the queue would reject: out of bounds, into a buffer without `COPY_DST`, or into a texture that is not a single-sampled 2D colour texture with `COPY_DST`; a texture region that is empty, outside the mip, or whose origin or size is not a multiple of the format's block (4×4 texels for BC, ETC2 and most ASTC formats), or rows or data too short for it. Buffer offsets and lengths that are not multiples of 4 are `RenderError::Unaligned` (kept for `take_error` like the others).
+- A `Recorder` operation records nothing. Inside a pass, the refused operation ends the pass: the `ext::RenderPass` or `ext::ComputePass` records nothing more (`is_recording()` turns false), so no draw runs with half its state. A vertex or index buffer range outside the buffer ends the pass the same way, as do a vertex buffer without `VERTEX` or starting off a multiple of 4, an index buffer without `INDEX` or starting off a multiple of its index size, and a render pass of more than `ext::MAX_COLOR_ATTACHMENTS` colour attachments. An empty range (`n..n`, an empty mesh) is legal, as in wgpu. `copy_buffer_to_buffer` and `clear_buffer` are refused as wgpu would reject them: out of bounds, offsets or sizes off a multiple of 4, a copy onto its own source, a source without `COPY_SRC` or a destination without `COPY_DST`. Not checked: draw ranges against the bound buffers, a vertex slot against `max_vertex_buffers`, and the WebGL-only rule on copies involving index buffers.
+- Refusals are kept: `Recorder::take_error` and `Staging::take_error` return the first one since the last call (with a count of the rest). What the hook does not take, the renderer reports through `Renderer::take_errors` (`Engine::take_errors`) after the hook returns, and the frame is still produced.
+
+Invalid descriptors that are not about generations (a usage combination or a format the device does not allow) are still device errors: restricted is not a sandbox. A restricted hook can also panic or spend a lot of GPU time. What it cannot do is reach the engine's device or queue. It can still make a Metal command queue or a wgpu device of its own and wrap that device's objects with the safe `Gpu::adopt_*` (a device mismatch, a device error); the host does not police queues it does not own.
+
+**Not in the restricted API yet:** render bundles, indirect draws, query sets and timestamps, buffer mapping and readback, texture copies, mesh and ray-tracing pipelines, and immediates. Code that needs them takes the trusted tier below.
+
+### Rules
+
+- **Writes go through `ctx.uploads`**, never the queue. They are performed before the frame's command buffers execute.
+- **Create GPU objects lazily from `ctx.gpu`** on first use (as the example does), and create them again when `ctx.gpu.generation()` changes. `FullscreenPass::generation`, `ComputeTask::generation` and every handle's `generation()` say which device they belong to. Code that prepares resources for its hooks outside a frame uses `Engine::gpu()` (or `Renderer::gpu()`), whose generation the hooks share until the next device recovery.
 - **Hook state is invisible to the scene.** Changing it does not bump the scene revision. In on-demand mode, call `engine.request_frame()` after changing state a hook depends on, or change it through `Engine::hooks_mut`, which requests the frame itself.
 - **Installed hooks stay reachable by their type.** `FrameHooks` requires `Any`, so `Engine::hooks::<T>()` and `Engine::hooks_mut::<T>()` return the installed hooks if they are a `T` (otherwise `None`), and `Engine::take_hooks()` removes them and installs `NoHooks`. There is no need to share state through `Rc`/`Cell`:
 
@@ -501,11 +609,43 @@ Rules:
   }
   ```
 
-- **Device loss** drops the renderer's GPU objects but not yours; objects owned by hooks must be recreated by the application.
+- **Device loss** drops the renderer's GPU objects but not yours; objects owned by hooks must be recreated by the application (compare generations as above).
+
+### Trusted hooks: raw wgpu with `unsafe`
+
+When the restricted API lacks something, `unsafe { ctx.trusted() }` returns a `TrustedFrame`: the `wgpu::Device`, the frame's `wgpu::CommandEncoder` and `UploadQueue`, the output and scene colour views, the frame globals and their layout, and raw `storage_buffer`, `texture_view` and `vertex_buffer`. An `ext` handle's wgpu object is `unsafe { handle.as_raw() }`, and `ctx.gpu.adopt_buffer(raw)` (also `adopt_texture_view`, `adopt_bind_group`, `adopt_bind_group_layout`) wraps a raw object into a handle of the current generation, so trusted and restricted code can share resources.
+
+```rust
+struct Scratch {
+    buffer: Option<ext::Buffer>,
+}
+
+impl FrameHooks for Scratch {
+    fn before_main_pass(&mut self, ctx: &mut FrameContext<'_>) {
+        let gpu = ctx.gpu;
+        // SAFETY: creates a buffer and encodes into the frame's encoder only; never submits,
+        // presents, writes the queue, polls, waits or maps, and keeps no wgpu object past the
+        // call (the buffer is kept as an `ext::Buffer`).
+        let frame = unsafe { ctx.trusted() };
+        let buffer = self.buffer.get_or_insert_with(|| {
+            gpu.adopt_buffer(frame.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("scratch"),
+                size: 256,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }))
+        });
+        // SAFETY: as above.
+        frame.encoder.clear_buffer(unsafe { buffer.as_raw() }, 0, None);
+    }
+}
+```
+
+The contract (the `# Safety` section of `FrameContext::trusted`): with the objects, and with anything reached from them (`as_core`, `get_queue`, `as_hal`), only create and drop resources, encode into the encoder and stage writes in the upload queue; never submit, present, write the queue, poll, wait or map, during the call or later; keep no queue. The device (a clone, as `Renderer` keeps) and resources made on it may be kept past the call, to be used under the same contract in later hook calls only, and never after `FrameHooks::device_lost` or a change of `ctx.gpu.generation()`. **The host cannot check it.** A host's unsafe code (the Apple host's admission gate, its ledger, its `ManuallyDrop` device) relies on it, and work a trusted hook submits by itself is outside every guarantee the host makes ([extension tiers](architecture.md#extension-tiers)). `unsafe` is the opt-in on purpose: it is visible to `grep` and `cargo geiger`, and a crate with `#![forbid(unsafe_code)]` cannot take it. In this repository only the Apple host's `ScenePainter` and `NativeMetalHooks` (and tests of the trusted path) call `trusted()`; the `custom-shader` example needs no `unsafe`.
 
 ### Frame stages
 
-`before_main_pass` and `after_main_pass` record into the frame's one command encoder. Some work cannot share an encoder with wgpu's own commands: wgpu forbids raw (`as_hal_mut`) encoding on an encoder that wgpu calls have recorded into. For that, hooks name *stages* (`FrameStage::BeforeMainPass`, `AfterMainPass`, `AfterFrame`) in `stages()`, and `encode_stage` records each into an encoder of its own:
+`before_main_pass` and `after_main_pass` record into the frame's one command encoder. Some work cannot share an encoder with wgpu's own commands: wgpu forbids raw (`as_hal_mut`) encoding on an encoder that wgpu calls have recorded into (raw encoding is trusted code: it needs the encoder of `unsafe { ctx.trusted() }`). For that, hooks name *stages* (`FrameStage::BeforeMainPass`, `AfterMainPass`, `AfterFrame`) in `stages()`, and `encode_stage` records each into an encoder of its own:
 
 | Stage | Runs | Scene colour |
 |---|---|---|
@@ -582,7 +722,7 @@ The calls:
 - `stages`, `encode` and `frame_dropped` (`frameDropped`) run on the render thread, never on the main thread, while a frame is encoded.
 - `device_ready` (`deviceReady`) gives the `MTLDevice`, the pixel formats of the scene colour and output textures (on the iOS host the output is `BGRA8Unorm_sRGB`: write linear colour and the hardware encodes), and the device's capabilities: the highest Apple GPU family, and whether tile shaders and imageblocks are available (Apple GPU family 4 or later, not the simulator). It is called again when the device or a format changes, after `device_lost` (`deviceLost`) if the device changed. Build pipeline states here.
 - `encode` gets the stage, the size, the time and frame index, the camera's view and projection matrices, the scene colour and output textures (valid for that call), and a `NativePass` that hands out render, compute and blit encoders on the stage's command buffer. Asking for an encoder ends the previous one; the engine ends the last. Returning an error (`false`) drops the frame, removes the hooks and queues the error. A stage that fails or panics with an encoder open has it ended by the engine (a panic is caught by the render thread and poisons the host, as for any painter panic); the pass is lent for the stage only, and taken back also on unwind.
-- Native stages are trusted code like frame hooks: the `MTLDevice` they are given can make a command queue of its own, which the host cannot stop, and work submitted that way is outside its guarantees ([trusted extensions](architecture.md#trusted-extensions)).
+- Native stages are trusted code, like hooks that call `trusted()` (`NativeMetal` is an `unsafe trait`, and `NativeMetalHooks` calls `trusted()` for it): the `MTLDevice` they are given can make a command queue of its own, which the host cannot stop, and work submitted that way is outside its guarantees ([extension tiers](architecture.md#extension-tiers)). C and Swift have no restricted hook; an application that installs no native hooks stays restricted.
 
 The contract, which nothing but the last point can check:
 
@@ -701,11 +841,13 @@ If `intermediate_format` returns `Some(format)`, the main pass renders (and reso
 `FullscreenPass` draws one triangle over the target with your fragment shader. Before your source, the pass prepends `FULLSCREEN_VERTEX_WGSL` (the vertex entry point `vs_fullscreen` and the input struct `FullscreenVertex { position, uv }`, with `uv` in 0..1 and its origin at the top-left) and `FULLSCREEN_OUTPUT_WGSL` (the output helpers below).
 
 ```rust
-use engine_render::{wgpu, FullscreenPass, FullscreenPassDesc};
+use engine_render::ext::{self, BindEntry};
+use engine_render::{wgpu, FrameContext, FrameHooks, FullscreenPass, FullscreenPassDesc};
 
+#[derive(Default)]
 struct Invert {
     pass: Option<FullscreenPass>,
-    sampler: Option<wgpu::Sampler>,
+    sampler: Option<ext::Sampler>,
 }
 
 impl FrameHooks for Invert {
@@ -714,6 +856,10 @@ impl FrameHooks for Invert {
     }
 
     fn after_main_pass(&mut self, ctx: &mut FrameContext<'_>) {
+        // A pass and a sampler belong to one device: start again after device loss.
+        if self.pass.as_ref().is_some_and(|pass| pass.generation() != ctx.gpu.generation()) {
+            *self = Self::default();
+        }
         if self.pass.is_none() {
             let desc = FullscreenPassDesc {
                 label: "invert",
@@ -730,46 +876,47 @@ impl FrameHooks for Invert {
                 blend: None,
                 bind_group_layouts: None,
             };
-            self.pass = FullscreenPass::new(ctx.device, &desc).ok();
+            self.pass = FullscreenPass::new(ctx.gpu, &desc).ok();
         }
         let Some(pass) = &mut self.pass else { return };
-        let Some(layout) = pass.bind_group_layout(0).cloned() else { return };
+        let Some(layout) = pass.bind_group_layout(0) else { return };
         let sampler = self
             .sampler
-            .get_or_insert_with(|| ctx.device.create_sampler(&wgpu::SamplerDescriptor::default()));
+            .get_or_insert_with(|| ctx.gpu.create_sampler(&wgpu::SamplerDescriptor::default()));
         // Re-created only when the scene colour view changes.
         let group = pass.bind_group(ctx.scene_color_generation, |_| {
-            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("invert"),
-                layout: &layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(ctx.scene_color) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            ctx.gpu.create_bind_group(
+                Some("invert"),
+                &layout,
+                &[
+                    BindEntry::texture_view(0, ctx.scene_color),
+                    BindEntry::sampler(1, sampler),
                 ],
-            })
+            )
         });
-        if let Err(error) = pass.draw_to_output(ctx, &[&group], None) {
+        let drawn = group.and_then(|group| pass.draw_to_output(ctx, &[(&group).into()], None));
+        if let Err(error) = drawn {
             eprintln!("invert pass failed: {error}");
         }
     }
 }
 
-engine.set_hooks(Box::new(Invert { pass: None, sampler: None }));
+engine.set_hooks(Box::new(Invert::default()));
 ```
 
 **The pass owns sRGB output encoding.** The built-in material shaders call `encode_output`, which reads a frame-globals flag. A `FullscreenPass` has its own mechanism: it defines `const FULLSCREEN_ENCODE_SRGB: bool` per target format and provides `fullscreen_output(color: vec4<f32>) -> vec4<f32>` (and `fullscreen_linear_to_srgb`). The constant is `true` for `Rgba8Unorm`, `Bgra8Unorm` and `Rgb10a2Unorm` targets (the same rule as the built-in shaders, `engine_render::needs_manual_srgb`) and `false` for sRGB and float targets. A fragment shader that returns `fullscreen_output(linear_colour)` writes correct colours to every target, and the pass keeps one pipeline per output format, created the first time it draws into that format. The application generates no shader variants and does not rebuild the pass when the output format changes. A shader that returns its colour without `fullscreen_output` writes it unchanged, which is correct only for targets that need no encoding (sRGB or float formats). The scene colour read from the intermediate texture is linear. When the renderer's tone mapping is on (`RenderSettings::tone_mapping`) and the hooks request no intermediate format, `ctx.scene_color` is the renderer's `Rgba16Float` scene colour and the output already holds the tone-mapped image when `after_main_pass` runs. Hooks that do request an intermediate format own the output and get no tone mapping from the renderer; `engine_render::TONE_MAPPING_WGSL` provides the renderer's curves (`tone_map(color, tone_operator)` with `ToneMapping::wgsl_operator`) for their own pass.
 
-**Bind groups.** `FullscreenPass::bind_group(key, create)` caches one bind group under a `u64` key and calls `create` (which receives the pass) only when the key differs from the cached one; `bind_groups_created()` counts the creations. `FrameContext::scene_color_generation` is the key for groups that bind `ctx.scene_color`: it changes whenever the engine re-creates the intermediate texture (first use, resize, change of intermediate format or sample count, `Renderer::trim`, device loss), and it never repeats for a different view. When `intermediate_format` returns `None` the main pass renders straight into the caller's target, whose view the renderer cannot track (a surface hands out a new texture every frame), so the generation changes on every such frame and a cached group is re-created each time. A hook that wants a stable key should use an intermediate format.
+**Bind groups.** `FullscreenPass::bind_group(key, create)` caches one bind group under a `u64` key and calls `create` (which receives the pass and returns a `Result<ext::BindGroup, E>`) only when the key differs from the cached one; an error is returned and caches nothing. It returns the group (an `ext::BindGroup`, cheap to clone); pass it to `draw` as `&[(&group).into()]`. `bind_groups_created()` counts the creations. `FrameContext::scene_color_generation` is the key for groups that bind `ctx.scene_color`: it changes whenever the engine re-creates the intermediate texture (first use, resize, change of intermediate format or sample count, `Renderer::trim`, device loss), and it never repeats for a different view. When `intermediate_format` returns `None` the main pass renders straight into the caller's target, whose view the renderer cannot track (a surface hands out a new texture every frame), so the generation changes on every such frame and a cached group is re-created each time. A hook that wants a stable key should use an intermediate format.
 
-**Drawing.** `FullscreenPass::draw_to_output(ctx, groups, clear)` draws into `ctx.output_view` in `ctx.output_format`. For another target use `draw(device, encoder, view, format, groups, clear)`, whose `format` is the target's format; `clear` is `Some(colour)` to clear first and `None` to load. Both return `Result<(), ShaderError>`: a pipeline the device rejects for a format is reported there, and not retried. `prepare(device, format)` creates a format's pipeline ahead of time; `formats()` and `pipeline(format)` inspect what exists. `bind_group_layout(index)` returns `None` past the last group.
+**Drawing.** `FullscreenPass::draw_to_output(ctx, groups, clear)` draws into `ctx.output_view` in `ctx.output_format`. For another target use `draw(gpu, &mut recorder, view, format, groups, clear)` with an `ext::TextureViewRef` (for example `(&texture_view).into()` of a texture the hook made) whose `format` is the target's format; `clear` is `Some(colour)` to clear first and `None` to load. Both return `Result<(), RenderError>`: a pipeline the device rejects for a format is reported there (`RenderError::Shader`), and not retried; a pass, target or bind group of an earlier device is refused (`RenderError::Extension`) and nothing is recorded. `prepare(gpu, format)` creates a format's pipeline ahead of time and `formats()` lists the formats that have one (the raw pipelines are not handed out). `bind_group_layout(index)` returns an `ext::BindGroupLayout`, `None` past the last group.
 
 **Layouts.** With `bind_group_layouts: None`, the pass derives the layouts from the fragment shader (fragment visibility; a float texture that is sampled with a sampler is filterable, one that is only loaded is not). Derivation does not support storage textures or external textures: pass explicit layouts in `FullscreenPassDesc::bind_group_layouts` for those (for example one that includes `FrameContext::frame_globals_layout`).
 
-`FullscreenPass::new` validates the WGSL on the CPU and returns a `ShaderError` for invalid shaders or pipelines the device rejects for `desc.format`. A pass belongs to the device it was created on; create a new one after device loss.
+`FullscreenPass::new(gpu, &desc)` validates the WGSL on the CPU and returns `RenderError::Shader` for invalid shaders or pipelines the device rejects for `desc.format` (and `RenderError::Extension` for layouts of an earlier device). A pass belongs to the device generation it was created with (`FullscreenPass::generation`); create a new one when `ctx.gpu.generation()` differs, as above.
 
 ## Compute tasks
 
-`ComputeTask::new(device, label, wgsl, entry_point, None)` validates the WGSL and creates a compute pipeline (`None` derives the bind group layouts from the shader). `dispatch(encoder, &[&bind_group], [x, y, z])` records one compute pass.
+`ComputeTask::new(gpu, label, wgsl, entry_point, None)` validates the WGSL and creates a compute pipeline (`None` derives the bind group layouts from the shader; `Some(&[layout_ref, ..])` gives them), returning `RenderError::Shader` if either fails. `bind_group_layout(index)` returns an `ext::BindGroupLayout`, and `dispatch(&mut ctx.encoder, &[(&group).into()], [x, y, z])` records one compute pass; a task or group of an earlier device records nothing and leaves a `RenderError::Extension` in the recorder. Like a `FullscreenPass`, a task belongs to one device generation (`ComputeTask::generation`).
 
 Dispatching from `before_main_pass` puts the work in the same encoder, ahead of the main pass, so the main pass sees the results. This is the pattern of the example:
 
@@ -777,21 +924,21 @@ Dispatching from `before_main_pass` puts the work in the same encoder, ahead of 
 fn before_main_pass(&mut self, ctx: &mut FrameContext<'_>) {
     let (Some(task), Some(table), Some(lift)) = (
         &self.compute,
-        ctx.storage_buffer(self.table), // BufferHandle -> wgpu::Buffer
+        ctx.storage_buffer(self.table), // BufferHandle -> ext::BufferRef
         ctx.storage_buffer(self.lift),
     ) else {
         return;
     };
-    let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("lift"),
-        layout: &task.bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: table.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: lift.as_entire_binding() },
-        ],
-    });
+    let group = match ctx.gpu.create_bind_group(
+        Some("lift"),
+        &task.bind_group_layout(0),
+        &[BindEntry::buffer(0, table), BindEntry::buffer(1, lift)],
+    ) {
+        Ok(group) => group,
+        Err(error) => return eprintln!("lift bind group: {error}"),
+    };
     let tiles: u32 = 64; // one invocation per tile, 64 per workgroup (the example: TILES * TILES)
-    task.dispatch(ctx.encoder, &[&group], [tiles.div_ceil(64), 1, 1]);
+    task.dispatch(&mut ctx.encoder, &[(&group).into()], [tiles.div_ceil(64), 1, 1]);
 }
 ```
 
@@ -816,4 +963,4 @@ Compute requires a device with compute support; `GpuContext::capabilities().comp
 4. **Compute pass.** `lift.wgsl` runs as a `ComputeTask` in `before_main_pass`. It reads the table and writes a second storage buffer (`@group(2) @binding(1)` in the material, one `vec4` per tile: lift and glow). The vertex shader reads it through the `tile` attribute, so the same frame's draw uses the compute result.
 5. **Post-processing.** `grade.wgsl` (colour grading and a vignette) runs as a `FullscreenPass` in `after_main_pass`. While post-processing is on, `intermediate_format` returns `Rgba16Float`, and the main pass renders into that engine-owned intermediate. The shader returns `fullscreen_output(...)`, so the pass handles the sRGB encoding for whatever output format it draws into; its bind group is cached under `ctx.scene_color_generation`.
 
-The hooks (`FieldHooks`) own their toggles. The key handlers change them through `engine.hooks_mut::<FieldHooks>()`, which also requests the frame that shows the change. The hooks create the compute task and fullscreen pass lazily from `ctx.device`, re-create them if the device changes, and fall back to doing nothing (after printing one error) if creation fails.
+The hooks (`FieldHooks`) own their toggles. The key handlers change them through `engine.hooks_mut::<FieldHooks>()`, which also requests the frame that shows the change. The hooks create the compute task, the fullscreen pass and the sampler lazily from `ctx.gpu`, re-create them when `ctx.gpu.generation()` changes, and fall back to doing nothing (after printing one error) if creation fails. They are restricted code: the example uses only `engine_render::ext` and contains no `unsafe`.

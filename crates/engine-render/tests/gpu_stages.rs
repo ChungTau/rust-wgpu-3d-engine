@@ -6,6 +6,7 @@
 mod common;
 
 use common::*;
+use engine_render::ext::{ColorAttachment, RenderPassDesc};
 use engine_render::prelude::*;
 use engine_render::{FrameContext, FrameHooks, FrameStage, FrameStages, UploadQueue};
 
@@ -52,22 +53,19 @@ impl FrameHooks for Clears {
             FrameStage::AfterFrame => ctx.output_view,
             _ => ctx.scene_color,
         };
-        let pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let pass = ctx.encoder.render_pass(&RenderPassDesc {
             label: Some("stage clear"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color: &[Some(ColorAttachment {
                 view,
-                depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(clear_value(stage).0),
                     store: wgpu::StoreOp::Store,
                 },
             })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
+            depth_stencil: None,
         });
+        assert!(pass.is_recording());
         drop(pass);
         Ok(())
     }

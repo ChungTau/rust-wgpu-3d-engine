@@ -4,6 +4,7 @@ mod batches;
 mod bloom;
 mod draws;
 mod encode;
+mod features;
 mod ibl;
 mod light_tiles;
 mod lights;
@@ -29,6 +30,7 @@ use std::sync::Arc;
 
 use crate::draw_list::DrawItem;
 use crate::error::RenderError;
+use crate::ext;
 #[cfg(doc)]
 use crate::hooks::FrameContext;
 #[cfg(doc)]
@@ -41,6 +43,7 @@ use crate::upload::UploadQueue;
 
 pub use bloom::MAX_BLOOM_LEVELS;
 pub use encode::{needs_manual_srgb, EncodedFrame, EncodedFrames};
+pub use features::{EffectiveFeatures, FeatureStatus, RenderFeatures};
 pub(crate) use mirrors::Mirrors;
 pub use settings::RenderSettings;
 pub use stats::{RenderStats, ResourceCounts};
@@ -91,6 +94,9 @@ struct PendingBatch {
 pub struct Renderer {
     settings: RenderSettings,
     device: Option<wgpu::Device>,
+    /// The generation of the device the renderer uses or will use next
+    /// ([`ext::next_generation`]): stamped on everything its hooks get.
+    device_generation: u64,
     core: Option<Core>,
     mirrors: Mirrors,
     pipelines: Pipelines,
@@ -168,6 +174,9 @@ pub struct Renderer {
     next_group3_id: u64,
     /// Shadow casters of the frame being encoded (reused allocation).
     shadow_draws: Vec<shadows::ShadowDraw>,
+    /// What the last encoded frame ran ([`Renderer::effective_features`]),
+    /// until the settings or the device change.
+    effective_features: Option<EffectiveFeatures>,
 }
 
 impl std::fmt::Debug for Renderer {
@@ -188,6 +197,7 @@ impl Renderer {
         Self {
             settings,
             device: Some(device.clone()),
+            device_generation: ext::next_generation(),
             core: None,
             mirrors: Mirrors::default(),
             pipelines: Pipelines::default(),
@@ -229,6 +239,7 @@ impl Renderer {
             group3: None,
             next_group3_id: 0,
             shadow_draws: Vec::new(),
+            effective_features: None,
         }
     }
 
@@ -238,9 +249,45 @@ impl Renderer {
     }
 
     /// Changes the settings (attachments and pipelines are re-created
-    /// lazily as needed).
+    /// lazily as needed). New settings clear
+    /// [`Renderer::effective_features`] until the next encoded frame.
     pub fn set_settings(&mut self, settings: RenderSettings) {
+        if settings != self.settings {
+            self.effective_features = None;
+        }
         self.settings = settings;
+    }
+
+    /// What the last encoded frame ran: for each optional feature whether it
+    /// was in effect, and if not although requested, why
+    /// ([`FeatureStatus`]); and the MSAA sample count requested and in use.
+    ///
+    /// The renderer decides the frame's passes from this same value, so it
+    /// is exactly what was encoded. It is resolved at the start of each
+    /// [`Renderer::encode_frame`] (or [`Renderer::encode`]) from the
+    /// settings, the scene (ambient occlusion and bloom), the hooks'
+    /// intermediate format and what the build and the device support, and
+    /// kept once the frame is encoded; a failed encode keeps the previous
+    /// value.
+    ///
+    /// `None` before the first encoded frame, and after
+    /// [`Renderer::set_settings`] changed the settings or
+    /// [`Renderer::invalidate_device`] (or an encode with another device)
+    /// until a frame is encoded: never an answer for other settings or
+    /// another device. A change of the scene or the hooks shows with the
+    /// next frame.
+    ///
+    /// "In effect" does not mean the frame had work for the feature (order
+    /// independent transparency is [`FeatureStatus::On`] in a frame without
+    /// blended surfaces): [`RenderStats`] counts what each pass did.
+    pub fn effective_features(&self) -> Option<EffectiveFeatures> {
+        self.effective_features
+    }
+
+    /// Clears [`Renderer::effective_features`] until the next encoded
+    /// frame: for a change the renderer does not see, such as new hooks.
+    pub(crate) fn forget_effective_features(&mut self) {
+        self.effective_features = None;
     }
 
     /// Sets the time exposed to shaders (`FrameGlobals::params.x`), in
@@ -291,6 +338,30 @@ impl Renderer {
     /// request; a new device drops it.
     pub fn write_occlusion_culling_counts(&mut self, buffer: &wgpu::Buffer, offset: u64) {
         self.occlusion_counts = Some((buffer.clone(), offset));
+    }
+
+    /// The renderer's device as a restricted [`ext::Gpu`], stamped with the
+    /// generation its [`FrameHooks`](crate::FrameHooks) get: resources an
+    /// owner makes with it before a frame are accepted by the hooks'
+    /// [`ext::Recorder`] and [`ext::Staging`].
+    ///
+    /// `None` after [`Renderer::invalidate_device`] until an encode brings
+    /// the new device. That encode keeps the generation, so resources an
+    /// owner made in between with `ext::Gpu::new(new_device,
+    /// renderer.device_generation())` stay valid for the hooks.
+    pub fn gpu(&self) -> Option<ext::Gpu<'_>> {
+        self.device
+            .as_ref()
+            .map(|device| ext::Gpu::new(device, self.device_generation))
+    }
+
+    /// The device generation of the renderer's hooks
+    /// ([`ext::Gpu::generation`]): a new one with every
+    /// [`Renderer::invalidate_device`] or encode with another device. Not
+    /// [`Engine::device_generation`](crate::Engine::device_generation),
+    /// which counts recoveries.
+    pub fn device_generation(&self) -> u64 {
+        self.device_generation
     }
 
     /// Number of frames encoded so far.
@@ -360,7 +431,12 @@ impl Renderer {
     /// application replaces them. A material whose raw bind group belongs to
     /// another device makes its frame fail validation once and is then
     /// skipped until the material changes (see [`Renderer::encode`]).
+    ///
+    /// The hooks' device generation ([`Renderer::device_generation`])
+    /// changes, so [`ext`] handles made before are refused from then on.
     pub fn invalidate_device(&mut self) {
+        self.device_generation = ext::next_generation();
+        self.effective_features = None;
         self.bloomer = None;
         self.ssao = None;
         self.occlusion = None;
@@ -463,10 +539,15 @@ impl Renderer {
     }
 
     fn record(&mut self, error: RenderError) {
-        if self.errors.len() < MAX_ERRORS {
-            self.errors.push(error);
-        } else {
-            self.dropped_errors += 1;
-        }
+        record_into(&mut self.errors, &mut self.dropped_errors, error);
+    }
+}
+
+/// [`Renderer::record`] for callers that hold other fields of the renderer.
+fn record_into(errors: &mut Vec<RenderError>, dropped: &mut u64, error: RenderError) {
+    if errors.len() < MAX_ERRORS {
+        errors.push(error);
+    } else {
+        *dropped += 1;
     }
 }

@@ -10,7 +10,7 @@ use objc2_quartz_core::CATransaction;
 
 use crate::acquire::Acquired;
 use crate::gate::Section;
-use crate::painter::{PaintTarget, Painter};
+use crate::painter::{PaintFrame, Painter};
 use crate::queue::Device;
 use crate::render::{Gpu, Reported};
 use crate::sys;
@@ -169,7 +169,8 @@ impl Gpu for Wgpu {
 
     fn device_ready(&mut self, painter: &mut Self::Painter) {
         if let (Some(device), Some(format)) = (&self.device, self.format) {
-            painter.device_ready(device.device(), format);
+            let gpu = engine_render::ext::Gpu::new(device.device(), device.generation());
+            painter.device_ready(gpu, format);
         }
     }
 
@@ -203,16 +204,18 @@ impl Gpu for Wgpu {
             return false;
         };
         let view = texture.texture.create_view(&Default::default());
-        let target = PaintTarget {
-            view: &view,
-            format: config.format,
-            width: config.width,
-            height: config.height,
+        self.commands.clear();
+        let mut frame = PaintFrame::new(
+            device.device(),
+            device.generation(),
+            &view,
+            config.format,
+            (config.width, config.height),
             scale,
             time,
-        };
-        self.commands.clear();
-        match painter.encode_all(device.device(), &target, &mut self.commands) {
+            &mut self.commands,
+        );
+        match painter.encode(&mut frame) {
             Ok(()) => !self.commands.is_empty(),
             Err(_) => {
                 self.commands.clear();

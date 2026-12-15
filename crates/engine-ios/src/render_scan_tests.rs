@@ -13,8 +13,10 @@ use crate::scan_tests::{rust_files, tests_begin, IN_THE_QUEUE_MODULE, NOWHERE};
 /// thread: the renderer and everything it uses. (`engine.rs`, `offscreen.rs`, `context.rs` and
 /// `surface.rs` own a device and a queue of their own, and the host never calls them.) Each is
 /// either one file, `name.rs`, or a directory module, `name/`, of which every file is scanned.
-const RENDER_THREAD_MODULES: [&str; 16] = [
+/// `ext` is the restricted extension API that frame hooks and painters call on this thread.
+const RENDER_THREAD_MODULES: [&str; 17] = [
     "renderer",
+    "ext",
     "pipeline",
     "target",
     "upload",

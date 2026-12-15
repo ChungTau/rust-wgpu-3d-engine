@@ -1,7 +1,12 @@
 //! Two small built-in painters: a clear colour, and a turning triangle whose parameters are
 //! staged each frame through the [`UploadSink`]. They are examples of the seam and smoke tests of
 //! a host application, not a renderer.
-use crate::painter::{PaintError, PaintTarget, Painter};
+//!
+//! Both are restricted painters: they use only [`ext`] (no `unsafe`, no wgpu object), which is
+//! all a painter of this kind needs.
+use engine_render::ext;
+
+use crate::painter::{PaintError, PaintFrame, Painter};
 use crate::time::Nanos;
 use crate::UploadSink;
 
@@ -40,28 +45,28 @@ impl Default for ClearPainter {
     }
 }
 
-fn clear_pass<'e>(
-    encoder: &'e mut wgpu::CommandEncoder,
-    view: &wgpu::TextureView,
+/// A pass that clears `view` to `colour`.
+fn clear_pass<'r>(
+    recorder: &'r mut ext::Recorder<'_>,
+    view: ext::TextureViewRef<'_>,
     colour: wgpu::Color,
-) -> wgpu::RenderPass<'e> {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+) -> ext::RenderPass<'r> {
+    recorder.render_pass(&ext::RenderPassDesc {
         label: Some("engine-ios clear"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color: &[Some(ext::ColorAttachment {
             view,
-            depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
                 load: wgpu::LoadOp::Clear(colour),
                 store: wgpu::StoreOp::Store,
             },
         })],
-        ..Default::default()
+        depth_stencil: None,
     })
 }
 
 impl Painter for ClearPainter {
-    fn device_ready(&mut self, _: &wgpu::Device, _: wgpu::TextureFormat) {
+    fn device_ready(&mut self, _: ext::Gpu<'_>, _: wgpu::TextureFormat) {
         self.dirty = true;
     }
 
@@ -71,15 +76,13 @@ impl Painter for ClearPainter {
         self.dirty
     }
 
-    fn encode(
-        &mut self,
-        device: &wgpu::Device,
-        target: &PaintTarget<'_>,
-    ) -> Result<wgpu::CommandBuffer, PaintError> {
-        let mut encoder = device.create_command_encoder(&Default::default());
-        drop(clear_pass(&mut encoder, target.view, self.colour));
+    fn encode(&mut self, frame: &mut PaintFrame<'_>) -> Result<(), PaintError> {
+        let (view, colour) = (frame.target.view, self.colour);
+        frame.record("engine-ios clear", |recorder| {
+            drop(clear_pass(recorder, view, colour));
+        })?;
         self.dirty = false;
-        Ok(encoder.finish())
+        Ok(())
     }
 
     fn upload(&mut self, _: &UploadSink<'_>) {}
@@ -96,9 +99,9 @@ const PARAMS_SIZE: u64 = 32;
 #[derive(Debug)]
 struct Pipeline {
     format: wgpu::TextureFormat,
-    pipeline: wgpu::RenderPipeline,
-    params: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    pipeline: ext::RenderPipeline,
+    params: ext::Buffer,
+    bind_group: ext::BindGroup,
 }
 
 /// A triangle on a clear background. When animated it turns, and wants every frame in on-demand
@@ -133,49 +136,42 @@ impl TrianglePainter {
         self.dirty = true;
     }
 
-    fn build(device: &wgpu::Device, format: wgpu::TextureFormat) -> Pipeline {
-        let shader = device.create_shader_module(wgpu::include_wgsl!("triangle.wgsl"));
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("engine-ios triangle"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vertex_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fragment_main"),
-                compilation_options: Default::default(),
+    fn build(gpu: ext::Gpu<'_>, format: wgpu::TextureFormat) -> Result<Pipeline, String> {
+        let shader = gpu
+            .create_shader("engine-ios triangle", include_str!("triangle.wgsl"))
+            .map_err(|error| error.to_string())?;
+        let pipeline = gpu
+            .create_render_pipeline(&ext::RenderPipelineDesc {
+                label: Some("engine-ios triangle"),
+                layouts: None,
+                vertex: (&shader, "vertex_main"),
+                fragment: Some((&shader, "fragment_main")),
+                vertex_buffers: &[],
                 targets: &[Some(format.into())],
-            }),
-            primitive: Default::default(),
-            multisample: Default::default(),
-            depth_stencil: None,
-            multiview_mask: None,
-            cache: None,
-        });
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+            })
+            .map_err(|error| error.to_string())?;
+        let params = gpu.create_buffer(&wgpu::BufferDescriptor {
             label: Some("engine-ios triangle parameters"),
             size: PARAMS_SIZE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("engine-ios triangle parameters"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: params.as_entire_binding(),
-            }],
-        });
-        Pipeline {
+        let bind_group = gpu
+            .create_bind_group(
+                Some("engine-ios triangle parameters"),
+                &pipeline.bind_group_layout(0),
+                &[ext::BindEntry::buffer(0, &params)],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(Pipeline {
             format,
             pipeline,
             params,
             bind_group,
-        }
+        })
     }
 }
 
@@ -186,8 +182,9 @@ impl Default for TrianglePainter {
 }
 
 impl Painter for TrianglePainter {
-    fn device_ready(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        self.pipeline = Some(Self::build(device, format));
+    fn device_ready(&mut self, gpu: ext::Gpu<'_>, format: wgpu::TextureFormat) {
+        // A pipeline that fails to build leaves none: `encode` then reports the frame dropped.
+        self.pipeline = Self::build(gpu, format).ok();
         self.dirty = true;
     }
 
@@ -199,11 +196,8 @@ impl Painter for TrianglePainter {
         self.animated || self.dirty
     }
 
-    fn encode(
-        &mut self,
-        device: &wgpu::Device,
-        target: &PaintTarget<'_>,
-    ) -> Result<wgpu::CommandBuffer, PaintError> {
+    fn encode(&mut self, frame: &mut PaintFrame<'_>) -> Result<(), PaintError> {
+        let target = frame.target;
         let Some(pipeline) = self.pipeline.as_ref().filter(|p| p.format == target.format) else {
             return Err(PaintError("no pipeline for this format".to_owned()));
         };
@@ -216,15 +210,15 @@ impl Painter for TrianglePainter {
         };
         let aspect = target.width as f32 / target.height.max(1) as f32;
         self.staged = [1.0, 1.0, 1.0, 1.0, angle, aspect, 0.0, 0.0];
-        let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = clear_pass(&mut encoder, target.view, self.background.colour);
+        let background = self.background.colour;
+        frame.record("engine-ios triangle", |recorder| {
+            let mut pass = clear_pass(recorder, target.view, background);
             pass.set_pipeline(&pipeline.pipeline);
             pass.set_bind_group(0, &pipeline.bind_group, &[]);
             pass.draw(0..3, 0..1);
-        }
+        })?;
         self.dirty = false;
-        Ok(encoder.finish())
+        Ok(())
     }
 
     fn upload(&mut self, sink: &UploadSink<'_>) {
@@ -233,7 +227,8 @@ impl Painter for TrianglePainter {
             for (chunk, value) in bytes.chunks_exact_mut(4).zip(self.staged) {
                 chunk.copy_from_slice(&value.to_ne_bytes());
             }
-            sink.write_buffer(&pipeline.params, 0, &bytes);
+            // Refused only for a buffer of an earlier device, which `device_lost` forgets first.
+            let _ = sink.write_buffer(&pipeline.params, 0, &bytes);
         }
     }
 

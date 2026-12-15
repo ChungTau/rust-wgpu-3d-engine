@@ -58,24 +58,29 @@ fragment CompositeOutput fs_main(float4 accum [[color(1)]], float reveal [[color
 }
 "#;
 
-/// Whether `device` can run order-independent transparency.
-#[cfg(feature = "experimental-metal")]
-pub(super) fn supported(device: &wgpu::Device) -> bool {
+/// Whether this build includes order-independent transparency: the
+/// `experimental-metal` feature, and not the iOS simulator (whose GPU has no
+/// framebuffer fetch).
+pub(super) const fn in_build() -> bool {
+    cfg!(feature = "experimental-metal") && !cfg!(target_abi = "sim")
+}
+
+/// Whether `device` can run order-independent transparency: passthrough
+/// shaders on Metal, and an Apple GPU (framebuffer fetch). Says nothing
+/// about the build ([`in_build`]).
+pub(super) fn on_device(device: &wgpu::Device) -> bool {
     let info = device.adapter_info();
     device
         .features()
         .contains(wgpu::Features::PASSTHROUGH_SHADERS)
         && info.backend == wgpu::Backend::Metal
-        // Framebuffer fetch: Apple GPUs, not the simulator's.
         && info.name.starts_with("Apple")
-        && !cfg!(target_abi = "sim")
 }
 
-/// Whether `device` can run order-independent transparency: never without
-/// the experimental-metal feature.
-#[cfg(not(feature = "experimental-metal"))]
-pub(super) fn supported(_device: &wgpu::Device) -> bool {
-    false
+/// Whether this build and `device` can run order-independent transparency.
+#[cfg(all(test, feature = "experimental-metal"))]
+pub(super) fn supported(device: &wgpu::Device) -> bool {
+    in_build() && on_device(device)
 }
 
 /// The composite pipelines, per target and sRGB encoding.
@@ -147,8 +152,9 @@ fn create(
     // SAFETY: the source above is a complete MSL fragment stage named in
     // `entry_points`; it reads only colour attachments 1 and 2, which every
     // pipeline of a target with `oit` has (`pipeline::color_targets`), and
-    // writes attachment 0. `supported` checked that the device takes
-    // passthrough shaders on Metal.
+    // writes attachment 0. The encode creates it only when the feature resolved
+    // in effect (`features::resolve`): `on_device` checked that the device
+    // takes passthrough shaders on Metal.
     let fragment = unsafe {
         device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
             label: Some("engine transparency composite"),

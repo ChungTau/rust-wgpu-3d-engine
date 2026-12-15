@@ -38,6 +38,17 @@ Not implemented today:
 - **One live surface per process.** A second engine view waits until the first has left its window and retired its surface.
 - **8 command buffers per presented frame** are committed by the Apple host. All of them come from wgpu's submit and present paths ([performance.md](performance.md)); reducing the count needs a change in wgpu.
 
+## Extensions
+
+- **The restricted extension API is a subset of wgpu.** It has no render bundles, indirect draws, query sets or timestamps, buffer mapping or readback, texture copies, mesh or ray-tracing pipelines, or immediates; hooks and painters that need them use the trusted tier (`unsafe`), which the Apple host's guarantees do not cover ([extension tiers](architecture.md#extension-tiers)).
+- **Invalid descriptors are device errors.** `ext::Gpu::create_buffer`, `create_texture`, `create_sampler` and `create_bind_group_layout` do not capture validation errors, so an invalid descriptor from restricted code is an uncaptured device error, which halts the Apple host. Bind groups, pipelines and shaders are checked and returned as errors.
+- **No run-time switch for the trusted tier.** Trust is opted into with `unsafe` at compile time; a host cannot refuse trusted hooks or painters at run time.
+- **No restricted hook in C or Swift.** C has no notion of safe code; a C or Swift application is restricted only as long as it installs no native Metal hooks.
+- **The boundary is audited for one wgpu.** Moving the `wgpu` pin means following the [wgpu upgrade checklist](architecture.md#wgpu-upgrade-checklist). The lockfile test checks this workspace's `Cargo.lock` only: `engine-render` asks for `wgpu = "31.0.1"` (a caret requirement), so an application that resolves a later 31.x patch is not covered by it.
+- **Not every command wgpu would reject is refused.** Draw ranges are not checked against the bound buffers, a vertex slot not against `max_vertex_buffers`, and copies involving index buffers not against the WebGL-only downlevel rule; such commands from restricted code still reach wgpu (a validation error when the frame is finished).
+- **A device generation is not bound to a device after `Renderer::invalidate_device`.** Until the next encode, owners may stamp resources for the coming device with `Renderer::gpu`; if the owner then encodes with another device than the one it stamped for, those handles pass the generation check. This is owner misuse the check cannot catch.
+- **The source scans are guard rails, not a parser.** The tests that check the restricted surface for wgpu objects read `pub fn` signatures and `pub` fields of a list of files; `pub const fn`, trait methods, associated types and macro-generated items, and files outside the list, were checked by review instead.
+
 ## Rough edges
 
 These are behaviours that work as designed but are likely to surprise:
