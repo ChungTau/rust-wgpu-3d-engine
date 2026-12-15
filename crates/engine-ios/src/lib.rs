@@ -69,6 +69,15 @@
 //! thread, wgpu on Metal behind an observed command queue, and the functions below. Elsewhere it
 //! builds without them (and without wgpu's Metal backend and the Objective-C runtime).
 //!
+//! ## Experimental features
+//!
+//! * `experimental-metal` (off by default; enables `engine-render`'s feature of the same name):
+//!   native Metal frame stages on Apple platforms (`NativeMetal`, `NativeMetalHooks`,
+//!   `NativePass`, `NativeMetalCaps`), and `SceneClient::create_shader_with_msl_fragment`.
+//!   Experimental APIs are outside the semver guarantees: they may change or go away in any
+//!   release. Without the feature, frame stages (`SceneClient::set_frame_hooks` with any
+//!   `engine_render::FrameHooks`) and everything else stay available.
+//!
 //! ## The host
 //!
 //! The host application calls, on the UI thread:
@@ -141,7 +150,7 @@ mod scene_client;
 mod api;
 #[cfg(target_vendor = "apple")]
 mod backend;
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", feature = "experimental-metal"))]
 mod native;
 #[cfg(target_vendor = "apple")]
 mod observer;
@@ -180,7 +189,7 @@ pub use api::{
     memory_warning, now, register_painter, request_frame, set_render_mode, simulate_device_loss,
     status, tick, unregister_painter,
 };
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", feature = "experimental-metal"))]
 pub use native::{
     NativeDevice, NativeFrameInfo, NativeMetal, NativeMetalCaps, NativeMetalHooks, NativePass,
 };

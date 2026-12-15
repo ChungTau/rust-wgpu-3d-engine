@@ -40,7 +40,7 @@ pub const MATERIAL_BUFFER_SLOTS: usize = 4;
 pub const MAX_IMMEDIATE_SIZE: u32 = 256;
 
 /// Name of the fragment function in an MSL fragment stage (see
-/// [`ValidatedShader::with_msl_fragment`]).
+/// `ValidatedShader::with_msl_fragment`, feature `experimental-metal`).
 pub const MSL_FRAGMENT_ENTRY: &str = "fs_main";
 
 /// Bytes of immediate data pipelines on `device` can use: its
@@ -410,6 +410,10 @@ impl ValidatedShader {
     /// `fs_main` matches the WGSL vertex outputs and the engine's resource
     /// slots, and that it does not read or write out of bounds. A wrong
     /// shader can produce garbage, GPU errors or device loss.
+    ///
+    /// Requires the `experimental-metal` feature; outside the semver
+    /// guarantees.
+    #[cfg(feature = "experimental-metal")]
     #[allow(unsafe_code)]
     pub unsafe fn with_msl_fragment(
         name: &str,

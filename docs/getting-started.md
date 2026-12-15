@@ -224,6 +224,29 @@ wgpu-hal = { git = "https://github.com/ChungTau/rust-wgpu-3d-engine" }
 
 Remove the entry once a `wgpu-hal` 31.x release on crates.io contains the fix. macOS and iOS devices do not need it.
 
+## Experimental features
+
+Some APIs reach past what wgpu and WGSL can check: Metal Shading Language passed to Metal unchecked, and Metal encoded directly into a frame. They are behind the `experimental-metal` feature, off by default in the Rust crates:
+
+```toml
+[dependencies]
+engine-render = { git = "https://github.com/ChungTau/rust-wgpu-3d-engine", features = ["experimental-metal"] }
+# or, for the Apple host (enables engine-render's feature too):
+engine-ios = { git = "https://github.com/ChungTau/rust-wgpu-3d-engine", features = ["experimental-metal"] }
+```
+
+| Behind `experimental-metal` | Crate |
+|---|---|
+| `ValidatedShader::with_msl_fragment`, `Scene::add_shader_with_msl_fragment` ([MSL fragment stages and programmable blending](custom-rendering.md#experimental-msl-fragment-stages-and-programmable-blending)) | `engine-render` |
+| `SceneClient::create_shader_with_msl_fragment`; `NativeMetal`, `NativeMetalHooks`, `NativePass`, `NativeDevice`, `NativeFrameInfo`, `NativeMetalCaps` ([native Metal passes](custom-rendering.md#experimental-native-metal-passes), [tile shaders and imageblocks](custom-rendering.md#tile-shaders-and-imageblocks)) | `engine-ios` |
+
+What the feature does not change:
+
+- **Semver.** Experimental APIs are outside the semver guarantees: they may change or go away in any release, including a patch release.
+- **Everything else stays.** Features only add: the types those APIs use (`BlendMode::Programmable`, `GpuConfig::passthrough_shaders`, `GpuCapabilities::msl_fragment_shaders`, `RenderError::Hook`) and frame stages (`FrameHooks::stages`, `encode_stage`, `Renderer::encode_frame`, `SceneClient::set_frame_hooks`) exist with or without it, so turning it on in one dependency never breaks another. Per-node immediate data is not experimental and needs no feature; it is enabled at run time with `GpuConfig::immediate_size`.
+- **The C ABI and Swift.** `engine-ffi` turns the feature on by default, so the XCFramework, the header and the Swift package always have the experimental functions. Built with `--no-default-features`, `w3d_engine_set_native_hooks` and `w3d_shader_create_with_msl_fragment` return `W3D_STATUS_UNSUPPORTED` and the `w3d_native_pass_*` accessors return null.
+- **Run-time capabilities.** The feature makes the APIs available; whether they work depends on the device (Metal, passthrough shaders, an Apple GPU family for tile shaders). The iOS host still asks for passthrough shaders whenever Metal offers them.
+
 ## Next steps
 
 - [rust-api.md](rust-api.md): the main types, with snippets.

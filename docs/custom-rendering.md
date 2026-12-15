@@ -257,7 +257,7 @@ An Apple M5 Pro Mac (macOS 27.3) showed the same ordering (10 000 nodes changed 
 
 Fixed-function blending only combines the new colour with the target's colour by the few formulas of `BlendMode`. Apple GPUs can do more: a Metal fragment function may read the colour attachment it is about to overwrite (`[[color(0)]]`, "framebuffer fetch") and compute any blend itself. WGSL cannot express that, so the engine lets a material shader replace its fragment stage with Metal Shading Language, passed to Metal unchecked through wgpu's passthrough shaders.
 
-**This is experimental and unsafe.** Nothing checks the MSL: a shader that does not match the WGSL vertex stage or the engine's resource slots, or that reads out of bounds, can produce garbage, GPU errors or device loss. The API may change.
+**This is experimental and unsafe.** Nothing checks the MSL: a shader that does not match the WGSL vertex stage or the engine's resource slots, or that reads out of bounds, can produce garbage, GPU errors or device loss. The API is outside the semver guarantees and needs the `experimental-metal` feature of `engine-render` or `engine-ios` ([experimental features](getting-started.md#experimental-features)); the C ABI and the Swift package have it by default.
 
 ```rust
 use engine_render::{BlendMode, GpuConfig, Material};
@@ -443,7 +443,7 @@ On iOS, Rust hooks of any kind are installed with `SceneClient::set_frame_hooks(
 
 On Apple platforms a frame stage can be encoded with Metal directly, for work wgpu does not expose: tile shaders and imageblocks, Metal-only formats or encoder state, or an existing Metal renderer. The engine creates the stage's command buffer and every encoder, hands the encoders to the application, ends them and submits the buffer with the rest of the frame. The application never sees the command buffer, the command queue or the drawable.
 
-**This is experimental and unsafe.** The API may change.
+**This is experimental and unsafe.** The API is outside the semver guarantees and needs the `experimental-metal` feature of `engine-ios` ([experimental features](getting-started.md#experimental-features)); the C ABI and the Swift package have it by default. Frame stages themselves (above) need no feature.
 
 In Rust (`engine-ios`), implement the `unsafe` trait `NativeMetal` and install it wrapped in `NativeMetalHooks`:
 

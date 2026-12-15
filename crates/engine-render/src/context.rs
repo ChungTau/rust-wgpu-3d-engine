@@ -50,7 +50,7 @@ pub struct GpuConfig {
     pub immediate_size: u32,
     /// **Experimental.** Enables [`wgpu::Features::PASSTHROUGH_SHADERS`],
     /// which shaders with an MSL fragment stage need
-    /// ([`ValidatedShader::with_msl_fragment`](crate::shader::ValidatedShader::with_msl_fragment)).
+    /// (`ValidatedShader::with_msl_fragment`, feature `experimental-metal`).
     /// Device creation fails with [`GpuError::RequestDevice`] if the adapter
     /// lacks it. Off by default.
     pub passthrough_shaders: bool,

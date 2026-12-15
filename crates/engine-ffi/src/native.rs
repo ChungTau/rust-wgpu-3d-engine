@@ -5,18 +5,21 @@
 //! A pass is handed to `encode` as an opaque pointer, valid during that call on that thread only:
 //! the accessors compare it with the pass of the call in progress on the calling thread, and
 //! answer null for any other pointer, on any other thread, or after the call.
+//!
+//! Without the `experimental-metal` feature (on by default), or off Apple platforms, the functions
+//! exist but install nothing: `w3d_engine_set_native_hooks` answers `W3D_STATUS_UNSUPPORTED` and
+//! the encoder accessors null.
 use std::ffi::c_void;
 
 use crate::guard::{guard, invalid, ui_thread};
 use crate::read::value;
-use crate::registry::with_engine;
 use crate::scene::engine_handle;
 use crate::types::*;
 
 /// Installs `hooks` as the native Metal work of `engine` (a copy of the structure is kept);
 /// null removes them. Hooks replaced or removed get `release` on the render thread, after their
 /// last other call. A call that fails installs nothing and never calls `release`.
-/// `W3D_STATUS_UNSUPPORTED` off Apple platforms.
+/// `W3D_STATUS_UNSUPPORTED` off Apple platforms and without the `experimental-metal` feature.
 ///
 /// # Safety
 ///
@@ -75,7 +78,7 @@ pub extern "C" fn w3d_native_pass_blit_encoder(pass: *mut c_void) -> *mut c_void
     apple::blit(pass)
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(all(target_vendor = "apple", feature = "experimental-metal")))]
 mod apple {
     use std::ffi::c_void;
 
@@ -85,7 +88,7 @@ mod apple {
     pub(super) fn set(_: W3DEngine, _: Option<W3DNativeHooks>) -> Outcome {
         Err(fail(
             W3D_STATUS_UNSUPPORTED,
-            "native Metal needs an Apple platform",
+            "native Metal needs an Apple platform and the experimental-metal feature",
         ))
     }
 
@@ -102,7 +105,7 @@ mod apple {
     }
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", feature = "experimental-metal"))]
 mod apple {
     use std::cell::Cell;
     use std::ffi::c_void;
@@ -114,8 +117,8 @@ mod apple {
     use objc2::Message;
     use objc2_metal::MTLRenderPassDescriptor;
 
-    use super::with_engine;
     use crate::guard::Outcome;
+    use crate::registry::with_engine;
     use crate::types::*;
 
     thread_local! {

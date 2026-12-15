@@ -48,6 +48,17 @@
 //! clip-space depth 0..1, counter-clockwise front faces, linear colours.
 //! The built-in shaders output correct sRGB on both sRGB and non-sRGB
 //! targets.
+//!
+//! ## Experimental features
+//!
+//! * `experimental-metal` (off by default) — shaders whose fragment stage
+//!   is Metal Shading Language, passed to Metal unchecked
+//!   (`ValidatedShader::with_msl_fragment`,
+//!   `Scene::add_shader_with_msl_fragment`), for programmable blending on
+//!   Apple GPUs. Experimental APIs are outside the semver guarantees: they
+//!   may change or go away in any release. Without the feature the rest of
+//!   the API is unchanged ([`BlendMode::Programmable`],
+//!   [`GpuConfig::passthrough_shaders`] and frame stages stay available).
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]

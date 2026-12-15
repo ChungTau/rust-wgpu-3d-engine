@@ -333,6 +333,9 @@ impl SceneClient {
     /// # Safety
     ///
     /// As for [`ValidatedShader::with_msl_fragment`]: nothing checks the MSL.
+    ///
+    /// Requires the `experimental-metal` feature; outside the semver guarantees.
+    #[cfg(feature = "experimental-metal")]
     pub unsafe fn create_shader_with_msl_fragment(
         &mut self,
         name: &str,
