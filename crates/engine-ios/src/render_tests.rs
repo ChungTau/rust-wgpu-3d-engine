@@ -689,7 +689,9 @@ fn a_missing_drawable_is_retried_slowly_while_open() {
         .borrow_mut()
         .statuses
         .extend([Acquired::Timeout; 6]);
+    assert!(!rig.mail.drawable_unavailable());
     four_timeouts(&mut rig);
+    assert!(rig.mail.drawable_unavailable(), "published with the report");
     // Reported, and retried once a second for as long as submission stays open.
     let slow = Duration::from_nanos(NoDrawablePolicy::SLOW_BACKOFF_NS);
     assert!(matches!(rig.turn(341.0), Pause::For(pause) if pause <= slow && pause > slow / 2));
@@ -703,9 +705,11 @@ fn a_missing_drawable_is_retried_slowly_while_open() {
     assert_eq!(acquires(&rig), 1, "the second slow retry");
     // A drawable at last: presented, and the count starts again.
     let presented = rig.presented();
+    assert!(rig.mail.drawable_unavailable());
     rig.frame(3_370.0);
     assert_eq!(rig.calls(), FRAME);
     assert_eq!(rig.presented(), presented + 1);
+    assert!(!rig.mail.drawable_unavailable(), "cleared by a drawable");
     rig.finish(3_380.0);
     rig.world.borrow_mut().statuses.push_back(Acquired::Timeout);
     rig.frame(3_400.0);
@@ -722,9 +726,11 @@ fn a_new_size_retries_at_once() {
         .statuses
         .extend([Acquired::Timeout; 4]);
     four_timeouts(&mut rig);
+    assert!(rig.mail.drawable_unavailable());
     rig.size = (500, 400);
     rig.frame(400.0);
     assert_eq!(rig.calls(), [&["configure"], FRAME].concat());
+    assert!(!rig.mail.drawable_unavailable(), "cleared by the new size");
 }
 
 #[test]
@@ -740,7 +746,7 @@ fn a_failure_while_closed_still_waits_for_the_next_epoch() {
         rig.frame(ms);
     }
     assert_eq!(acquires(&rig), 0, "nothing more in this epoch");
-    // The next epoch tries again.
+    // The next epoch tries again, from a fresh count.
     rig.phase(Phase::Inactive, 3_400.0);
     rig.phase(Phase::Active, 3_401.0);
     rig.frame(3_500.0);
@@ -1136,4 +1142,26 @@ fn a_failed_open_ends_everything() {
     rig.frame(0.0);
     assert_eq!(rig.ended(), Some((SectionKind::Open, Present::Error)));
     assert_eq!(rig.halt(), Halt::Failed);
+}
+
+#[test]
+fn a_new_epoch_clears_the_report() {
+    let mut rig = Rig::running();
+    rig.world
+        .borrow_mut()
+        .statuses
+        .extend([Acquired::Timeout; 5]);
+    four_timeouts(&mut rig);
+    assert!(rig.mail.drawable_unavailable());
+    rig.phase(Phase::Inactive, 400.0);
+    rig.turn(401.0);
+    rig.finish(402.0);
+    rig.phase(Phase::Active, 403.0);
+    // The new epoch's first attempt times out once more: a fresh count, retried fast and
+    // not reported.
+    rig.frame(500.0);
+    assert_eq!(acquires(&rig), 1);
+    assert!(!rig.mail.drawable_unavailable());
+    let backoff = Duration::from_nanos(NoDrawablePolicy::BACKOFF_NS);
+    assert!(matches!(rig.turn(501.0), Pause::For(pause) if pause <= backoff));
 }

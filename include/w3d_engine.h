@@ -377,7 +377,13 @@ typedef struct W3DHostStatus {
     uint32_t halt;
     /** GPU submission is currently admitted. */
     bool live;
-    uint8_t reserved[7];
+    /**
+     * The layer gave no drawable several times in a row (for example while the view is
+     * covered); the host retries once a second while submission is admitted. Cleared when a
+     * drawable is acquired, the size changes or submission opens again.
+     */
+    bool drawable_unavailable;
+    uint8_t reserved[6];
 } W3DHostStatus;
 
 /**

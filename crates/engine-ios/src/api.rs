@@ -282,6 +282,7 @@ pub fn status() -> Status {
         last_present: None,
         live: false,
         admitted: false,
+        drawable_unavailable: false,
     };
     with_ui(failed, |ui| ui.status())
 }

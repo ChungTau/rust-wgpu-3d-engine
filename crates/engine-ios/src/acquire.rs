@@ -146,6 +146,12 @@ impl NoDrawablePolicy {
     pub fn acquired(&mut self) {
         *self = Self::default();
     }
+
+    /// Whether the missing drawable was reported and is now retried slowly: true from the
+    /// report until a drawable is acquired or the policy is reset.
+    pub fn is_reported(&self) -> bool {
+        self.reported
+    }
 }
 
 #[cfg(test)]
@@ -161,7 +167,9 @@ mod tests {
                 NoDrawable::RetryAfter(NoDrawablePolicy::BACKOFF_NS)
             );
         }
+        assert!(!policy.is_reported());
         assert_eq!(policy.failed(true), NoDrawable::Report);
+        assert!(policy.is_reported());
         for _ in 0..10 {
             assert_eq!(
                 policy.failed(true),

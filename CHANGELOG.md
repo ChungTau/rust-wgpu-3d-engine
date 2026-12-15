@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- iOS host: `W3DHostStatus::drawable_unavailable` (one of the reserved bytes; additive, the ABI revision is unchanged) and Swift `HostStatus.drawableUnavailable` say that the layer gave no drawable several times in a row and the host is retrying once a second. A new epoch (the app active again) starts the count afresh.
 - Per-node immediate data (`wgpu::Features::IMMEDIATES`; `setVertexBytes`/`setFragmentBytes` on Metal): custom shaders may declare one `var<immediate>` block of up to 256 bytes, filled for each draw from `Node::immediates` (`ImmediateData`, `Node::with_immediates`, `Scene::set_node_immediates`). Enabled per device with `GpuConfig::immediate_size`; `GpuCapabilities::max_immediate_size`, `ShaderInfo::immediate_size`, `RenderStats::immediate_writes`, `shader::MAX_IMMEDIATE_SIZE` and `require_immediates` (shared device-request helper) are new. Nodes with immediate data are drawn on their own (their own instances still in one call).
 - iOS host: `HostConfig::immediate_size` and `SceneClient::set_node_immediates`. C ABI: `W3DHostConfig.immediate_size` (the former `reserved` field; same size and offset, 0 keeps it off) and `w3d_node_set_immediates` (57 functions; ABI revision 1, unchanged, since both are additive). Swift: `HostConfiguration(immediateSize:)`, `Engine.setImmediates(_:of:)`, `setImmediates(bytes:of:)` and `clearImmediates(of:)`.
 
@@ -48,7 +49,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Breaking (behaviour, iOS host): a missing drawable no longer stops drawing until the next close and reopen. After three retries 100 ms apart it is reported and then retried once a second while submission stays open (`NoDrawablePolicy::SLOW_BACKOFF_NS`), and a new view size is configured and tried at once. A failure while submission is closed still waits for the next epoch.
 - Swift `EngineUIView`: a callback inside a tick can no longer leave the view stuck. A `setNeedsTick()` (for example through `requestFrame()` in `onStateChange`) during a tick keeps the display link running instead of being undone by the tick's pause, and a view torn down or removed from its window inside `EngineHost.onSurfaceEvent(.opened)` detaches and retires the surface that tick opened instead of claiming it, so other views can open one.
 - Documentation: what a close guarantees. A frame section admitted just before a close may still commit after it in time (its writes, one submit and its present); `commits_after_close` counts only buffers first seen after the render thread acknowledged the close. Compare `last_commit_ns` with `last_closed_at_ns` and watch `last_scheduled_after_background` (header, Swift `Diagnostics`, `docs/resource-lifecycle.md`).
-- Documentation: blended draws on a non-sRGB target, such as the iOS drawable (`Bgra8Unorm`), blend sRGB-encoded values (`docs/coordinate-systems.md`).
+- Documentation: blended draws on a non-sRGB target blend sRGB-encoded values (`docs/coordinate-systems.md`).
 
 ## 0.1.1 - 2026-12-15
 

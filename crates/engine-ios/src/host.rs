@@ -152,6 +152,10 @@ pub struct Status {
     pub live: bool,
     /// GPU work is admitted now: an epoch is open and was not closed.
     pub admitted: bool,
+    /// The layer gave no drawable for several attempts in a row, and the render thread now
+    /// retries once a second. Cleared when a drawable is acquired, the size changes or a new
+    /// epoch opens.
+    pub drawable_unavailable: bool,
 }
 
 /// What one tick did.
@@ -204,6 +208,7 @@ pub(crate) struct Mailbox {
     /// present of the generation before it has happened (it was dropped).
     surface_presented: AtomicU64,
     last_present: AtomicNanos,
+    drawable_unavailable: AtomicBool,
     diagnostics: Mutex<Option<Diagnostics>>,
 }
 
@@ -237,6 +242,7 @@ impl Mailbox {
             presented: AtomicU64::new(0),
             surface_presented: AtomicU64::new(0),
             last_present: AtomicNanos::new(),
+            drawable_unavailable: AtomicBool::new(false),
             diagnostics: Mutex::new(None),
         }
     }
@@ -332,6 +338,17 @@ impl Mailbox {
     /// thread that reads the state.
     pub(crate) fn set_state(&self, state: State) {
         self.state.store(state.as_u32(), Ordering::Release);
+    }
+
+    /// Render thread: whether the missing drawable is reported (see
+    /// [`Status::drawable_unavailable`]).
+    pub(crate) fn set_drawable_unavailable(&self, unavailable: bool) {
+        self.drawable_unavailable
+            .store(unavailable, Ordering::Relaxed);
+    }
+
+    pub(crate) fn drawable_unavailable(&self) -> bool {
+        self.drawable_unavailable.load(Ordering::Relaxed)
     }
 
     /// At once, and not at the end of the pass.
@@ -734,6 +751,7 @@ impl<R: Layer> Ui<R> {
             last_present: self.mail.last_present.load(),
             live: self.entry.is_some() || self.mail.closed_out() != self.mail.gate.word().epoch(),
             admitted: self.mail.gate.word().is_open(),
+            drawable_unavailable: self.mail.drawable_unavailable(),
         }
     }
 

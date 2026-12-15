@@ -302,7 +302,8 @@ pub unsafe extern "C" fn w3d_host_status(out: *mut W3DHostStatus) -> W3DStatus {
                 state: state_code(status.handle, status.state),
                 halt: halt_code(status.halt),
                 live: status.admitted,
-                reserved: [0; 7],
+                drawable_unavailable: status.drawable_unavailable,
+                reserved: [0; 6],
             };
             // SAFETY: checked non-null; writable by the caller's contract.
             unsafe { write(out, c) };

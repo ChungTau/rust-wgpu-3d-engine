@@ -228,6 +228,9 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         self.epoch = word.epoch();
         self.due = true;
         self.blocked_until = Nanos::UNSET;
+        // A new epoch (the app is active again) starts the drawable count afresh.
+        self.no_drawable = NoDrawablePolicy::default();
+        self.mail.set_drawable_unavailable(false);
         let id = self.mail.generation();
         if self.id != id {
             self.id = id;
@@ -561,6 +564,8 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
                 NoDrawable::NextEpoch => Nanos(u64::MAX),
             };
         }
+        self.mail
+            .set_drawable_unavailable(self.no_drawable.is_reported());
         texture.is_some()
     }
 
