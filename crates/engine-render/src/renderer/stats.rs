@@ -39,9 +39,11 @@ pub struct RenderStats {
     /// (with [`RenderSettings::frustum_culling`](super::RenderSettings::frustum_culling))
     /// are not counted.
     pub local_lights_dropped: u32,
-    /// Draw calls recorded in the shadow pass (0 without shadows).
+    /// Draw calls recorded in the shadow passes of all cascades (0 without
+    /// shadows).
     pub shadow_draw_calls: u32,
-    /// Nodes drawn into the shadow map.
+    /// Nodes drawn into the shadow map, each counted once however many
+    /// cascades it is drawn into.
     pub shadow_casters: u32,
     /// Pipeline changes in the main pass.
     pub pipeline_switches: u32,

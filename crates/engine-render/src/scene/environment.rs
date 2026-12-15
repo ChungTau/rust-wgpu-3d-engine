@@ -9,16 +9,29 @@ use super::Scene;
 /// [`RenderSettings::shadow_map_size`](crate::RenderSettings::shadow_map_size)
 /// is not 0.
 ///
-/// The shadow map covers a sphere around the part of the camera's view
-/// nearer than `distance`, seen along the light. Casters up to twice that
-/// sphere's radius further towards the light still cast into it. The
-/// biases are in shadow-map texels, so they scale with the area covered.
+/// The part of the camera's view nearer than `distance` is cut into
+/// `cascades` slices by depth, near slices shorter than far ones, and each
+/// slice gets a layer of the shadow map: a square around a sphere holding
+/// the slice, seen along the light. Near surfaces thus get finer texels
+/// than far ones. Casters up to twice the radius of the whole distance's
+/// sphere further towards the light still cast. The biases are in texels of
+/// each cascade, so they scale with the area it covers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShadowSettings {
-    /// Farthest distance from the camera at which surfaces receive shadows
-    /// (also limited by the camera's far plane). Smaller distances give
-    /// sharper shadows.
+    /// Farthest distance from the camera, along its view direction, at
+    /// which surfaces receive shadows (also limited by the camera's far
+    /// plane). Smaller distances give sharper shadows.
     pub distance: f32,
+    /// Number of cascades, 1 to [`MAX_SHADOW_CASCADES`](crate::MAX_SHADOW_CASCADES).
+    /// Each is a layer of the shadow map, so memory and shadow-pass work grow
+    /// with it.
+    pub cascades: u32,
+    /// Where the cascades split, from 0 (even lengths) to 1 (lengths growing
+    /// geometrically from the camera's near plane).
+    pub split_lambda: f32,
+    /// Fraction of each cascade, at its far end, blended into the next one
+    /// to hide the seam (0 to 0.5).
+    pub cascade_blend: f32,
     /// Depth bias, in texels of depth: removes self-shadowing ("acne") on
     /// lit surfaces. Too large detaches shadows from their casters.
     pub depth_bias: f32,
@@ -28,10 +41,14 @@ pub struct ShadowSettings {
 }
 
 impl Default for ShadowSettings {
-    /// Distance 20, depth bias 1 texel, normal bias 1.5 texels.
+    /// Distance 20, 3 cascades, split lambda 0.75, blend 0.1, depth bias 1
+    /// texel, normal bias 1.5 texels.
     fn default() -> Self {
         Self {
             distance: 20.0,
+            cascades: 3,
+            split_lambda: 0.75,
+            cascade_blend: 0.1,
             depth_bias: 1.0,
             normal_bias: 1.5,
         }
@@ -42,6 +59,9 @@ impl ShadowSettings {
     fn is_valid(&self) -> bool {
         self.distance.is_finite()
             && self.distance > 0.0
+            && (1..=crate::MAX_SHADOW_CASCADES as u32).contains(&self.cascades)
+            && (0.0..=1.0).contains(&self.split_lambda)
+            && (0.0..=0.5).contains(&self.cascade_blend)
             && self.depth_bias.is_finite()
             && self.depth_bias >= 0.0
             && self.normal_bias.is_finite()

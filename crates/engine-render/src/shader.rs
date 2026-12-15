@@ -343,7 +343,7 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
                         inner,
                         naga::TypeInner::Image {
                             dim: naga::ImageDimension::D2,
-                            arrayed: false,
+                            arrayed: true,
                             class: naga::ImageClass::Depth { multi: false },
                         }
                     ),
@@ -354,7 +354,7 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
                     return Err(interface(
                         name,
                         format!(
-                            "{at}: group 3 only has the shadow map (texture_depth_2d) at binding 0 \
+                            "{at}: group 3 only has the shadow map (texture_depth_2d_array) at binding 0 \
                              and its sampler_comparison at binding 1"
                         ),
                     ));
@@ -679,7 +679,16 @@ mod tests {
                 "shadow_view_proj",
                 offset_of!(FrameGlobals, shadow_view_proj),
             ),
+            ("shadow_splits", offset_of!(FrameGlobals, shadow_splits)),
             ("shadow_params", offset_of!(FrameGlobals, shadow_params)),
+            (
+                "shadow_normal_bias",
+                offset_of!(FrameGlobals, shadow_normal_bias),
+            ),
+            (
+                "shadow_depth_bias",
+                offset_of!(FrameGlobals, shadow_depth_bias),
+            ),
         ];
         for (name, src) in SHIPPED {
             let module = validate_wgsl(name, src).unwrap();

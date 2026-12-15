@@ -420,3 +420,126 @@ fn instanced_nodes_cast_every_instance() {
         assert_eq!(ground(&image, Vec3::new(0.1, 0.0, z)), lit(), "z {z}");
     }
 }
+
+const WIDE: u32 = 128;
+
+/// Renders a `WIDE` × `WIDE` frame.
+fn render_wide(engine: &mut Engine) -> ImageData {
+    let target = OffscreenTarget::new(
+        engine.device(),
+        WIDE,
+        WIDE,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    )
+    .expect("target");
+    engine.render_to(&target).expect("render");
+    let image = target
+        .read_pixels(engine.device(), engine.queue())
+        .expect("pixels");
+    assert!(engine.take_errors().is_empty());
+    image
+}
+
+/// Grey level at the pixel `p` projects to in a `WIDE` frame, and the view
+/// depth of `p`; `None` near or past the frame's edges.
+fn seen(engine: &Engine, image: &ImageData, p: Vec3) -> Option<(u8, f32)> {
+    let camera = engine.scene().camera();
+    let ndc = camera.view_projection(1.0).project_point3(p);
+    if ndc.x.abs() > 0.95 || ndc.y.abs() > 0.95 || !(0.0..1.0).contains(&ndc.z) {
+        return None;
+    }
+    let x = ((ndc.x * 0.5 + 0.5) * WIDE as f32) as u32;
+    let y = ((0.5 - ndc.y * 0.5) * WIDE as f32) as u32;
+    let depth = -camera.view_matrix().transform_point3(p).z;
+    Some((px(image, x, y)[0], depth))
+}
+
+/// A perspective scene over a 600 × 600 ground with `cascades` cascades of
+/// a 512 map out to `distance`.
+fn perspective_engine(cascades: u32, distance: f32, eye: Vec3, target: Vec3) -> Option<Engine> {
+    let mut engine = shadow_engine(512)?;
+    let scene = engine.scene_mut();
+    scene.set_camera(Camera::perspective(1.0, 0.1, 300.0).looking_at(eye, target, Vec3::Y));
+    scene.set_shadows(ShadowSettings {
+        distance,
+        cascades,
+        ..ShadowSettings::default()
+    });
+    add(
+        &mut engine,
+        primitives::plane(Vec2::splat(600.0), 1),
+        Material::lit(Color::WHITE),
+        Mat4::IDENTITY,
+    );
+    Some(engine)
+}
+
+#[test]
+fn near_cascades_keep_small_shadows_sharp() {
+    // A 0.25 × 0.25 bar 0.5 above the ground, 5 units from the camera,
+    // shadows a 0.5-wide strip around x = 0. Spread over 200 units, one
+    // 512 map has texels wider than the strip; the first of four cascades
+    // has texels about a fifteenth of it.
+    let mut values = Vec::new();
+    for cascades in [4, 1] {
+        let Some(mut engine) =
+            perspective_engine(cascades, 200.0, Vec3::new(0.0, 3.0, 4.0), Vec3::ZERO)
+        else {
+            return;
+        };
+        add(
+            &mut engine,
+            primitives::cuboid(Vec3::new(0.25, 0.25, 2.0)),
+            Material::lit(Color::WHITE),
+            Mat4::from_translation(Vec3::new(-0.5, 0.5, 0.0)),
+        );
+        let image = render_wide(&mut engine);
+        let (centre, _) = seen(&engine, &image, Vec3::ZERO).expect("visible");
+        let (beside, _) = seen(&engine, &image, Vec3::new(1.5, 0.0, 0.0)).expect("visible");
+        assert!(beside.abs_diff(lit()) <= 2, "{cascades} cascades: {beside}");
+        values.push(centre);
+    }
+    assert!(values[0].abs_diff(shadowed()) <= 3, "{values:?}");
+    assert!(values[1] > shadowed() + 20, "{values:?}");
+}
+
+#[test]
+fn cascades_cover_the_whole_distance_without_gaps() {
+    let Some(mut engine) = perspective_engine(
+        4,
+        50.0,
+        Vec3::new(0.0, 10.0, 10.0),
+        Vec3::new(0.0, 0.0, -10.0),
+    ) else {
+        return;
+    };
+    // A 1 × 1 bar along the view, from z = 20 to z = -180, 1 to 2 above the
+    // ground: its shadow is the strip x -1.5..0.5.
+    add(
+        &mut engine,
+        primitives::cuboid(Vec3::new(1.0, 1.0, 200.0)),
+        Material::lit(Color::WHITE),
+        Mat4::from_translation(Vec3::new(-2.0, 1.5, -80.0)),
+    );
+    let image = render_wide(&mut engine);
+    let mut checked = [0; 3];
+    for i in 0..90 {
+        let z = -(i as f32);
+        // The middle of the strip: shadowed up to the distance, lit beyond.
+        if let Some((value, depth)) = seen(&engine, &image, Vec3::new(-0.5, 0.0, z)) {
+            if depth < 48.0 {
+                assert!(value.abs_diff(shadowed()) <= 3, "depth {depth}: {value}");
+                checked[0] += 1;
+            } else if depth > 52.0 {
+                assert!(value.abs_diff(lit()) <= 2, "depth {depth}: {value}");
+                checked[1] += 1;
+            }
+        }
+        // Beside the strip: lit at every depth, across cascade boundaries.
+        if let Some((value, depth)) = seen(&engine, &image, Vec3::new(4.0, 0.0, z)) {
+            assert!(value.abs_diff(lit()) <= 2, "beside, depth {depth}: {value}");
+            checked[2] += 1;
+        }
+    }
+    assert!(checked.iter().all(|&n| n >= 10), "{checked:?}");
+}

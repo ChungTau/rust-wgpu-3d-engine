@@ -316,7 +316,9 @@ impl Renderer {
             encode_srgb,
             frame_index: self.frame_index,
             local_lights: &lights.records,
-            shadow: shadow.map(|(fit, size)| (fit.view_proj, fit.params(scene.shadows(), size))),
+            shadow: shadow
+                .as_ref()
+                .map(|(cascades, size)| cascades.globals(scene.shadows(), *size)),
         });
         uploads.stage_buffer(&core.frame_buffer, 0, bytemuck::bytes_of(&globals))?;
 
@@ -382,11 +384,11 @@ impl Renderer {
         stage!(FrameStage::BeforeMainPass);
 
         let shadow_group = match (&shadow, &self.shadow_map) {
-            (Some((fit, _)), Some(map)) => {
+            (Some((cascades, _)), Some(map)) => {
                 stats.shadow_draw_calls = map.encode(
                     &mut encoder,
                     uploads,
-                    &fit.view_proj,
+                    cascades,
                     &self.shadow_draws,
                     &self.mirrors,
                     &core.instances,

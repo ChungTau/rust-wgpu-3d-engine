@@ -273,6 +273,43 @@ mod tests {
         assert!(!scene.set_exposure(f32::NAN));
         assert_eq!(scene.exposure(), 2.0);
         assert_eq!(scene.revision(), r2 + 4);
+        // Shadow settings: the same rule, and out-of-range values rejected.
+        let shadows = ShadowSettings {
+            cascades: 4,
+            ..ShadowSettings::default()
+        };
+        assert!(scene.set_shadows(shadows));
+        assert!(!scene.set_shadows(shadows));
+        for bad in [
+            ShadowSettings {
+                cascades: 0,
+                ..shadows
+            },
+            ShadowSettings {
+                cascades: 5,
+                ..shadows
+            },
+            ShadowSettings {
+                split_lambda: 1.5,
+                ..shadows
+            },
+            ShadowSettings {
+                cascade_blend: 0.6,
+                ..shadows
+            },
+            ShadowSettings {
+                distance: 0.0,
+                ..shadows
+            },
+            ShadowSettings {
+                depth_bias: f32::NAN,
+                ..shadows
+            },
+        ] {
+            assert!(!scene.set_shadows(bad), "{bad:?}");
+        }
+        assert_eq!(scene.shadows(), &shadows);
+        assert_eq!(scene.revision(), r2 + 5);
         // Failed mutations do not bump.
         let r3 = scene.revision();
         assert!(scene.remove_node(NodeHandle::from_raw_parts(9, 9)).is_err());

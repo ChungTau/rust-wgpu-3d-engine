@@ -1,10 +1,12 @@
-//! The directional light's shadow map: fitting it to the view, choosing
-//! the casters and drawing them depth-only.
+//! The directional light's cascaded shadow map: splitting the view into
+//! cascades, fitting a layer of the map to each, choosing the casters and
+//! drawing them depth-only.
 //!
-//! The shadow map is bound with a comparison sampler at `@group(3)` of every
-//! material pipeline; the prelude's `directional_shadow` reads it. Without
-//! shadows a 1×1 placeholder is bound and `FrameGlobals::shadow_params.x` is
-//! 0, so the lookup returns "lit" without sampling.
+//! The map (a 2D array, one layer per cascade) is bound with a comparison
+//! sampler at `@group(3)` of every material pipeline; the prelude's
+//! `directional_shadow` reads it. Without shadows a 1×1 placeholder is bound
+//! and `FrameGlobals::shadow_params.x` is 0, so the lookup returns "lit"
+//! without sampling.
 
 use std::collections::HashMap;
 
@@ -17,7 +19,7 @@ use super::shared::create_buffer;
 use crate::material::{CullMode, FrontFace, RenderState};
 use crate::pipeline::{self, MeshLayoutKey};
 use crate::scene::{MeshUsage, Scene, ShadowSettings};
-use crate::uniforms::INSTANCE_ATTRIBUTES;
+use crate::uniforms::{ShadowGlobals, INSTANCE_ATTRIBUTES, MAX_SHADOW_CASCADES};
 use crate::upload::UploadQueue;
 
 /// Format of the shadow map.
@@ -26,8 +28,8 @@ pub(super) const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth
 /// Accepted shadow map sizes.
 pub(super) const SHADOW_SIZE_RANGE: std::ops::RangeInclusive<u32> = 16..=8192;
 
-/// Casters may sit this many receiver-sphere radii beyond the sphere,
-/// towards the light.
+/// Casters may sit this many radii of the whole shadow distance's sphere
+/// beyond a cascade's sphere, towards the light.
 const CASTER_REACH: f32 = 2.0;
 
 const SHADOW_WGSL: &str = "
@@ -47,34 +49,81 @@ fn vs_main(@location(0) position: vec3<f32>, instance: InstanceInput) -> @builti
 }
 ";
 
-/// Where the frame's shadow map looks.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ShadowFit {
-    /// Clip-from-world matrix of the shadow map.
+/// Where one cascade of the shadow map looks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct CascadeFit {
+    /// Clip-from-world matrix of the cascade's layer.
     pub view_proj: Mat4,
-    /// Width of one shadow-map texel in world units.
+    /// Width of one texel in world units.
     pub texel: f32,
-    /// Depth range of the shadow map in world units.
+    /// Depth range of the layer in world units.
     pub depth_range: f32,
+    /// View depth at which the cascade ends.
+    pub end: f32,
 }
 
-impl ShadowFit {
-    /// `FrameGlobals::shadow_params` for this fit.
-    pub(crate) fn params(&self, settings: &ShadowSettings, size: u32) -> [f32; 4] {
-        [
-            1.0,
-            1.0 / size as f32,
-            settings.normal_bias * self.texel,
-            settings.depth_bias * self.texel / self.depth_range,
-        ]
+/// The frame's cascades.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Cascades {
+    /// Number of cascades in use (1..=4).
+    pub count: usize,
+    pub fits: [CascadeFit; MAX_SHADOW_CASCADES],
+}
+
+impl Cascades {
+    /// The shadow part of `FrameGlobals`.
+    pub(crate) fn globals(&self, settings: &ShadowSettings, size: u32) -> ShadowGlobals {
+        let mut globals = ShadowGlobals {
+            view_proj: [Mat4::IDENTITY; MAX_SHADOW_CASCADES],
+            splits: [0.0; 4],
+            params: [
+                self.count as f32,
+                1.0 / size as f32,
+                settings.cascade_blend,
+                0.0,
+            ],
+            normal_bias: [0.0; 4],
+            depth_bias: [0.0; 4],
+        };
+        for (i, fit) in self.fits[..self.count].iter().enumerate() {
+            globals.view_proj[i] = fit.view_proj;
+            globals.splits[i] = fit.end;
+            globals.normal_bias[i] = settings.normal_bias * fit.texel;
+            globals.depth_bias[i] = settings.depth_bias * fit.texel / fit.depth_range;
+        }
+        globals
     }
 }
 
-/// Fits the shadow map of a light travelling along `direction` to the part
-/// of `camera`'s view nearer than `settings.distance`: an orthographic box
-/// around the bounding sphere of that part, its centre snapped to whole
-/// texels (so the map does not shimmer as the camera moves), reaching
-/// [`CASTER_REACH`] radii further towards the light. `None` for a degenerate
+/// View depths at which each of `count` cascades between `near` and `far`
+/// ends: `lambda` mixes geometric lengths (1) with even ones (0). The last is
+/// `far`.
+pub(crate) fn split_depths(near: f32, far: f32, count: usize, lambda: f32) -> [f32; 4] {
+    let mut splits = [0.0; 4];
+    let count = count.clamp(1, MAX_SHADOW_CASCADES);
+    for (i, split) in splits[..count].iter_mut().enumerate() {
+        let t = (i + 1) as f32 / count as f32;
+        let even = near + (far - near) * t;
+        // Geometric lengths need a positive near plane (orthographic cameras
+        // may start at 0 or behind the camera).
+        let geometric = if near > 0.0 {
+            near * (far / near).powf(t)
+        } else {
+            even
+        };
+        *split = lambda * geometric + (1.0 - lambda) * even;
+    }
+    splits[count - 1] = far;
+    splits
+}
+
+/// Fits the cascades of a light travelling along `direction` to the part of
+/// `camera`'s view nearer than `settings.distance`. Each cascade is an
+/// orthographic box around the bounding sphere of its slice of the view,
+/// started early enough to hold the blend band of the previous cascade,
+/// its centre snapped to whole texels (so shadows do not shimmer as the
+/// camera moves), and reaching [`CASTER_REACH`] radii of the whole
+/// distance's sphere further towards the light. `None` for a degenerate
 /// camera or direction.
 pub(crate) fn fit(
     camera: &Camera,
@@ -82,54 +131,76 @@ pub(crate) fn fit(
     direction: Vec3,
     settings: &ShadowSettings,
     size: u32,
-) -> Option<ShadowFit> {
+) -> Option<Cascades> {
     let direction = direction.try_normalize()?;
-    // Half the view's height at distance z is `base + slope * z`.
+    // Half the view's height at view depth z is `base + slope * z`.
     let (near, far, base, slope) = match camera.projection {
         Projection::Perspective { fov_y, near, far } => (near, far, 0.0, (fov_y * 0.5).tan()),
         Projection::Orthographic { height, near, far } => (near, far, height * 0.5, 0.0),
     };
     let far = far.min(settings.distance).max(near);
     let world_from_view = camera.view_matrix().inverse();
-    let mut corners = Vec::with_capacity(8);
-    for z in [near, far] {
-        let h = base + slope * z;
-        let w = h * aspect;
-        for (x, y) in [(-w, -h), (w, -h), (w, h), (-w, h)] {
-            corners.push(world_from_view.transform_point3(Vec3::new(x, y, -z)));
+    let sphere = |z0: f32, z1: f32| {
+        let mut corners = [Vec3::ZERO; 8];
+        for (k, z) in [z0, z1].into_iter().enumerate() {
+            let h = base + slope * z;
+            let w = h * aspect;
+            for (j, (x, y)) in [(-w, -h), (w, -h), (w, h), (-w, h)].into_iter().enumerate() {
+                corners[k * 4 + j] = world_from_view.transform_point3(Vec3::new(x, y, -z));
+            }
         }
-    }
-    let centre = corners.iter().copied().sum::<Vec3>() / corners.len() as f32;
-    let radius = corners
-        .iter()
-        .map(|c| c.distance(centre))
-        .fold(0.0_f32, f32::max);
-    // Rounded up so small changes of the view do not resize the box.
-    let radius = (radius * 16.0).ceil() / 16.0;
-    if !(radius.is_finite() && radius > 0.0 && centre.is_finite()) {
-        return None;
-    }
-
+        let centre = corners.iter().copied().sum::<Vec3>() / 8.0;
+        let radius = corners
+            .iter()
+            .map(|c| c.distance(centre))
+            .fold(0.0_f32, f32::max);
+        // Two texels of margin on each side, for snapping the centre to the
+        // texel grid and for the 3x3 filter; then rounded up so small
+        // changes of the view do not resize the box.
+        let radius = radius * size as f32 / (size as f32 - 4.0);
+        ((radius * 16.0).ceil() / 16.0, centre)
+    };
+    let (whole, _) = sphere(near, far);
+    let reach = whole * CASTER_REACH;
     let light_view = light_view(direction);
-    let c = light_view.transform_point3(centre);
-    let texel = 2.0 * radius / size as f32;
-    let (cx, cy) = ((c.x / texel).floor() * texel, (c.y / texel).floor() * texel);
-    // The light looks down -Z: towards the light is +Z in light space.
-    let towards_light = c.z + radius * (1.0 + CASTER_REACH);
-    let away = c.z - radius;
-    let projection = rh_zo::orthographic(
-        cx - radius,
-        cx + radius,
-        cy - radius,
-        cy + radius,
-        -towards_light,
-        -away,
-    );
-    Some(ShadowFit {
-        view_proj: projection * light_view,
-        texel,
-        depth_range: towards_light - away,
-    })
+    let count = (settings.cascades as usize).clamp(1, MAX_SHADOW_CASCADES);
+    let ends = split_depths(near, far, count, settings.split_lambda);
+    let mut fits = [CascadeFit::default(); MAX_SHADOW_CASCADES];
+    let mut start = near;
+    let mut previous_start = near;
+    for i in 0..count {
+        let end = ends[i];
+        // The previous cascade blends into this one over its last
+        // `cascade_blend` of length: cover that band too.
+        let from = (start - settings.cascade_blend * (start - previous_start)).max(near);
+        let (radius, centre) = sphere(from, end);
+        if !(radius.is_finite() && radius > 0.0 && centre.is_finite()) {
+            return None;
+        }
+        let c = light_view.transform_point3(centre);
+        let texel = 2.0 * radius / size as f32;
+        let (cx, cy) = ((c.x / texel).floor() * texel, (c.y / texel).floor() * texel);
+        // The light looks down -Z: towards the light is +Z in light space.
+        let towards_light = c.z + radius + reach;
+        let away = c.z - radius;
+        let projection = rh_zo::orthographic(
+            cx - radius,
+            cx + radius,
+            cy - radius,
+            cy + radius,
+            -towards_light,
+            -away,
+        );
+        fits[i] = CascadeFit {
+            view_proj: projection * light_view,
+            texel,
+            depth_range: towards_light - away,
+            end,
+        };
+        previous_start = start;
+        start = end;
+    }
+    Some(Cascades { count, fits })
 }
 
 /// A rotation looking along `direction` (unit length).
@@ -150,9 +221,10 @@ fn light_view(direction: Vec3) -> Mat4 {
     )
 }
 
-/// One shadow draw: a node's instances.
+/// One shadow draw: a node's instances in one cascade.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ShadowDraw {
+    pub cascade: u32,
     pub pipeline: u32,
     pub mesh: u32,
     pub node: u32,
@@ -170,9 +242,8 @@ struct PipelineKey {
 /// used; dropped with the device.
 pub(super) struct ShadowMap {
     size: u32,
-    view: wgpu::TextureView,
-    uniform: wgpu::Buffer,
-    pass_group: wgpu::BindGroup,
+    /// One render-target view, uniform buffer and bind group per layer.
+    layers: Vec<ShadowLayer>,
     pipeline_layout: wgpu::PipelineLayout,
     module: wgpu::ShaderModule,
     keys: HashMap<PipelineKey, u32>,
@@ -181,10 +252,17 @@ pub(super) struct ShadowMap {
     pub(super) receive_group: wgpu::BindGroup,
 }
 
+struct ShadowLayer {
+    view: wgpu::TextureView,
+    uniform: wgpu::Buffer,
+    group: wgpu::BindGroup,
+}
+
 impl ShadowMap {
     pub(super) fn new(
         device: &wgpu::Device,
         size: u32,
+        layers: u32,
         receive_layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
     ) -> Self {
@@ -193,7 +271,7 @@ impl ShadowMap {
             size: wgpu::Extent3d {
                 width: size,
                 height: size,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: layers,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -201,15 +279,8 @@ impl ShadowMap {
             format: SHADOW_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-            texture_binding_view_dimension: None,
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
         });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let uniform = create_buffer(
-            device,
-            "engine shadow pass",
-            64,
-            wgpu::BufferUsages::UNIFORM,
-        );
         let pass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("engine shadow pass"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -223,13 +294,40 @@ impl ShadowMap {
                 count: None,
             }],
         });
-        let pass_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("engine shadow pass"),
-            layout: &pass_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            }],
+        let layers = (0..layers)
+            .map(|layer| {
+                let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("engine shadow cascade"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
+                let uniform = create_buffer(
+                    device,
+                    "engine shadow pass",
+                    64,
+                    wgpu::BufferUsages::UNIFORM,
+                );
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("engine shadow pass"),
+                    layout: &pass_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform.as_entire_binding(),
+                    }],
+                });
+                ShadowLayer {
+                    view,
+                    uniform,
+                    group,
+                }
+            })
+            .collect();
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("engine shadow map"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("engine shadow pass"),
@@ -243,9 +341,7 @@ impl ShadowMap {
         let receive_group = receive_group(device, receive_layout, &view, sampler);
         Self {
             size,
-            view,
-            uniform,
-            pass_group,
+            layers,
             pipeline_layout,
             module,
             keys: HashMap::new(),
@@ -254,8 +350,9 @@ impl ShadowMap {
         }
     }
 
-    pub(super) fn size(&self) -> u32 {
-        self.size
+    /// Whether the map has this size and number of layers.
+    pub(super) fn is(&self, size: u32, layers: usize) -> bool {
+        self.size == size && self.layers.len() == layers
     }
 
     /// The depth-only pipeline for a mesh layout and material state.
@@ -327,72 +424,80 @@ impl ShadowMap {
         Some(id)
     }
 
-    /// Records the shadow pass: clears the map and draws `draws` (sorted by
-    /// pipeline and mesh) with their instances starting at
-    /// `first_instance` in `instances`.
+    /// Records one shadow pass per cascade: clears its layer and draws its
+    /// `draws` (sorted by cascade, pipeline and mesh), whose instances follow
+    /// one another from the start of `instance_bytes` in `instances`.
+    /// Returns the number of draw calls.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         uploads: &mut UploadQueue,
-        view_proj: &Mat4,
+        cascades: &Cascades,
         draws: &[ShadowDraw],
         mirrors: &Mirrors,
         instances: &wgpu::Buffer,
         instance_bytes: std::ops::Range<u64>,
     ) -> Result<u32, crate::error::RenderError> {
-        uploads.stage_buffer(
-            &self.uniform,
-            0,
-            bytemuck::bytes_of(&view_proj.to_cols_array()),
-        )?;
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("engine shadow pass"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        if draws.is_empty() {
-            return Ok(0);
-        }
-        pass.set_bind_group(0, Some(&self.pass_group), &[]);
-        pass.set_vertex_buffer(1, instances.slice(instance_bytes));
         let mut calls = 0;
         let mut first = 0u32;
         let mut i = 0;
-        while i < draws.len() {
-            let (pipeline, mesh) = (draws[i].pipeline, draws[i].mesh);
-            let mut count = 0;
-            while i < draws.len() && draws[i].pipeline == pipeline && draws[i].mesh == mesh {
-                count += draws[i].instances;
-                i += 1;
-            }
-            let range = first..first + count;
-            first += count;
-            let (Some(p), Some(Some(m))) = (
-                self.pipelines.get(pipeline as usize),
-                mirrors.meshes.get(mesh as usize),
-            ) else {
+        for (cascade, (layer, fit)) in self.layers.iter().zip(&cascades.fits).enumerate() {
+            uploads.stage_buffer(
+                &layer.uniform,
+                0,
+                bytemuck::bytes_of(&fit.view_proj.to_cols_array()),
+            )?;
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("engine shadow pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &layer.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let cascade = cascade as u32;
+            if draws.get(i).is_none_or(|d| d.cascade != cascade) {
                 continue;
-            };
-            pass.set_pipeline(p);
-            pass.set_vertex_buffer(0, m.vertex.slice(..));
-            if let Some((buffer, format)) = &m.index {
-                pass.set_index_buffer(buffer.slice(..), *format);
-                pass.draw_indexed(0..m.element_count, 0, range);
-            } else {
-                pass.draw(0..m.element_count, range);
             }
-            calls += 1;
+            pass.set_bind_group(0, Some(&layer.group), &[]);
+            pass.set_vertex_buffer(1, instances.slice(instance_bytes.clone()));
+            while i < draws.len() && draws[i].cascade == cascade {
+                let (pipeline, mesh) = (draws[i].pipeline, draws[i].mesh);
+                let mut count = 0;
+                while i < draws.len()
+                    && draws[i].cascade == cascade
+                    && draws[i].pipeline == pipeline
+                    && draws[i].mesh == mesh
+                {
+                    count += draws[i].instances;
+                    i += 1;
+                }
+                let range = first..first + count;
+                first += count;
+                let (Some(p), Some(Some(m))) = (
+                    self.pipelines.get(pipeline as usize),
+                    mirrors.meshes.get(mesh as usize),
+                ) else {
+                    continue;
+                };
+                pass.set_pipeline(p);
+                pass.set_vertex_buffer(0, m.vertex.slice(..));
+                if let Some((buffer, format)) = &m.index {
+                    pass.set_index_buffer(buffer.slice(..), *format);
+                    pass.draw_indexed(0..m.element_count, 0, range);
+                } else {
+                    pass.draw(0..m.element_count, range);
+                }
+                calls += 1;
+            }
         }
         Ok(calls)
     }
@@ -409,7 +514,7 @@ pub(super) fn receive_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
                     multisampled: false,
                 },
                 count: None,
@@ -478,9 +583,13 @@ pub(super) fn placeholder_view(device: &wgpu::Device) -> wgpu::TextureView {
             format: SHADOW_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-            texture_binding_view_dimension: None,
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
         })
-        .create_view(&wgpu::TextureViewDescriptor::default())
+        .create_view(&wgpu::TextureViewDescriptor {
+            label: Some("engine shadow placeholder"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        })
 }
 
 /// Whether a node with these bounds can cast into the shadow map.
@@ -498,9 +607,10 @@ pub(super) fn node_bounds(scene: &Scene, node: &crate::Node) -> Option<Aabb> {
 }
 
 impl super::Renderer {
-    /// Prepares the frame's shadow map: fits it, (re)creates it at the
-    /// requested size and collects the casters into `shadow_draws`, sorted
-    /// by pipeline and mesh. `None` (and no shadows) when
+    /// Prepares the frame's shadow map: fits the cascades, (re)creates the
+    /// map at the requested size and number of layers and collects each
+    /// cascade's casters into `shadow_draws`, sorted by cascade, pipeline and
+    /// mesh. `None` (and no shadows) when
     /// [`RenderSettings::shadow_map_size`](crate::RenderSettings) is 0 or
     /// the view cannot be fitted.
     pub(super) fn prepare_shadows(
@@ -509,35 +619,49 @@ impl super::Renderer {
         scene: &Scene,
         aspect: f32,
         stats: &mut super::RenderStats,
-    ) -> Option<(ShadowFit, u32)> {
+    ) -> Option<(Cascades, u32)> {
         self.shadow_draws.clear();
         let requested = self.settings.shadow_map_size;
         if requested == 0 {
             self.shadow_map = None;
             return None;
         }
+        let limits = device.limits();
         let size = requested
             .clamp(*SHADOW_SIZE_RANGE.start(), *SHADOW_SIZE_RANGE.end())
-            .min(device.limits().max_texture_dimension_2d);
+            .min(limits.max_texture_dimension_2d);
         let settings = scene.shadows();
-        let fit = fit(
+        let mut cascades = fit(
             scene.camera(),
             aspect,
             scene.directional().direction,
             settings,
             size,
         )?;
+        cascades.count = cascades
+            .count
+            .min(limits.max_texture_array_layers as usize)
+            .max(1);
         let core = self.core.as_ref()?;
-        if self.shadow_map.as_ref().is_none_or(|m| m.size() != size) {
+        if self
+            .shadow_map
+            .as_ref()
+            .is_none_or(|m| !m.is(size, cascades.count))
+        {
             self.shadow_map = Some(ShadowMap::new(
                 device,
                 size,
+                cascades.count as u32,
                 &core.shadow_layout,
                 &core.shadow_sampler,
             ));
         }
         let map = self.shadow_map.as_mut()?;
-        let light_frustum = Frustum::from_view_projection(&fit.view_proj);
+        let mut frusta = [None; MAX_SHADOW_CASCADES];
+        for (frustum, fit) in frusta.iter_mut().zip(&cascades.fits[..cascades.count]) {
+            *frustum = Some(Frustum::from_view_projection(&fit.view_proj));
+        }
+        let mut casters = 0;
         for (index, _generation, node) in scene.nodes.iter() {
             let instances = node.instance_count() as u32;
             if !node.visible || !node.cast_shadows || instances == 0 {
@@ -571,24 +695,33 @@ impl super::Renderer {
             let Some(layout) = self.pipelines.mesh_layout(mesh.mesh_layout) else {
                 continue;
             };
-            if !layout.topology.is_triangles()
-                || !may_cast(&light_frustum, node_bounds(scene, node).as_ref())
-            {
+            if !layout.topology.is_triangles() {
                 continue;
             }
             let Some(pipeline) = map.pipeline(device, mesh.mesh_layout, layout, &gpu.state) else {
                 continue;
             };
-            self.shadow_draws.push(ShadowDraw {
-                pipeline,
-                mesh: node.mesh.index(),
-                node: index,
-                instances,
-            });
+            let bounds = node_bounds(scene, node);
+            let mut cast = false;
+            for (cascade, frustum) in frusta.iter().enumerate() {
+                let Some(frustum) = frustum else { break };
+                if may_cast(frustum, bounds.as_ref()) {
+                    cast = true;
+                    self.shadow_draws.push(ShadowDraw {
+                        cascade: cascade as u32,
+                        pipeline,
+                        mesh: node.mesh.index(),
+                        node: index,
+                        instances,
+                    });
+                }
+            }
+            casters += u32::from(cast);
         }
-        self.shadow_draws.sort_by_key(|d| (d.pipeline, d.mesh));
-        stats.shadow_casters = self.shadow_draws.len() as u32;
-        Some((fit, size))
+        self.shadow_draws
+            .sort_by_key(|d| (d.cascade, d.pipeline, d.mesh));
+        stats.shadow_casters = casters;
+        Some((cascades, size))
     }
 }
 
@@ -604,53 +737,155 @@ mod tests {
         )
     }
 
-    #[test]
-    fn the_fit_covers_the_view_up_to_the_distance() {
-        let settings = ShadowSettings {
-            distance: 10.0,
+    fn settings(distance: f32, cascades: u32) -> ShadowSettings {
+        ShadowSettings {
+            distance,
+            cascades,
             ..ShadowSettings::default()
-        };
-        let camera = camera();
-        let fit = fit(&camera, 1.5, Vec3::new(-0.3, -1.0, -0.2), &settings, 1024).unwrap();
-        let inside = |p: Vec3| {
-            let c = fit.view_proj.project_point3(p);
-            c.x.abs() <= 1.0 && c.y.abs() <= 1.0 && (0.0..=1.0).contains(&c.z)
-        };
-        // Points the camera sees, nearer than the distance.
-        for p in [
-            Vec3::ZERO,
-            Vec3::new(1.0, 0.0, -2.0),
-            Vec3::new(0.0, 2.0, 4.5),
-        ] {
-            assert!(inside(p), "{p}");
         }
-        // A caster above the scene, towards the light, still projects in.
-        assert!(inside(Vec3::new(0.3, 6.0, 0.2)));
-        // Far behind the distance: out.
-        assert!(!inside(Vec3::new(0.0, -40.0, -60.0)));
-        let p = fit.params(&settings, 1024);
-        assert_eq!(p[0], 1.0);
-        assert!(p[2] > 0.0 && p[3] > 0.0);
+    }
+
+    /// Whether `p` projects inside cascade `i`'s layer.
+    fn inside(cascades: &Cascades, i: usize, p: Vec3) -> bool {
+        let c = cascades.fits[i].view_proj.project_point3(p);
+        c.x.abs() <= 1.0 && c.y.abs() <= 1.0 && (0.0..=1.0).contains(&c.z)
+    }
+
+    /// The world point at view depth `z` and normalised screen position
+    /// (sx, sy) in -1..=1.
+    fn view_point(camera: &Camera, aspect: f32, sx: f32, sy: f32, z: f32) -> Vec3 {
+        let Projection::Perspective { fov_y, .. } = camera.projection else {
+            unreachable!()
+        };
+        let h = (fov_y * 0.5).tan() * z;
+        camera
+            .view_matrix()
+            .inverse()
+            .transform_point3(Vec3::new(sx * h * aspect, sy * h, -z))
     }
 
     #[test]
-    fn the_fit_snaps_to_whole_texels() {
-        let settings = ShadowSettings::default();
+    fn splits_mix_even_and_geometric_lengths() {
+        assert_eq!(split_depths(1.0, 9.0, 2, 0.0), [5.0, 9.0, 0.0, 0.0]);
+        let geometric = split_depths(1.0, 16.0, 4, 1.0);
+        for (a, b) in geometric.iter().zip([2.0, 4.0, 8.0, 16.0]) {
+            assert!((a - b).abs() < 1e-4, "{geometric:?}");
+        }
+        let mixed = split_depths(0.1, 50.0, 3, 0.75);
+        assert!(mixed[0] < mixed[1] && mixed[1] < mixed[2] && mixed[2] == 50.0);
+        // Orthographic cameras may start at 0: even splits.
+        assert_eq!(split_depths(0.0, 8.0, 2, 1.0), [4.0, 8.0, 0.0, 0.0]);
+        assert_eq!(split_depths(0.5, 4.0, 1, 0.5)[0], 4.0);
+    }
+
+    #[test]
+    fn each_cascade_covers_its_slice_and_the_blend_band() {
+        let camera = camera();
+        let aspect = 1.5;
+        let settings = settings(30.0, 4);
+        let direction = Vec3::new(-0.3, -1.0, -0.2);
+        let cascades = fit(&camera, aspect, direction, &settings, 1024).unwrap();
+        assert_eq!(cascades.count, 4);
+        let mut start = 0.1;
+        for i in 0..4 {
+            let end = cascades.fits[i].end;
+            assert!(end > start);
+            // Points of the slice, out to the screen's corners.
+            for z in [start, (start + end) * 0.5, end] {
+                for (sx, sy) in [
+                    (-1.0, -1.0),
+                    (1.0, -1.0),
+                    (1.0, 1.0),
+                    (-1.0, 1.0),
+                    (0.0, 0.0),
+                ] {
+                    let p = view_point(&camera, aspect, sx, sy, z);
+                    assert!(inside(&cascades, i, p), "cascade {i}, depth {z}, {p}");
+                }
+            }
+            if i > 0 {
+                // The previous cascade's blend band.
+                let band = cascades.fits[i - 1].end
+                    - settings.cascade_blend
+                        * (cascades.fits[i - 1].end
+                            - if i > 1 { cascades.fits[i - 2].end } else { 0.1 });
+                let p = view_point(&camera, aspect, 1.0, 1.0, band);
+                assert!(inside(&cascades, i, p), "band of {i}");
+            }
+            // Casters above the slice, towards the light.
+            let p = view_point(&camera, aspect, 0.0, 0.0, end) - direction.normalize() * 10.0;
+            assert!(inside(&cascades, i, p), "caster over {i}");
+            start = end;
+        }
+        assert_eq!(cascades.fits[3].end, 30.0);
+        // Near cascades have finer texels.
+        assert!(cascades.fits[0].texel * 4.0 < cascades.fits[3].texel);
+        let g = cascades.globals(&settings, 1024);
+        assert_eq!(g.params, [4.0, 1.0 / 1024.0, 0.1, 0.0]);
+        assert_eq!(g.splits[3], 30.0);
+        assert!(g.normal_bias[0] > 0.0 && g.normal_bias[0] < g.normal_bias[3]);
+        assert!(g.depth_bias.iter().all(|b| *b > 0.0));
+    }
+
+    #[test]
+    fn unused_cascades_stay_identity() {
+        let cascades = fit(&camera(), 1.0, Vec3::NEG_Y, &settings(10.0, 2), 256).unwrap();
+        let g = cascades.globals(&settings(10.0, 2), 256);
+        assert_eq!(g.params[0], 2.0);
+        assert_eq!(g.view_proj[2], Mat4::IDENTITY);
+        assert_eq!(g.splits[2..], [0.0, 0.0]);
+        assert!(fit(&camera(), 1.0, Vec3::ZERO, &settings(10.0, 2), 256).is_none());
+    }
+
+    #[test]
+    fn the_blend_band_is_inside_the_next_cascade() {
+        // A thin orthographic view along -Z, lit from the side: each slice's
+        // sphere is set by its length, so the band before it is outside the
+        // sphere unless the cascade is fitted from the band's start.
+        let camera =
+            Camera::orthographic(0.1, 0.0, 100.0).looking_at(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
+        let settings = ShadowSettings {
+            distance: 40.0,
+            cascades: 4,
+            split_lambda: 0.0,
+            cascade_blend: 0.5,
+            ..ShadowSettings::default()
+        };
+        let cascades = fit(&camera, 1.0, Vec3::X, &settings, 1024).unwrap();
+        assert_eq!(cascades.fits.map(|f| f.end), [10.0, 20.0, 30.0, 40.0]);
+        for i in 1..4 {
+            // The previous cascade blends into this one from 5 units before
+            // its start.
+            let start = cascades.fits[i - 1].end;
+            for depth in [start - 4.9, start, cascades.fits[i].end] {
+                let p = Vec3::new(0.0, 0.0, -depth);
+                assert!(inside(&cascades, i, p), "cascade {i}, depth {depth}");
+            }
+        }
+    }
+
+    #[test]
+    fn cascades_snap_to_whole_texels() {
+        let settings = settings(20.0, 3);
         let direction = Vec3::new(-0.3, -1.0, -0.2);
         let a = fit(&camera(), 1.0, direction, &settings, 512).unwrap();
-        // Move the camera by a fraction of a texel: the map moves by whole
-        // texels or not at all, so texel centres stay put.
+        // Move the camera by a fraction of a texel: each layer moves by
+        // whole texels or not at all, so texel centres stay put.
         let mut moved = camera();
-        moved.transform.translation += Vec3::new(a.texel * 0.3, 0.0, 0.0);
+        moved.transform.translation += Vec3::new(a.fits[0].texel * 0.3, 0.0, 0.0);
         let b = fit(&moved, 1.0, direction, &settings, 512).unwrap();
         let p = Vec3::new(0.25, 0.1, -0.4);
-        let (pa, pb) = (a.view_proj.project_point3(p), b.view_proj.project_point3(p));
-        let texels = (pa - pb).truncate() * 0.5 * 512.0;
-        assert!(
-            (texels.x - texels.x.round()).abs() < 1e-2
-                && (texels.y - texels.y.round()).abs() < 1e-2,
-            "{texels}"
-        );
-        assert!(fit(&camera(), 1.0, Vec3::ZERO, &settings, 512).is_none());
+        for i in 0..3 {
+            let (pa, pb) = (
+                a.fits[i].view_proj.project_point3(p),
+                b.fits[i].view_proj.project_point3(p),
+            );
+            let texels = (pa - pb).truncate() * 0.5 * 512.0;
+            assert!(
+                (texels.x - texels.x.round()).abs() < 1e-2
+                    && (texels.y - texels.y.round()).abs() < 1e-2,
+                "cascade {i}: {texels}"
+            );
+        }
     }
 }

@@ -275,6 +275,38 @@ A single shadow map for the directional light (`RenderSettings::shadow_map_size`
 - **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1): the demo at this commit passed its self-test (14 steps, 10.8 s, `errorsQueued` 0; `commitsOutsideSections`, `unseen`, `missingReason`, `buffersErrored`, `commitsAfterClose`, `createdAfterClose`, `handlerFailures` and `handlersAfterLetGo` all 0). A continuous run of about 53 s presented a median of 120 frames per second, with one background/foreground cycle that closed and reopened the surface; one frame was dropped and every safety counter stayed 0. The demo keeps shadows off (the C ABI does not expose them yet), so this covers the `@group(3)` placeholder bound in every Metal pipeline and the larger frame block on the device's Metal driver, not the shadow pass, which is covered on macOS Metal (Apple M5 Pro).
 - **Not run:** shadows on iOS (not exposed through the C ABI); cascades (not implemented); large scenes with many casters; GitHub Actions.
 
+### Cascaded shadow maps (branch `feat/shadow-cascades`, on top of `feat/shadows`, not released)
+
+The shadow map becomes a 2D array with one layer per cascade (`ShadowSettings::cascades`, 1 to 4, default 3; `split_lambda`; `cascade_blend`). Each layer is fitted around its slice of the view, padded by two texels and snapped to whole texels. The prelude picks the cascade by view depth and blends into the next near its end.
+
+- **Tests:** two new GPU tests in `gpu_shadows.rs` use a perspective camera:
+  - A 0.25-wide bar 5 units from the camera, with shadows out to 200 units: with four cascades its shadow is fully dark, and with one 512 map it is washed out (more than 20 steps lighter).
+  - A strip shadow running from near the camera out past a 50-unit distance: it stays shadowed (within 3 steps) at every depth up to 48 units, across all cascade boundaries, and is lit beyond 52 units; the ground beside it stays lit at every depth.
+
+  The ten earlier tests now run with the default three cascades and pass.
+
+  Unit tests cover:
+  - the split depths (even, geometric, mixed, orthographic from 0);
+  - each cascade holding its whole slice and the casters towards the light;
+  - the blend band before each cascade lying inside it, on a thin orthographic view where only fitting from the band's start achieves that;
+  - per-cascade snapping;
+  - the unused cascades;
+  - the settings validation.
+
+  Four mutations each made tests fail:
+  - the shader always using the last cascade;
+  - no blend-band extension;
+  - every layer drawn with the first cascade's matrix;
+  - the earlier instance-offset mutation, which still fails.
+- **Checks:** `cargo fmt --check`; clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds); rustdoc with `-D warnings`; `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 538 tests, 0 failures, on Rust 1.98.1 and on 1.87.0. With `experimental-metal` off: `engine-render` 168 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0). `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed; `cargo deny check` passed. `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test (safety counters 0).
+- **Measurements:** the benchmark row is now "1 000 static nodes, PBR, 2048 shadow map, 3 cascades". The machine was not idle during the run, so no numbers are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.7 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 53 s presented a median of 120 frames per second, with one background/foreground cycle. Both closed and reopened the surface; one frame was dropped, and every counter stayed 0.
+  - As before, shadows are off in the demo. This run covers the array-texture placeholder at `@group(3)` and the 1 392-byte frame block on the device, not the cascades themselves.
+- **Not run:** shadows on iOS (not exposed through the C ABI); very large scenes with many casters per cascade; GitHub Actions.
+
 ## Continuous integration
 
 The workflow runs on `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) pass. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.

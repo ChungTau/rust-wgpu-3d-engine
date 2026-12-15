@@ -22,6 +22,10 @@ pub const MAX_MESH_LOCATION: u32 = 10;
 /// Most local lights a frame shades with (`FrameGlobals::local_lights`).
 pub const MAX_LOCAL_LIGHTS: usize = 16;
 
+/// Most shadow cascades of the directional light (the length of the
+/// `FrameGlobals` cascade arrays).
+pub const MAX_SHADOW_CASCADES: usize = 4;
+
 /// One local light as the shaders read it (`LocalLight` in WGSL).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
@@ -79,12 +83,29 @@ pub struct FrameGlobals {
     pub local_light_count: [u32; 4],
     /// The frame's local lights; entries past the count are zero.
     pub local_lights: [LocalLightRecord; MAX_LOCAL_LIGHTS],
-    /// Shadow-map clip-from-world matrix of the directional light (identity
-    /// without shadows).
-    pub shadow_view_proj: [[f32; 4]; 4],
-    /// x = 1 when the directional light casts shadows, y = 1 / shadow map
-    /// size, z = normal offset in world units, w = depth bias.
+    /// Clip-from-world matrix of each shadow cascade (identity when
+    /// unused).
+    pub shadow_view_proj: [[[f32; 4]; 4]; MAX_SHADOW_CASCADES],
+    /// View depth (distance in front of the camera) at which each cascade
+    /// ends; 0 when unused.
+    pub shadow_splits: [f32; 4],
+    /// x = number of cascades (0 without shadows), y = 1 / shadow map
+    /// size, z = fraction of each cascade blended into the next, w = 0.
     pub shadow_params: [f32; 4],
+    /// Normal offset of each cascade's lookup, in world units.
+    pub shadow_normal_bias: [f32; 4],
+    /// Depth bias of each cascade, in shadow-map depth units.
+    pub shadow_depth_bias: [f32; 4],
+}
+
+/// The shadow part of [`FrameGlobals`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ShadowGlobals {
+    pub view_proj: [Mat4; MAX_SHADOW_CASCADES],
+    pub splits: [f32; 4],
+    pub params: [f32; 4],
+    pub normal_bias: [f32; 4],
+    pub depth_bias: [f32; 4],
 }
 
 /// Inputs of [`FrameGlobals::new`].
@@ -100,9 +121,8 @@ pub(crate) struct FrameGlobalsInput<'a> {
     pub frame_index: u64,
     /// At most [`MAX_LOCAL_LIGHTS`] records; the rest are ignored.
     pub local_lights: &'a [LocalLightRecord],
-    /// The shadow map's clip-from-world matrix and parameters, when the
-    /// frame has shadows.
-    pub shadow: Option<(Mat4, [f32; 4])>,
+    /// The shadow cascades, when the frame has shadows.
+    pub shadow: Option<ShadowGlobals>,
 }
 
 impl FrameGlobals {
@@ -141,9 +161,12 @@ impl FrameGlobals {
             local_lights,
             shadow_view_proj: input
                 .shadow
-                .map_or(Mat4::IDENTITY, |(m, _)| m)
-                .to_cols_array_2d(),
-            shadow_params: input.shadow.map_or([0.0; 4], |(_, p)| p),
+                .map_or([Mat4::IDENTITY; MAX_SHADOW_CASCADES], |s| s.view_proj)
+                .map(|m| m.to_cols_array_2d()),
+            shadow_splits: input.shadow.map_or([0.0; 4], |s| s.splits),
+            shadow_params: input.shadow.map_or([0.0; 4], |s| s.params),
+            shadow_normal_bias: input.shadow.map_or([0.0; 4], |s| s.normal_bias),
+            shadow_depth_bias: input.shadow.map_or([0.0; 4], |s| s.depth_bias),
         }
     }
 }
@@ -245,7 +268,7 @@ mod tests {
     fn sizes_are_fixed() {
         assert_eq!(
             size_of::<FrameGlobals>(),
-            288 + 16 + 48 * MAX_LOCAL_LIGHTS + 64 + 16
+            288 + 16 + 48 * MAX_LOCAL_LIGHTS + 64 * MAX_SHADOW_CASCADES + 16 * 4
         );
         assert_eq!(size_of::<LocalLightRecord>(), 48);
         assert_eq!(size_of::<InstanceRecord>(), 80);
@@ -302,7 +325,11 @@ mod tests {
         );
         assert_eq!(g.local_lights[1], LocalLightRecord::default());
         assert_eq!(g.shadow_params, [0.0; 4]);
-        assert_eq!(g.shadow_view_proj, Mat4::IDENTITY.to_cols_array_2d());
+        assert_eq!(
+            g.shadow_view_proj,
+            [Mat4::IDENTITY.to_cols_array_2d(); MAX_SHADOW_CASCADES]
+        );
+        assert_eq!(g.shadow_splits, [0.0; 4]);
         assert_eq!(g.ambient[..3], [0.25, 0.25, 0.25]);
         assert_eq!(g.light_direction[..3], [0.0, 1.0, 0.0]);
         assert_eq!(g.light_color[..3], [2.0, 0.0, 0.0]);

@@ -26,6 +26,7 @@
 
 // Most local lights a frame shades with.
 const MAX_LOCAL_LIGHTS: u32 = 16u;
+const MAX_SHADOW_CASCADES: u32 = 4u;
 
 // A point or spot light (all in world space, colours linear).
 struct LocalLight {
@@ -61,17 +62,24 @@ struct FrameGlobals {
     local_light_count: vec4<u32>,
     // The frame's point and spot lights, nearest to the camera first.
     local_lights: array<LocalLight, MAX_LOCAL_LIGHTS>,
-    // Clip-from-world matrix of the directional light's shadow map.
-    shadow_view_proj: mat4x4<f32>,
-    // x = 1 when the directional light casts shadows, y = 1 / shadow map
-    // size, z = normal offset (world units), w = depth bias.
+    // Clip-from-world matrix of each shadow cascade.
+    shadow_view_proj: array<mat4x4<f32>, MAX_SHADOW_CASCADES>,
+    // View depth at which each cascade ends.
+    shadow_splits: vec4<f32>,
+    // x = number of cascades (0 without shadows), y = 1 / shadow map size,
+    // z = fraction of each cascade blended into the next, w = 0.
     shadow_params: vec4<f32>,
+    // Normal offset of each cascade's lookup (world units).
+    shadow_normal_bias: vec4<f32>,
+    // Depth bias of each cascade (shadow-map depth units).
+    shadow_depth_bias: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameGlobals;
 
-// The directional light's shadow map (a 1x1 placeholder without shadows).
-@group(3) @binding(0) var shadow_map: texture_depth_2d;
+// The directional light's shadow map, one layer per cascade (a 1x1
+// placeholder without shadows).
+@group(3) @binding(0) var shadow_map: texture_depth_2d_array;
 @group(3) @binding(1) var shadow_sampler: sampler_comparison;
 
 struct InstanceInput {
@@ -112,31 +120,50 @@ struct LightSample {
     radiance: vec3<f32>,
 };
 
-// How much of the directional light reaches `world_position` (0 = fully
-// shadowed, 1 = lit): a 3x3 percentage-closer filter of the shadow map,
-// looked up from the point moved along `normal` (unit length, facing the
-// viewer) by the normal bias. 1 without shadows and outside the map.
-fn directional_shadow(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
-    if frame.shadow_params.x == 0.0 {
-        return 1.0;
-    }
-    let offset = world_position + normal * frame.shadow_params.z;
-    let clip = frame.shadow_view_proj * vec4<f32>(offset, 1.0);
+// 3x3 percentage-closer filter of cascade `c` at `world_position` moved
+// along `normal` by the cascade's normal bias; 1 outside the cascade.
+fn shadow_cascade(c: u32, world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
+    let offset = world_position + normal * frame.shadow_normal_bias[c];
+    let clip = frame.shadow_view_proj[c] * vec4<f32>(offset, 1.0);
     let ndc = clip.xyz / clip.w;
     let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
     if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || ndc.z > 1.0 {
         return 1.0;
     }
-    let depth = ndc.z - frame.shadow_params.w;
+    let depth = ndc.z - frame.shadow_depth_bias[c];
     let texel = frame.shadow_params.y;
     var lit = 0.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let at = uv + vec2<f32>(f32(x), f32(y)) * texel;
-            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, at, depth);
+            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, at, i32(c), depth);
         }
     }
     return lit / 9.0;
+}
+
+// How much of the directional light reaches `world_position` (0 = fully
+// shadowed, 1 = lit), from the cascade covering its view depth, blended
+// into the next cascade near the boundary. `normal` is the unit geometric
+// normal facing the viewer. 1 without shadows and beyond the last cascade.
+fn directional_shadow(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
+    let count = min(u32(frame.shadow_params.x), MAX_SHADOW_CASCADES);
+    let depth = -(frame.view * vec4<f32>(world_position, 1.0)).z;
+    var start = 0.0;
+    for (var c = 0u; c < count; c++) {
+        let end = frame.shadow_splits[c];
+        if depth <= end {
+            let lit = shadow_cascade(c, world_position, normal);
+            let band = frame.shadow_params.z * (end - start);
+            if c + 1u < count && band > 0.0 && depth > end - band {
+                let t = (depth - (end - band)) / band;
+                return mix(lit, shadow_cascade(c + 1u, world_position, normal), t);
+            }
+            return lit;
+        }
+        start = end;
+    }
+    return 1.0;
 }
 
 // Number of local lights to loop over.

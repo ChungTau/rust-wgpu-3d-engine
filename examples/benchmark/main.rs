@@ -688,7 +688,7 @@ fn run() -> Result<(), ExampleError> {
     )?;
     steady_state_with(
         &config,
-        "1 000 static nodes, PBR, 2048 shadow map",
+        "1 000 static nodes, PBR, 2048 shadow map, 3 cascades",
         scenes::pbr_nodes,
         false,
         |s| s.shadow_map_size = 2048,
