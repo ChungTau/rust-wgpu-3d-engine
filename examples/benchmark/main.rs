@@ -106,8 +106,14 @@ impl Bench {
     /// Instance + adapter + device + engine (renderer and offscreen
     /// target); returns the time of all of it.
     fn new(config: &Config) -> Result<(Self, Duration), ExampleError> {
+        Self::with_timing(config, false)
+    }
+
+    /// As [`Bench::new`]; with `gpu_timing`, frames also report their main
+    /// pass's GPU time.
+    fn with_timing(config: &Config, gpu_timing: bool) -> Result<(Self, Duration), ExampleError> {
         let started = Instant::now();
-        let engine = headless_engine(config, RenderMode::Continuous)?;
+        let engine = headless_engine_timed(config, RenderMode::Continuous, gpu_timing)?;
         let init = started.elapsed();
         Ok((
             Self {
@@ -158,7 +164,7 @@ fn steady_state(
     animate: bool,
     rows: &mut Vec<Row>,
 ) -> Result<RenderStats, ExampleError> {
-    let (mut bench, _) = Bench::new(config)?;
+    let (mut bench, _) = Bench::with_timing(config, true)?;
     build(bench.scene())?;
     let nodes: Vec<_> = bench.scene().nodes().map(|(h, _)| h).collect();
     let mut timings = Vec::new();
@@ -194,6 +200,18 @@ fn steady_state(
         &submit,
         "`flush` + `submit` + `poll(Wait)`: GPU execution time as seen by the CPU",
     ));
+    let gpu: Vec<Duration> = timings
+        .iter()
+        .filter_map(|t| t.stats.gpu_main_pass_time)
+        .collect();
+    if !gpu.is_empty() {
+        rows.push(Row::ms(
+            &format!("Main pass GPU time, {label}"),
+            &gpu,
+            "GPU timestamps at the start and end of the main pass \
+             (`RenderStats::gpu_main_pass_time`, read back a few frames late)",
+        ));
+    }
     Ok(stats)
 }
 
@@ -336,6 +354,16 @@ fn resize(config: &Config, rows: &mut Vec<Row>) -> Result<(), ExampleError> {
 }
 
 fn headless_engine(config: &Config, mode: RenderMode) -> Result<Engine, ExampleError> {
+    headless_engine_timed(config, mode, false)
+}
+
+/// A headless engine; with `gpu_timing`, it also measures its main pass on the GPU (where the
+/// device has timestamp queries).
+fn headless_engine_timed(
+    config: &Config,
+    mode: RenderMode,
+    gpu_timing: bool,
+) -> Result<Engine, ExampleError> {
     let engine_config = EngineConfig {
         mode,
         headless_size: (config.size.width, config.size.height),
@@ -343,9 +371,14 @@ fn headless_engine(config: &Config, mode: RenderMode) -> Result<Engine, ExampleE
             sample_count: config.msaa,
             ..RenderSettings::default()
         },
+        gpu_timing,
         ..EngineConfig::default()
     };
-    Ok(Engine::new_headless(&GpuConfig::default(), engine_config)?)
+    let gpu = GpuConfig {
+        timestamp_queries: gpu_timing,
+        ..GpuConfig::default()
+    };
+    Ok(Engine::new_headless(&gpu, engine_config)?)
 }
 
 fn throughput(
@@ -593,6 +626,16 @@ fn run() -> Result<(), ExampleError> {
         false,
         &mut rows,
     )?;
+    steady_state(
+        &config,
+        "4 096 nodes, 512 materials",
+        scenes::materials,
+        false,
+        &mut rows,
+    )?;
+    let gpu_timed = rows
+        .iter()
+        .any(|row| row.name.starts_with("Main pass GPU time"));
     eprintln!("[benchmark] uploads…");
     uploads(&config, &mut rows)?;
     eprintln!("[benchmark] resize…");
@@ -620,6 +663,15 @@ fn run() -> Result<(), ExampleError> {
     let _ = writeln!(md, "| Resolution | {} |", config.size);
     let _ = writeln!(md, "| MSAA sample count | {samples_in_use} |");
     let _ = writeln!(md, "| Build profile | {profile} |");
+    let _ = writeln!(
+        md,
+        "| GPU timestamps | {} |",
+        if gpu_timed {
+            "available"
+        } else {
+            "unavailable (no `TIMESTAMP_QUERY`): no GPU time rows"
+        }
+    );
     let _ = writeln!(
         md,
         "| Sampling | median of {} samples after {} warm-up frames ({} for cold-start rows) |\n",

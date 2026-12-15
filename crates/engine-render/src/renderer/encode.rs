@@ -158,6 +158,8 @@ impl Renderer {
             self.invalidate_device();
             self.device = Some(device.clone());
         }
+        // Taken now, so a failed encode drops the request.
+        let timestamp_destination = self.timestamp_destination.take();
         let capacities_before = (self.draws.capacity(), uploads.capacities());
         let staged_before = uploads.pending_bytes();
 
@@ -363,7 +365,7 @@ impl Renderer {
                         stencil_ops: None,
                     }
                 }),
-                timestamp_writes: None,
+                timestamp_writes: timestamp_destination.as_ref().map(|d| d.pass_writes()),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });

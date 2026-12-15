@@ -10,6 +10,7 @@ mod settings;
 mod shared;
 mod stats;
 mod sync;
+mod timestamps;
 
 use std::collections::HashMap;
 
@@ -32,6 +33,7 @@ pub use stats::{RenderStats, ResourceCounts};
 use pipeline_cache::Pipelines;
 use samples::SampleKey;
 use shared::Core;
+use timestamps::Destination;
 
 /// Maximum number of errors kept by [`Renderer::take_errors`].
 const MAX_ERRORS: usize = 64;
@@ -79,6 +81,9 @@ pub struct Renderer {
     /// Identity of the view behind [`FrameContext::scene_color`]; see
     /// [`FrameContext::scene_color_generation`].
     scene_color_generation: u64,
+    /// Where the next frame writes its main-pass timestamps
+    /// ([`Renderer::write_main_pass_timestamps`]).
+    timestamp_destination: Option<Destination>,
 }
 
 impl std::fmt::Debug for Renderer {
@@ -116,6 +121,7 @@ impl Renderer {
             scratch_growth: 0,
             resolved_samples: None,
             scene_color_generation: 0,
+            timestamp_destination: None,
         }
     }
 
@@ -134,6 +140,34 @@ impl Renderer {
     /// seconds. Values wrap every hour to keep `f32` precision.
     pub fn set_time(&mut self, seconds: f64) {
         self.time_seconds = seconds.rem_euclid(3600.0) as f32;
+    }
+
+    /// Has the next encoded frame write its main pass's GPU start and end
+    /// timestamps into `queries` (a [`wgpu::QueryType::Timestamp`] set of
+    /// this renderer's device): the start into query `first`, the end into
+    /// `first + 1`. Resolving and reading them is the caller's, as it needs
+    /// the queue: resolve them only after that frame's command buffers have
+    /// completed (on Metal the end timestamp is written late), then multiply
+    /// the difference by `wgpu::Queue::get_timestamp_period` for nanoseconds.
+    /// [`Engine`](crate::Engine) does all of it with
+    /// [`EngineConfig::gpu_timing`](crate::EngineConfig::gpu_timing).
+    ///
+    /// Returns `false` and records nothing if the renderer's device lacks
+    /// [`wgpu::Features::TIMESTAMP_QUERY`] (see
+    /// [`GpuConfig::timestamp_queries`](crate::GpuConfig::timestamp_queries)).
+    /// A later call before the encode replaces the request; an encode on
+    /// another device, or one that fails, drops it. A query set too small
+    /// for `first + 1` is a validation error of the encoded frame.
+    pub fn write_main_pass_timestamps(&mut self, queries: &wgpu::QuerySet, first: u32) -> bool {
+        let supported = self
+            .device
+            .as_ref()
+            .is_some_and(|device| device.features().contains(wgpu::Features::TIMESTAMP_QUERY));
+        self.timestamp_destination = supported.then(|| Destination {
+            queries: queries.clone(),
+            first,
+        });
+        supported
     }
 
     /// Number of frames encoded so far.
@@ -203,6 +237,7 @@ impl Renderer {
         self.synced_removal_epoch = 0;
         self.last_upload_mark = None;
         self.resolved_samples = None;
+        self.timestamp_destination = None;
     }
 
     /// Drops caches that are rebuilt on demand (pipelines, samplers not in

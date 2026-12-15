@@ -52,6 +52,52 @@ pub fn nodes(scene: &mut Scene) -> Result<(), ExampleError> {
     Ok(())
 }
 
+/// Nodes per side of the materials grid.
+const MATERIALS_SIDE: usize = 16;
+/// Distinct materials of the materials grid.
+const MATERIALS: usize = 512;
+
+/// 4 096 nodes (a 16×16×16 grid) using 8 meshes and 512 materials: many
+/// pipeline-compatible draws that cannot merge, as in a scene of many
+/// distinct objects.
+pub fn materials(scene: &mut Scene) -> Result<(), ExampleError> {
+    style::apply(scene);
+    let meshes = [
+        scene.add_mesh(primitives::cube(0.8))?,
+        scene.add_mesh(primitives::uv_sphere(0.5, 24, 12))?,
+        scene.add_mesh(primitives::torus(0.4, 0.15, 32, 12))?,
+        scene.add_mesh(primitives::cylinder(0.4, 0.8, 24))?,
+        scene.add_mesh(primitives::cuboid(Vec3::new(0.9, 0.4, 0.6)))?,
+        scene.add_mesh(primitives::uv_sphere(0.45, 12, 6))?,
+        scene.add_mesh(primitives::cube(0.6))?,
+        scene.add_mesh(primitives::torus(0.35, 0.1, 24, 8))?,
+    ];
+    let materials = (0..MATERIALS)
+        .map(|i| {
+            let t = i as f32 / MATERIALS as f32;
+            let colour = style::palette(i).lerp(style::palette(i + 3), t);
+            scene.add_material(Material::lit(colour))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let side = MATERIALS_SIDE;
+    let centre = (side as f32 - 1.0) * 0.5;
+    for i in 0..side * side * side {
+        let (x, y, z) = (i % side, (i / side) % side, i / (side * side));
+        let position = (Vec3::new(x as f32, y as f32, z as f32) - Vec3::splat(centre)) * 1.6;
+        let rotation =
+            Quat::from_rotation_y(i as f32 * 0.37) * Quat::from_rotation_x(i as f32 * 0.11);
+        // Neighbours differ in both mesh and material.
+        let mesh = meshes[(i * 3) % meshes.len()];
+        let material = materials[(i * 7) % materials.len()];
+        scene.add_node(
+            Node::new(mesh, material)
+                .with_transform(Mat4::from_rotation_translation(rotation, position)),
+        );
+    }
+    camera(scene, 36.0);
+    Ok(())
+}
+
 /// One node drawing 10 000 instances (100×100) of one mesh.
 pub fn instances(scene: &mut Scene) -> Result<(), ExampleError> {
     style::apply(scene);

@@ -75,6 +75,19 @@ Memory, as resident set size of the benchmark process:
 | After scene creation (1 000 nodes, 10 000 instances, 100k-vertex mesh, 1024x1024 texture) | 37.4 MiB |
 | After the first frame (GPU resources realised) | 54.6 MiB |
 
+#### GPU time of the main pass
+
+Later, with GPU timing added, the steady-state rows were measured again, with the GPU time of the main pass from timestamp queries (`EngineConfig::gpu_timing`, `RenderStats::gpu_main_pass_time`). Same machine on macOS 27.3, same resolution, MSAA and backend, release build; median of 200 samples after 30 warm-up frames, two runs. The fourth scene is new: 4 096 nodes (a 16x16x16 grid) with 8 meshes and 512 lit materials.
+
+| Scene | Frame encode (CPU) | GPU submission | Main pass GPU time | Draw calls, instances, triangles |
+|---|---:|---:|---:|---|
+| 1 000 static nodes | 0.093 / 0.055 ms | 0.558 / 0.464 ms | 0.191 / 0.188 ms | 24, 1 000, 435 576 |
+| 1 000 moving nodes | 0.082 / 0.057 ms | 0.544 / 0.473 ms | 0.190 / 0.188 ms | 24, 1 000, 435 576 |
+| 10 000 instances | 0.062 / 0.042 ms | 0.543 / 0.470 ms | 0.119 / 0.109 ms | 1, 10 000, 120 000 |
+| 4 096 nodes, 512 materials | 0.373 / 0.355 ms | 0.826 / 0.797 ms | 0.395 / 0.394 ms | 512, 4 096, 989 184 |
+
+Each cell gives the first run, then the second. Encode times varied more between the runs than the GPU times did. They are also higher than in the table above (0.041 ms there), but these rows have GPU timing on and differ in OS version and sample count, so the two tables must not be compared row by row; the cost of timing itself was not measured separately. The main-pass time is the GPU's time between the start and the end of the main render pass: draws, MSAA resolve, clears. It excludes uploads, frame hooks, frame stages and everything wgpu adds around the pass, which is why it is well below "GPU submission".
+
 Example windows, run with `--frames 120` in a 1920x1280 window on a 120 Hz display, showed about 8.1-8.3 ms between presents. That is the display refresh interval: those runs are display-bound, and say nothing about the renderer's own cost.
 
 ### How to read the table
@@ -83,6 +96,7 @@ Example windows, run with `--frames 120` in a 1920x1280 window on a 120 Hz displ
 - **Throughput rows overlap CPU and GPU work.** The frames/s rows do not wait per frame, so the CPU records the next frame while the GPU runs the previous one. Throughput therefore exceeds 1 / (encode + submission), and the two kinds of row must not be compared as if one derived from the other.
 - **Headless numbers do not transfer.** There is no window system, compositor or display in these runs, and one machine was measured. Nothing here predicts the frame time on a phone or on another GPU.
 - Encode times are CPU time on the calling thread (`RenderStats::encode_time`); they exclude the GPU work and the wait.
+- **"Main pass GPU time" is GPU time, read back late.** It comes from timestamps the GPU writes at the start and end of the main pass, resolved once the frame has completed and read a few frames later; it adds no wait. Only devices with `wgpu::Features::TIMESTAMP_QUERY` have it, and the benchmark omits the rows elsewhere (its header says whether timestamps were available).
 
 ### Reproducing
 
@@ -92,7 +106,7 @@ cargo run --release -p engine-examples --bin benchmark -- --json out/benchmark.j
 cargo run --release -p engine-examples --bin benchmark -- --warmup 50 --samples 300 --size 1280x720
 ```
 
-Options: `--warmup N` (default 20), `--samples M` (150), `--cold-samples K` (10), `--frames F` (600 per throughput run), `--size WxH` (1920x1080), `--msaa S` (4), `--json PATH`. The tool prints the adapter, backend, device type, OS, resolution, MSAA sample count and build profile, labels every number "this machine", and warns in debug builds. Always use `--release`. It also reports resident memory and the renderer's resource counts.
+The steady-state rows run with GPU timing on (`GpuConfig::timestamp_queries`, `EngineConfig::gpu_timing`); every other row runs without it. Options: `--warmup N` (default 20), `--samples M` (150), `--cold-samples K` (10), `--frames F` (600 per throughput run), `--size WxH` (1920x1080), `--msaa S` (4), `--json PATH`. The tool prints the adapter, backend, device type, OS, resolution, MSAA sample count and build profile, labels every number "this machine", and warns in debug builds. Always use `--release`. It also reports resident memory and the renderer's resource counts.
 
 ### iOS simulator
 

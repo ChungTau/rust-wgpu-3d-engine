@@ -84,6 +84,7 @@ pub mod shader;
 mod surface;
 mod target;
 mod texture;
+mod timing;
 mod uniforms;
 mod upload;
 
@@ -160,7 +161,13 @@ mod source_rules {
     ];
 
     /// Files allowed to contain them.
-    const ALLOWED: &[&str] = &["upload.rs", "engine.rs", "offscreen.rs", "context.rs"];
+    const ALLOWED: &[&str] = &[
+        "upload.rs",
+        "engine.rs",
+        "offscreen.rs",
+        "context.rs",
+        "timing.rs",
+    ];
 
     /// Every `.rs` file under `src`, recursively, named by its path relative
     /// to `src` with `/` separators (`scene.rs`, `renderer/mod.rs`, …).

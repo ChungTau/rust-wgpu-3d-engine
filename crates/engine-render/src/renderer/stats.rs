@@ -51,6 +51,15 @@ pub struct RenderStats {
     /// acquisition or presentation. Zero when the caller drives
     /// [`Renderer::encode`] directly (it flushes and submits itself).
     pub submit_time: Duration,
+    /// GPU time of the main pass, from its start and end timestamps, of the
+    /// most recent frame whose timestamps have been read back: usually one
+    /// to three frames before this one. Set by the [`Engine`](crate::Engine)
+    /// with [`EngineConfig::gpu_timing`](crate::EngineConfig::gpu_timing) on
+    /// a device with [`wgpu::Features::TIMESTAMP_QUERY`], once a reading has
+    /// arrived; `None` otherwise, and always from [`Renderer::encode`] (see
+    /// [`Renderer::write_main_pass_timestamps`]). The main pass is the
+    /// scene's draws; frame hooks and stages are not part of it.
+    pub gpu_main_pass_time: Option<Duration>,
 }
 
 /// Number of live GPU objects held by a renderer.

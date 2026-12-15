@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- GPU timing: `GpuConfig::timestamp_queries` requests `wgpu::Features::TIMESTAMP_QUERY` where the adapter offers it (never failing without it), `GpuCapabilities::timestamp_queries` reports it, and `EngineConfig::gpu_timing` makes the `Engine` time each frame's main pass on the GPU, reported in the new `RenderStats::gpu_main_pass_time` a few frames late and without waiting. `Renderer::write_main_pass_timestamps` writes a frame's main-pass start and end timestamps into the caller's query set, for code that drives a `Renderer` itself. The timestamps are resolved only once their frame has completed: on Metal, a pass's end timestamp resolved in its own command buffer can still hold the previous value. The Apple host does not request the feature and is unchanged.
+- Benchmark: the steady-state rows also report the main pass's GPU time, and a fourth scene, 4 096 nodes with 8 meshes and 512 materials, is measured.
 - Per-node immediate data (`wgpu::Features::IMMEDIATES`; `setVertexBytes`/`setFragmentBytes` on Metal): custom shaders may declare one `var<immediate>` block of up to 256 bytes, filled for each draw from `Node::immediates` (`ImmediateData`, `Node::with_immediates`, `Scene::set_node_immediates`). Enabled per device with `GpuConfig::immediate_size`; `GpuCapabilities::max_immediate_size`, `ShaderInfo::immediate_size`, `RenderStats::immediate_writes`, `shader::MAX_IMMEDIATE_SIZE` and `require_immediates` (shared device-request helper) are new. Nodes with immediate data are drawn on their own (their own instances still in one call).
 - iOS host: `HostConfig::immediate_size` and `SceneClient::set_node_immediates`. C ABI: `W3DHostConfig.immediate_size` (the former `reserved` field; same size and offset, 0 keeps it off) and `w3d_node_set_immediates` (57 functions; ABI revision 1, unchanged, since both are additive). Swift: `HostConfiguration(immediateSize:)`, `Engine.setImmediates(_:of:)`, `setImmediates(bytes:of:)` and `clearImmediates(of:)`.
 
@@ -19,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Breaking for code that builds these structs with literals: `GpuConfig`, `GpuCapabilities`, `EngineConfig` and `RenderStats` have new public fields (`timestamp_queries`, `timestamp_queries`, `gpu_timing`, `gpu_main_pass_time`).
 - Breaking for code that builds these structs with literals or matches `BlendMode` exhaustively: `GpuConfig` and `GpuCapabilities` have new public fields and `BlendMode` has the new variant `Programmable`.
 - Breaking for code that builds these structs with literals or matches `SceneError` exhaustively: `GpuConfig`, `GpuCapabilities`, `ShaderInfo`, `Node`, `RenderStats` and `engine_ios::HostConfig` have new public fields, and `SceneError` has the new variant `InvalidImmediateData`.
 - Shader validation accepts `var<immediate>`. A shader whose immediate block the device cannot hold is reported as `ShaderError::Interface` before its module is created, and a material whose shader has no module now reports "could not be created on this device" instead of "failed to compile".
