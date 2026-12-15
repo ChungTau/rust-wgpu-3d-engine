@@ -512,6 +512,22 @@ The contract, which nothing but the last point can check:
 
 Each stage adds command buffers to the frame, which count against the host's in-flight records. On an iPhone 18 Pro the demo's scene commits 8 Metal command buffers per frame, 10 with one `AfterFrame` stage, and 13 with an `AfterMainPass` and an `AfterFrame` stage. The iOS demo draws a ring this way in `AfterFrame` and a tile-shader effect in `AfterMainPass` (`examples/ios-demo/Sources/NativeOverlay.swift`).
 
+### Cost of stages
+
+Measured with a scratch benchmark (not in the repository) on a headless engine: 1206 x 2622, 4x MSAA, five modes interleaved frame by frame, 200 frames each after 30 warm-up rounds, each frame waiting for the GPU (so the time includes the CPU-GPU round trip). Median frame time; on an iPhone 18 Pro (iOS 27.2.1, release build) two runs, both shown:
+
+| Mode | 1 node | 1 000 nodes |
+|---|---|---|
+| No stages (one command buffer) | 0.368 / 0.458 ms | 0.992 / 0.951 ms |
+| `AfterFrame`, no encoder | 0.371 / 0.433 ms | 1.033 / 0.981 ms |
+| All three stages, no encoder | 0.377 / 0.449 ms | 1.064 / 0.998 ms |
+| All three stages, one load/store render pass each | 0.429 / 0.500 ms | 1.037 / 0.984 ms |
+| `AfterMainPass`, full-screen tile kernel (16 x 16 tile average) | 0.837 / 1.025 ms | 1.353 / 1.300 ms |
+
+On an Apple M5 Pro Mac (macOS 27.3, one run) the same modes took 0.200, 0.203, 0.227, 0.246 and 0.363 ms with 1 node, and 0.494, 0.496, 0.512, 0.529 and 0.660 ms with 1 000 nodes. CPU encode and submit together stayed under 0.1 ms in every mode on both machines.
+
+The stages themselves (the extra command buffers) cost a few hundredths of a millisecond, about as much as the difference between two runs. What a stage encodes is what costs: a render pass that loads and stores the full-screen attachment, or the tile kernel's work. These runs used the headless engine, so they do not include the iOS host's per-command-buffer bookkeeping (one observer record and one completion handler per buffer); the host's continuous run with two stages (13 command buffers per frame) held 119.99 fps on the same iPhone, but its time per buffer was not measured. Short runs without thermal monitoring; measure your own scene.
+
 ### Tile shaders and imageblocks
 
 Apple GPUs render in tiles held in on-chip memory. A *tile shader* is a compute kernel dispatched inside a render pass (`dispatchThreadsPerTile`): it runs once per tile, between draws, with the tile's pixels in that memory and threadgroup memory shared by the tile's threads. An *imageblock* is that per-pixel tile memory as shaders see it: implicitly the colour attachments, or explicitly a struct of the application's own that exists only in tile memory, never in a texture. Both avoid writing intermediate results to memory and reading them back.
@@ -595,7 +611,7 @@ Notes:
 - The pass is single-sampled: the scene colour is the main pass's resolve target. Tile work over the multisampled attachment would need the engine's main pass itself, which this hook cannot reach.
 - The scene colour and output pixel formats are given in `device_ready`; tile pipelines must match the pass's attachments.
 - On the simulator, compile no tile functions: they are not supported there.
-- No cost has been measured yet: the demo's effect runs at the display rate on an iPhone 18 Pro, which says nothing about its GPU time.
+- A full-screen tile kernel averaging every 16 x 16 tile added about 0.35 to 0.6 ms per frame on an iPhone 18 Pro and about 0.16 ms on an M5 Pro Mac ([cost of stages](#cost-of-stages)). The demo's disc covers far less of the screen.
 
 ## Post-processing with a fullscreen pass
 
