@@ -4,6 +4,7 @@ mod bloom;
 mod draws;
 mod encode;
 mod ibl;
+mod light_tiles;
 mod lights;
 mod local_shadows;
 mod lod;
@@ -108,6 +109,9 @@ pub struct Renderer {
     occlusion: Option<occlusion::Occlusion>,
     /// Where the next frame that culls copies its counters.
     occlusion_counts: Option<(wgpu::Buffer, u64)>,
+    /// The tiled light culling pass, created with the first frame that
+    /// uses it.
+    light_tiles: Option<light_tiles::LightTiles>,
     shadow_map: Option<shadows::ShadowMap>,
     /// The local lights' shadow map and its draws.
     local_shadow_map: Option<shadows::ShadowMap>,
@@ -117,7 +121,7 @@ pub struct Renderer {
     environment: Option<ibl::BakedEnvironment>,
     /// The `@group(3)` bind group and the (shadow map, environment) ids it
     /// was built from (0 = placeholder).
-    group3: Option<((u64, u64, u64, u64), wgpu::BindGroup)>,
+    group3: Option<([u64; 5], wgpu::BindGroup)>,
     /// Source of shadow map and environment ids.
     next_group3_id: u64,
     /// Shadow casters of the frame being encoded (reused allocation).
@@ -166,6 +170,7 @@ impl Renderer {
             ssao: None,
             occlusion: None,
             occlusion_counts: None,
+            light_tiles: None,
             shadow_map: None,
             local_shadow_map: None,
             local_shadow_draws: Vec::new(),
@@ -299,6 +304,7 @@ impl Renderer {
         self.ssao = None;
         self.occlusion = None;
         self.occlusion_counts = None;
+        self.light_tiles = None;
         self.device = None;
         self.core = None;
         self.mirrors = Mirrors::default();
@@ -342,6 +348,9 @@ impl Renderer {
         }
         if let Some(ssao) = &mut self.ssao {
             ssao.trim();
+        }
+        if let Some(tiles) = &mut self.light_tiles {
+            tiles.trim();
         }
         if let Some(occlusion) = &mut self.occlusion {
             occlusion.trim();

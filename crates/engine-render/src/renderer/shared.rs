@@ -19,6 +19,10 @@ pub(super) struct Core {
     pub(super) shadow_placeholder: wgpu::TextureView,
     pub(super) environment_placeholders: (wgpu::TextureView, wgpu::TextureView),
     pub(super) environment_sampler: wgpu::Sampler,
+    /// `@group(3)` placeholders of tiled lighting: a 1×1 tile texture and
+    /// a block of no lights.
+    pub(super) light_tiles_placeholder: wgpu::TextureView,
+    pub(super) tiled_lights_placeholder: wgpu::Buffer,
     pub(super) frame_buffer: wgpu::Buffer,
     pub(super) frame_group: wgpu::BindGroup,
     pub(super) white_view: wgpu::TextureView,
@@ -114,6 +118,30 @@ impl Renderer {
         let shadow_placeholder = super::shadows::placeholder_view(device);
         let environment_placeholders = super::ibl::placeholders(device);
         let environment_sampler = super::ibl::environment_sampler(device);
+        let light_tiles_placeholder = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("engine light tiles placeholder"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        // Buffers start zeroed.
+        let tiled_lights_placeholder = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("engine tiled lights placeholder"),
+            size: std::mem::size_of::<super::light_tiles::TiledLights>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
         self.core = Some(Core {
             frame_layout,
             material_layout,
@@ -122,6 +150,8 @@ impl Renderer {
             shadow_placeholder,
             environment_placeholders,
             environment_sampler,
+            light_tiles_placeholder,
+            tiled_lights_placeholder,
             frame_buffer,
             frame_group,
             white_view: white.create_view(&wgpu::TextureViewDescriptor::default()),

@@ -702,6 +702,22 @@ fn run() -> Result<(), ExampleError> {
         |s| s.depth_prepass = true,
         &mut rows,
     )?;
+    steady_state_with(
+        &config,
+        "1 000 static nodes, PBR, 16 point lights, tiled lighting",
+        scenes::pbr_lit_nodes,
+        false,
+        |s| s.tiled_lighting = true,
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
+        "1 000 static nodes, PBR, 256 point lights, tiled lighting",
+        scenes::pbr_many_lit_nodes,
+        false,
+        |s| s.tiled_lighting = true,
+        &mut rows,
+    )?;
     steady_state(
         &config,
         "1 000 static nodes, PBR, ambient occlusion",

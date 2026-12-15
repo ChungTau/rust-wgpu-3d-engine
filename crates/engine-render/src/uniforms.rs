@@ -22,6 +22,14 @@ pub const MAX_MESH_LOCATION: u32 = 10;
 /// Most local lights a frame shades with (`FrameGlobals::local_lights`).
 pub const MAX_LOCAL_LIGHTS: usize = 16;
 
+/// Most local lights a frame shades with under
+/// [`RenderSettings::tiled_lighting`](crate::RenderSettings::tiled_lighting).
+pub const MAX_TILED_LIGHTS: usize = 256;
+
+/// Size of the tiled light block at `@group(3) @binding(8)` in bytes.
+pub(crate) const TILED_LIGHTS_SIZE: u64 =
+    (MAX_TILED_LIGHTS * std::mem::size_of::<LocalLightRecord>()) as u64;
+
 /// Most shadow cascades of the directional light (the length of the
 /// `FrameGlobals` cascade arrays).
 pub const MAX_SHADOW_CASCADES: usize = 4;
@@ -86,7 +94,9 @@ pub struct FrameGlobals {
     /// screen-space ambient occlusion map is bound (`@group(3)
     /// @binding(6)`).
     pub params: [f32; 4],
-    /// x = number of valid entries in `local_lights`; y, z, w = 0.
+    /// x = number of valid entries in `local_lights`; with tiled lighting, y
+    /// = number of lights in the tiled light block and z = light tiles per
+    /// row (both 0 without); w = 0.
     pub local_light_count: [u32; 4],
     /// The frame's local lights; entries past the count are zero.
     pub local_lights: [LocalLightRecord; MAX_LOCAL_LIGHTS],
@@ -169,6 +179,9 @@ pub(crate) struct FrameGlobalsInput<'a> {
     pub local_shadow: Option<&'a LocalShadowGlobals>,
     /// Whether the frame has screen-space ambient occlusion.
     pub ambient_occlusion: bool,
+    /// With tiled lighting: the number of tiled lights and the tiles per
+    /// row.
+    pub tiled_lights: Option<(u32, u32)>,
 }
 
 impl FrameGlobals {
@@ -203,7 +216,10 @@ impl FrameGlobals {
                 (input.frame_index % (1 << 24)) as f32,
                 if input.ambient_occlusion { 1.0 } else { 0.0 },
             ],
-            local_light_count: [count as u32, 0, 0, 0],
+            local_light_count: match input.tiled_lights {
+                Some((lights, tiles_x)) => [count as u32, lights, tiles_x, 0],
+                None => [count as u32, 0, 0, 0],
+            },
             local_lights,
             shadow_view_proj: input
                 .shadow
@@ -385,10 +401,11 @@ mod tests {
             environment: None,
             local_shadow: None,
             ambient_occlusion: true,
+            tiled_lights: Some((40, 7)),
         });
         assert_eq!(g.viewport, [200.0, 100.0, 0.005, 0.01]);
         assert_eq!(g.params[3], 1.0);
-        assert_eq!(g.local_light_count, [1, 0, 0, 0]);
+        assert_eq!(g.local_light_count, [1, 40, 7, 0]);
         assert_eq!(g.local_lights[0].position_range, [1.0, 2.0, 3.0, 0.0]);
         assert_eq!(g.local_lights[0].color_cone_scale, [2.0, 2.0, 2.0, 0.0]);
         assert_eq!(

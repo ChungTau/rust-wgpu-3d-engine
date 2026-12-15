@@ -568,6 +568,28 @@ pub(super) fn receive_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Uint,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
+                        super::light_tiles::TiledLights,
+                    >() as u64),
+                },
+                count: None,
+            },
         ],
     })
 }
@@ -598,6 +620,9 @@ pub(super) struct Group3Views<'a> {
     pub sampler: &'a wgpu::Sampler,
     /// The screen-space ambient occlusion map (a placeholder without it).
     pub ambient_occlusion: &'a wgpu::TextureView,
+    /// The light tiles and the tiled lights (placeholders without them).
+    pub light_tiles: &'a wgpu::TextureView,
+    pub tiled_lights: &'a wgpu::Buffer,
 }
 
 /// A `@group(3)` bind group.
@@ -625,6 +650,11 @@ pub(super) fn group3(
             sampler(4, views.sampler),
             view(5, views.local_shadow),
             view(6, views.ambient_occlusion),
+            view(7, views.light_tiles),
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: views.tiled_lights.as_entire_binding(),
+            },
         ],
     })
 }

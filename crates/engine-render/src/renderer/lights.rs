@@ -3,17 +3,16 @@
 use engine_core::glam::Vec3;
 use engine_core::{BoundingSphere, Frustum, LocalLight};
 
-use crate::uniforms::{LocalLightRecord, MAX_LOCAL_LIGHTS};
+use crate::uniforms::LocalLightRecord;
 
 /// What [`select`] chose.
 #[derive(Debug, Default)]
 pub(super) struct Selection {
-    /// The records, nearest first; at most [`MAX_LOCAL_LIGHTS`].
+    /// The records, nearest first.
     pub records: Vec<LocalLightRecord>,
     /// The lights of `records`, in the same order.
     pub lights: Vec<LocalLight>,
-    /// Lights left out because more than [`MAX_LOCAL_LIGHTS`] could reach
-    /// the view.
+    /// Lights left out because more than the maximum could reach the view.
     pub dropped: u32,
     /// Lights left out because their range ends outside the view.
     pub culled: u32,
@@ -21,12 +20,13 @@ pub(super) struct Selection {
 
 /// Picks the lights to shade with: lights with a non-finite field are
 /// ignored, lights with a range are culled against `frustum` (when given),
-/// and of the rest the [`MAX_LOCAL_LIGHTS`] nearest to `camera` (the
-/// nearest point of their range, for ranged lights) are kept.
+/// and of the rest the `max` nearest to `camera` (the nearest point of
+/// their range, for ranged lights) are kept.
 pub(super) fn select<'a>(
     lights: impl Iterator<Item = &'a LocalLight>,
     frustum: Option<&Frustum>,
     camera: Vec3,
+    max: usize,
 ) -> Selection {
     let mut selection = Selection::default();
     let mut candidates: Vec<(f32, &LocalLight)> = Vec::new();
@@ -45,8 +45,8 @@ pub(super) fn select<'a>(
     }
     // Stable, so equally near lights keep the scene's order.
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-    selection.dropped = candidates.len().saturating_sub(MAX_LOCAL_LIGHTS) as u32;
-    candidates.truncate(MAX_LOCAL_LIGHTS);
+    selection.dropped = candidates.len().saturating_sub(max) as u32;
+    candidates.truncate(max);
     selection.records = candidates
         .iter()
         .map(|(_, light)| LocalLightRecord::new(light))
@@ -58,6 +58,7 @@ pub(super) fn select<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uniforms::MAX_LOCAL_LIGHTS;
     use engine_core::{Camera, Color};
 
     fn point(x: f32) -> LocalLight {
@@ -67,7 +68,7 @@ mod tests {
     #[test]
     fn keeps_the_nearest_lights() {
         let lights: Vec<_> = (0..20).rev().map(|i| point(i as f32)).collect();
-        let s = select(lights.iter(), None, Vec3::ZERO);
+        let s = select(lights.iter(), None, Vec3::ZERO, MAX_LOCAL_LIGHTS);
         assert_eq!(s.records.len(), MAX_LOCAL_LIGHTS);
         assert_eq!(s.dropped, 4);
         let xs: Vec<f32> = s.records.iter().map(|r| r.position_range[0]).collect();
@@ -89,11 +90,11 @@ mod tests {
             behind,
             LocalLight::point(Vec3::splat(f32::NAN), Color::WHITE, 1.0),
         ];
-        let s = select(lights.iter(), Some(&frustum), Vec3::ZERO);
+        let s = select(lights.iter(), Some(&frustum), Vec3::ZERO, MAX_LOCAL_LIGHTS);
         assert_eq!((s.records.len(), s.culled, s.dropped), (2, 1, 0));
         // The ranged light is nearer by its range.
         assert_eq!(s.records[0].position_range[3], 11.0);
-        let s = select(lights.iter(), None, Vec3::ZERO);
+        let s = select(lights.iter(), None, Vec3::ZERO, MAX_LOCAL_LIGHTS);
         assert_eq!((s.records.len(), s.culled), (3, 0));
     }
 }

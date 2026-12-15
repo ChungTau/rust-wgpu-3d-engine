@@ -7,6 +7,7 @@ use engine_core::color::linear_to_srgb;
 use engine_core::{Color, Frustum};
 
 use super::bloom::Bloomer;
+use super::light_tiles::{self, LightTiles};
 use super::mirrors::{Group2Bind, MeshMirror, Mirrors};
 use super::occlusion::{self, List, Occlusion};
 use super::samples::SampleKey;
@@ -23,6 +24,7 @@ use crate::scene::Scene;
 use crate::target::{AttachmentKey, FrameTarget};
 use crate::uniforms::{
     EnvironmentGlobals, FrameGlobals, FrameGlobalsInput, InstanceRecord, INSTANCE_STRIDE,
+    MAX_LOCAL_LIGHTS, MAX_TILED_LIGHTS,
 };
 use crate::upload::UploadQueue;
 
@@ -226,7 +228,11 @@ impl Renderer {
         let culling = self.settings.occlusion_culling
             && self.settings.depth_format.is_some()
             && occlusion::supported(device);
-        let prepass_on = self.settings.depth_prepass || occlusion.is_some() || culling;
+        // Tiled lighting bounds its tiles by the prepass's depth.
+        let tiled = self.settings.tiled_lighting
+            && self.settings.depth_format.is_some()
+            && light_tiles::supported(device);
+        let prepass_on = self.settings.depth_prepass || occlusion.is_some() || culling || tiled;
         let attachment_key = AttachmentKey {
             width: target.width,
             height: target.height,
@@ -235,7 +241,7 @@ impl Renderer {
             depth: self.settings.depth_format,
             // The depth prepass leaves its depth for the main pass (and
             // the occlusion pass), so the buffer cannot be memoryless then.
-            depth_usage: if occlusion.is_some() || culling {
+            depth_usage: if occlusion.is_some() || culling || tiled {
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
             } else if prepass_on {
                 wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -295,6 +301,9 @@ impl Renderer {
         if culling && self.occlusion.is_none() {
             self.occlusion = Some(Occlusion::new(device).map_err(RenderError::Shader)?);
         }
+        if tiled && self.light_tiles.is_none() {
+            self.light_tiles = Some(LightTiles::new(device).map_err(RenderError::Shader)?);
+        }
 
         let shadow = self.prepare_shadows(device, scene, aspect, &mut stats);
         let camera = scene.camera();
@@ -306,10 +315,17 @@ impl Renderer {
             scene.lights.iter().map(|(_, _, light)| light),
             frustum.as_ref(),
             camera.position(),
+            if tiled {
+                MAX_TILED_LIGHTS
+            } else {
+                MAX_LOCAL_LIGHTS
+            },
         );
         stats.local_lights = lights.records.len() as u32;
         stats.local_lights_dropped = lights.dropped;
-        let local_shadow = self.prepare_local_shadows(device, scene, &lights.lights, &mut stats);
+        // Shadows stay with the nearest lights, those of `FrameGlobals`.
+        let nearest = &lights.lights[..lights.lights.len().min(MAX_LOCAL_LIGHTS)];
+        let local_shadow = self.prepare_local_shadows(device, scene, nearest, &mut stats);
         let bake = self.prepare_environment(device, scene, uploads, &mut stats);
         let environment = scene
             .environment()
@@ -430,6 +446,10 @@ impl Renderer {
             environment: environment_globals,
             local_shadow: local_shadow.as_ref().map(|p| &p.globals),
             ambient_occlusion: occlusion.is_some(),
+            tiled_lights: tiled.then(|| {
+                let (x, _) = light_tiles::tile_counts((target.width, target.height));
+                (lights.records.len() as u32, x)
+            }),
         });
         uploads.stage_buffer(&core.frame_buffer, 0, bytemuck::bytes_of(&globals))?;
 
@@ -530,18 +550,33 @@ impl Renderer {
             (Some(_), Some(ssao)) => Some(ssao.prepare(device, (target.width, target.height))),
             _ => None,
         };
-        let ids = (
+        let tiles = match self.light_tiles.as_mut().filter(|_| tiled) {
+            Some(culler) => {
+                culler.stage_lights(uploads, &lights.records)?;
+                let id = culler.prepare(device, (target.width, target.height));
+                stats.light_tiles = {
+                    let (x, y) = light_tiles::tile_counts((target.width, target.height));
+                    x * y
+                };
+                Some(id)
+            }
+            None => None,
+        };
+        // What `@group(3)` binds: ambient occlusion, light tiles, shadow
+        // map, environment, local shadow map (0 for placeholders).
+        let ids = [
             occlusion_target.as_ref().map_or(0, |t| t.id),
+            tiles.unwrap_or(0),
             shadow_map.map_or(0, |m| m.id),
             self.environment
                 .as_ref()
                 .filter(|_| environment.is_some())
                 .map_or(0, |e| e.id),
             local_shadow_map.map_or(0, |m| m.id),
-        );
+        ];
         if self.group3.as_ref().is_none_or(|(k, _)| *k != ids) {
             let (cube, flat) = &core.environment_placeholders;
-            let baked = self.environment.as_ref().filter(|_| ids.2 != 0);
+            let baked = self.environment.as_ref().filter(|_| ids[3] != 0);
             let group = shadows::group3(
                 device,
                 &core.shadow_layout,
@@ -556,6 +591,16 @@ impl Renderer {
                     },
                     sampler: &core.environment_sampler,
                     ambient_occlusion: occlusion_target.as_ref().map_or(flat, |t| t.view),
+                    light_tiles: match (tiles, self.light_tiles.as_ref()) {
+                        (Some(_), Some(culler)) => {
+                            culler.view().unwrap_or(&core.light_tiles_placeholder)
+                        }
+                        _ => &core.light_tiles_placeholder,
+                    },
+                    tiled_lights: match (tiles, self.light_tiles.as_ref()) {
+                        (Some(_), Some(culler)) => &culler.lights,
+                        _ => &core.tiled_lights_placeholder,
+                    },
                 },
             );
             self.group3 = Some((ids, group));
@@ -726,6 +771,22 @@ impl Renderer {
                 &settings,
             )?;
             stats.ambient_occlusion_passes = 2;
+        }
+        if let (Some(_), Some(culler), Some(depth)) = (
+            tiles,
+            self.light_tiles.as_mut(),
+            self.attachments.depth_sampled.as_ref(),
+        ) {
+            culler.encode(
+                device,
+                &mut encoder,
+                uploads,
+                depth,
+                self.attachments.samples,
+                self.attachments.generation,
+                scene.camera(),
+                lights.records.len() as u32,
+            )?;
         }
 
         {

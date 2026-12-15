@@ -49,6 +49,9 @@
 const MAX_LOCAL_LIGHTS: u32 = 16u;
 const MAX_SHADOW_CASCADES: u32 = 4u;
 const MAX_LOCAL_SHADOW_LAYERS: u32 = 16u;
+// Most lights of tiled lighting, and the size of its tiles in pixels.
+const MAX_TILED_LIGHTS: u32 = 256u;
+const LIGHT_TILE_SIZE: u32 = 16u;
 
 // A point or spot light (all in world space, colours linear).
 struct LocalLight {
@@ -81,7 +84,9 @@ struct FrameGlobals {
     // encode sRGB itself (non-sRGB target), z = frame counter, w = 1 when
     // the screen-space ambient occlusion map is bound.
     params: vec4<f32>,
-    // x = number of valid entries in `local_lights`.
+    // x = number of valid entries in `local_lights`; y = number of entries
+    // in `tiled_lights` with tiled lighting, 0 without; z = light tiles per
+    // row; w = 0.
     local_light_count: vec4<u32>,
     // The frame's point and spot lights, nearest to the camera first.
     local_lights: array<LocalLight, MAX_LOCAL_LIGHTS>,
@@ -133,6 +138,22 @@ struct FrameGlobals {
 // light, g = view depth of the surface it was computed for (-1 for none). A
 // placeholder when `frame.params.w` is 0.
 @group(3) @binding(6) var ambient_occlusion_map: texture_2d<f32>;
+// Tiled lighting: five texels per LIGHT_TILE_SIZE-pixel square tile, in
+// rows of `frame.local_light_count.z` tiles. Texels 0-1 hold one bit per
+// light of `tiled_lights` (light i: word i / 32, bit i % 32) for the lights
+// that reach the tile between its nearest and farthest depth in the depth
+// prepass, texels 2-3 those that reach it at any depth, and texel 4 those
+// depths (x = nearest, y = farthest, as f32 bits). A placeholder without
+// tiled lighting; use `light_tile` and `light_word`.
+@group(3) @binding(7) var light_tiles: texture_2d<u32>;
+
+// The lights of tiled lighting, nearest first; the first ones are
+// `frame.local_lights`, in the same order.
+struct TiledLights {
+    lights: array<LocalLight, MAX_TILED_LIGHTS>,
+};
+
+@group(3) @binding(8) var<uniform> tiled_lights: TiledLights;
 
 struct InstanceInput {
     @location(11) model_0: vec4<f32>,
@@ -267,11 +288,62 @@ fn local_light_count() -> u32 {
     return min(frame.local_light_count.x, MAX_LOCAL_LIGHTS);
 }
 
-// Local light `i` as seen from `world_position`: inverse-square falloff
-// (clamped at 1 cm), the range window clamp(1 - (d / range)^4, 0, 1)^2 and
-// the spot cone clamp(cos * scale + offset, 0, 1)^2.
+// Local light `i` as seen from `world_position` (see `light_sample`).
 fn local_light_sample(i: u32, world_position: vec3<f32>) -> LightSample {
-    let light = frame.local_lights[i];
+    return light_sample(frame.local_lights[i], world_position);
+}
+
+// Where the lights that may reach a fragment are listed, for `light_word`:
+// x = the first texel of its tile's bits in `light_tiles` (0xffffffff
+// without tiled lighting), y = the tile's row. `frag_position` is the
+// fragment's @builtin(position). A fragment between the tile's nearest and
+// farthest prepass depth gets the tile's bits for that range, any other
+// fragment those for the whole tile.
+fn light_tile(frag_position: vec4<f32>) -> vec2<u32> {
+    if frame.local_light_count.y == 0u {
+        return vec2<u32>(0xffffffffu, 0u);
+    }
+    let tiles = textureDimensions(light_tiles) / vec2<u32>(5u, 1u);
+    let tile = min(vec2<u32>(frag_position.xy) / LIGHT_TILE_SIZE, tiles - vec2<u32>(1u));
+    let column = tile.x * 5u;
+    let range = textureLoad(light_tiles, vec2<u32>(column + 4u, tile.y), 0);
+    let z = frag_position.z;
+    let inside = z >= bitcast<f32>(range.x) && z <= bitcast<f32>(range.y);
+    return vec2<u32>(column + select(2u, 0u, inside), tile.y);
+}
+
+// Number of 32-bit words of light bits to loop over.
+fn light_words() -> u32 {
+    let tiled = frame.local_light_count.y;
+    if tiled > 0u {
+        return (min(tiled, MAX_TILED_LIGHTS) + 31u) / 32u;
+    }
+    return 1u;
+}
+
+// Word `w` of the light bits at `tile` (from `light_tile`): bit b is light
+// w * 32 + b (`shaded_light`). Without tiled lighting, the bits of every
+// light in `frame.local_lights`.
+fn light_word(tile: vec2<u32>, w: u32) -> u32 {
+    if tile.x == 0xffffffffu {
+        return select(0u, (1u << local_light_count()) - 1u, w == 0u);
+    }
+    let texel = textureLoad(light_tiles, vec2<u32>(tile.x + w / 4u, tile.y), 0);
+    return texel[w % 4u];
+}
+
+// Light `i` of the light bits.
+fn shaded_light(i: u32) -> LocalLight {
+    if frame.local_light_count.y > 0u {
+        return tiled_lights.lights[i];
+    }
+    return frame.local_lights[i];
+}
+
+// `light` as seen from `world_position`: inverse-square falloff (clamped at
+// 1 cm), the range window clamp(1 - (d / range)^4, 0, 1)^2 and the spot
+// cone clamp(cos * scale + offset, 0, 1)^2. Nothing beyond the range.
+fn light_sample(light: LocalLight, world_position: vec3<f32>) -> LightSample {
     let to_light = light.position_range.xyz - world_position;
     let distance = length(to_light);
     let direction = select(vec3<f32>(0.0, 0.0, 1.0), to_light / distance, distance > 1e-8);
@@ -301,6 +373,9 @@ fn local_light_sample(i: u32, world_position: vec3<f32>) -> LightSample {
 // unit geometric normal facing the viewer) and towards the light by the
 // biases. 1 for lights without shadows and outside the layer.
 fn local_light_shadow(i: u32, world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
+    if i >= MAX_LOCAL_LIGHTS {
+        return 1.0;
+    }
     let info = frame.local_shadow[i];
     if info.x < 0.0 {
         return 1.0;
@@ -440,10 +515,16 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let ambient = (frame.ambient.rgb + environment_irradiance(n))
         * screen_ambient_occlusion(in.clip_position, in.world_position);
     var light = ambient + frame.light_color.rgb * (n_dot_l * shadow);
-    for (var i = 0u; i < local_light_count(); i++) {
-        let sample = local_light_sample(i, in.world_position);
-        light += sample.radiance
-            * (max(dot(n, sample.direction), 0.0) * local_light_shadow(i, in.world_position, n));
+    let tile = light_tile(in.clip_position);
+    for (var w = 0u; w < light_words(); w++) {
+        var bits = light_word(tile, w);
+        while bits != 0u {
+            let i = w * 32u + countTrailingZeros(bits);
+            bits &= bits - 1u;
+            let sample = light_sample(shaded_light(i), in.world_position);
+            light += sample.radiance
+                * (max(dot(n, sample.direction), 0.0) * local_light_shadow(i, in.world_position, n));
+        }
     }
     return encode_output(vec4<f32>(base.rgb * light, base.a));
 }

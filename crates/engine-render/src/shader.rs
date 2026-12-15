@@ -12,7 +12,7 @@
 use std::sync::OnceLock;
 
 use crate::error::ShaderError;
-use crate::uniforms::{FRAME_GLOBALS_SIZE, INSTANCE_FIRST_LOCATION};
+use crate::uniforms::{FRAME_GLOBALS_SIZE, INSTANCE_FIRST_LOCATION, TILED_LIGHTS_SIZE};
 
 /// Source of the built-in unlit shader (`shaders/unlit.wgsl`).
 pub const UNLIT_WGSL: &str = include_str!("../../../shaders/unlit.wgsl");
@@ -386,6 +386,21 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
                             },
                         }
                     ),
+                    7 => matches!(
+                        inner,
+                        naga::TypeInner::Image {
+                            dim: naga::ImageDimension::D2,
+                            arrayed: false,
+                            class: naga::ImageClass::Sampled {
+                                kind: naga::ScalarKind::Uint,
+                                multi: false,
+                            },
+                        }
+                    ),
+                    8 => {
+                        var.space == naga::AddressSpace::Uniform
+                            && u64::from(inner.size(gctx)) <= TILED_LIGHTS_SIZE
+                    }
                     _ => false,
                 };
                 if !ok {
@@ -396,8 +411,10 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
                              its sampler_comparison at 1, the environment's specular cube \
                              (texture_cube<f32>) at 2, its BRDF table (texture_2d<f32>) at 3 \
                              and their sampler at 4, the local lights' shadow map \
-                             (texture_depth_2d_array) at 5 and the ambient occlusion map \
-                             (texture_2d<f32>) at 6"
+                             (texture_depth_2d_array) at 5, the ambient occlusion map \
+                             (texture_2d<f32>) at 6, the light tiles (texture_2d<u32>) at 7 \
+                             and the tiled lights (a uniform of at most {TILED_LIGHTS_SIZE} \
+                             bytes) at 8"
                         ),
                     ));
                 }

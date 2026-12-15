@@ -64,6 +64,24 @@ pub fn pbr_lit_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
     Ok(())
 }
 
+/// The scene of [`pbr_nodes`] lit by 256 point lights of range 2.5, one
+/// between every other pair of neighbouring nodes: the most tiled lighting
+/// shades with.
+pub fn pbr_many_lit_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
+    pbr_nodes(scene)?;
+    let step = 1.6;
+    for i in 0..256 {
+        let (x, y, z) = (i % 8, (i / 8) % 8, i / 64);
+        let position = Vec3::new(
+            (x as f32 - 3.5) * step * 1.25,
+            (y as f32 - 3.5) * step * 1.25,
+            (z as f32 - 1.5) * step * 2.5,
+        );
+        scene.add_light(LocalLight::point(position, style::palette(i), 1.5).with_range(2.5));
+    }
+    Ok(())
+}
+
 /// The scene of [`pbr_nodes`] with two point lights and four spot lights
 /// casting shadows (the 16 layers a frame can shadow).
 pub fn pbr_shadowed_lights_nodes(scene: &mut Scene) -> Result<(), ExampleError> {

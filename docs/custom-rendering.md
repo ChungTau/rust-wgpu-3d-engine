@@ -34,7 +34,9 @@ struct FrameGlobals {
     params: vec4<f32>,             // x = time (s, wraps every hour), y = 1 if the shader must
                                    // sRGB-encode its output, z = frame counter, w = 1 with
                                    // the ambient occlusion map bound
-    local_light_count: vec4<u32>,  // x = number of valid local lights
+    local_light_count: vec4<u32>,  // x = number of valid local lights; with tiled
+                                   // lighting y = number of tiled lights (0 without)
+                                   // and z = light tiles per row
     local_lights: array<LocalLight, MAX_LOCAL_LIGHTS>, // point and spot lights, nearest first
     shadow_view_proj: array<mat4x4<f32>, MAX_SHADOW_CASCADES>, // clip-from-world per cascade
     shadow_splits: vec4<f32>,      // view depth at which each cascade ends
@@ -70,6 +72,14 @@ struct FrameGlobals {
 // Screen-space ambient occlusion per pixel (r = visibility, g = view depth of
 // the surface it belongs to); a 1x1 placeholder without it.
 @group(3) @binding(6) var ambient_occlusion_map: texture_2d<f32>;
+// Tiled lighting: five texels per 16x16-pixel tile (bits of the lights that
+// reach the tile between its nearest and farthest prepass depth, bits of
+// those that reach it at any depth, and those depths); a 1x1 placeholder
+// without tiled lighting. Read it through `light_tile` and `light_word`.
+@group(3) @binding(7) var light_tiles: texture_2d<u32>;
+// The tiled lights (up to MAX_TILED_LIGHTS, 256), nearest first; the first
+// ones are `frame.local_lights`.
+@group(3) @binding(8) var<uniform> tiled_lights: TiledLights;
 
 struct InstanceInput {             // vertex buffer 1, step mode instance
     @location(11) model_0: vec4<f32>,
@@ -90,6 +100,7 @@ and these helper functions:
 | `linear_to_srgb(c) -> vec3<f32>` | sRGB transfer function. |
 | `encode_output(color) -> vec4<f32>` | Leaves the colour unchanged for sRGB targets (the hardware encodes) and sRGB-encodes it otherwise. Call it on the final colour. |
 | `local_light_count() -> u32` | Number of local lights to loop over (at most `MAX_LOCAL_LIGHTS`, 16). |
+| `light_tile(frag_position) -> vec2<u32>`, `light_words() -> u32`, `light_word(tile, w) -> u32`, `shaded_light(i) -> LocalLight`, `light_sample(light, world_position) -> LightSample` | The built-in shaders' light loop, which takes [tiled lighting](rust-api.md#tiled-lighting) into account: for `w` below `light_words()`, each set bit `b` of `light_word(light_tile(frag_position), w)` is light `i = w * 32 + b`; shade it with `light_sample(shaded_light(i), world_position)` and `local_light_shadow(i, ..)`. Without tiled lighting the bits are those of the `local_light_count()` lights of `frame.local_lights`. `frag_position` is the fragment's `@builtin(position)`. |
 | `local_light_sample(i, world_position) -> LightSample` | Local light `i` seen from a surface point: `direction` (unit, towards the light) and `radiance` (colour × intensity × distance falloff × range window × spot cone). Multiply `radiance` by `max(dot(N, direction), 0)` for Lambert shading. |
 | `directional_shadow(world_position, normal) -> f32` | How much of the directional light reaches a surface point, from 0 (in shadow) to 1 (lit): a 3×3 percentage-closer filter of the cascade covering the point's view depth (blended with the next cascade near its end), looked up from the point moved along `normal` (unit, the geometric normal facing the viewer) by that cascade's normal bias. Always 1 without shadows and beyond the last cascade. Multiply the directional light by it. |
 | `shadow_cascade(c, world_position, normal) -> f32` | The same lookup in cascade `c` only; 1 outside its layer. |

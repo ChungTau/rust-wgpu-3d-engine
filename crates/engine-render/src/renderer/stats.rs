@@ -75,6 +75,9 @@ pub struct RenderStats {
     /// [`Scene::set_ambient_occlusion`](crate::Scene::set_ambient_occlusion),
     /// otherwise 0).
     pub ambient_occlusion_passes: u32,
+    /// Light tiles built by the tiled light culling pass (0 without it, see
+    /// [`RenderSettings::tiled_lighting`](crate::RenderSettings::tiled_lighting)).
+    pub light_tiles: u32,
     /// Draws whose instances occlusion culling tested on the GPU (see
     /// [`RenderSettings::occlusion_culling`](crate::RenderSettings::occlusion_culling)),
     /// each drawn indirectly with the visible instances only.

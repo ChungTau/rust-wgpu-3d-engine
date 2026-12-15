@@ -633,6 +633,55 @@ Local lights with `LocalLight::shadows` cast when `RenderSettings::local_shadow_
   - bindless materials and multi-draw indirect (not implemented);
   - GitHub Actions.
 
+### Tiled lighting (branch `feat/metal-oit-tile-lights`, on top of `feat/hiz-gpu-driven`, not released)
+
+`RenderSettings::tiled_lighting` shades with up to 256 local lights. After the depth prepass, a compute pass lists per 16 × 16 pixel tile the lights that reach the tile between its nearest and farthest prepass depth, and those that reach it at any depth; the built-in lit shaders loop over the list that fits the fragment.
+
+- **Tests:** 5 GPU tests in `gpu_tiled_lighting.rs` and a unit test of the shaders.
+  - With 11 lights (ranged and unbounded points, spots, two shadowed lights, Lambert and PBR surfaces, a blended pane lit by a light that reaches nothing else), every frame matches the forward loop pixel for pixel:
+    - in perspective and orthographic views, with 1 and 4 samples;
+    - after a resize to 67 × 45 in the same frame as a light moves, after device recovery, after lights are moved and removed.
+  - 48 lights in three strips of 16 are all shaded: each strip matches the forward loop's frame with only its 16 lights, pixel for pixel, with 1 and 4 samples.
+  - A custom shader reads the tiles through the prelude interface: the tile under a light on a wall lists it at both depths; tiles in front of a light that stops short of the wall, or behind one beyond the wall, list it only at any depth; other tiles list only the unbounded light. Tile depth ranges include samples that only the fourth sample of a pixel covers.
+  - The setting is ignored without a depth buffer, and nothing is tiled when it is off.
+
+  Mutations that made tests fail:
+  - every fragment using the tile's bounded list;
+  - one word of light bits only, or the wrong word;
+  - a wrong near bound, or no far bound;
+  - flipped tile planes;
+  - the depth range from sample 0 only;
+  - unbounded lights culled;
+  - the light count capped at 16;
+  - `@group(3)` not re-created for a new tile texture.
+
+  Four survived and change no pixel:
+  - every fragment using the whole-tile list (less culling only);
+  - no rounding margin on the light spheres;
+  - partial tiles not clamped to the target (their planes reach past its edge);
+  - no guard on the shadow index of lights past the 16th (out-of-range uniform reads are clamped, and those lights have no shadows).
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 647 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 268 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework built. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test.
+- **Measurements:** two new benchmark rows: "1 000 static nodes, PBR, 16 point lights, tiled lighting" and "1 000 static nodes, PBR, 256 point lights, tiled lighting". They ran in the verification run on a machine shared with other work, so no numbers are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 11.0 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 65 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - The demo's built-in shaders run the new light loop (without tiles), so this run covers the changed shaders on the phone.
+  - Tiled lighting is not exposed through the C ABI and did not run there.
+- **Not run:**
+  - tiled lighting on iOS;
+  - Metal tile shaders: the tiles come from a compute pass, which wgpu can record, rather than from a tile shader inside the main pass, which it cannot;
+  - GitHub Actions.
+
 ## Continuous integration
 
 The workflow runs on `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) pass. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.

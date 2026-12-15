@@ -261,9 +261,23 @@ scene.remove_light(torch)?;
 
 A local light falls off with the inverse square of the distance (clamped at 1 cm), so its `intensity` is its strength at distance 1 in the units of the directional light's. A positive `range` fades it smoothly to zero at that distance; `range` 0 means unbounded. A spot light is at full strength inside `inner_angle` and dark outside `outer_angle` (half-angles in radians). `LocalLight::radiance_at` computes the same light on the CPU.
 
-The standard and PBR shaders shade each frame with up to `MAX_LOCAL_LIGHTS` (16) local lights, in a loop in the fragment shader. With frustum culling on, lights whose range ends outside the view are left out; of the rest the 16 nearest to the camera are kept (for ranged lights, the nearest point of their range). `RenderStats::local_lights` and `local_lights_dropped` count the lights used and those left out over the limit. Lights with a non-finite field are ignored. Every light costs every lit pixel, so prefer few, ranged lights.
+The standard and PBR shaders shade each frame with up to `MAX_LOCAL_LIGHTS` (16) local lights, in a loop in the fragment shader ([tiled lighting](#tiled-lighting) raises that to 256). With frustum culling on, lights whose range ends outside the view are left out; of the rest the 16 nearest to the camera are kept (for ranged lights, the nearest point of their range). `RenderStats::local_lights` and `local_lights_dropped` count the lights used and those left out over the limit. Lights with a non-finite field are ignored. Every light costs every lit pixel, so prefer few, ranged lights.
 
 Custom shaders read the same values from the frame globals (`frame.ambient`, `frame.light_direction`, `frame.light_color`, and the local lights through `local_light_sample`; see [custom-rendering.md](custom-rendering.md#the-prelude)).
+
+### Tiled lighting
+
+`RenderSettings::tiled_lighting` (off by default) raises the limit to `MAX_TILED_LIGHTS` (256) lights and has each pixel loop over the lights that can reach it only:
+
+```rust
+let settings = RenderSettings { tiled_lighting: true, ..RenderSettings::default() };
+```
+
+It turns the depth prepass on. After it, a compute pass divides the target into 16 × 16 pixel tiles and tests every light's range against each tile twice: between the tile's nearest and farthest prepass depth, and at any depth. A fragment between those depths (any surface the prepass drew) loops over the first list; any other fragment (blended, cut-out or custom surfaces in front of or behind them) over the second. The tests only leave out lights whose range cannot reach the tile, and a light shades nothing beyond its range, so a frame with 16 lights or fewer looks the same as without tiling, pixel for pixel; unbounded lights (range 0) are in every tile. Ranged lights are what makes it pay.
+
+The 256 nearest lights are kept as before (`RenderStats::local_lights` and `local_lights_dropped` count them); shadows stay with the 16 nearest, which are also those in `FrameGlobals::local_lights`. `RenderStats::light_tiles` counts the tiles built. Custom shaders see the 16 nearest lights unless they use the tile helpers of the prelude. The tiles need a depth buffer and compute shaders with 256-invocation workgroups and a storage texture; without them the setting is ignored.
+
+The tiles are built by a compute pass rather than by Metal tile shaders, which run inside a render pass: wgpu cannot add them to its passes. The lists are the same, and the pass runs on every backend.
 
 ### Shadows
 

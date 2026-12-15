@@ -68,11 +68,22 @@ pub struct RenderSettings {
     /// opaque geometry. Needs a depth buffer and compute shaders; ignored
     /// otherwise.
     pub occlusion_culling: bool,
+    /// Tiled lighting: the built-in lit shaders shade with up to
+    /// [`MAX_TILED_LIGHTS`](crate::MAX_TILED_LIGHTS) local lights instead of
+    /// [`MAX_LOCAL_LIGHTS`](crate::MAX_LOCAL_LIGHTS). After the depth
+    /// prepass (which this turns on), a compute pass finds the lights that
+    /// can reach each 16 × 16 pixel tile, and each fragment loops over its
+    /// tile's lights only. Shadows stay with the `MAX_LOCAL_LIGHTS` nearest
+    /// lights, and custom shaders see those in `FrameGlobals::local_lights`
+    /// unless they read the tiles themselves (see the custom-rendering
+    /// guide). Needs a depth buffer and compute shaders; ignored otherwise.
+    pub tiled_lighting: bool,
 }
 
 impl Default for RenderSettings {
     /// 4× MSAA with a `Depth32Float` depth buffer, frustum culling on, no
-    /// tone mapping, no shadows, no depth prepass, no occlusion culling.
+    /// tone mapping, no shadows, no depth prepass, no occlusion culling, no
+    /// tiled lighting.
     fn default() -> Self {
         Self {
             sample_count: 4,
@@ -83,6 +94,7 @@ impl Default for RenderSettings {
             local_shadow_map_size: 0,
             depth_prepass: false,
             occlusion_culling: false,
+            tiled_lighting: false,
         }
     }
 }
@@ -102,5 +114,6 @@ mod tests {
         assert_eq!(s.local_shadow_map_size, 0);
         assert!(!s.depth_prepass);
         assert!(!s.occlusion_culling);
+        assert!(!s.tiled_lighting);
     }
 }
