@@ -235,7 +235,8 @@ impl Renderer {
             && self.settings.depth_format.is_some()
             && light_tiles::supported(device);
         let prepass_on = self.settings.depth_prepass || occlusion.is_some() || culling || tiled;
-        let transparency = self.settings.order_independent_transparency && oit::supported(device);
+        let mut transparency =
+            self.settings.order_independent_transparency && oit::supported(device);
         let attachment_key = AttachmentKey {
             width: target.width,
             height: target.height,
@@ -272,12 +273,41 @@ impl Renderer {
             self.scene_color_generation += 1;
         }
         let scene_color_generation = self.scene_color_generation;
-        let target_key = TargetKey {
+        let mut target_key = TargetKey {
             color: main_format,
             depth: self.settings.depth_format,
             samples: self.attachments.samples,
             oit: transparency,
         };
+        // The blended draws that add to the transparency sums need the
+        // composite to reach the target: without it (reported once, when
+        // its creation fails) they are drawn sorted, as without the setting.
+        let composite = if transparency {
+            let mut errors = Vec::new();
+            let pipeline = self
+                .composite
+                .pipeline(
+                    device,
+                    &target_key,
+                    needs_manual_srgb(main_format),
+                    &mut errors,
+                )
+                .cloned();
+            for e in errors {
+                if self.errors.len() < super::MAX_ERRORS {
+                    self.errors.push(e);
+                } else {
+                    self.dropped_errors += 1;
+                }
+            }
+            pipeline
+        } else {
+            None
+        };
+        if composite.is_none() {
+            transparency = false;
+            target_key.oit = false;
+        }
 
         let mut stats = RenderStats {
             sample_count: self.attachments.samples,
@@ -830,23 +860,6 @@ impl Renderer {
                     }));
                 }
             }
-            let composite = if transparency {
-                let mut errors = Vec::new();
-                let pipeline = self
-                    .composite
-                    .pipeline(device, &target_key, encode_srgb, &mut errors)
-                    .cloned();
-                for e in errors {
-                    if self.errors.len() < super::MAX_ERRORS {
-                        self.errors.push(e);
-                    } else {
-                        self.dropped_errors += 1;
-                    }
-                }
-                pipeline
-            } else {
-                None
-            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("engine main pass"),
                 color_attachments: &color_attachments,

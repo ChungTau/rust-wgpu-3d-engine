@@ -50,7 +50,8 @@ struct Bake {
     zenith: vec4<f32>,
     horizon: vec4<f32>,
     ground: vec4<f32>,
-    // x = source cube face size, y = samples.
+    // x = source cube face size (prefilter) or destination face size
+    // (downsample), y = samples.
     params: vec4<f32>,
 };
 
@@ -109,11 +110,21 @@ fn fs_convert(v: BakeVertex) -> @location(0) vec4<f32> {
     return vec4<f32>(textureSampleLevel(source_2d, bake_sampler, uv, bake.source_lod).rgb, 1.0);
 }
 
-// One mip level of the environment cube from the level above.
+// One mip level of the environment cube from the level above: four
+// bilinear taps at the quarters of the destination texel. For an even size
+// above, they land on the four source texels' centres (a 2x2 box); for an
+// odd one (a texel covering up to 3 source texels), they reach every source
+// texel it covers, where a single tap at its centre skips some.
 @fragment
 fn fs_downsample(v: BakeVertex) -> @location(0) vec4<f32> {
-    let d = face_direction(bake.face, v.uv);
-    return vec4<f32>(textureSampleLevel(source_cube, bake_sampler, d, 0.0).rgb, 1.0);
+    let quarter = 0.25 / bake.params.x;
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        let offset = vec2<f32>(f32(i & 1u) * 2.0 - 1.0, f32(i >> 1u) * 2.0 - 1.0) * quarter;
+        let d = face_direction(bake.face, v.uv + offset);
+        sum += textureSampleLevel(source_cube, bake_sampler, d, 0.0).rgb;
+    }
+    return vec4<f32>(sum * 0.25, 1.0);
 }
 
 fn hammersley(i: u32, n: u32) -> vec2<f32> {
@@ -560,7 +571,12 @@ impl IblResources {
         let env_mips = crate::texture::mip_level_count(size, size);
         let spec_size = size.min(SPECULAR_SIZE);
         let spec_mips = SPECULAR_MIPS.min(crate::texture::mip_level_count(spec_size, spec_size));
-        let attach = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let mut attach =
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        if cfg!(test) {
+            // Read back by the unit tests.
+            attach |= wgpu::TextureUsages::COPY_SRC;
+        }
         let env = texture(device, "engine environment", size, 6, env_mips, attach);
         let specular = texture(
             device,
@@ -683,8 +699,9 @@ impl IblResources {
         }
         for mip in 1..env_mips {
             let above = group(&self.placeholder_2d, &cube_view(&env, mip - 1, Some(1)));
+            let destination = (size >> mip).max(1);
             for face in 0..6 {
-                let offset = stage(uploads, base(face, 0.0, 0.0, size))?;
+                let offset = stage(uploads, base(face, 0.0, 0.0, destination))?;
                 pass(
                     encoder,
                     &self.downsample,
@@ -779,14 +796,33 @@ impl super::Renderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("engine frame"),
         });
-        let mut baked = ibl.bake(
+        let Some(mut baked) = ibl.bake(
             device,
             &mut encoder,
             uploads,
             scene,
             &self.mirrors,
             environment,
-        )?;
+        ) else {
+            // A texture released after upload before it became the
+            // environment has no CPU image to compute the irradiance from:
+            // say so once, until the texture is replaced.
+            if let EnvironmentSource::Equirect(handle) = environment.source {
+                let key = (handle.index(), handle.generation());
+                let released =
+                    scene.texture_info(handle).is_some() && scene.texture(handle).is_none();
+                if released && self.unbakeable_environment != Some(key) {
+                    self.unbakeable_environment = Some(key);
+                    self.record(crate::RenderError::ResourceUnavailable(format!(
+                        "texture {} of the environment was released after upload; \
+                         replace it with Scene::update_texture to bake the environment",
+                        handle.index()
+                    )));
+                }
+            }
+            return None;
+        };
+        self.unbakeable_environment = None;
         self.next_group3_id += 1;
         baked.id = self.next_group3_id;
         self.environment = Some(baked);
@@ -826,5 +862,127 @@ impl BakedEnvironment {
     pub(super) fn max_specular_lod(&self) -> f32 {
         let size = self.cube_size.min(SPECULAR_SIZE);
         (SPECULAR_MIPS.min(crate::texture::mip_level_count(size, size)) - 1) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use engine_core::half::f16_bits_to_f32;
+
+    /// The red channel of a face's texels at one mip of the baked
+    /// environment cube.
+    fn face_red(engine: &crate::Engine, face: u32, mip: u32, size: u32) -> Vec<f32> {
+        let device = engine.device();
+        let baked = engine
+            .renderer()
+            .environment
+            .as_ref()
+            .expect("baked environment");
+        let row = (size * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("environment readback"),
+            size: u64::from(row * size),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &baked._textures[0],
+                mip_level: mip,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: face,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(size),
+                },
+            },
+            wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+        );
+        engine.queue().submit([encoder.finish()]);
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |result| result.expect("map"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let bytes = buffer
+            .slice(..)
+            .get_mapped_range()
+            .expect("mapped")
+            .to_vec();
+        (0..size)
+            .flat_map(|y| (0..size).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let at = (y * row + x * 8) as usize;
+                f16_bits_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]]))
+            })
+            .collect()
+    }
+
+    /// A cube of 20 has a 5 × 5 mip above a 2 × 2 one. A bright meridian
+    /// through -Z lights only the middle column of the 5 × 5 level of the
+    /// -Z face; the 2 × 2 level below must still see it.
+    #[test]
+    fn odd_cube_mips_reach_every_texel_above() {
+        use crate::{
+            Engine, EngineConfig, Environment, EnvironmentSource, GpuConfig, TextureOptions,
+        };
+        use engine_core::prelude::*;
+
+        let config = EngineConfig {
+            headless_size: (8, 8),
+            ..EngineConfig::default()
+        };
+        let mut engine = match Engine::new_headless(&GpuConfig::default(), config) {
+            Ok(engine) => engine,
+            Err(e) if std::env::var_os("W3D_REQUIRE_GPU").is_some() => {
+                panic!("engine creation failed: {e}")
+            }
+            Err(_) => return,
+        };
+        let (w, h) = (64, 32);
+        // u = 0.5 is the -Z direction: columns 31 and 32 straddle it.
+        let texels: Vec<[f32; 4]> = (0..w * h)
+            .map(|i| {
+                if matches!(i % w, 31 | 32) {
+                    [4.0, 0.0, 0.0, 1.0]
+                } else {
+                    [0.0, 0.0, 0.0, 1.0]
+                }
+            })
+            .collect();
+        let image = ImageData::from_rgba_f32(w, h, &texels).expect("image");
+        let scene = engine.scene_mut();
+        let texture = scene
+            .add_texture(image, TextureOptions::default())
+            .expect("texture");
+        assert!(scene.set_environment(Some(Environment {
+            cube_size: 20,
+            ..Environment::new(EnvironmentSource::Equirect(texture))
+        })));
+        engine.render_to_image(8, 8).expect("render");
+        assert!(engine.take_errors().is_empty());
+        const NEG_Z: u32 = 5;
+        // The 5 × 5 level: light only in the middle column.
+        let level = face_red(&engine, NEG_Z, 2, 5);
+        for (i, red) in level.iter().enumerate() {
+            assert_eq!(*red > 0.0, i % 5 == 2, "5 × 5 texel {i}: {red}");
+        }
+        // The 2 × 2 level averages it in, on both sides of the middle.
+        let level = face_red(&engine, NEG_Z, 3, 2);
+        assert!(level.iter().all(|red| *red > 0.0), "{level:?}");
     }
 }

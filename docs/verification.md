@@ -829,6 +829,28 @@ Point and spot lights (`engine_core::LocalLight`, `Scene::add_light`) are added,
   - performance with many local lights on iOS;
   - GitHub Actions.
 
+### Renderer review findings (branch `fix/renderer-review-findings`, not released)
+
+Four bugs found by reviewing `main` after the rendering stack was merged, each with a test that fails without its fix (checked by reverting the fix):
+
+- **Occlusion culling past device limits:** a unit test of the limit check (binding, buffer size and workgroup limits), and a GPU test with one draw of one instance more than the culled lists' 128 MiB binding holds. Without the fix it fails with the device's validation error at `create_bind_group`; with it, the frame matches the unculled reference with no culled draw, and a frame of 1 001 instances is culled again.
+- **Order-independent transparency without its composite:** a unit test (`experimental-metal`, Apple GPU) that removes the composite for the target. The blended quad was summed and lost (`transparency_draw_calls` 1); now it is drawn sorted, identical to the frame without the setting.
+- **Odd environment cube mips:** a unit test bakes a 20-texel cube from a meridian through −Z and reads it back. The 5 × 5 level is lit only in its middle column; the 2 × 2 level below was black and is now lit. The other environment tests, at even sizes, pass unchanged.
+- **Equirectangular environments with `ReleaseAfterUpload`:** a GPU test bakes and shows the environment with every other texture released, and bakes again for a new cube size. A second test sets a released texture as the environment: one `ResourceUnavailable` error, none in the next frame, and a bake after `update_texture`.
+
+Checks:
+- `cargo fmt --check`;
+- clippy with `-D warnings` (workspace; `engine-ios` and `engine-render` with `experimental-metal`; `engine-examples` with `gltf`; `engine-ffi` without default features);
+- rustdoc with `-D warnings`;
+- `W3D_REQUIRE_GPU=1 cargo test --workspace --locked --no-fail-fast`: 700 tests, 0 failures;
+- the `experimental-metal` tests of `engine-ios` and `engine-render`: 502, 0 failures;
+- the Linux and Rust 1.87.0 type-checks, and the release build;
+- the XCFramework (70 `_w3d_` symbols per slice);
+- `swift test` (26 tests) and `xcodebuild test` on the iPhone 18 Pro simulator (28 tests), 0 failures;
+- the demo's self-test on that simulator (22 steps, PASS), and its `local-lights` and `tiled-local-lights` bench phases.
+
+Not run: a physical device, GitHub Actions.
+
 ## Continuous integration
 
 The workflow runs on `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) pass. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.

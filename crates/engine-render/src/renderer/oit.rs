@@ -229,4 +229,107 @@ mod tests {
         .expect("valid");
         assert!(COMPOSITE_MSL.contains("fragment CompositeOutput fs_main("));
     }
+
+    /// Without the composite, blended draws are drawn sorted, as without the
+    /// setting, instead of adding to sums that never reach the target.
+    #[cfg(feature = "experimental-metal")]
+    #[test]
+    fn without_the_composite_blended_draws_are_sorted() {
+        use crate::{
+            BlendMode, Engine, EngineConfig, GpuConfig, Material, Node, OffscreenTarget,
+            RenderMode, RenderSettings,
+        };
+        use engine_core::prelude::*;
+
+        const SIZE: u32 = 32;
+        let engine = |oit: bool| {
+            let gpu = GpuConfig {
+                passthrough_shaders: true,
+                ..GpuConfig::default()
+            };
+            let config = EngineConfig {
+                render: RenderSettings {
+                    sample_count: 1,
+                    order_independent_transparency: oit,
+                    ..RenderSettings::default()
+                },
+                mode: RenderMode::OnDemand,
+                headless_size: (SIZE, SIZE),
+                ..EngineConfig::default()
+            };
+            let required = std::env::var_os("W3D_REQUIRE_GPU").is_some();
+            match Engine::new_headless(&gpu, config) {
+                Ok(engine) if super::supported(engine.device()) => Some(engine),
+                Ok(_) if required && cfg!(target_vendor = "apple") => {
+                    panic!("Metal without order-independent transparency")
+                }
+                Err(e) if required => panic!("engine creation failed: {e}"),
+                _ => None,
+            }
+        };
+        let scene = |engine: &mut Engine| {
+            let scene = engine.scene_mut();
+            scene.set_camera(Camera::orthographic(2.0, 0.1, 100.0).looking_at(
+                Vec3::new(0.0, 0.0, 5.0),
+                Vec3::ZERO,
+                Vec3::Y,
+            ));
+            let mesh = scene.add_mesh(primitives::quad(Vec2::ONE)).expect("mesh");
+            for (colour, blend, z) in [
+                (Color::rgb(0.2, 0.6, 0.2), BlendMode::Opaque, -1.0),
+                (Color::new(1.0, 0.1, 0.1, 0.5), BlendMode::AlphaBlend, 0.0),
+            ] {
+                let material = scene
+                    .add_material(Material::unlit(colour).with_blend(blend))
+                    .expect("material");
+                scene.add_node(
+                    Node::new(mesh, material)
+                        .with_transform(Mat4::from_translation(Vec3::new(0.0, 0.0, z))),
+                );
+            }
+        };
+        let frame = |engine: &mut Engine| {
+            let target = OffscreenTarget::new(
+                engine.device(),
+                SIZE,
+                SIZE,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+            )
+            .expect("target");
+            let stats = engine.render_to(&target).expect("render");
+            let image = target
+                .read_pixels(engine.device(), engine.queue())
+                .expect("pixels");
+            (stats, image)
+        };
+        // Apple GPUs with passthrough shaders only (elsewhere the setting is
+        // ignored, which other tests check).
+        let (Some(mut broken), Some(mut working), Some(mut sorted)) =
+            (engine(true), engine(true), engine(false))
+        else {
+            return;
+        };
+        for engine in [&mut broken, &mut working, &mut sorted] {
+            scene(engine);
+        }
+        // As if the composite could not be created for this target.
+        let key = TargetKey {
+            color: wgpu::TextureFormat::Rgba8UnormSrgb,
+            depth: broken.renderer().settings().depth_format,
+            samples: 1,
+            oit: true,
+        };
+        broken
+            .renderer_mut()
+            .composite
+            .pipelines
+            .insert((key, false), None);
+        let (stats, image) = frame(&mut broken);
+        let (working_stats, _) = frame(&mut working);
+        let (_, expected) = frame(&mut sorted);
+        assert_eq!(working_stats.transparency_draw_calls, 1);
+        assert_eq!(stats.transparency_draw_calls, 0);
+        assert_eq!(image.pixels, expected.pixels);
+        assert!(broken.take_errors().is_empty());
+    }
 }

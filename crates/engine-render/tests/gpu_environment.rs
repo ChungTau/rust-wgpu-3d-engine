@@ -16,6 +16,7 @@ use engine_render::prelude::*;
 use engine_render::shader::SHADER_PRELUDE;
 use engine_render::{
     Environment, EnvironmentSource, OffscreenTarget, PbrMaterial, RenderSettings, RenderStats,
+    ResourceRetention,
 };
 
 /// Odd, so the centre pixel's centre is exactly on the view axis.
@@ -664,4 +665,97 @@ fn another_scene_with_an_equal_texture_key_is_baked_again() {
     // Built the same way: the same texture slot, generation and revision.
     *engine.scene_mut() = uniform_equirect_scene(green);
     assert_close(centre(&mut engine), green, 2);
+}
+
+/// An image of one colour, for an equirectangular environment.
+fn uniform_image(colour: Vec3) -> ImageData {
+    let texels = vec![[colour.x, colour.y, colour.z, 1.0]; 32 * 16];
+    ImageData::from_rgba_f32(32, 16, &texels).expect("image")
+}
+
+/// With textures released after upload, an equirectangular environment
+/// keeps its texture's CPU image (its irradiance is computed from it) and
+/// bakes, while other textures are released.
+#[test]
+fn an_equirect_environment_bakes_when_textures_are_released() {
+    let Some(mut engine) = env_engine(single_sample()) else {
+        return;
+    };
+    let colour = Vec3::new(0.0, 0.0, 0.6);
+    let scene = engine.scene_mut();
+    scene.set_retention(ResourceRetention::ReleaseAfterUpload);
+    scene.set_camera(looking(Vec3::X));
+    let other = scene
+        .add_texture(uniform_image(Vec3::ONE), TextureOptions::default())
+        .expect("texture");
+    let texture = scene
+        .add_texture(uniform_image(colour), TextureOptions::default())
+        .expect("texture");
+    set_env(
+        &mut engine,
+        Environment::new(EnvironmentSource::Equirect(texture)),
+    );
+    let (stats, image) = render_stats(&mut engine);
+    assert_eq!(stats.environment_bakes, 1);
+    assert_close(px(&image, CENTRE, CENTRE), colour, 2);
+    assert!(engine.scene().texture(texture).is_some());
+    assert!(engine.scene().texture(other).is_none());
+    // A new cube size bakes again from the kept image.
+    let mut environment = *engine.scene().environment().expect("environment");
+    environment.cube_size = 32;
+    set_env(&mut engine, environment);
+    assert_eq!(render_stats(&mut engine).0.environment_bakes, 1);
+}
+
+/// A texture released before it becomes the environment cannot be baked:
+/// one error says so, the scene is drawn without the environment, and
+/// replacing the texture's image bakes it.
+#[test]
+fn an_environment_from_a_released_texture_is_reported_once() {
+    let Some(mut engine) = env_engine(single_sample()) else {
+        return;
+    };
+    let colour = Vec3::new(0.0, 0.6, 0.0);
+    let scene = engine.scene_mut();
+    scene.set_retention(ResourceRetention::ReleaseAfterUpload);
+    scene.set_camera(looking(Vec3::X));
+    let texture = scene
+        .add_texture(uniform_image(colour), TextureOptions::default())
+        .expect("texture");
+    // Uploaded and released.
+    render_stats(&mut engine);
+    assert!(engine.scene().texture(texture).is_none());
+    set_env(
+        &mut engine,
+        Environment::new(EnvironmentSource::Equirect(texture)),
+    );
+    let frame = |engine: &mut Engine| {
+        let target = OffscreenTarget::new(
+            engine.device(),
+            SIZE,
+            SIZE,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        )
+        .expect("target");
+        let stats = engine.render_to(&target).expect("render");
+        (stats, engine.take_errors())
+    };
+    let (stats, errors) = frame(&mut engine);
+    assert_eq!(stats.environment_bakes, 0);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        matches!(&errors[0], RenderError::ResourceUnavailable(message) if message.contains("environment")),
+        "{errors:?}"
+    );
+    let (stats, errors) = frame(&mut engine);
+    assert_eq!(stats.environment_bakes, 0);
+    assert!(errors.is_empty(), "reported once: {errors:?}");
+    engine
+        .scene_mut()
+        .update_texture(texture, uniform_image(colour))
+        .expect("update");
+    let (stats, errors) = frame(&mut engine);
+    assert_eq!(stats.environment_bakes, 1);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_close(centre(&mut engine), colour, 2);
 }

@@ -50,7 +50,7 @@ Textures generate their mip chain on the CPU inside `Scene::add_texture`, on the
 | Policy | Memory | Device-loss recovery |
 |---|---|---|
 | `KeepCpuCopies` (default) | CPU and GPU copies | Everything is re-uploaded automatically. |
-| `ReleaseAfterUpload` | CPU bytes of mesh and texture freed after their first upload | Released resources cannot be re-realised. They are skipped and reported (`RenderError::ResourceUnavailable`) until you replace them with `replace_mesh` or `update_texture`. |
+| `ReleaseAfterUpload` | CPU bytes of mesh and texture freed after their first upload (except the texture of an equirectangular environment, whose image each bake reads) | Released resources cannot be re-realised. They are skipped and reported (`RenderError::ResourceUnavailable`) until you replace them with `replace_mesh` or `update_texture`. |
 
 `Scene::set_retention` affects resources uploaded from then on. After a release, `mesh_info` and `texture_info` still answer; `mesh` and `texture` return `None`. Partial vertex updates of a released mesh remain possible; they are staged as patches. Storage buffers are always kept.
 

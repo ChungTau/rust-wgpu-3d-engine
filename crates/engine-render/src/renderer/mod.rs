@@ -131,6 +131,9 @@ pub struct Renderer {
     /// Per-device image-based lighting objects and the baked environment.
     ibl: Option<ibl::IblResources>,
     environment: Option<ibl::BakedEnvironment>,
+    /// The texture (index, generation) of an equirectangular environment
+    /// that could not be baked because it was released, once reported.
+    unbakeable_environment: Option<(u32, u32)>,
     /// The `@group(3)` bind group and the (shadow map, environment) ids it
     /// was built from (0 = placeholder).
     group3: Option<([u64; 5], wgpu::BindGroup)>,
@@ -190,6 +193,7 @@ impl Renderer {
             local_shadow_draws: Vec::new(),
             ibl: None,
             environment: None,
+            unbakeable_environment: None,
             group3: None,
             next_group3_id: 0,
             shadow_draws: Vec::new(),
