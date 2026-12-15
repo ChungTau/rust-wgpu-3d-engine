@@ -248,8 +248,10 @@ pub(super) struct ShadowMap {
     module: wgpu::ShaderModule,
     keys: HashMap<PipelineKey, u32>,
     pipelines: Vec<wgpu::RenderPipeline>,
-    /// `@group(3)` of material pipelines with this map bound.
-    pub(super) receive_group: wgpu::BindGroup,
+    /// The whole map (all layers), for `@group(3)` of material pipelines.
+    pub(super) view: wgpu::TextureView,
+    /// Unique per map, for the `@group(3)` bind group cache.
+    pub(super) id: u64,
 }
 
 struct ShadowLayer {
@@ -259,13 +261,7 @@ struct ShadowLayer {
 }
 
 impl ShadowMap {
-    pub(super) fn new(
-        device: &wgpu::Device,
-        size: u32,
-        layers: u32,
-        receive_layout: &wgpu::BindGroupLayout,
-        sampler: &wgpu::Sampler,
-    ) -> Self {
+    pub(super) fn new(device: &wgpu::Device, size: u32, layers: u32, id: u64) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("engine shadow map"),
             size: wgpu::Extent3d {
@@ -338,7 +334,6 @@ impl ShadowMap {
             label: Some("engine shadow pass"),
             source: wgpu::ShaderSource::Wgsl(SHADOW_WGSL.into()),
         });
-        let receive_group = receive_group(device, receive_layout, &view, sampler);
         Self {
             size,
             layers,
@@ -346,7 +341,8 @@ impl ShadowMap {
             module,
             keys: HashMap::new(),
             pipelines: Vec::new(),
-            receive_group,
+            view,
+            id,
         }
     }
 
@@ -525,6 +521,32 @@ pub(super) fn receive_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::Cube,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
         ],
     })
 }
@@ -544,25 +566,39 @@ pub(super) fn comparison_sampler(device: &wgpu::Device) -> wgpu::Sampler {
     })
 }
 
-/// A `@group(3)` bind group of `view`.
-pub(super) fn receive_group(
+/// What `@group(3)` binds: the shadow map and the environment's specular
+/// cube and BRDF table.
+pub(super) struct Group3Views<'a> {
+    pub shadow: &'a wgpu::TextureView,
+    pub shadow_sampler: &'a wgpu::Sampler,
+    pub specular: &'a wgpu::TextureView,
+    pub brdf: &'a wgpu::TextureView,
+    pub sampler: &'a wgpu::Sampler,
+}
+
+/// A `@group(3)` bind group.
+pub(super) fn group3(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    view: &wgpu::TextureView,
-    sampler: &wgpu::Sampler,
+    views: &Group3Views<'_>,
 ) -> wgpu::BindGroup {
+    let view = |binding, view| wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
+    };
+    let sampler = |binding, sampler| wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::Sampler(sampler),
+    };
     device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("engine shadow receive"),
+        label: Some("engine shadows and environment"),
         layout,
         entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
+            view(0, views.shadow),
+            sampler(1, views.shadow_sampler),
+            view(2, views.specular),
+            view(3, views.brdf),
+            sampler(4, views.sampler),
         ],
     })
 }
@@ -642,18 +678,18 @@ impl super::Renderer {
             .count
             .min(limits.max_texture_array_layers as usize)
             .max(1);
-        let core = self.core.as_ref()?;
+        self.core.as_ref()?;
         if self
             .shadow_map
             .as_ref()
             .is_none_or(|m| !m.is(size, cascades.count))
         {
+            self.next_group3_id += 1;
             self.shadow_map = Some(ShadowMap::new(
                 device,
                 size,
                 cascades.count as u32,
-                &core.shadow_layout,
-                &core.shadow_sampler,
+                self.next_group3_id,
             ));
         }
         let map = self.shadow_map.as_mut()?;

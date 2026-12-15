@@ -26,7 +26,7 @@ use crate::handle::{ShaderHandle, Slots};
 use shaders::builtin_entry;
 
 pub(crate) use buffers::BufferEntry;
-pub use environment::ShadowSettings;
+pub use environment::{Environment, EnvironmentSource, ShadowSettings};
 pub use immediates::ImmediateData;
 pub(crate) use materials::MaterialEntry;
 pub(crate) use meshes::MeshEntry;
@@ -88,6 +88,7 @@ pub struct Scene {
     clear_color: Color,
     exposure: f32,
     shadows: ShadowSettings,
+    environment: Option<Environment>,
     retention: ResourceRetention,
     revision: u64,
     /// Revision of the last resource (non-node) mutation.
@@ -152,6 +153,7 @@ impl Scene {
             clear_color: Color::rgb(0.02, 0.02, 0.025),
             exposure: 1.0,
             shadows: ShadowSettings::default(),
+            environment: None,
             retention: ResourceRetention::default(),
             revision: 1,
             resource_revision: 1,
@@ -511,5 +513,56 @@ mod tests {
             Err(SceneError::InvalidMaterial(_))
         ));
         assert!(scene.add_shader("bad", "not wgsl").is_err());
+    }
+
+    #[test]
+    fn environments_are_validated() {
+        use engine_core::{Color, SkyGradient};
+        let mut scene = Scene::new();
+        let sky = SkyGradient::uniform(Color::WHITE);
+        let gradient = Environment::new(EnvironmentSource::Gradient(sky));
+        assert!(scene.environment().is_none());
+        let r = scene.revision();
+        assert!(scene.set_environment(Some(gradient)));
+        assert!(!scene.set_environment(Some(gradient)));
+        assert_eq!(scene.revision(), r + 1);
+        for bad in [
+            Environment {
+                intensity: -1.0,
+                ..gradient
+            },
+            Environment {
+                intensity: f32::INFINITY,
+                ..gradient
+            },
+            Environment {
+                cube_size: 8,
+                ..gradient
+            },
+            Environment {
+                cube_size: 4096,
+                ..gradient
+            },
+            Environment::new(EnvironmentSource::Gradient(SkyGradient::uniform(
+                Color::rgb(f32::NAN, 0.0, 0.0),
+            ))),
+        ] {
+            assert!(!scene.set_environment(Some(bad)), "{bad:?}");
+        }
+        assert_eq!(scene.environment(), Some(&gradient));
+        // Textures must be the scene's own.
+        let image = ImageData::new(2, 1, PixelFormat::Rgba8Unorm, vec![0; 8]).expect("image");
+        let texture = scene
+            .add_texture(image, TextureOptions::default())
+            .expect("texture");
+        let equirect = Environment::new(EnvironmentSource::Equirect(texture));
+        assert!(scene.set_environment(Some(equirect)));
+        scene.remove_texture(texture).expect("remove");
+        assert!(!scene.set_environment(Some(Environment {
+            intensity: 2.0,
+            ..equirect
+        })));
+        assert!(scene.set_environment(None));
+        assert!(scene.environment().is_none());
     }
 }

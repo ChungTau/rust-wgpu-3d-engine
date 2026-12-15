@@ -96,6 +96,21 @@ pub struct FrameGlobals {
     pub shadow_normal_bias: [f32; 4],
     /// Depth bias of each cascade, in shadow-map depth units.
     pub shadow_depth_bias: [f32; 4],
+    /// x = 1 when an environment lights the scene, y = its intensity, z =
+    /// the specular cube's roughness-1 mip level, w = 0.
+    pub environment: [f32; 4],
+    /// The environment's diffuse light as nine spherical-harmonic
+    /// coefficients (rgb; w = 0), not yet multiplied by the intensity (see
+    /// [`engine_core::ShIrradiance`]).
+    pub environment_sh: [[f32; 4]; 9],
+}
+
+/// The environment part of [`FrameGlobals`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EnvironmentGlobals {
+    pub intensity: f32,
+    pub max_specular_lod: f32,
+    pub sh: engine_core::ShIrradiance,
 }
 
 /// The shadow part of [`FrameGlobals`].
@@ -123,6 +138,8 @@ pub(crate) struct FrameGlobalsInput<'a> {
     pub local_lights: &'a [LocalLightRecord],
     /// The shadow cascades, when the frame has shadows.
     pub shadow: Option<ShadowGlobals>,
+    /// The environment, when the frame has one.
+    pub environment: Option<EnvironmentGlobals>,
 }
 
 impl FrameGlobals {
@@ -167,6 +184,12 @@ impl FrameGlobals {
             shadow_params: input.shadow.map_or([0.0; 4], |s| s.params),
             shadow_normal_bias: input.shadow.map_or([0.0; 4], |s| s.normal_bias),
             shadow_depth_bias: input.shadow.map_or([0.0; 4], |s| s.depth_bias),
+            environment: input
+                .environment
+                .map_or([0.0; 4], |e| [1.0, e.intensity, e.max_specular_lod, 0.0]),
+            environment_sh: input.environment.map_or([[0.0; 4]; 9], |e| {
+                e.sh.coefficients.map(|c| [c.x, c.y, c.z, 0.0])
+            }),
         }
     }
 }
@@ -268,7 +291,7 @@ mod tests {
     fn sizes_are_fixed() {
         assert_eq!(
             size_of::<FrameGlobals>(),
-            288 + 16 + 48 * MAX_LOCAL_LIGHTS + 64 * MAX_SHADOW_CASCADES + 16 * 4
+            288 + 16 + 48 * MAX_LOCAL_LIGHTS + 64 * MAX_SHADOW_CASCADES + 16 * 4 + 16 + 16 * 9
         );
         assert_eq!(size_of::<LocalLightRecord>(), 48);
         assert_eq!(size_of::<InstanceRecord>(), 80);
@@ -314,6 +337,7 @@ mod tests {
                 2.0,
             ))],
             shadow: None,
+            environment: None,
         });
         assert_eq!(g.viewport, [200.0, 100.0, 0.005, 0.01]);
         assert_eq!(g.local_light_count, [1, 0, 0, 0]);
@@ -330,6 +354,8 @@ mod tests {
             [Mat4::IDENTITY.to_cols_array_2d(); MAX_SHADOW_CASCADES]
         );
         assert_eq!(g.shadow_splits, [0.0; 4]);
+        assert_eq!(g.environment, [0.0; 4]);
+        assert_eq!(g.environment_sh, [[0.0; 4]; 9]);
         assert_eq!(g.ambient[..3], [0.25, 0.25, 0.25]);
         assert_eq!(g.light_direction[..3], [0.0, 1.0, 0.0]);
         assert_eq!(g.light_color[..3], [2.0, 0.0, 0.0]);

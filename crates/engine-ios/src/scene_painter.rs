@@ -269,6 +269,9 @@ impl Painter for ScenePainter {
 
     fn frame_dropped(&mut self) {
         self.encoded = None;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.frame_dropped();
+        }
         if let Some(SceneHooks(hooks)) = &mut self.hooks {
             hooks.frame_dropped();
         }

@@ -2,6 +2,7 @@
 
 mod draws;
 mod encode;
+mod ibl;
 mod lights;
 mod materials;
 mod mirrors;
@@ -91,6 +92,14 @@ pub struct Renderer {
     /// The built-in tone-mapping pass, created when first needed.
     tone_mapper: Option<tone_map::ToneMapper>,
     shadow_map: Option<shadows::ShadowMap>,
+    /// Per-device image-based lighting objects and the baked environment.
+    ibl: Option<ibl::IblResources>,
+    environment: Option<ibl::BakedEnvironment>,
+    /// The `@group(3)` bind group and the (shadow map, environment) ids it
+    /// was built from (0 = placeholder).
+    group3: Option<(u64, u64, wgpu::BindGroup)>,
+    /// Source of shadow map and environment ids.
+    next_group3_id: u64,
     /// Shadow casters of the frame being encoded (reused allocation).
     shadow_draws: Vec<shadows::ShadowDraw>,
 }
@@ -133,6 +142,10 @@ impl Renderer {
             timestamp_destination: None,
             tone_mapper: None,
             shadow_map: None,
+            ibl: None,
+            environment: None,
+            group3: None,
+            next_group3_id: 0,
             shadow_draws: Vec::new(),
         }
     }
@@ -252,6 +265,24 @@ impl Renderer {
         self.timestamp_destination = None;
         self.tone_mapper = None;
         self.shadow_map = None;
+        self.ibl = None;
+        self.environment = None;
+        self.group3 = None;
+    }
+
+    /// Tells the renderer that the command buffers of the last frame it
+    /// encoded will not be submitted, while its staged uploads are kept
+    /// (for example with [`UploadQueue::defer_into`]).
+    ///
+    /// Most of a frame is recorded again every frame, but the environment
+    /// bake (see [`Scene::set_environment`](crate::Scene::set_environment))
+    /// is recorded once, into the frame that needs it: after this call the
+    /// next [`Renderer::encode`] bakes it again. Not needed when the uploads
+    /// are discarded as well; the renderer notices that by itself.
+    ///
+    /// [`UploadQueue::defer_into`]: crate::UploadQueue::defer_into
+    pub fn frame_dropped(&mut self) {
+        self.environment = None;
     }
 
     /// Drops caches that are rebuilt on demand (pipelines, samplers not in
@@ -264,6 +295,9 @@ impl Renderer {
         self.attachments.clear();
         self.tone_mapper = None;
         self.shadow_map = None;
+        self.ibl = None;
+        self.environment = None;
+        self.group3 = None;
         self.draws = Vec::new();
     }
 

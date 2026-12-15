@@ -113,8 +113,8 @@ pub use renderer::{
     ResourceCounts, ToneMapping, HDR_FORMAT, TONE_MAPPING_WGSL,
 };
 pub use scene::{
-    ImmediateData, InstanceTransform, MeshInfo, MeshUsage, Node, ResourceRetention, Scene,
-    ShadowSettings, TextureInfo,
+    Environment, EnvironmentSource, ImmediateData, InstanceTransform, MeshInfo, MeshUsage, Node,
+    ResourceRetention, Scene, ShadowSettings, TextureInfo,
 };
 pub use surface::{
     acquire_action, AcquireAction, AcquireOutcome, AcquireStatus, RenderSurface, SurfaceConfig,

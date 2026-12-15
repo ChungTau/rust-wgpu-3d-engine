@@ -53,10 +53,12 @@ pub mod bounds;
 pub mod camera;
 pub mod color;
 pub mod coords;
+pub mod environment;
 pub mod frame;
 pub mod frustum;
 #[cfg(feature = "gltf")]
 pub mod gltf_loader;
+pub mod half;
 pub mod image;
 pub mod light;
 pub mod mesh;
@@ -75,6 +77,7 @@ pub use bounds::{Aabb, BoundingSphere};
 pub use camera::{Camera, Projection};
 pub use color::Color;
 pub use coords::{CoordinateSystem, Handedness, UpAxis, Viewport};
+pub use environment::{ShIrradiance, SkyGradient};
 pub use frame::{FrameDecision, FramePacing, FrameScheduler, FrameStats, RenderMode};
 pub use frustum::Frustum;
 #[cfg(feature = "gltf")]

@@ -1,10 +1,10 @@
 //! Procedural benchmark scenes.
 
 use engine_core::glam::{Mat4, Quat, Vec3};
-use engine_core::{primitives, Camera, Color, ImageData, LocalLight, MeshData};
+use engine_core::{primitives, Camera, Color, ImageData, LocalLight, MeshData, SkyGradient};
 use engine_render::{
-    InstanceTransform, Material, MaterialHandle, MeshHandle, Node, NodeHandle, PbrMaterial, Scene,
-    TextureHandle,
+    Environment, EnvironmentSource, InstanceTransform, Material, MaterialHandle, MeshHandle, Node,
+    NodeHandle, PbrMaterial, Scene, TextureHandle,
 };
 use examples_common::{style, ExampleError};
 
@@ -61,6 +61,18 @@ pub fn pbr_lit_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
         let position = Vec3::new(a.cos() * 6.0, (i as f32 - 7.5) * 0.9, a.sin() * 6.0);
         scene.add_light(LocalLight::point(position, style::palette(i), 4.0).with_range(6.0));
     }
+    Ok(())
+}
+
+/// The scene of [`pbr_nodes`] lit by a sky gradient, with the skybox.
+pub fn pbr_sky_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
+    pbr_nodes(scene)?;
+    let sky = SkyGradient {
+        zenith: Color::rgb(0.15, 0.3, 0.8),
+        horizon: Color::rgb(0.7, 0.7, 0.65),
+        ground: Color::rgb(0.2, 0.17, 0.12),
+    };
+    scene.set_environment(Some(Environment::new(EnvironmentSource::Gradient(sky))));
     Ok(())
 }
 

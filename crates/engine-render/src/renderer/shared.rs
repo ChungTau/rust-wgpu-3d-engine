@@ -14,8 +14,11 @@ pub(super) struct Core {
     /// `@group(3)`: the shadow map and its comparison sampler.
     pub(super) shadow_layout: wgpu::BindGroupLayout,
     pub(super) shadow_sampler: wgpu::Sampler,
-    /// `@group(3)` with a placeholder map, for frames without shadows.
-    pub(super) no_shadow_group: wgpu::BindGroup,
+    /// `@group(3)` placeholders: a 1×1 shadow map, a black environment cube
+    /// and a 1×1 BRDF table, and the environment's sampler.
+    pub(super) shadow_placeholder: wgpu::TextureView,
+    pub(super) environment_placeholders: (wgpu::TextureView, wgpu::TextureView),
+    pub(super) environment_sampler: wgpu::Sampler,
     pub(super) frame_buffer: wgpu::Buffer,
     pub(super) frame_group: wgpu::BindGroup,
     pub(super) white_view: wgpu::TextureView,
@@ -108,18 +111,17 @@ impl Renderer {
         let instance_capacity = 64 * INSTANCE_STRIDE;
         let shadow_layout = super::shadows::receive_layout(device);
         let shadow_sampler = super::shadows::comparison_sampler(device);
-        let no_shadow_group = super::shadows::receive_group(
-            device,
-            &shadow_layout,
-            &super::shadows::placeholder_view(device),
-            &shadow_sampler,
-        );
+        let shadow_placeholder = super::shadows::placeholder_view(device);
+        let environment_placeholders = super::ibl::placeholders(device);
+        let environment_sampler = super::ibl::environment_sampler(device);
         self.core = Some(Core {
             frame_layout,
             material_layout,
             shadow_layout,
             shadow_sampler,
-            no_shadow_group,
+            shadow_placeholder,
+            environment_placeholders,
+            environment_sampler,
             frame_buffer,
             frame_group,
             white_view: white.create_view(&wgpu::TextureViewDescriptor::default()),

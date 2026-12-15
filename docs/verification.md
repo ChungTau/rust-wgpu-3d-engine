@@ -307,6 +307,68 @@ The shadow map becomes a 2D array with one layer per cascade (`ShadowSettings::c
   - As before, shadows are off in the demo. This run covers the array-texture placeholder at `@group(3)` and the 1 392-byte frame block on the device, not the cascades themselves.
 - **Not run:** shadows on iOS (not exposed through the C ABI); very large scenes with many casters per cascade; GitHub Actions.
 
+### Image-based lighting and skybox (branch `feat/skybox-ibl`, on top of `feat/shadow-cascades`, not released)
+
+`Scene::set_environment` takes an equirectangular texture or a sky gradient. When it changes, the next frame bakes it into an `Rgba16Float` environment cube (the skybox), a GGX-prefiltered specular cube and nine spherical-harmonic coefficients. A split-sum BRDF table completes the specular term. The standard shader adds the diffuse light; the PBR shader adds diffuse and specular.
+
+- **Tests:**
+  - `engine-core` unit tests cover:
+    - the half-float conversion, with a round trip of all 65 536 values;
+    - float images and their linear reads;
+    - the equirectangular mapping;
+    - the gradient;
+    - spherical harmonics of uniform light, and of a hemisphere against the analytic result;
+    - the split-sum BRDF against a brute-force hemisphere integral.
+
+    A render unit test covers float mipmaps averaged in linear space, and a scene test covers environment validation.
+  - 15 GPU tests in `gpu_environment.rs`:
+    - Lambert and PBR surfaces under a uniform environment match the CPU references: four PBR cases, dielectric and metal, within 3 steps.
+    - The skybox matches `SkyGradient::radiance` with 4× MSAA and an intensity of 0.5.
+    - An HDR equirectangular image (values of 4, intensity 0.25) appears along all six axes as `equirect_direction` documents.
+    - Surfaces facing up and down get the CPU spherical-harmonic irradiance.
+    - A tilted mirror reflects the sky 45° above the horizon.
+    - Reflections grow redder (blurrier) with roughness.
+    - Opaque and blended draws cover the sky, with and without a depth buffer.
+    - With `skybox` off, the clear colour stays.
+    - Custom shaders read the environment.
+    - Baking happens only on changes to the source, its pixels or `cube_size`.
+    - Device recovery gives identical pixels.
+    - Removing the source texture removes the light.
+    - `Renderer::encode` bakes into its single command buffer and bakes again after `Renderer::frame_dropped`.
+
+  Twelve mutations each made tests fail:
+  - spherical-harmonic x and y swapped;
+  - no specular radiance;
+  - the +X and −X cube faces swapped;
+  - prefiltering ignoring roughness;
+  - the BRDF table ignored;
+  - texture revisions not checked;
+  - the sky ignoring intensity;
+  - no sky;
+  - the sky drawn after the scene;
+  - the standard shader ignoring the environment;
+  - `frame_dropped` doing nothing;
+  - the bake in a separate command buffer.
+
+  The last two were real defects found while writing these tests, and are fixed.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 564 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 185 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test (safety counters 0).
+- **Measurements:** a new benchmark row is "1 000 static nodes, PBR, image-based lighting and skybox". It was run only as a short smoke test on a loaded machine, so no numbers are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.7 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 65 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - The environment is not exposed through the C ABI, so the demo has none. This run covers the placeholder cube, table and sampler at `@group(3)` and the 1 552-byte frame block on the device, not the bake or the skybox.
+- **Not run:** image-based lighting on iOS (not exposed through the C ABI); equirectangular images larger than 128 × 64 in tests; GitHub Actions.
+
 ## Continuous integration
 
 The workflow runs on `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) pass. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.

@@ -154,6 +154,7 @@ pub fn texture_format(format: PixelFormat) -> wgpu::TextureFormat {
         PixelFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
         PixelFormat::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8UnormSrgb,
         PixelFormat::R8Unorm => wgpu::TextureFormat::R8Unorm,
+        PixelFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
     }
 }
 
@@ -188,6 +189,29 @@ pub(crate) fn downsample(image: &ImageData) -> Option<ImageData> {
     }
     let (w, h) = (image.width, image.height);
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    if image.format == PixelFormat::Rgba16Float {
+        // Average in f32 and round once to half precision.
+        let texel = |x: u32, y: u32| {
+            image
+                .linear_rgba(x.min(w - 1), y.min(h - 1))
+                .unwrap_or([0.0; 4])
+        };
+        let mut texels = Vec::with_capacity(nw as usize * nh as usize);
+        for y in 0..nh {
+            for x in 0..nw {
+                let quad = [
+                    texel(2 * x, 2 * y),
+                    texel(2 * x + 1, 2 * y),
+                    texel(2 * x, 2 * y + 1),
+                    texel(2 * x + 1, 2 * y + 1),
+                ];
+                texels.push(std::array::from_fn(|c| {
+                    quad.iter().map(|t| t[c]).sum::<f32>() * 0.25
+                }));
+            }
+        }
+        return ImageData::from_rgba_f32(nw, nh, &texels).ok();
+    }
     let bpp = image.format.bytes_per_pixel() as usize;
     let srgb = image.format.is_srgb();
     let mut pixels = Vec::with_capacity(nw as usize * nh as usize * bpp);
@@ -231,6 +255,31 @@ mod tests {
         assert_eq!(mip_level_count(2, 1), 2);
         assert_eq!(mip_level_count(256, 256), 9);
         assert_eq!(mip_level_count(300, 20), 9);
+    }
+
+    #[test]
+    fn float_mips_average_in_linear_space() {
+        let image = ImageData::from_rgba_f32(
+            2,
+            2,
+            &[
+                [4.0, 0.0, 1.0, 1.0],
+                [0.0, 0.0, 1.0, 1.0],
+                [0.0, 8.0, 1.0, 1.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        )
+        .unwrap();
+        let levels = TextureLevels::new(image, true);
+        assert_eq!(levels.levels.len(), 2);
+        assert_eq!(
+            levels.levels[1].linear_rgba(0, 0),
+            Some([1.0, 2.0, 1.0, 0.75])
+        );
+        assert_eq!(
+            texture_format(PixelFormat::Rgba16Float),
+            wgpu::TextureFormat::Rgba16Float
+        );
     }
 
     #[test]

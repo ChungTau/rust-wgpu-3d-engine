@@ -1,8 +1,67 @@
 //! The scene's camera, lights, clear colour, exposure and shadow settings.
 
-use engine_core::{AmbientLight, Camera, Color, DirectionalLight};
+use engine_core::{AmbientLight, Camera, Color, DirectionalLight, SkyGradient};
 
 use super::Scene;
+use crate::handle::TextureHandle;
+
+/// Where an [`Environment`]'s light comes from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EnvironmentSource {
+    /// A scene texture holding an equirectangular image of linear radiance
+    /// (see [`engine_core::environment`] for the mapping). Use
+    /// [`PixelFormat::Rgba16Float`](engine_core::PixelFormat::Rgba16Float)
+    /// for high dynamic range; sRGB textures are decoded. Add it with
+    /// mipmaps: they are used to filter it into the environment cube.
+    Equirect(TextureHandle),
+    /// A procedural sky.
+    Gradient(SkyGradient),
+}
+
+/// Image-based lighting and a skybox from one source.
+///
+/// The renderer turns the source into a cube map, filters it for glossy
+/// reflections and projects its diffuse light onto spherical harmonics. The
+/// standard and PBR shaders add the environment's diffuse light (and PBR its
+/// specular reflections) to the ambient light; with `skybox`, the
+/// environment is drawn where no geometry covers the view. The work is done
+/// again only when the environment or its texture changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Environment {
+    /// The light's source.
+    pub source: EnvironmentSource,
+    /// Multiplies the source's radiance, for lighting and skybox alike.
+    pub intensity: f32,
+    /// Whether to draw the environment behind the scene, instead of the
+    /// clear colour.
+    pub skybox: bool,
+    /// Face size of the environment cube in texels, 16 to 2048: the
+    /// skybox's resolution. Memory is about `cube_size² × 64` bytes. The
+    /// glossy reflections use a smaller cube of at most 128.
+    pub cube_size: u32,
+}
+
+impl Environment {
+    /// `source` at intensity 1 with a skybox and a 256 cube.
+    pub fn new(source: EnvironmentSource) -> Self {
+        Self {
+            source,
+            intensity: 1.0,
+            skybox: true,
+            cube_size: 256,
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        self.intensity.is_finite()
+            && self.intensity >= 0.0
+            && (16..=2048).contains(&self.cube_size)
+            && match &self.source {
+                EnvironmentSource::Equirect(_) => true,
+                EnvironmentSource::Gradient(sky) => sky.is_valid(),
+            }
+    }
+}
 
 /// How the directional light's shadows are fitted and biased. Shadows are
 /// drawn only when
@@ -159,6 +218,35 @@ impl Scene {
             return false;
         }
         self.exposure = exposure;
+        self.bump();
+        true
+    }
+
+    /// The environment, if any.
+    #[inline]
+    pub fn environment(&self) -> Option<&Environment> {
+        self.environment.as_ref()
+    }
+
+    /// Replaces the environment (`None` removes it). Returns whether it
+    /// changed. An environment with a negative or non-finite intensity, a
+    /// cube size outside 16..=2048, an invalid gradient or a texture the
+    /// scene does not hold is ignored. If its texture is removed later, the
+    /// scene is drawn without an environment.
+    pub fn set_environment(&mut self, environment: Option<Environment>) -> bool {
+        if let Some(e) = &environment {
+            let texture_ok = match e.source {
+                EnvironmentSource::Equirect(t) => self.texture_info(t).is_some(),
+                EnvironmentSource::Gradient(_) => true,
+            };
+            if !e.is_valid() || !texture_ok {
+                return false;
+            }
+        }
+        if self.environment == environment {
+            return false;
+        }
+        self.environment = environment;
         self.bump();
         true
     }

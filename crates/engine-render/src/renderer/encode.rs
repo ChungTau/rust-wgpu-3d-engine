@@ -6,11 +6,11 @@ use std::time::Instant;
 use engine_core::color::linear_to_srgb;
 use engine_core::{Color, Frustum};
 
-use super::lights;
 use super::mirrors::{Group2Bind, Mirrors};
 use super::samples::SampleKey;
 use super::shared::create_buffer;
 use super::tone_map::ToneMapper;
+use super::{lights, shadows};
 use super::{RenderStats, Renderer, ToneMapping};
 use crate::draw_list;
 use crate::error::RenderError;
@@ -18,7 +18,9 @@ use crate::hooks::{FrameContext, FrameHooks, FrameStage};
 use crate::pipeline::TargetKey;
 use crate::scene::Scene;
 use crate::target::{AttachmentKey, FrameTarget};
-use crate::uniforms::{FrameGlobals, FrameGlobalsInput, InstanceRecord, INSTANCE_STRIDE};
+use crate::uniforms::{
+    EnvironmentGlobals, FrameGlobals, FrameGlobalsInput, InstanceRecord, INSTANCE_STRIDE,
+};
 use crate::upload::UploadQueue;
 
 /// Zeros for the part of an immediate data block a node does not cover.
@@ -170,6 +172,9 @@ impl Renderer {
             // flushed: re-create everything so no mirror references
             // unwritten data.
             self.core = None;
+            self.ibl = None;
+            self.environment = None;
+            self.group3 = None;
             self.mirrors = Mirrors::default();
             self.synced_revision = 0;
             self.synced_removal_epoch = 0;
@@ -235,6 +240,20 @@ impl Renderer {
         }
 
         let shadow = self.prepare_shadows(device, scene, aspect, &mut stats);
+        let bake = self.prepare_environment(device, scene, uploads, &mut stats);
+        let environment = scene
+            .environment()
+            .zip(self.environment.as_ref())
+            .map(|(e, baked)| (*e, baked));
+        let environment_globals = environment.map(|(e, baked)| EnvironmentGlobals {
+            intensity: e.intensity,
+            max_specular_lod: baked.max_specular_lod(),
+            sh: baked.sh,
+        });
+        let sky = match (environment, self.ibl.as_mut()) {
+            (Some((e, baked)), Some(ibl)) if e.skybox => Some(ibl.sky(device, &target_key, baked)),
+            _ => None,
+        };
 
         let Some(core) = self.core.as_mut() else {
             return Err(RenderError::InvalidTarget(
@@ -319,6 +338,7 @@ impl Renderer {
             shadow: shadow
                 .as_ref()
                 .map(|(cascades, size)| cascades.globals(scene.shadows(), *size)),
+            environment: environment_globals,
         });
         uploads.stage_buffer(&core.frame_buffer, 0, bytemuck::bytes_of(&globals))?;
 
@@ -332,7 +352,8 @@ impl Renderer {
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
         };
         let mut commands = Vec::with_capacity(1 + 2 * stages.bits().count_ones() as usize);
-        let mut encoder = new_encoder("engine frame");
+        // The environment bake, if any, comes first in the frame's encoder.
+        let mut encoder = bake.unwrap_or_else(|| new_encoder("engine frame"));
         let scene_color = self
             .attachments
             .intermediate
@@ -383,7 +404,7 @@ impl Renderer {
         hooks.before_main_pass(&mut context!(&mut encoder));
         stage!(FrameStage::BeforeMainPass);
 
-        let shadow_group = match (&shadow, &self.shadow_map) {
+        let shadow_map = match (&shadow, &self.shadow_map) {
             (Some((cascades, _)), Some(map)) => {
                 stats.shadow_draw_calls = map.encode(
                     &mut encoder,
@@ -394,10 +415,37 @@ impl Renderer {
                     &core.instances,
                     main_instance_bytes..instance_bytes,
                 )?;
-                &map.receive_group
+                Some(map)
             }
-            _ => &core.no_shadow_group,
+            _ => None,
         };
+        let ids = (
+            shadow_map.map_or(0, |m| m.id),
+            self.environment
+                .as_ref()
+                .filter(|_| environment.is_some())
+                .map_or(0, |e| e.id),
+        );
+        if self.group3.as_ref().is_none_or(|(s, e, _)| (*s, *e) != ids) {
+            let (cube, flat) = &core.environment_placeholders;
+            let baked = self.environment.as_ref().filter(|_| ids.1 != 0);
+            let group = shadows::group3(
+                device,
+                &core.shadow_layout,
+                &shadows::Group3Views {
+                    shadow: shadow_map.map_or(&core.shadow_placeholder, |m| &m.view),
+                    shadow_sampler: &core.shadow_sampler,
+                    specular: baked.map_or(cube, |b| &b.specular_view),
+                    brdf: match (baked, self.ibl.as_ref()) {
+                        (Some(_), Some(ibl)) => &ibl.lut_view,
+                        _ => flat,
+                    },
+                    sampler: &core.environment_sampler,
+                },
+            );
+            self.group3 = Some((ids.0, ids.1, group));
+        }
+        let shadow_group = self.group3.as_ref().map(|(_, _, g)| g);
 
         {
             let (view, resolve_target, store) = match &self.attachments.msaa {
@@ -430,7 +478,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, Some(&core.frame_group), &[]);
-            pass.set_bind_group(3, Some(shadow_group), &[]);
+            pass.set_bind_group(3, shadow_group, &[]);
             if main_instance_bytes > 0 {
                 pass.set_vertex_buffer(1, core.instances.slice(..main_instance_bytes));
             }
@@ -441,6 +489,15 @@ impl Renderer {
             // pass keeps it across pipeline changes, so a draw needing the
             // same bytes for a block of the same size writes nothing.
             let mut current_immediates: Option<(u32, Option<u32>)> = None;
+            // The sky first, behind everything: it neither tests nor writes
+            // depth, so draws that skip depth writes still cover it, and
+            // tile-based GPUs discard the sky's hidden fragments.
+            if let Some((pipeline, group)) = &sky {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(1, Some(group), &[]);
+                pass.draw(0..3, 0..1);
+                stats.draw_calls += 1;
+            }
             for batch in draw_list::batches(&self.draws) {
                 let (Some(Some(pipeline)), Some(Some(material)), Some(Some(mesh))) = (
                     self.pipelines

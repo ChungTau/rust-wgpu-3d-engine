@@ -348,14 +348,35 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
                         }
                     ),
                     1 => matches!(inner, naga::TypeInner::Sampler { comparison: true }),
+                    2 | 3 => {
+                        let wanted = if index == 2 {
+                            naga::ImageDimension::Cube
+                        } else {
+                            naga::ImageDimension::D2
+                        };
+                        matches!(
+                            inner,
+                            naga::TypeInner::Image {
+                                dim,
+                                arrayed: false,
+                                class: naga::ImageClass::Sampled {
+                                    kind: naga::ScalarKind::Float,
+                                    multi: false,
+                                },
+                            } if *dim == wanted
+                        )
+                    }
+                    4 => matches!(inner, naga::TypeInner::Sampler { comparison: false }),
                     _ => false,
                 };
                 if !ok {
                     return Err(interface(
                         name,
                         format!(
-                            "{at}: group 3 only has the shadow map (texture_depth_2d_array) at binding 0 \
-                             and its sampler_comparison at binding 1"
+                            "{at}: group 3 only has the shadow map (texture_depth_2d_array) at binding 0, \
+                             its sampler_comparison at 1, the environment's specular cube \
+                             (texture_cube<f32>) at 2, its BRDF table (texture_2d<f32>) at 3 \
+                             and their sampler at 4"
                         ),
                     ));
                 }
@@ -689,6 +710,8 @@ mod tests {
                 "shadow_depth_bias",
                 offset_of!(FrameGlobals, shadow_depth_bias),
             ),
+            ("environment", offset_of!(FrameGlobals, environment)),
+            ("environment_sh", offset_of!(FrameGlobals, environment_sh)),
         ];
         for (name, src) in SHIPPED {
             let module = validate_wgsl(name, src).unwrap();

@@ -694,6 +694,13 @@ fn run() -> Result<(), ExampleError> {
         |s| s.shadow_map_size = 2048,
         &mut rows,
     )?;
+    steady_state(
+        &config,
+        "1 000 static nodes, PBR, image-based lighting and skybox",
+        scenes::pbr_sky_nodes,
+        false,
+        &mut rows,
+    )?;
     let gpu_timed = rows
         .iter()
         .any(|row| row.name.starts_with("Main pass GPU time"));

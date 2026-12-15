@@ -284,6 +284,34 @@ The standard and PBR shaders pick the cascade by view depth and multiply the dir
 
 Nodes cast shadows when they are visible, `Node::cast_shadows` is true (the default; `Node::with_cast_shadows`), their material uses a built-in shader and is not blended, and their mesh is a triangle mesh. Alpha-tested materials cast as solid. Casters outside the camera's view still cast; static, non-instanced nodes are drawn only into the cascades whose box they reach. `RenderStats::shadow_casters` counts the nodes drawn into the map (once each) and `shadow_draw_calls` the draw calls of all cascades.
 
+### Environment lighting and skybox
+
+An `Environment` lights the scene from every direction and can be drawn behind it, from one source: an equirectangular image or a procedural gradient.
+
+```rust
+use engine_core::{Color, ImageData, SkyGradient};
+use engine_render::{Environment, EnvironmentSource};
+
+// High dynamic range: linear RGBA floats, stored as Rgba16Float.
+let image = ImageData::from_rgba_f32(2048, 1024, &radiance)?;
+let sky = scene.add_texture(image, TextureOptions::default())?;
+scene.set_environment(Some(Environment { intensity: 0.8, ..Environment::new(EnvironmentSource::Equirect(sky)) }));
+
+// Or a gradient from the zenith through the horizon to the ground.
+let gradient = SkyGradient { zenith: Color::rgb(0.2, 0.4, 0.9), horizon: Color::rgb(0.8, 0.8, 0.7), ground: Color::rgb(0.2, 0.15, 0.1) };
+scene.set_environment(Some(Environment::new(EnvironmentSource::Gradient(gradient))));
+```
+
+The image's centre column faces −Z, a quarter to its right +X, and its top row +Y (`engine_core::environment::equirect_direction` and `equirect_uv` give the mapping). Its pixels are linear radiance: use `PixelFormat::Rgba16Float` (`ImageData::from_rgba_f32`) for values above 1, or an sRGB image, which is decoded. Add it with mipmaps, the default: they filter it into the cube.
+
+When the environment, its texture's pixels or `cube_size` change (or on a new device), the next frame first bakes the source into three things:
+
+- an environment cube of `cube_size` (256 by default, 16..=2048) with all mips, `Rgba16Float`, which is the skybox;
+- a specular cube of at most 128 with six mips, each filtered by the GGX lobe of roughness 0, 0.2, …, 1 (64 importance samples, reading filtered mips of the environment cube against aliasing);
+- the environment's diffuse light as nine spherical-harmonic coefficients (`engine_core::ShIrradiance`), computed on the CPU from the image's pixels or the gradient.
+
+`RenderStats::environment_bakes` is 1 on frames that bake. The bake is recorded at the start of that frame's commands; code that drives a `Renderer` itself and drops a frame's commands while keeping its uploads (`UploadQueue::defer_into`) calls `Renderer::frame_dropped`, so the next frame bakes again. `intensity` (a multiplier for lighting and sky alike) and `skybox` apply without baking. A split-sum BRDF table (64 × 64, computed once per process) completes the specular term. The standard shader adds the diffuse light to the ambient light. The PBR shader adds diffuse light × diffuse colour, plus the prefiltered radiance along the reflected view direction × (F0 × scale + bias), both × occlusion. With `skybox` on (the default), the environment cube is drawn first in the main pass, without depth testing or writing, so the scene covers it; otherwise the clear colour stays. Without an environment (the default), frames are unchanged. Memory is about `cube_size² × 64` bytes for the environment cube plus 1.3 MiB for the specular cube at 128. If the source texture is removed, the scene is drawn as without an environment until `set_environment` gives it a new one. `set_environment` refuses environments with a negative or non-finite intensity, a cube size outside 16..=2048, an invalid gradient or a texture the scene does not hold.
+
 ## Render modes and frame scheduling
 
 ```rust

@@ -1,6 +1,7 @@
 // Built-in "pbr" shader: metallic-roughness physically based shading from
-// one directional light, up to MAX_LOCAL_LIGHTS point and spot lights, and
-// ambient light.
+// one directional light, up to MAX_LOCAL_LIGHTS point and spot lights,
+// ambient light and the environment (spherical-harmonic diffuse light and
+// GGX-prefiltered specular reflections with the split-sum BRDF table).
 //
 //   base      = base_color x texture 0 (sRGB) x vertex colour x instance tint
 //   roughness = roughness x texture 1 green, metalness = metallic x texture 1 blue
@@ -75,6 +76,12 @@ struct FrameGlobals {
     shadow_normal_bias: vec4<f32>,
     // Depth bias of each cascade (shadow-map depth units).
     shadow_depth_bias: vec4<f32>,
+    // x = 1 when an environment lights the scene, y = its intensity, z = the
+    // specular cube's roughness-1 mip level, w = 0.
+    environment: vec4<f32>,
+    // The environment's diffuse light as spherical harmonics (rgb), before
+    // the intensity.
+    environment_sh: array<vec4<f32>, 9>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameGlobals;
@@ -83,6 +90,12 @@ struct FrameGlobals {
 // placeholder without shadows).
 @group(3) @binding(0) var shadow_map: texture_depth_2d_array;
 @group(3) @binding(1) var shadow_sampler: sampler_comparison;
+// The environment's GGX-prefiltered radiance (mip = roughness x
+// frame.environment.z), the split-sum BRDF table and their sampler; black
+// and 1x1 placeholders without an environment.
+@group(3) @binding(2) var environment_specular: texture_cube<f32>;
+@group(3) @binding(3) var environment_brdf_lut: texture_2d<f32>;
+@group(3) @binding(4) var environment_sampler: sampler;
 
 struct InstanceInput {
     @location(11) model_0: vec4<f32>,
@@ -166,6 +179,50 @@ fn directional_shadow(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
         start = end;
     }
     return 1.0;
+}
+
+// Whether an environment lights the scene.
+fn environment_enabled() -> bool {
+    return frame.environment.x != 0.0;
+}
+
+// The environment's light reflected by a white Lambert surface with unit
+// normal `n`, times the intensity: add `diffuse colour x this` to the
+// ambient term. 0 without an environment.
+fn environment_irradiance(n: vec3<f32>) -> vec3<f32> {
+    if !environment_enabled() {
+        return vec3<f32>(0.0);
+    }
+    let sh = frame.environment_sh;
+    let e = sh[0].rgb * 0.282095
+        + sh[1].rgb * (0.488603 * n.y)
+        + sh[2].rgb * (0.488603 * n.z)
+        + sh[3].rgb * (0.488603 * n.x)
+        + sh[4].rgb * (1.092548 * n.x * n.y)
+        + sh[5].rgb * (1.092548 * n.y * n.z)
+        + sh[6].rgb * (0.315392 * (3.0 * n.z * n.z - 1.0))
+        + sh[7].rgb * (1.092548 * n.x * n.z)
+        + sh[8].rgb * (0.546274 * (n.x * n.x - n.y * n.y));
+    return max(e, vec3<f32>(0.0)) * frame.environment.y;
+}
+
+// The environment's radiance around direction `r`, filtered by the GGX lobe
+// of perceptual `roughness`, times the intensity. 0 without an environment.
+fn environment_radiance(r: vec3<f32>, roughness: f32) -> vec3<f32> {
+    if !environment_enabled() {
+        return vec3<f32>(0.0);
+    }
+    let lod = clamp(roughness, 0.0, 1.0) * frame.environment.z;
+    return textureSampleLevel(environment_specular, environment_sampler, r, lod).rgb
+        * frame.environment.y;
+}
+
+// Scale and bias (x, y) of the split-sum environment BRDF: the specular
+// reflection of environment_radiance(reflect(-v, n), roughness) is
+// radiance x (F0 x scale + bias).
+fn environment_split_sum(n_dot_v: f32, roughness: f32) -> vec2<f32> {
+    let uv = vec2<f32>(clamp(n_dot_v, 0.0, 1.0), clamp(roughness, 0.0, 1.0));
+    return textureSampleLevel(environment_brdf_lut, environment_sampler, uv, 0.0).rg;
 }
 
 // Number of local lights to loop over.
@@ -413,8 +470,14 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         let sample = local_light_sample(i, in.world_position);
         direct += direct_light(n, v, sample.direction, sample.radiance, diffuse_color, f0, a, n_dot_v);
     }
-    let ambient = frame.ambient.rgb * occlusion
+    var ambient = frame.ambient.rgb * occlusion
         * (diffuse_color + environment_brdf(f0, roughness, n_dot_v));
+    if environment_enabled() {
+        let split = environment_split_sum(n_dot_v, roughness);
+        let reflected = environment_radiance(reflect(-v, n), roughness);
+        ambient += occlusion
+            * (diffuse_color * environment_irradiance(n) + reflected * (f0 * split.x + split.y));
+    }
     let color = direct + ambient + material.emissive.rgb;
     return encode_output(vec4<f32>(color, base.a));
 }
