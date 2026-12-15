@@ -48,6 +48,12 @@ pub struct GpuConfig {
     /// Shaders whose immediate block is larger than the device allows are
     /// rejected when their pipeline is created.
     pub immediate_size: u32,
+    /// **Experimental.** Enables [`wgpu::Features::PASSTHROUGH_SHADERS`],
+    /// which shaders with an MSL fragment stage need
+    /// ([`ValidatedShader::with_msl_fragment`](crate::shader::ValidatedShader::with_msl_fragment)).
+    /// Device creation fails with [`GpuError::RequestDevice`] if the adapter
+    /// lacks it. Off by default.
+    pub passthrough_shaders: bool,
 }
 
 impl Default for GpuConfig {
@@ -62,8 +68,29 @@ impl Default for GpuConfig {
             required_features: wgpu::Features::empty(),
             memory_hints: wgpu::MemoryHints::Performance,
             immediate_size: 0,
+            passthrough_shaders: false,
         }
     }
+}
+
+/// Adds [`wgpu::Features::PASSTHROUGH_SHADERS`] to `features` if `enabled`,
+/// failing if the adapter (`adapter_features`) lacks it.
+pub fn require_passthrough_shaders(
+    enabled: bool,
+    adapter_features: wgpu::Features,
+    features: &mut wgpu::Features,
+) -> Result<(), GpuError> {
+    if !enabled {
+        return Ok(());
+    }
+    if !adapter_features.contains(wgpu::Features::PASSTHROUGH_SHADERS) {
+        return Err(GpuError::RequestDevice(
+            "the adapter does not support passthrough shaders (Features::PASSTHROUGH_SHADERS)"
+                .into(),
+        ));
+    }
+    *features |= wgpu::Features::PASSTHROUGH_SHADERS;
+    Ok(())
 }
 
 /// Adds what `immediate_size` bytes of immediate data need to a device
@@ -126,6 +153,9 @@ pub struct GpuCapabilities {
     /// `max_immediate_size`, capped at [`MAX_IMMEDIATE_SIZE`]; 0 unless
     /// [`GpuConfig::immediate_size`] was set.
     pub max_immediate_size: u32,
+    /// Whether shaders with an MSL fragment stage can be used: the device
+    /// has [`wgpu::Features::PASSTHROUGH_SHADERS`] on Metal.
+    pub msl_fragment_shaders: bool,
 }
 
 #[derive(Default)]
@@ -246,6 +276,11 @@ async fn open_device(
         &adapter_limits,
         &mut required_features,
         &mut required_limits,
+    )?;
+    require_passthrough_shaders(
+        config.passthrough_shaders,
+        adapter.features(),
+        &mut required_features,
     )?;
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
@@ -438,6 +473,11 @@ impl GpuContext {
             compute: limits.max_compute_workgroups_per_dimension > 0
                 && limits.max_storage_buffers_per_shader_stage > 0,
             max_immediate_size: device_immediate_size(&self.device),
+            msl_fragment_shaders: info.backend == wgpu::Backend::Metal
+                && self
+                    .device
+                    .features()
+                    .contains(wgpu::Features::PASSTHROUGH_SHADERS),
         }
     }
 

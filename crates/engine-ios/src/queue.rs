@@ -80,6 +80,14 @@ impl Device {
             &mut required_limits,
         )
         .map_err(|error| error.to_string())?;
+        // Experimental MSL fragment stages (programmable blending) need passthrough shaders,
+        // which Metal offers on every device; a device without them only loses that feature.
+        if adapter
+            .features()
+            .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+        {
+            required_features |= wgpu::Features::PASSTHROUGH_SHADERS;
+        }
         let desc = wgpu::DeviceDescriptor {
             label: Some("engine-ios device"),
             required_features,

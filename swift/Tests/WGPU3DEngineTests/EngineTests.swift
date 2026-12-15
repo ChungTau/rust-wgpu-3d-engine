@@ -24,6 +24,33 @@ final class EngineTests: XCTestCase {
         assertEngineError(.shaderError) { try engine.makeShader(wgsl: body, name: "bare") }
     }
 
+    func testAnMSLFragmentStageCanDrawAProgrammableMaterial() throws {
+        let engine = try Engine()
+        let msl = """
+            #include <metal_stdlib>
+            using namespace metal;
+            fragment float4 fs_main(float4 dst [[color(0)]]) { return float4(1.0 - dst.rgb, 1.0); }
+            """
+        let shader = try engine.makeShader(wgsl: testShaderSource, mslFragment: msl, name: "invert")
+        // The test shader reads one storage buffer in group 2.
+        let buffer = try engine.makeStorageBuffer([SIMD4<Float>(1, 1, 1, 1)])
+        var descriptor = MaterialDescriptor.custom(
+            shader: shader, parameters: SIMD4<Float>(1, 1, 1, 1), buffers: [buffer])
+        descriptor.blend = .programmable
+        let material = try engine.makeMaterial(descriptor)
+        try engine.destroy(material)
+        try engine.destroy(shader)
+        try engine.destroy(buffer)
+        // The WGSL is still validated, and the MSL needs the fs_main entry point.
+        assertEngineError(.shaderError) {
+            try engine.makeShader(wgsl: "fn broken( -> {", mslFragment: msl)
+        }
+        assertEngineError(.shaderError) {
+            try engine.makeShader(wgsl: testShaderSource, mslFragment: "fragment void f() {}")
+        }
+        XCTAssertEqual(BlendMode.programmable.rawValue, UInt32(W3D_BLEND_MODE_PROGRAMMABLE.rawValue))
+    }
+
     func testEngineCreateAndDestroy() throws {
         var engine: Engine? = try Engine(configuration: EngineConfiguration(sampleCount: 1))
         let raw = try XCTUnwrap(engine?.rawHandle)

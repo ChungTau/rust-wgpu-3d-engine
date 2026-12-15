@@ -240,6 +240,10 @@ public struct TextureOptions: Equatable, Sendable {
 /// How a material blends with what is behind it.
 public enum BlendMode: UInt32, Sendable, CaseIterable {
     case opaque = 0, alpha, premultiplied, additive
+    /// Experimental: no fixed-function blending; the shader computes the final colour, typically
+    /// from the target's current colour read by an MSL fragment stage
+    /// (``Engine/makeShader(wgsl:mslFragment:name:)``). Drawn after opaque draws, back to front.
+    case programmable
 }
 
 /// Which faces are culled.

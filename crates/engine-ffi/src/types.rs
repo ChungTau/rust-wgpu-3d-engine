@@ -265,6 +265,8 @@ constants! {
     W3D_BLEND_MODE_PREMULTIPLIED: u32 = 2;
     /// `W3DBlendMode`: additive.
     W3D_BLEND_MODE_ADDITIVE: u32 = 3;
+    /// `W3DBlendMode`: no fixed-function blending; the shader blends (experimental).
+    W3D_BLEND_MODE_PROGRAMMABLE: u32 = 4;
 
     /// `W3DCullMode`: back faces culled.
     W3D_CULL_MODE_BACK: u32 = 0;

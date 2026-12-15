@@ -11,6 +11,8 @@ use crate::shader::{self, ShaderInfo};
 pub(crate) struct ShaderEntry {
     pub source: Arc<str>,
     pub info: Arc<ShaderInfo>,
+    /// Experimental MSL fragment stage replacing the WGSL one.
+    pub msl_fragment: Option<Arc<str>>,
 }
 
 pub(super) fn builtin_entry(unlit: bool) -> ShaderEntry {
@@ -32,6 +34,7 @@ pub(super) fn builtin_entry(unlit: bool) -> ShaderEntry {
     ShaderEntry {
         source: Arc::from(source),
         info: Arc::new(info),
+        msl_fragment: None,
     }
 }
 
@@ -48,13 +51,34 @@ impl Scene {
     /// another thread (see [`ValidatedShader`](shader::ValidatedShader)).
     /// Cannot fail.
     pub fn add_validated_shader(&mut self, shader: shader::ValidatedShader) -> ShaderHandle {
-        let (source, info) = shader.into_parts();
+        let (source, info, msl_fragment) = shader.into_parts();
         self.bump_resource();
         let (index, generation) = self.shaders.insert(ShaderEntry {
             source,
             info: Arc::new(info),
+            msl_fragment,
         });
         ShaderHandle::from_raw_parts(index, generation)
+    }
+
+    /// **Experimental.** Registers a shader with a WGSL vertex stage and an
+    /// MSL fragment stage; see
+    /// [`ValidatedShader::with_msl_fragment`](shader::ValidatedShader::with_msl_fragment).
+    ///
+    /// # Safety
+    ///
+    /// As for [`ValidatedShader::with_msl_fragment`](shader::ValidatedShader::with_msl_fragment):
+    /// nothing checks the MSL.
+    #[allow(unsafe_code)]
+    pub unsafe fn add_shader_with_msl_fragment(
+        &mut self,
+        name: &str,
+        wgsl: &str,
+        msl: &str,
+    ) -> Result<ShaderHandle, ShaderError> {
+        // SAFETY: the caller's guarantee about `msl` is passed on unchanged.
+        let shader = unsafe { shader::ValidatedShader::with_msl_fragment(name, wgsl, msl) }?;
+        Ok(self.add_validated_shader(shader))
     }
 
     /// Removes a registered shader (built-ins cannot be removed).

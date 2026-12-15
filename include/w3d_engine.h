@@ -274,7 +274,13 @@ typedef enum W3DBlendMode {
     W3D_BLEND_MODE_OPAQUE = 0,
     W3D_BLEND_MODE_ALPHA = 1,
     W3D_BLEND_MODE_PREMULTIPLIED = 2,
-    W3D_BLEND_MODE_ADDITIVE = 3
+    W3D_BLEND_MODE_ADDITIVE = 3,
+    /**
+     * Experimental: no fixed-function blending; the shader computes the final colour, typically
+     * from the target's current colour read by an MSL fragment stage
+     * (w3d_shader_create_with_msl_fragment). Drawn after opaque draws, back to front.
+     */
+    W3D_BLEND_MODE_PROGRAMMABLE = 4
 } W3DBlendMode;
 
 typedef enum W3DCullMode {
@@ -700,6 +706,21 @@ W3DStatus w3d_engine_poll_error(W3DEngine engine, char *buf, size_t cap, size_t 
  */
 W3DStatus w3d_shader_create(W3DEngine engine, const char *name, const char *wgsl, size_t wgsl_len,
                             W3DShader *out_shader);
+/**
+ * Experimental: like w3d_shader_create, but the fragment stage is Metal Shading Language
+ * (`msl_len` bytes of UTF-8), passed to Metal unchecked. The WGSL gives the vertex stage and the
+ * interface; its fragment entry point, if any, is ignored. The MSL must define
+ * `fragment ... fs_main(...)` with `[[stage_in]]` members named `[[user(locN)]]` after the WGSL
+ * vertex outputs; it may read the target's current colour as `float4 dst [[color(0)]]`
+ * (programmable blending, with W3D_BLEND_MODE_PROGRAMMABLE). Fragment resources: `buffer(0)`
+ * frame globals, `buffer(1)` material parameters, `texture(i)`/`sampler(i)` material texture
+ * slot i, `buffer(2 + i)` storage buffer i (all one higher if the WGSL declares
+ * `var<immediate>`, whose block is then `buffer(0)`). MSL errors surface later through w3d_engine_poll_error, without
+ * Metal's diagnostic. A wrong shader can produce garbage or GPU errors.
+ */
+W3DStatus w3d_shader_create_with_msl_fragment(W3DEngine engine, const char *name, const char *wgsl,
+                                              size_t wgsl_len, const char *msl, size_t msl_len,
+                                              W3DShader *out_shader);
 W3DStatus w3d_shader_destroy(W3DEngine engine, W3DShader shader);
 
 /** Creates a mesh from interleaved vertices with an arbitrary layout. */

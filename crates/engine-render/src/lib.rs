@@ -77,7 +77,8 @@ mod uniforms;
 mod upload;
 
 pub use context::{
-    require_immediates, GpuCapabilities, GpuConfig, GpuContext, GpuErrors, LimitsPolicy,
+    require_immediates, require_passthrough_shaders, GpuCapabilities, GpuConfig, GpuContext,
+    GpuErrors, LimitsPolicy,
 };
 pub use convert::{index_format, topology, vertex_attributes, vertex_format};
 pub use engine::{Engine, EngineConfig, FrameOutcome, SkipReason};

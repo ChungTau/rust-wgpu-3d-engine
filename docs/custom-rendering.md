@@ -8,6 +8,7 @@ The engine ships two materials (unlit and Lambert-lit). Anything else is applica
 | Custom vertex attributes | Per-vertex data of any layout, uploaded and bound for you. |
 | Application storage buffers | Read-only tables in `@group(2)`, written from the CPU or by compute. |
 | Raw bind groups | A complete `@group(2)` you build yourself. |
+| MSL fragment stages (experimental, Metal) | Programmable blending: a fragment function that reads the colour already in the target. |
 | Frame hooks | Your own commands in the frame's encoder, before and after the main pass. |
 | `FullscreenPass` | Post-processing with a fullscreen triangle. |
 | `ComputeTask` | Compute dispatches. |
@@ -251,6 +252,91 @@ Measured with a scratch benchmark of N small quads sharing one mesh, each with i
 | 10 000 | changed every frame | 0.48 ms | 0.45 ms | 2.00 ms | 42.3 ms |
 
 An Apple M5 Pro Mac (macOS 27.3) showed the same ordering (10 000 nodes changed every frame: 0.43, 0.38, 2.52 and 53.7 ms). These are synthetic scenes without lighting or large meshes, short runs without thermal monitoring; measure your own scene before relying on the numbers.
+
+## Experimental: MSL fragment stages and programmable blending
+
+Fixed-function blending only combines the new colour with the target's colour by the few formulas of `BlendMode`. Apple GPUs can do more: a Metal fragment function may read the colour attachment it is about to overwrite (`[[color(0)]]`, "framebuffer fetch") and compute any blend itself. WGSL cannot express that, so the engine lets a material shader replace its fragment stage with Metal Shading Language, passed to Metal unchecked through wgpu's passthrough shaders.
+
+**This is experimental and unsafe.** Nothing checks the MSL: a shader that does not match the WGSL vertex stage or the engine's resource slots, or that reads out of bounds, can produce garbage, GPU errors or device loss. The API may change.
+
+```rust
+use engine_render::{BlendMode, GpuConfig, Material};
+
+let gpu = GpuConfig {
+    passthrough_shaders: true, // wgpu::Features::PASSTHROUGH_SHADERS
+    ..GpuConfig::default()
+};
+let mut engine = Engine::new_headless(&gpu, EngineConfig::default())?;
+// SAFETY: `DIFFERENCE_MSL` matches `DIFFERENCE_WGSL` and the slot table below.
+let shader = unsafe {
+    engine.scene_mut().add_shader_with_msl_fragment("difference", DIFFERENCE_WGSL, DIFFERENCE_MSL)
+}?;
+let material = engine.scene_mut().add_material(
+    Material::custom(shader)
+        .with_params_pod(&[0.25f32, 0.5, 0.75, 1.0])
+        .with_blend(BlendMode::Programmable),
+)?;
+```
+
+The WGSL provides the vertex stage and the interface. It is validated and reflected as usual (bind groups, parameter size, vertex inputs, `var<immediate>`); a fragment entry point in it, if any, is ignored. Its vertex outputs at `@location(N)` reach the MSL as `[[user(locN)]]`:
+
+```wgsl
+struct VertexOutput {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) tint: vec4<f32>,
+};
+```
+
+```metal
+#include <metal_stdlib>
+using namespace metal;
+
+struct Params { float4 color; };
+struct FragmentInput { float4 tint [[user(loc0), flat]]; };
+
+fragment float4 fs_main(FragmentInput in [[stage_in]],
+                        float4 dst [[color(0)]],
+                        constant Params& params [[buffer(1)]]) {
+    return float4(abs(params.color.rgb * in.tint.rgb - dst.rgb), 1.0); // difference blend
+}
+```
+
+The fragment function must be called `fs_main` (`shader::MSL_FRAGMENT_ENTRY`). Its resources follow wgpu's Metal slot assignment for the engine's pipeline layout:
+
+| Resource | MSL slot |
+|---|---|
+| Immediate data, if the WGSL declares `var<immediate>` | `buffer(0)` |
+| Frame globals (`@group(0) @binding(0)`) | `buffer(0)`, or `buffer(1)` with immediate data |
+| Material parameters (`@group(1) @binding(0)`) | `buffer(1)`, or `buffer(2)` with immediate data |
+| Material texture *i* and its sampler (`@group(1)`, bindings `1 + 2i` and `2 + 2i`) | `texture(i)`, `sampler(i)` |
+| Storage buffer *i* (`@group(2) @binding(i)`) | the next buffer slots in order, followed by wgpu's buffer-sizes buffer |
+
+Raw bind groups (`@group(2)` built by the application) take the buffer, texture and sampler slots after group 1's in binding order, each kind counted separately, counting only the bindings visible to the fragment stage.
+
+- `BlendMode::Programmable` turns fixed-function blending off. The material is drawn like the other blended modes: after opaque draws, back to front, without depth writes. With the default 4x MSAA the colour read is per sample.
+- `GpuCapabilities::msl_fragment_shaders` tells whether the device has passthrough shaders on Metal. Without them a shader with an MSL fragment stage is reported once as `ShaderError::Interface` naming `GpuConfig::passthrough_shaders`, and its materials are skipped. Other backends are not supported.
+- MSL that does not compile is reported as `ShaderError::Device` without Metal's diagnostic text (wgpu does not pass it on); its materials are skipped and the device stays usable. Compile the MSL with `xcrun metal` to see the compiler's messages.
+- The iOS simulator cannot read render targets in a fragment function: the pipeline is rejected ("reading from a rendertarget is not supported"), reported as a render error, and the material skipped. Programmable blending runs on Macs with Apple GPUs and on iPhones.
+- On iOS the host enables passthrough shaders whenever Metal offers them, so nothing needs configuring: register the shader with `Engine.makeShader(wgsl:mslFragment:name:)` in Swift (`w3d_shader_create_with_msl_fragment` in C) and use `BlendMode.programmable` (`W3D_BLEND_MODE_PROGRAMMABLE`).
+
+### Cost
+
+Measured with a scratch benchmark in plain wgpu (not through the engine): N layers covering a 1280x1280 `Rgba8Unorm` target, each blending a constant colour with what is behind it. "Programmable" reads `[[color(0)]]` in an MSL fragment function (difference blend); "copy + sample" is the alternative without framebuffer fetch, which copies the target into a texture before each layer and reads it with `textureLoad` (one render pass per layer; with MSAA the multisampled target is stored and loaded in every pass). Both produced identical pixels. Median of 200 frames after 20 warm-up frames, each frame waiting for the GPU, so the time includes the CPU-GPU round trip. On an iPhone 18 Pro (iOS 27.2.1, release build):
+
+| MSAA | Layers | Fixed-function alpha | Programmable | Copy + sample per layer |
+|---|---|---|---|---|
+| 1x | 1 | 0.22 ms | 0.28 ms | 0.47 ms |
+| 1x | 8 | 0.44 ms | 0.45 ms | 0.99 ms |
+| 1x | 32 | 1.12 ms | 1.13 ms | 3.48 ms |
+| 4x | 1 | 0.21 ms | 0.26 ms | 0.44 ms |
+| 4x | 8 | 0.50 ms | 0.50 ms | 2.22 ms |
+| 4x | 32 | 1.44 ms | 1.48 ms | 8.17 ms |
+
+An Apple M5 Pro Mac (macOS 27.3) showed the same pattern (32 layers: 0.35, 0.34 and 1.74 ms at 1x; 0.57, 0.62 and 3.27 ms at 4x). Reading the target costs about as much as fixed-function blending, while copying it for every overlapping layer costs several times more, most with MSAA. A full-screen effect that needs the target only once (one copy, then a post-processing pass) was not measured, and the gap there would be much smaller. These are one short run per machine of a synthetic scene with trivial shaders and no thermal monitoring; measure your own scene before relying on the numbers.
+
+The iOS demo draws a lens this way: rings that alternate between a difference blend with a gold colour and an inversion of whatever is behind them. On an iPhone 18 Pro (the lens in front of a box and the ground):
+
+<img src="images/programmable-blending-iphone.png" width="240" alt="A disc of rings over a box and the ground; each ring's colour depends on what is behind it">
 
 ## Raw bind groups
 

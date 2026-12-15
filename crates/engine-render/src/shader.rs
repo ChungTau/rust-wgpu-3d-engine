@@ -39,6 +39,10 @@ pub const MATERIAL_BUFFER_SLOTS: usize = 4;
 /// large enough [`GpuConfig::immediate_size`](crate::GpuConfig::immediate_size).
 pub const MAX_IMMEDIATE_SIZE: u32 = 256;
 
+/// Name of the fragment function in an MSL fragment stage (see
+/// [`ValidatedShader::with_msl_fragment`]).
+pub const MSL_FRAGMENT_ENTRY: &str = "fs_main";
+
 /// Bytes of immediate data pipelines on `device` can use: its
 /// `max_immediate_size` (capped at [`MAX_IMMEDIATE_SIZE`]) if it was
 /// created with [`wgpu::Features::IMMEDIATES`], else 0.
@@ -364,6 +368,7 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
 pub struct ValidatedShader {
     source: std::sync::Arc<str>,
     info: ShaderInfo,
+    msl_fragment: Option<std::sync::Arc<str>>,
 }
 
 impl ValidatedShader {
@@ -373,7 +378,61 @@ impl ValidatedShader {
         Ok(Self {
             source: std::sync::Arc::from(source),
             info,
+            msl_fragment: None,
         })
+    }
+
+    /// **Experimental.** A material shader whose vertex stage and interface
+    /// come from WGSL and whose fragment stage is Metal Shading Language,
+    /// passed to Metal as is (wgpu's passthrough shaders).
+    ///
+    /// The point is what WGSL cannot express: an MSL fragment function may
+    /// read the colour attachment it is about to overwrite
+    /// (`float4 dst [[color(0)]]`), which gives programmable blending on
+    /// Apple GPUs; pair it with
+    /// [`BlendMode::Programmable`](crate::BlendMode::Programmable).
+    ///
+    /// `wgsl` is validated and reflected as by [`ValidatedShader::new`]; it
+    /// needs a vertex entry point, and any fragment entry point in it is
+    /// ignored. `msl` must define `fragment ... fs_main(...)`
+    /// ([`MSL_FRAGMENT_ENTRY`]) whose `[[stage_in]]` members are named
+    /// `[[user(locN)]]` after the WGSL vertex outputs at `@location(N)`.
+    /// Resources follow wgpu's Metal slot assignment (see the
+    /// custom-rendering guide). The device needs
+    /// [`GpuConfig::passthrough_shaders`](crate::GpuConfig::passthrough_shaders)
+    /// and the Metal backend; otherwise the shader is reported once and its
+    /// materials are skipped. MSL compile errors are reported without
+    /// Metal's diagnostic text.
+    ///
+    /// # Safety
+    ///
+    /// Nothing checks the MSL. The caller guarantees that it compiles, that
+    /// `fs_main` matches the WGSL vertex outputs and the engine's resource
+    /// slots, and that it does not read or write out of bounds. A wrong
+    /// shader can produce garbage, GPU errors or device loss.
+    #[allow(unsafe_code)]
+    pub unsafe fn with_msl_fragment(
+        name: &str,
+        wgsl: &str,
+        msl: &str,
+    ) -> Result<Self, ShaderError> {
+        let info = reflect_material_shader(name, wgsl)?;
+        if !msl.contains(MSL_FRAGMENT_ENTRY) {
+            return Err(interface(
+                name,
+                format!("the MSL fragment stage has no `{MSL_FRAGMENT_ENTRY}` function"),
+            ));
+        }
+        Ok(Self {
+            source: std::sync::Arc::from(wgsl),
+            info,
+            msl_fragment: Some(std::sync::Arc::from(msl)),
+        })
+    }
+
+    /// The MSL fragment stage, if the shader has one.
+    pub fn msl_fragment(&self) -> Option<&str> {
+        self.msl_fragment.as_deref()
     }
 
     /// What reflection found.
@@ -386,8 +445,10 @@ impl ValidatedShader {
         &self.source
     }
 
-    pub(crate) fn into_parts(self) -> (std::sync::Arc<str>, ShaderInfo) {
-        (self.source, self.info)
+    pub(crate) fn into_parts(
+        self,
+    ) -> (std::sync::Arc<str>, ShaderInfo, Option<std::sync::Arc<str>>) {
+        (self.source, self.info, self.msl_fragment)
     }
 }
 
