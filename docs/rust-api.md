@@ -265,6 +265,25 @@ The standard and PBR shaders shade each frame with up to `MAX_LOCAL_LIGHTS` (16)
 
 Custom shaders read the same values from the frame globals (`frame.ambient`, `frame.light_direction`, `frame.light_color`, and the local lights through `local_light_sample`; see [custom-rendering.md](custom-rendering.md#the-prelude)).
 
+### Shadows
+
+The directional light casts shadows when `RenderSettings::shadow_map_size` is not 0 (it is 0, off, by default):
+
+```rust
+use engine_render::{RenderSettings, ShadowSettings};
+
+let settings = RenderSettings { shadow_map_size: 2048, ..RenderSettings::default() };
+scene.set_shadows(ShadowSettings { distance: 30.0, ..ShadowSettings::default() });
+let ground = scene.add_node(Node::new(plane, concrete));
+let glass = scene.add_node(Node::new(pane, window).with_cast_shadows(false));
+```
+
+Each frame the engine renders the scene's depth from the light into one square `Depth32Float` shadow map of that size (clamped to 16..=8192 and to the device's texture limit). The map covers the part of the view nearer to the camera than `ShadowSettings::distance` (20 by default) and the casters up to twice as far again towards the light. It is snapped to whole texels so that shadows do not shimmer as the camera moves. Beyond `distance` everything is lit. A larger map or a shorter distance gives sharper shadows. Cascades are not implemented yet, so one map covers the whole distance.
+
+The standard and PBR shaders multiply the directional light by a 3×3 percentage-closer filter of the map, so shadow edges are about two texels soft. Ambient and local lights are not shadowed. Two biases keep lit surfaces free of self-shadowing ("acne"), both in shadow-map texels: `normal_bias` (1.5) moves the lookup off the surface along its normal, and `depth_bias` (1.0) moves the compared depth towards the light. Raise them if acne appears; lower them if shadows detach from their casters ("peter-panning").
+
+Nodes cast shadows when they are visible, `Node::cast_shadows` is true (the default; `Node::with_cast_shadows`), their material uses a built-in shader and is not blended, and their mesh is a triangle mesh. Alpha-tested materials cast as solid. Casters outside the camera's view still cast; static, non-instanced nodes outside the light's box are skipped. `RenderStats::shadow_casters` and `shadow_draw_calls` count the shadow pass's nodes and draw calls.
+
 ## Render modes and frame scheduling
 
 ```rust

@@ -39,6 +39,10 @@ pub struct RenderStats {
     /// (with [`RenderSettings::frustum_culling`](super::RenderSettings::frustum_culling))
     /// are not counted.
     pub local_lights_dropped: u32,
+    /// Draw calls recorded in the shadow pass (0 without shadows).
+    pub shadow_draw_calls: u32,
+    /// Nodes drawn into the shadow map.
+    pub shadow_casters: u32,
     /// Pipeline changes in the main pass.
     pub pipeline_switches: u32,
     /// Immediate data writes (`set_immediates` calls). A draw that needs

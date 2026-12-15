@@ -33,17 +33,24 @@ pub struct RenderSettings {
     /// own the output, so the renderer does not tone map for them: their
     /// passes can use [`TONE_MAPPING_WGSL`](crate::TONE_MAPPING_WGSL).
     pub tone_mapping: ToneMapping,
+    /// Size in texels of the directional light's square shadow map; 0, the
+    /// default, turns shadows off. Values are clamped to 16..=8192 (and the
+    /// device's texture size limit). The scene's
+    /// [`ShadowSettings`](crate::ShadowSettings) control the distance and
+    /// biases. Typical sizes are 1024 to 4096.
+    pub shadow_map_size: u32,
 }
 
 impl Default for RenderSettings {
     /// 4× MSAA with a `Depth32Float` depth buffer, frustum culling on, no
-    /// tone mapping.
+    /// tone mapping, no shadows.
     fn default() -> Self {
         Self {
             sample_count: 4,
             depth_format: Some(wgpu::TextureFormat::Depth32Float),
             frustum_culling: true,
             tone_mapping: ToneMapping::None,
+            shadow_map_size: 0,
         }
     }
 }
@@ -59,5 +66,6 @@ mod tests {
         assert_eq!(s.depth_format, Some(wgpu::TextureFormat::Depth32Float));
         assert!(s.frustum_culling);
         assert_eq!(s.tone_mapping, ToneMapping::None);
+        assert_eq!(s.shadow_map_size, 0);
     }
 }

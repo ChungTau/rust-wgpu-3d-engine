@@ -66,6 +66,12 @@ pub struct Node {
     /// are never culled either. On by default; turn it off to always draw
     /// the node.
     pub cull: bool,
+    /// Whether the node casts shadows when shadows are on
+    /// ([`RenderSettings::shadow_map_size`](crate::RenderSettings::shadow_map_size)).
+    /// Only nodes drawn with a built-in shader and an opaque (not blended)
+    /// material cast; alpha-tested materials cast as if solid. On by
+    /// default.
+    pub cast_shadows: bool,
 }
 
 impl Node {
@@ -80,7 +86,15 @@ impl Node {
             instances: None,
             immediates: None,
             cull: true,
+            cast_shadows: true,
         }
+    }
+
+    /// Sets [`Node::cast_shadows`].
+    #[must_use]
+    pub fn with_cast_shadows(mut self, cast_shadows: bool) -> Self {
+        self.cast_shadows = cast_shadows;
+        self
     }
 
     /// Sets the immediate data.

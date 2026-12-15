@@ -22,7 +22,7 @@ The images are output of the examples (960x640).
 
 - **Scene model**: a device-free, `Send` `Scene` with generational handles. Stale handles are rejected, never reused for another resource.
 - **Geometry**: meshes with arbitrary interleaved vertex layouts, application-defined vertex attributes, procedural primitives (triangle, quad, plane, cube, cuboid, UV sphere, cylinder, torus), normal and tangent generation, instanced nodes. Static glTF 2.0 geometry and metallic-roughness materials through the optional `gltf` feature.
-- **Materials**: built-in unlit, Lambert-lit and metallic-roughness PBR shaders (one directional light, up to 16 point and spot lights per frame, and ambient; PBR adds normal maps, occlusion and emission, and glTF materials map to it), four texture slots per material, blend modes, cull and depth state, alpha test. Custom WGSL materials are validated on the CPU with naga before they reach a device. Application storage buffers or a raw bind group can be bound per material.
+- **Materials**: built-in unlit, Lambert-lit and metallic-roughness PBR shaders (one directional light with optional filtered shadows, up to 16 point and spot lights per frame, and ambient; PBR adds normal maps, occlusion and emission, and glTF materials map to it), four texture slots per material, blend modes, cull and depth state, alpha test. Custom WGSL materials are validated on the CPU with naga before they reach a device. Application storage buffers or a raw bind group can be bound per material.
 - **Rendering**: MSAA and depth, HDR rendering with tone mapping (Reinhard, an ACES fit, Khronos PBR Neutral) and exposure, frustum culling of nodes with built-in shaders, draw-list sorting and batching, offscreen targets with pixel readback, surface presentation.
 - **Extension points**: frame hooks that run inside the frame's command encoder, a fullscreen-pass helper for post-processing, a compute-task helper.
 - **Scheduling**: continuous or on-demand rendering with optional frame-rate pacing. An unchanged scene in on-demand mode submits no GPU work.
@@ -34,7 +34,7 @@ The images are output of the examples (960x640).
 
 The engine is rendering only. It has no entity-component system, scripting, physics or animation system, no skeletal or morph-target support, no audio, no asset pipeline and no editor. Applications decide what the geometry means and where it moves; the engine draws what it is given.
 
-Shadows, physically based shading, skinning and post-processing effects are not included. Post-processing and compute work are possible through the extension points (see [docs/custom-rendering.md](docs/custom-rendering.md)). See [docs/roadmap.md](docs/roadmap.md) for known limitations.
+Image-based lighting, point and spot light shadows, skinning and post-processing effects are not included. Post-processing and compute work are possible through the extension points (see [docs/custom-rendering.md](docs/custom-rendering.md)). See [docs/roadmap.md](docs/roadmap.md) for known limitations.
 
 ## Crates
 

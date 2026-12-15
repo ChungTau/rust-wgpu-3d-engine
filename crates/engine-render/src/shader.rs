@@ -337,10 +337,33 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
                 }
             },
             2 => uses_group2 = true,
+            3 => {
+                let ok = match index {
+                    0 => matches!(
+                        inner,
+                        naga::TypeInner::Image {
+                            dim: naga::ImageDimension::D2,
+                            arrayed: false,
+                            class: naga::ImageClass::Depth { multi: false },
+                        }
+                    ),
+                    1 => matches!(inner, naga::TypeInner::Sampler { comparison: true }),
+                    _ => false,
+                };
+                if !ok {
+                    return Err(interface(
+                        name,
+                        format!(
+                            "{at}: group 3 only has the shadow map (texture_depth_2d) at binding 0 \
+                             and its sampler_comparison at binding 1"
+                        ),
+                    ));
+                }
+            }
             _ => {
                 return Err(interface(
                     name,
-                    format!("{at}: only bind groups 0, 1 and 2 are available"),
+                    format!("{at}: only bind groups 0 to 3 are available"),
                 ))
             }
         }
@@ -652,6 +675,11 @@ mod tests {
                 offset_of!(FrameGlobals, local_light_count),
             ),
             ("local_lights", offset_of!(FrameGlobals, local_lights)),
+            (
+                "shadow_view_proj",
+                offset_of!(FrameGlobals, shadow_view_proj),
+            ),
+            ("shadow_params", offset_of!(FrameGlobals, shadow_params)),
         ];
         for (name, src) in SHIPPED {
             let module = validate_wgsl(name, src).unwrap();

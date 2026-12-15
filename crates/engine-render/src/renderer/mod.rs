@@ -8,6 +8,7 @@ mod mirrors;
 mod pipeline_cache;
 mod samples;
 mod settings;
+mod shadows;
 mod shared;
 mod stats;
 mod sync;
@@ -89,6 +90,9 @@ pub struct Renderer {
     timestamp_destination: Option<Destination>,
     /// The built-in tone-mapping pass, created when first needed.
     tone_mapper: Option<tone_map::ToneMapper>,
+    shadow_map: Option<shadows::ShadowMap>,
+    /// Shadow casters of the frame being encoded (reused allocation).
+    shadow_draws: Vec<shadows::ShadowDraw>,
 }
 
 impl std::fmt::Debug for Renderer {
@@ -128,6 +132,8 @@ impl Renderer {
             scene_color_generation: 0,
             timestamp_destination: None,
             tone_mapper: None,
+            shadow_map: None,
+            shadow_draws: Vec::new(),
         }
     }
 
@@ -245,6 +251,7 @@ impl Renderer {
         self.resolved_samples = None;
         self.timestamp_destination = None;
         self.tone_mapper = None;
+        self.shadow_map = None;
     }
 
     /// Drops caches that are rebuilt on demand (pipelines, samplers not in
@@ -256,6 +263,7 @@ impl Renderer {
         self.samplers.clear();
         self.attachments.clear();
         self.tone_mapper = None;
+        self.shadow_map = None;
         self.draws = Vec::new();
     }
 

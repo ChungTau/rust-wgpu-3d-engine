@@ -114,7 +114,7 @@ pub use renderer::{
 };
 pub use scene::{
     ImmediateData, InstanceTransform, MeshInfo, MeshUsage, Node, ResourceRetention, Scene,
-    TextureInfo,
+    ShadowSettings, TextureInfo,
 };
 pub use surface::{
     acquire_action, AcquireAction, AcquireOutcome, AcquireStatus, RenderSurface, SurfaceConfig,

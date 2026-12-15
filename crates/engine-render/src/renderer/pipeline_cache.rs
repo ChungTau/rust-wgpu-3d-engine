@@ -42,6 +42,11 @@ impl Pipelines {
         id
     }
 
+    /// An interned mesh layout.
+    pub(super) fn mesh_layout(&self, id: u32) -> Option<&MeshLayoutKey> {
+        self.mesh_layout_list.get(id as usize)
+    }
+
     pub(super) fn buffer_layout(
         &mut self,
         device: &wgpu::Device,
@@ -116,6 +121,7 @@ pub(super) fn resolve_pipeline(
                                 Some(&core.frame_layout),
                                 Some(&core.material_layout),
                                 group2_layout.as_ref(),
+                                Some(&core.shadow_layout),
                             ],
                             immediate_size,
                         })

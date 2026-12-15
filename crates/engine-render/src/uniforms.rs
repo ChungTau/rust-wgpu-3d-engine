@@ -79,6 +79,12 @@ pub struct FrameGlobals {
     pub local_light_count: [u32; 4],
     /// The frame's local lights; entries past the count are zero.
     pub local_lights: [LocalLightRecord; MAX_LOCAL_LIGHTS],
+    /// Shadow-map clip-from-world matrix of the directional light (identity
+    /// without shadows).
+    pub shadow_view_proj: [[f32; 4]; 4],
+    /// x = 1 when the directional light casts shadows, y = 1 / shadow map
+    /// size, z = normal offset in world units, w = depth bias.
+    pub shadow_params: [f32; 4],
 }
 
 /// Inputs of [`FrameGlobals::new`].
@@ -94,6 +100,9 @@ pub(crate) struct FrameGlobalsInput<'a> {
     pub frame_index: u64,
     /// At most [`MAX_LOCAL_LIGHTS`] records; the rest are ignored.
     pub local_lights: &'a [LocalLightRecord],
+    /// The shadow map's clip-from-world matrix and parameters, when the
+    /// frame has shadows.
+    pub shadow: Option<(Mat4, [f32; 4])>,
 }
 
 impl FrameGlobals {
@@ -130,6 +139,11 @@ impl FrameGlobals {
             ],
             local_light_count: [count as u32, 0, 0, 0],
             local_lights,
+            shadow_view_proj: input
+                .shadow
+                .map_or(Mat4::IDENTITY, |(m, _)| m)
+                .to_cols_array_2d(),
+            shadow_params: input.shadow.map_or([0.0; 4], |(_, p)| p),
         }
     }
 }
@@ -229,7 +243,10 @@ mod tests {
 
     #[test]
     fn sizes_are_fixed() {
-        assert_eq!(size_of::<FrameGlobals>(), 288 + 16 + 48 * MAX_LOCAL_LIGHTS);
+        assert_eq!(
+            size_of::<FrameGlobals>(),
+            288 + 16 + 48 * MAX_LOCAL_LIGHTS + 64 + 16
+        );
         assert_eq!(size_of::<LocalLightRecord>(), 48);
         assert_eq!(size_of::<InstanceRecord>(), 80);
         assert_eq!(size_of::<StandardParams>(), 32);
@@ -273,6 +290,7 @@ mod tests {
                 Color::WHITE,
                 2.0,
             ))],
+            shadow: None,
         });
         assert_eq!(g.viewport, [200.0, 100.0, 0.005, 0.01]);
         assert_eq!(g.local_light_count, [1, 0, 0, 0]);
@@ -283,6 +301,8 @@ mod tests {
             [0.0, 0.0, 0.0, 1.0]
         );
         assert_eq!(g.local_lights[1], LocalLightRecord::default());
+        assert_eq!(g.shadow_params, [0.0; 4]);
+        assert_eq!(g.shadow_view_proj, Mat4::IDENTITY.to_cols_array_2d());
         assert_eq!(g.ambient[..3], [0.25, 0.25, 0.25]);
         assert_eq!(g.light_direction[..3], [0.0, 1.0, 0.0]);
         assert_eq!(g.light_color[..3], [2.0, 0.0, 0.0]);

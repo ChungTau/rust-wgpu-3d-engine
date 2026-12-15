@@ -234,15 +234,24 @@ impl Renderer {
                 Some(ToneMapper::new(device, target.format).map_err(RenderError::Shader)?);
         }
 
+        let shadow = self.prepare_shadows(device, scene, aspect, &mut stats);
+
         let Some(core) = self.core.as_mut() else {
             return Err(RenderError::InvalidTarget(
                 "renderer core missing".to_owned(),
             ));
         };
 
-        // Instance data, written in sorted draw order.
+        // Instance data: the main pass's in sorted draw order, then the
+        // shadow casters'.
         let total_instances: u64 = self.draws.iter().map(|d| u64::from(d.instances)).sum();
-        let instance_bytes = total_instances * INSTANCE_STRIDE;
+        let main_instance_bytes = total_instances * INSTANCE_STRIDE;
+        let shadow_instances: u64 = self
+            .shadow_draws
+            .iter()
+            .map(|d| u64::from(d.instances))
+            .sum();
+        let instance_bytes = main_instance_bytes + shadow_instances * INSTANCE_STRIDE;
         if instance_bytes > core.instance_capacity {
             let capacity = instance_bytes.max(core.instance_capacity * 2);
             core.instances = create_buffer(
@@ -253,7 +262,11 @@ impl Renderer {
             );
             core.instance_capacity = capacity;
         }
-        let draws = &self.draws;
+        let draws = self
+            .draws
+            .iter()
+            .map(|d| d.node)
+            .chain(self.shadow_draws.iter().map(|d| d.node));
         let nodes = &scene.nodes;
         uploads.stage_buffer_with(&core.instances, 0, instance_bytes as usize, |dst| {
             let mut offset = 0;
@@ -262,8 +275,8 @@ impl Renderer {
                     .copy_from_slice(bytemuck::bytes_of(&record));
                 offset += INSTANCE_STRIDE as usize;
             };
-            for draw in draws {
-                let Some(node) = nodes.get_by_index(draw.node) else {
+            for node in draws {
+                let Some(node) = nodes.get_by_index(node) else {
                     continue;
                 };
                 match &node.instances {
@@ -303,6 +316,7 @@ impl Renderer {
             encode_srgb,
             frame_index: self.frame_index,
             local_lights: &lights.records,
+            shadow: shadow.map(|(fit, size)| (fit.view_proj, fit.params(scene.shadows(), size))),
         });
         uploads.stage_buffer(&core.frame_buffer, 0, bytemuck::bytes_of(&globals))?;
 
@@ -367,6 +381,22 @@ impl Renderer {
         hooks.before_main_pass(&mut context!(&mut encoder));
         stage!(FrameStage::BeforeMainPass);
 
+        let shadow_group = match (&shadow, &self.shadow_map) {
+            (Some((fit, _)), Some(map)) => {
+                stats.shadow_draw_calls = map.encode(
+                    &mut encoder,
+                    uploads,
+                    &fit.view_proj,
+                    &self.shadow_draws,
+                    &self.mirrors,
+                    &core.instances,
+                    main_instance_bytes..instance_bytes,
+                )?;
+                &map.receive_group
+            }
+            _ => &core.no_shadow_group,
+        };
+
         {
             let (view, resolve_target, store) = match &self.attachments.msaa {
                 Some(msaa) => (msaa, Some(scene_color), wgpu::StoreOp::Discard),
@@ -398,8 +428,9 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, Some(&core.frame_group), &[]);
-            if instance_bytes > 0 {
-                pass.set_vertex_buffer(1, core.instances.slice(..instance_bytes));
+            pass.set_bind_group(3, Some(shadow_group), &[]);
+            if main_instance_bytes > 0 {
+                pass.set_vertex_buffer(1, core.instances.slice(..main_instance_bytes));
             }
             let mut current_pipeline = u32::MAX;
             let mut current_material = u32::MAX;

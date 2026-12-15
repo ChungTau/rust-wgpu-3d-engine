@@ -11,6 +11,11 @@ use crate::upload::UploadQueue;
 pub(super) struct Core {
     pub(super) frame_layout: wgpu::BindGroupLayout,
     pub(super) material_layout: wgpu::BindGroupLayout,
+    /// `@group(3)`: the shadow map and its comparison sampler.
+    pub(super) shadow_layout: wgpu::BindGroupLayout,
+    pub(super) shadow_sampler: wgpu::Sampler,
+    /// `@group(3)` with a placeholder map, for frames without shadows.
+    pub(super) no_shadow_group: wgpu::BindGroup,
     pub(super) frame_buffer: wgpu::Buffer,
     pub(super) frame_group: wgpu::BindGroup,
     pub(super) white_view: wgpu::TextureView,
@@ -101,9 +106,20 @@ impl Renderer {
             self.pipelines.buffer_layout(device, count);
         }
         let instance_capacity = 64 * INSTANCE_STRIDE;
+        let shadow_layout = super::shadows::receive_layout(device);
+        let shadow_sampler = super::shadows::comparison_sampler(device);
+        let no_shadow_group = super::shadows::receive_group(
+            device,
+            &shadow_layout,
+            &super::shadows::placeholder_view(device),
+            &shadow_sampler,
+        );
         self.core = Some(Core {
             frame_layout,
             material_layout,
+            shadow_layout,
+            shadow_sampler,
+            no_shadow_group,
             frame_buffer,
             frame_group,
             white_view: white.create_view(&wgpu::TextureViewDescriptor::default()),

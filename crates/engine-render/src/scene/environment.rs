@@ -1,8 +1,53 @@
-//! The scene's camera, lights, clear colour and exposure.
+//! The scene's camera, lights, clear colour, exposure and shadow settings.
 
 use engine_core::{AmbientLight, Camera, Color, DirectionalLight};
 
 use super::Scene;
+
+/// How the directional light's shadows are fitted and biased. Shadows are
+/// drawn only when
+/// [`RenderSettings::shadow_map_size`](crate::RenderSettings::shadow_map_size)
+/// is not 0.
+///
+/// The shadow map covers a sphere around the part of the camera's view
+/// nearer than `distance`, seen along the light. Casters up to twice that
+/// sphere's radius further towards the light still cast into it. The
+/// biases are in shadow-map texels, so they scale with the area covered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowSettings {
+    /// Farthest distance from the camera at which surfaces receive shadows
+    /// (also limited by the camera's far plane). Smaller distances give
+    /// sharper shadows.
+    pub distance: f32,
+    /// Depth bias, in texels of depth: removes self-shadowing ("acne") on
+    /// lit surfaces. Too large detaches shadows from their casters.
+    pub depth_bias: f32,
+    /// Offset of the shadow lookup along the surface normal, in texels:
+    /// removes acne on surfaces at grazing angles to the light.
+    pub normal_bias: f32,
+}
+
+impl Default for ShadowSettings {
+    /// Distance 20, depth bias 1 texel, normal bias 1.5 texels.
+    fn default() -> Self {
+        Self {
+            distance: 20.0,
+            depth_bias: 1.0,
+            normal_bias: 1.5,
+        }
+    }
+}
+
+impl ShadowSettings {
+    fn is_valid(&self) -> bool {
+        self.distance.is_finite()
+            && self.distance > 0.0
+            && self.depth_bias.is_finite()
+            && self.depth_bias >= 0.0
+            && self.normal_bias.is_finite()
+            && self.normal_bias >= 0.0
+    }
+}
 
 impl Scene {
     /// The camera.
@@ -94,6 +139,23 @@ impl Scene {
             return false;
         }
         self.exposure = exposure;
+        self.bump();
+        true
+    }
+
+    /// The shadow settings.
+    #[inline]
+    pub fn shadows(&self) -> &ShadowSettings {
+        &self.shadows
+    }
+
+    /// Replaces the shadow settings. Returns whether they changed; settings
+    /// with a non-finite or negative field, or a distance of 0, are ignored.
+    pub fn set_shadows(&mut self, shadows: ShadowSettings) -> bool {
+        if !shadows.is_valid() || self.shadows == shadows {
+            return false;
+        }
+        self.shadows = shadows;
         self.bump();
         true
     }

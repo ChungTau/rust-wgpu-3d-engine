@@ -63,9 +63,18 @@ struct FrameGlobals {
     local_light_count: vec4<u32>,
     // The frame's point and spot lights, nearest to the camera first.
     local_lights: array<LocalLight, MAX_LOCAL_LIGHTS>,
+    // Clip-from-world matrix of the directional light's shadow map.
+    shadow_view_proj: mat4x4<f32>,
+    // x = 1 when the directional light casts shadows, y = 1 / shadow map
+    // size, z = normal offset (world units), w = depth bias.
+    shadow_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameGlobals;
+
+// The directional light's shadow map (a 1x1 placeholder without shadows).
+@group(3) @binding(0) var shadow_map: texture_depth_2d;
+@group(3) @binding(1) var shadow_sampler: sampler_comparison;
 
 struct InstanceInput {
     @location(11) model_0: vec4<f32>,
@@ -104,6 +113,33 @@ struct LightSample {
     // N.L for Lambert shading).
     radiance: vec3<f32>,
 };
+
+// How much of the directional light reaches `world_position` (0 = fully
+// shadowed, 1 = lit): a 3x3 percentage-closer filter of the shadow map,
+// looked up from the point moved along `normal` (unit length, facing the
+// viewer) by the normal bias. 1 without shadows and outside the map.
+fn directional_shadow(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
+    if frame.shadow_params.x == 0.0 {
+        return 1.0;
+    }
+    let offset = world_position + normal * frame.shadow_params.z;
+    let clip = frame.shadow_view_proj * vec4<f32>(offset, 1.0);
+    let ndc = clip.xyz / clip.w;
+    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || ndc.z > 1.0 {
+        return 1.0;
+    }
+    let depth = ndc.z - frame.shadow_params.w;
+    let texel = frame.shadow_params.y;
+    var lit = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let at = uv + vec2<f32>(f32(x), f32(y)) * texel;
+            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, at, depth);
+        }
+    }
+    return lit / 9.0;
+}
 
 // Number of local lights to loop over.
 fn local_light_count() -> u32 {
@@ -341,8 +377,10 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let a = roughness * roughness;
     let f0 = mix(vec3<f32>(0.04), base.rgb, metallic);
     let diffuse_color = base.rgb * (1.0 - metallic);
+    let shadow = directional_shadow(in.world_position, geometric);
     var direct = direct_light(
-        n, v, frame.light_direction.xyz, frame.light_color.rgb, diffuse_color, f0, a, n_dot_v,
+        n, v, frame.light_direction.xyz, frame.light_color.rgb * shadow, diffuse_color, f0, a,
+        n_dot_v,
     );
     for (var i = 0u; i < local_light_count(); i++) {
         let sample = local_light_sample(i, in.world_position);
