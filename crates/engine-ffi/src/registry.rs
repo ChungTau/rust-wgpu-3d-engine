@@ -41,6 +41,8 @@ pub(crate) struct Engine {
     pub(crate) orbit: OrbitController,
     /// The view's size at the last tick that had one, in pixels.
     pub(crate) view: Option<(u32, u32)>,
+    /// The renderer's settings as last sent.
+    pub(crate) render: engine_render::RenderSettings,
 }
 
 impl Engine {

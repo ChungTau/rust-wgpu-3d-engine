@@ -4,6 +4,7 @@
 //! with `engine-core` and sends it; nothing is read back from the render thread.
 use engine_core::glam::{Vec2, Vec3};
 use engine_core::{AmbientLight, BoundingSphere, Color, DirectionalLight, Projection};
+use engine_render::AmbientOcclusion;
 
 use crate::guard::{bad_handle, guard, invalid, ui_thread, Outcome};
 use crate::read::{floats, out_ptr, write};
@@ -351,6 +352,30 @@ pub unsafe extern "C" fn w3d_light_set_ambient(
         };
         change(engine, |engine| {
             engine.client.set_ambient_light(light)?;
+            engine.changed();
+            Ok(())
+        })
+    })
+}
+
+/// Screen-space ambient occlusion: `intensity` 0 turns it off (the default); otherwise
+/// `radius` > 0, `intensity` up to 4 and `bias` >= 0, all finite.
+#[no_mangle]
+pub extern "C" fn w3d_scene_set_ambient_occlusion(
+    engine: W3DEngine,
+    radius: f32,
+    intensity: f32,
+    bias: f32,
+) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        let occlusion = (intensity != 0.0).then_some(AmbientOcclusion {
+            radius,
+            intensity,
+            bias,
+        });
+        change(engine, |engine| {
+            engine.client.set_ambient_occlusion(occlusion)?;
             engine.changed();
             Ok(())
         })

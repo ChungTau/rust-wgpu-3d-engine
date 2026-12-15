@@ -470,6 +470,50 @@ fn every_entry_point_checks_ownership_input_and_thread() {
         );
         expect(w3d_node_set_immediates(a, node, null(), 0), W3D_STATUS_OK);
 
+        // Levels of detail: distances positive and increasing, a cull distance beyond them,
+        // meshes of the same engine; 0 levels and no cull distance clear them.
+        let level = |mesh, distance| W3DLodLevel {
+            mesh,
+            distance,
+            reserved: 0,
+        };
+        let levels = [level(mesh, 5.0), level(mesh, 10.0)];
+        expect(
+            w3d_node_set_lod(a, node, levels.as_ptr(), 2, 20.0),
+            W3D_STATUS_OK,
+        );
+        expect(w3d_node_set_lod(a, node, null(), 0, 3.0), W3D_STATUS_OK);
+        expect(w3d_node_set_lod(a, node, null(), 0, 0.0), W3D_STATUS_OK);
+        let unordered = [level(mesh, 10.0), level(mesh, 5.0)];
+        expect(
+            w3d_node_set_lod(a, node, unordered.as_ptr(), 2, 0.0),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        for cull in [10.0, -1.0, f32::NAN] {
+            expect(
+                w3d_node_set_lod(a, node, levels.as_ptr(), 2, cull),
+                W3D_STATUS_INVALID_ARGUMENT,
+            );
+        }
+        expect(
+            w3d_node_set_lod(a, node, null(), 1, 0.0),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        let many = [level(mesh, 1.0); 65];
+        expect(
+            w3d_node_set_lod(a, node, many.as_ptr(), 65, 0.0),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        let foreign = [level(other_mesh, 5.0)];
+        expect(
+            w3d_node_set_lod(a, node, foreign.as_ptr(), 1, 0.0),
+            W3D_STATUS_INVALID_HANDLE,
+        );
+        expect(
+            w3d_node_set_lod(a, 0, levels.as_ptr(), 2, 0.0),
+            W3D_STATUS_INVALID_HANDLE,
+        );
+
         // Camera: projections are checked; screen-space calls need a tick's view size.
         expect(
             w3d_camera_set_perspective(a, 0.0, 0.1, 10.0),
@@ -499,6 +543,61 @@ fn every_entry_point_checks_ownership_input_and_thread() {
         expect(
             w3d_scene_set_clear_color(a, [0.0f32, 0.0, 0.0, 1.0].as_ptr()),
             W3D_STATUS_OK,
+        );
+        // Ambient occlusion: intensity 0 is off whatever the rest; otherwise checked.
+        expect(
+            w3d_scene_set_ambient_occlusion(a, 0.5, 1.0, 0.02),
+            W3D_STATUS_OK,
+        );
+        expect(
+            w3d_scene_set_ambient_occlusion(a, 0.0, 0.0, -1.0),
+            W3D_STATUS_OK,
+        );
+        for (radius, intensity, bias) in [
+            (0.0, 1.0, 0.0),
+            (0.5, 5.0, 0.0),
+            (0.5, f32::NAN, 0.0),
+            (0.5, 1.0, -0.1),
+            (f32::INFINITY, 1.0, 0.0),
+        ] {
+            expect(
+                w3d_scene_set_ambient_occlusion(a, radius, intensity, bias),
+                W3D_STATUS_INVALID_ARGUMENT,
+            );
+        }
+        expect(
+            w3d_scene_set_ambient_occlusion(0, 0.5, 1.0, 0.0),
+            W3D_STATUS_INVALID_HANDLE,
+        );
+
+        // Render features: any mask of the known bits; unknown bits are refused.
+        let all = W3D_RENDER_FEATURE_DEPTH_PREPASS
+            | W3D_RENDER_FEATURE_OCCLUSION_CULLING
+            | W3D_RENDER_FEATURE_TILED_LIGHTING
+            | W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY;
+        expect(w3d_engine_set_render_features(a, all), W3D_STATUS_OK);
+        expect(w3d_engine_set_render_features(a, 0), W3D_STATUS_OK);
+        expect(
+            w3d_engine_set_render_features(a, 16),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_engine_set_render_features(0, 0),
+            W3D_STATUS_INVALID_HANDLE,
+        );
+        let mut render = W3DRenderStats {
+            reserved: [9; 7],
+            ..W3DRenderStats::default()
+        };
+        expect(w3d_engine_render_stats(a, &mut render), W3D_STATUS_OK);
+        assert_eq!(render.reserved, [0; 7]);
+        expect(
+            w3d_engine_render_stats(a, null_mut()),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_engine_render_stats(0, &mut render),
+            W3D_STATUS_INVALID_HANDLE,
         );
         let mut len = 7;
         let mut buf = [0 as c_char; 8];

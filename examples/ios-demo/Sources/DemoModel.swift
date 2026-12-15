@@ -25,6 +25,7 @@ final class DemoModel: ObservableObject {
     @Published private(set) var status = EngineHost.status
     @Published private(set) var diagnostics = Diagnostics.zero
     @Published private(set) var stats = EngineStats.zero
+    @Published private(set) var renderStats = RenderStats.zero
     @Published private(set) var setupError: String?
     @Published private(set) var selfTestLine: String?
 
@@ -149,6 +150,7 @@ final class DemoModel: ObservableObject {
         }
         if let engine {
             stats = engine.stats
+            renderStats = engine.renderStats
             for message in engine.drainErrors() {
                 log?.write("render-error", ["message": message])
                 setupError = message

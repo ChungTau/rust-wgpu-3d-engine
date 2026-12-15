@@ -36,6 +36,7 @@ private struct Overlay: View {
             Text(stateLine).foregroundColor(stateColor)
             Text("presented \(model.status.presented)  surface \(model.status.surface?.rawValue ?? 0)")
             Text("draws \(model.stats.drawCalls)  tris \(model.stats.triangles)  inst \(model.stats.instances)  msaa \(model.stats.sampleCount)")
+            Text(passesLine)
             Text(invariantLine).foregroundColor(invariantsHold ? .green : .red)
             Text("dropped \(d.framesDropped)  surf dropped \(d.surfacesDropped)  retained \(d.surfacesRetained)  losses \(d.deviceLosses)  in flight \(d.framesInFlight)")
             if let error = model.setupError {
@@ -85,6 +86,12 @@ private struct Overlay: View {
     private var invariantsHold: Bool {
         d.commitsAfterClose == 0 && d.commitsOutsideSections == 0 && d.unseen == 0
             && d.forwarded == 0
+    }
+
+    /// The optional passes of the last frame (render features, ambient occlusion, LOD).
+    private var passesLine: String {
+        let r = model.renderStats
+        return "prepass \(r.prepassDrawCalls)  ao \(r.ambientOcclusionPasses)  lod \(r.nodesLODReduced)/\(r.nodesLODCulled)  occl \(r.occlusionCulledDraws)  tiles \(r.lightTiles)  oit \(r.transparencyDrawCalls)"
     }
 
     private var invariantLine: String {

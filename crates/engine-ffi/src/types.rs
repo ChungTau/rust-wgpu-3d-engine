@@ -281,6 +281,15 @@ constants! {
     W3D_NATIVE_STAGE_AFTER_MAIN_PASS: u32 = 2;
     /// `W3DNativeStage`: at the end of the frame.
     W3D_NATIVE_STAGE_AFTER_FRAME: u32 = 4;
+
+    /// `W3DRenderFeature`: the depth prepass.
+    W3D_RENDER_FEATURE_DEPTH_PREPASS: u32 = 1;
+    /// `W3DRenderFeature`: two-phase GPU occlusion culling.
+    W3D_RENDER_FEATURE_OCCLUSION_CULLING: u32 = 2;
+    /// `W3DRenderFeature`: tiled light culling.
+    W3D_RENDER_FEATURE_TILED_LIGHTING: u32 = 4;
+    /// `W3DRenderFeature`: order-independent transparency (experimental, Apple GPUs).
+    W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY: u32 = 8;
 }
 
 /// Process-wide host settings.
@@ -492,6 +501,32 @@ pub struct W3DEngineStats {
     pub reserved: u32,
 }
 
+/// Counters of the optional passes of the most recent frame.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct W3DRenderStats {
+    /// Draw calls of the depth prepass.
+    pub prepass_draw_calls: u32,
+    /// Ambient occlusion passes (2 with ambient occlusion, otherwise 0).
+    pub ambient_occlusion_passes: u32,
+    /// Nodes drawn with a coarser level of detail.
+    pub nodes_lod_reduced: u32,
+    /// Nodes hidden beyond their cull distance.
+    pub nodes_lod_culled: u32,
+    /// Draws whose instances occlusion culling tested on the GPU.
+    pub occlusion_culled_draws: u32,
+    /// Instances of those draws.
+    pub occlusion_tested_instances: u32,
+    /// Local lights shaded with.
+    pub local_lights: u32,
+    /// Light tiles built by tiled light culling.
+    pub light_tiles: u32,
+    /// Draw calls that added to the order-independent transparency sums.
+    pub transparency_draw_calls: u32,
+    /// Zero.
+    pub reserved: [u32; 7],
+}
+
 /// One attribute of a vertex layout.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -682,6 +717,18 @@ pub struct W3DNativeHooks {
     pub release: W3DNativeContextFn,
 }
 
+/// One coarser level of detail of a node.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct W3DLodLevel {
+    /// The mesh drawn at this level.
+    pub mesh: W3DMesh,
+    /// Camera distance, in world units, from which the level is used.
+    pub distance: f32,
+    /// Ignored.
+    pub reserved: u32,
+}
+
 /// One instance of an instanced node.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -734,6 +781,11 @@ layouts! {
         frames_encoded, frames_dropped, commands_applied, errors_queued, upload_bytes_total,
         draw_calls, instances, triangles, nodes_drawn, sample_count, reserved,
     }
+    W3DRenderStats {
+        prepass_draw_calls, ambient_occlusion_passes, nodes_lod_reduced, nodes_lod_culled,
+        occlusion_culled_draws, occlusion_tested_instances, local_lights, light_tiles,
+        transparency_draw_calls, reserved,
+    }
     W3DVertexAttribute { semantic, semantic_index, format, offset, shader_location }
     W3DMeshDesc {
         vertices, vertex_bytes, vertex_stride, attribute_count, attributes, indices,
@@ -747,6 +799,7 @@ layouts! {
         kind, blend, cull, buffer_count, shader, base_color, textures, buffers, params,
         params_len, disable_depth_test, disable_depth_write, reserved,
     }
+    W3DLodLevel { mesh, distance, reserved }
     W3DInstance { transform, tint }
     W3DNativeDeviceInfo {
         device, scene_color_format, output_format, apple_gpu_family, tile_shaders, simulator,
@@ -783,4 +836,5 @@ pub const ALL_ENUMS: &[&str] = &[
     "W3DBlendMode",
     "W3DCullMode",
     "W3DNativeStage",
+    "W3DRenderFeature",
 ];

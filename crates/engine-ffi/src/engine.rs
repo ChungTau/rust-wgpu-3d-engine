@@ -56,6 +56,7 @@ pub unsafe extern "C" fn w3d_engine_create(
             unsafe { value(config, "config") }?
         };
         let config = painter_config(&config)?;
+        let render = config.render;
         ui_thread()?;
         #[cfg(target_vendor = "apple")]
         let (client, painter) = {
@@ -76,6 +77,7 @@ pub unsafe extern "C" fn w3d_engine_create(
             camera,
             orbit,
             view: None,
+            render,
         };
         engine.send_camera(camera)?;
         let handle = new_engine_handle();
@@ -409,6 +411,81 @@ pub unsafe extern "C" fn w3d_engine_stats(
             nodes_drawn: stats.nodes_drawn,
             sample_count: stats.sample_count,
             reserved: 0,
+        };
+        // SAFETY: checked non-null; writable by the caller's contract.
+        unsafe { write(out, c) };
+        Ok(())
+    })
+}
+
+/// Every `W3DRenderFeature` bit.
+const RENDER_FEATURES: u32 = W3D_RENDER_FEATURE_DEPTH_PREPASS
+    | W3D_RENDER_FEATURE_OCCLUSION_CULLING
+    | W3D_RENDER_FEATURE_TILED_LIGHTING
+    | W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY;
+
+/// Turns the optional passes of the engine's renderer on and off: `features` is a mask of
+/// `W3DRenderFeature` values, 0 for none (the default). From the next frame on.
+#[no_mangle]
+pub extern "C" fn w3d_engine_set_render_features(engine: W3DEngine, features: u32) -> W3DStatus {
+    guard(|| {
+        if engine == 0 {
+            return Err(bad_handle("engine"));
+        }
+        if features & !RENDER_FEATURES != 0 {
+            return Err(invalid(format!(
+                "render features {features:#x}: unknown bits {:#x}",
+                features & !RENDER_FEATURES
+            )));
+        }
+        ui_thread()?;
+        with_engine(engine, |engine| {
+            let on = |bit: u32| features & bit != 0;
+            let render = RenderSettings {
+                depth_prepass: on(W3D_RENDER_FEATURE_DEPTH_PREPASS),
+                occlusion_culling: on(W3D_RENDER_FEATURE_OCCLUSION_CULLING),
+                tiled_lighting: on(W3D_RENDER_FEATURE_TILED_LIGHTING),
+                order_independent_transparency: on(
+                    W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY,
+                ),
+                ..engine.render
+            };
+            engine.client.set_render_settings(render)?;
+            engine.render = render;
+            engine.changed();
+            Ok(())
+        })
+    })
+}
+
+/// Reads the counters of the optional passes of the engine's most recent frame.
+///
+/// # Safety
+///
+/// `out` is null or valid for a write of a `W3DRenderStats`.
+#[no_mangle]
+pub unsafe extern "C" fn w3d_engine_render_stats(
+    engine: W3DEngine,
+    out: *mut W3DRenderStats,
+) -> W3DStatus {
+    guard(|| {
+        if engine == 0 {
+            return Err(bad_handle("engine"));
+        }
+        out_ptr(out, "out")?;
+        ui_thread()?;
+        let stats = with_engine(engine, |engine| Ok(engine.client.stats()))?;
+        let c = W3DRenderStats {
+            prepass_draw_calls: stats.prepass_draw_calls,
+            ambient_occlusion_passes: stats.ambient_occlusion_passes,
+            nodes_lod_reduced: stats.nodes_lod_reduced,
+            nodes_lod_culled: stats.nodes_lod_culled,
+            occlusion_culled_draws: stats.occlusion_culled_draws,
+            occlusion_tested_instances: stats.occlusion_tested_instances,
+            local_lights: stats.local_lights,
+            light_tiles: stats.light_tiles,
+            transparency_draw_calls: stats.transparency_draw_calls,
+            reserved: [0; 7],
         };
         // SAFETY: checked non-null; writable by the caller's contract.
         unsafe { write(out, c) };

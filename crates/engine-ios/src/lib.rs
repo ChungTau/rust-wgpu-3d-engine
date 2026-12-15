@@ -177,9 +177,9 @@ pub use ledger::{
 pub use painter::{PaintError, PainterId, RenderMode};
 pub use records::{Buffer, Counters, Outcome, Records};
 pub use scene_client::{
-    scene_channel, BufferId, ClientError, MaterialId, MaterialSpec, MeshId, NodeId, SceneClient,
-    SceneCommand, SceneHooks, SceneInbox, ScenePainterConfig, SceneStats, ShaderId, TextureId,
-    MAX_BUFFER_SIZE, MAX_QUEUED_ERRORS, MAX_TEXTURE_SIZE,
+    scene_channel, BufferId, ClientError, LodLevelSpec, LodSpec, MaterialId, MaterialSpec, MeshId,
+    NodeId, SceneClient, SceneCommand, SceneHooks, SceneInbox, ScenePainterConfig, SceneStats,
+    ShaderId, TextureId, MAX_BUFFER_SIZE, MAX_QUEUED_ERRORS, MAX_TEXTURE_SIZE,
 };
 pub use time::{AtomicNanos, Clock, ManualClock, MonotonicClock, Nanos};
 

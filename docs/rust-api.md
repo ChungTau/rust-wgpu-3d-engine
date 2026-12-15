@@ -376,7 +376,7 @@ It is screen-space: each frame, after the [depth prepass](#depth-prepass) (which
 
 The standard and PBR shaders multiply their ambient and environment light by the result (in PBR, together with the material's occlusion texture); direct light from the directional and local lights is not affected. Only nodes in the prepass (built-in shader, opaque, depth tested and written with `<=`, no alpha cutoff) cast occlusion, and the result is applied only to a fragment at the depth it was computed for, so a blended, cut-out or custom-shader surface in front of a crease is not darkened by it. Custom shaders read it with `screen_ambient_occlusion` from the [prelude](custom-rendering.md#the-prelude). Only what is on screen occludes, so occlusion fades near the image's edges and behind objects that leave the view.
 
-It needs a depth buffer. The depth buffer is then stored and sampled rather than memoryless, and two `Rg16Float` textures of the target's size are added (8 bytes per pixel). `RenderStats::ambient_occlusion_passes` is 2 on frames that compute it. `set_ambient_occlusion` refuses a radius that is not positive and finite, an intensity outside 0..=4 and a negative or non-finite bias. It is not yet configurable through the C ABI or Swift.
+It needs a depth buffer. The depth buffer is then stored and sampled rather than memoryless, and two `Rg16Float` textures of the target's size are added (8 bytes per pixel). `RenderStats::ambient_occlusion_passes` is 2 on frames that compute it. `set_ambient_occlusion` refuses a radius that is not positive and finite, an intensity outside 0..=4 and a negative or non-finite bias. On the Apple host it is set with `SceneClient::set_ambient_occlusion` (see [the optional passes on the Apple host](#the-optional-passes-on-the-apple-host)), and from C and Swift with `w3d_scene_set_ambient_occlusion` and `Engine.setAmbientOcclusion(_:)`.
 
 ## Depth prepass
 
@@ -416,6 +416,34 @@ scene.add_node(Node::new(high_mesh, material).with_lod(lod));
 ```
 
 The node's own mesh is level 0. Each frame the renderer measures the distance from the camera to the centre of the node's bounds (the node's origin for instanced nodes and dynamic meshes), divides it by `Scene::lod_bias` (1 by default; 2 keeps the finer levels twice as far, 0.5 switches twice as soon) and picks the level. To avoid flicker at a boundary, a node returns to a finer level only once it is closer than the boundary by `Lod::hysteresis` (5% by default, `Lod::with_hysteresis`). The chosen mesh replaces `Node::mesh` for that frame everywhere: drawing, frustum culling (with that mesh's bounds) and the directional and local shadow passes. The material, transform, tint, instances and immediate data stay the node's; levels can use any vertex layout. A level whose mesh was removed skips the node like a removed mesh. `RenderStats::nodes_lod_reduced` counts the nodes drawn with a coarser level and `nodes_lod_culled` those hidden by their cull distance. The distances are in world units, so they do not follow the camera's field of view or the target's size: scale `lod_bias` for those if needed.
+
+## The optional passes on the Apple host
+
+On iOS the scene lives on the host's render thread and the UI thread edits it through an `engine_ios::SceneClient`. The passes above are reached from there:
+
+```rust
+use engine_ios::{LodLevelSpec, LodSpec, ScenePainter, ScenePainterConfig};
+use engine_render::{AmbientOcclusion, RenderSettings};
+
+// The settings of the first frame...
+let config = ScenePainterConfig {
+    render: RenderSettings { depth_prepass: true, ..RenderSettings::default() },
+    ..ScenePainterConfig::default()
+};
+let (painter, mut client) = ScenePainter::new(config);
+// ...and later ones: applied from the next frame the render thread encodes, the scene kept.
+client.set_render_settings(RenderSettings {
+    occlusion_culling: true,
+    tiled_lighting: true,
+    order_independent_transparency: true, // needs the `experimental-metal` feature and an Apple GPU
+    ..RenderSettings::default()
+})?;
+client.set_ambient_occlusion(Some(AmbientOcclusion::default()))?;
+let lod = LodSpec::new(vec![LodLevelSpec::new(low_mesh, 30.0)]).with_cull_distance(120.0);
+client.set_node_lod(node, Some(lod))?;
+```
+
+`set_render_settings` replaces the whole `RenderSettings` (the client does not keep them), so pass every field you want, sample count and depth format included. `LodSpec` describes a `Lod` with the client's `MeshId`s; the client checks the meshes and the distances before it sends anything and refuses them with `ClientError::InvalidArgument` or `InvalidHandle`, as `set_ambient_occlusion` does for an out-of-range value. `SceneStats` (from `client.stats()`) has the counters of the most recent frame: `prepass_draw_calls`, `ambient_occlusion_passes`, `nodes_lod_reduced`, `nodes_lod_culled`, `occlusion_culled_draws`, `occlusion_tested_instances`, `local_lights`, `light_tiles` and `transparency_draw_calls`. The host has no local lights yet, so `local_lights` is 0 and tiled lighting has only the directional and ambient light to shade with; `light_tiles` still counts its tiles. The C ABI and Swift wrap the same calls: see [Swift and C integration](swift-integration.md#scene-api-tour).
 
 ## Render modes and frame scheduling
 

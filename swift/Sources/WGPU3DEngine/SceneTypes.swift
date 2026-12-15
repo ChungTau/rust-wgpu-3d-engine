@@ -11,11 +11,16 @@ public struct EngineConfiguration: Equatable, Sendable {
     /// Free mesh and texture bytes after their first upload. Saves memory; such resources
     /// cannot be restored automatically after a device loss.
     public var releaseCPUCopies: Bool
+    /// The optional passes of the renderer at the first frame (none by default). Change them
+    /// later with ``Engine/setRenderFeatures(_:)``.
+    public var renderFeatures: RenderFeatures
 
-    public init(sampleCount: Int = 4, depthBuffer: Bool = true, releaseCPUCopies: Bool = false) {
+    public init(sampleCount: Int = 4, depthBuffer: Bool = true, releaseCPUCopies: Bool = false,
+                renderFeatures: RenderFeatures = []) {
         self.sampleCount = sampleCount
         self.depthBuffer = depthBuffer
         self.releaseCPUCopies = releaseCPUCopies
+        self.renderFeatures = renderFeatures
     }
 
     var cValue: W3DEngineConfig {

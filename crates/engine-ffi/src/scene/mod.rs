@@ -38,6 +38,9 @@ pub const MAX_PARAMS: usize = 256;
 /// The most instances of one node.
 pub const MAX_INSTANCES: u32 = 1 << 20;
 
+/// The most levels of detail `w3d_node_set_lod` takes for one node.
+pub const MAX_LOD_LEVELS: u32 = 64;
+
 pub(crate) fn engine_handle(engine: W3DEngine) -> Outcome {
     if engine == 0 {
         Err(bad_handle("engine"))

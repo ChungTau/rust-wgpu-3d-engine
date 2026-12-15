@@ -21,11 +21,13 @@ use engine_ios::painters::TrianglePainter;
 use engine_ios::{
     app_phase, close, configure, destroy, detach, diagnostics, memory_warning, now,
     register_painter, request_frame, set_render_mode, simulate_device_loss, status, tick,
-    CloseReason, Destroyed, Diagnostics, HostConfig, MaterialSpec, Nanos, PaintError, PaintTarget,
-    Painter, PainterId, Phase, RenderMode, SceneClient, ScenePainter, ScenePainterConfig,
-    SceneStats, State, Status, Ticked, UploadSink, View,
+    CloseReason, Destroyed, Diagnostics, HostConfig, LodLevelSpec, LodSpec, MaterialSpec, Nanos,
+    PaintError, PaintTarget, Painter, PainterId, Phase, RenderMode, SceneClient, ScenePainter,
+    ScenePainterConfig, SceneStats, State, Status, Ticked, UploadSink, View,
 };
-use engine_render::{FrameHooks, MeshUsage, TextureOptions};
+use engine_render::{
+    AmbientOcclusion, BlendMode, FrameHooks, MeshUsage, RenderSettings, RenderState, TextureOptions,
+};
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2_quartz_core::CAMetalLayer;
@@ -654,6 +656,105 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
     assert_eq!(stats.gpu_meshes, 1);
     assert!(stats.upload_bytes_total > 0);
     assert_eq!(client.poll_error(), None);
+
+    // 12a. The optional passes, switched on through the client while the scene runs, then off:
+    // a coarser level of detail for the cube, ambient occlusion, the depth prepass, occlusion
+    // culling, tiled lighting and order-independent transparency (for a translucent pane).
+    let coarse = client
+        .create_mesh(primitives::uv_sphere(0.5, 8, 4), MeshUsage::Static)
+        .unwrap();
+    let glass = client
+        .create_material(MaterialSpec {
+            render_state: RenderState {
+                blend: BlendMode::AlphaBlend,
+                ..RenderState::default()
+            },
+            ..MaterialSpec::lit(Color::new(0.2, 0.6, 1.0, 0.5))
+        })
+        .unwrap();
+    let pane = client
+        .create_node(
+            coarse,
+            glass,
+            Mat4::from_translation(Vec3::new(0.3, 0.2, 1.0)),
+        )
+        .unwrap();
+    client
+        .set_node_lod(
+            node,
+            Some(LodSpec::new(vec![LodLevelSpec::new(coarse, 0.01)])),
+        )
+        .unwrap();
+    client
+        .set_ambient_occlusion(Some(AmbientOcclusion::default()))
+        .unwrap();
+    client
+        .set_render_settings(RenderSettings {
+            depth_prepass: true,
+            occlusion_culling: true,
+            tiled_lighting: true,
+            order_independent_transparency: true,
+            ..RenderSettings::default()
+        })
+        .unwrap();
+    let before = status().presented;
+    app.until("the optional passes", |s| {
+        s.presented >= before + 5 && client.is_idle()
+    });
+    let passes = client.stats();
+    println!("optional passes: {passes:?}");
+    assert!(passes.prepass_draw_calls >= 1, "{passes:?}");
+    assert_eq!(passes.ambient_occlusion_passes, 2, "{passes:?}");
+    assert_eq!(passes.nodes_lod_reduced, 1, "{passes:?}");
+    assert_eq!(passes.nodes_lod_culled, 0, "{passes:?}");
+    assert!(passes.occlusion_culled_draws >= 1, "{passes:?}");
+    assert!(passes.occlusion_tested_instances >= 1, "{passes:?}");
+    assert_eq!(passes.local_lights, 0, "the host has no local lights");
+    assert!(passes.light_tiles > 0, "{passes:?}");
+    // Order-independent transparency needs an Apple GPU, which every Apple-silicon Mac has.
+    if cfg!(all(feature = "experimental-metal", target_arch = "aarch64")) {
+        assert!(passes.transparency_draw_calls >= 1, "{passes:?}");
+    }
+    assert_eq!(client.poll_error(), None);
+    // The cube hidden by its cull distance instead.
+    client
+        .set_node_lod(node, Some(LodSpec::new(vec![]).with_cull_distance(0.01)))
+        .unwrap();
+    app.until("culled by distance", |_| client.is_idle());
+    let culled = client.stats();
+    assert_eq!(
+        (culled.nodes_lod_reduced, culled.nodes_lod_culled),
+        (0, 1),
+        "{culled:?}"
+    );
+    // And everything off again: the scene draws as before.
+    client.set_node_lod(node, None).unwrap();
+    client.set_ambient_occlusion(None).unwrap();
+    client
+        .set_render_settings(ScenePainterConfig::default().render)
+        .unwrap();
+    client.destroy_node(pane).unwrap();
+    client.destroy_material(glass).unwrap();
+    client.destroy_mesh(coarse).unwrap();
+    let before = status().presented;
+    app.until("the passes off", |s| {
+        s.presented >= before + 3 && client.is_idle()
+    });
+    let off = client.stats();
+    let counters = [
+        off.prepass_draw_calls,
+        off.ambient_occlusion_passes,
+        off.nodes_lod_reduced,
+        off.nodes_lod_culled,
+        off.occlusion_culled_draws,
+        off.occlusion_tested_instances,
+        off.light_tiles,
+        off.transparency_draw_calls,
+    ];
+    assert_eq!(counters, [0; 8], "{off:?}");
+    assert_eq!((off.draw_calls, off.triangles), (1, 12), "{off:?}");
+    assert_eq!(client.poll_error(), None);
+
     let scene_buffers = buffers_per_frame(&mut app, 30);
     println!("command buffers per frame: triangle {triangle_buffers:.2}, scene {scene_buffers:.2}");
 

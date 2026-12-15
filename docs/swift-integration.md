@@ -255,6 +255,17 @@ The demo's [`DemoScene.swift`](../examples/ios-demo/Sources/DemoScene.swift) con
 
 **Native Metal passes (experimental).** `setNativeHooks(_:)` installs an object conforming to `NativeMetalHooks` whose `encode(_:pass:)` encodes Metal into stages of every frame (before or after the main pass, or at the end of the frame), with encoders the engine creates on its own command buffer (`NativePass.renderEncoder(descriptor:)`, `computeEncoder()`, `blitEncoder()`). Its methods run on the render thread, so the type must be `Sendable` and guard state shared with the main thread. It must never commit, present, wait or make a command queue; returning false drops the frame and removes the hooks. On GPUs with tile shaders (`NativeDeviceInfo.tileShaders`; never the simulator) the pass may use tile shaders and imageblocks. See [native Metal passes](custom-rendering.md#experimental-native-metal-passes) and [tile shaders and imageblocks](custom-rendering.md#tile-shaders-and-imageblocks).
 
+**Optional passes.** `EngineConfiguration(renderFeatures:)` and `setRenderFeatures(_:)` turn on the renderer's optional passes, a `RenderFeatures` set (none by default): `.depthPrepass`, `.occlusionCulling` (GPU occlusion culling; it runs the prepass), `.tiledLighting` (tiled light culling, up to 256 local lights; it runs the prepass) and the experimental `.orderIndependentTransparency` (built-in materials with `.alpha` or `.premultiplied` blending, combined in tile memory instead of sorted; Apple GPUs only, ignored by the simulator). A change applies from the next frame and keeps the scene; `engine.renderFeatures` is the set in use. `setAmbientOcclusion(_:)` takes an `AmbientOcclusion(radius:intensity:bias:)` or `nil`. `setLevelsOfDetail(_:cullDistance:of:)` gives a node coarser meshes (`LevelOfDetail(mesh:distance:)`, by increasing camera distance) and a distance beyond which it is hidden; `clearLevelsOfDetail(of:)` removes them. `engine.renderStats` (`RenderStats`) counts what the most recent frame did: `prepassDrawCalls`, `ambientOcclusionPasses`, `nodesLODReduced`, `nodesLODCulled`, `occlusionCulledDraws`, `occlusionTestedInstances`, `localLights` (0: the package adds no local lights yet), `lightTiles` and `transparencyDrawCalls`. A feature the device cannot run is ignored and its counter stays 0. When each pays, and what it costs: [the Rust API tour](rust-api.md#depth-prepass) and [performance.md](performance.md).
+
+```swift
+let engine = try Engine(configuration: EngineConfiguration(renderFeatures: [.depthPrepass]))
+try engine.setRenderFeatures([.occlusionCulling, .tiledLighting])
+try engine.setAmbientOcclusion(AmbientOcclusion(radius: 0.5, intensity: 1))
+try engine.setLevelsOfDetail([LevelOfDetail(mesh: lowSphere, distance: 30)],
+                             cullDistance: 120, of: node)
+print(engine.renderStats.prepassDrawCalls)
+```
+
 **Camera.** The world is right-handed with +Y up and the camera looks down -Z. `setPerspective(fovY:near:far:)`, `setOrthographic(height:near:far:)`, `lookAt(eye:target:up:)`. The orbit controller: `setOrbit(target:distance:yaw:pitch:)`, `setOrbitLimits`, `orbitRotate`, `orbitPan`, `orbitZoom`, `frameSphere(center:radius:)`. `screenRay(atPixel:)` returns a world-space `Ray` for picking. `orbitPan`, `frameSphere` and `screenRay` need the view's size and throw `.refused` before the first tick with a sized view.
 
 **Gestures.** `EngineUIView` and `EngineView` install built-in gestures that drive the orbit controller: one finger orbits, two fingers pan, pinch zooms. Turn them off with `.cameraControls(false)` (SwiftUI) or `cameraControls = false` (UIKit), and call the orbit methods yourself.
@@ -313,7 +324,7 @@ If you drive the lifecycle yourself (a custom host, or macOS), see the doc comme
 
 The first four must stay 0 whatever the app does. `framesDropped` counts frames that were encoded but not admitted and so dropped uncommitted; that happens once at every resign and is not an error. The `last*` fields describe the most recently closed epoch (committed, scheduled, finished, timings, close reason) and let a test audit a background entry after the fact. `diagnostics.jsonString`, `status.jsonString` and `engine.stats.jsonString` give one line of JSON each.
 
-`engine.stats` (`EngineStats`) has per-engine counters: `framesEncoded`, `framesDropped`, `commandsApplied`, `errorsQueued`, `uploadBytesTotal`, and for the most recent frame `drawCalls`, `instances`, `triangles`, `nodesDrawn`, plus the MSAA `sampleCount` in use.
+`engine.stats` (`EngineStats`) has per-engine counters: `framesEncoded`, `framesDropped`, `commandsApplied`, `errorsQueued`, `uploadBytesTotal`, and for the most recent frame `drawCalls`, `instances`, `triangles`, `nodesDrawn`, plus the MSAA `sampleCount` in use. `engine.renderStats` (`RenderStats`, see [optional passes](#scene-api-tour)) has the most recent frame's counters of the optional passes; `jsonString` gives either as one line of JSON.
 
 ## The C ABI
 
@@ -338,6 +349,8 @@ Calling sequence for a host that does not use the Swift package:
 8. `w3d_engine_destroy` returns `W3D_STATUS_REFUSED` while a surface of the engine is not retired yet; retry later.
 
 The Swift package implements exactly this sequence in `EngineUIView`, `LifecycleObserver` and `SurfaceArbiter`; reading them is the quickest way to see it in code.
+
+The renderer's optional passes are reached with `w3d_engine_set_render_features` (a mask of `W3DRenderFeature` values, any time after `w3d_engine_create`; unknown bits return `W3D_STATUS_INVALID_ARGUMENT`), `w3d_scene_set_ambient_occlusion` (intensity 0 turns it off) and `w3d_node_set_lod` (an array of `W3DLodLevel`, mesh and distance, and a cull distance, 0 for none; no levels and no cull distance remove them). `w3d_engine_render_stats` fills a `W3DRenderStats` with the most recent frame's counters of those passes.
 
 ## The demo app
 
@@ -367,7 +380,7 @@ xcodebuild -project WGPU3DDemo.xcodeproj -scheme WGPU3DDemo \
     PRODUCT_BUNDLE_IDENTIFIER=<your.bundle.id> build
 ```
 
-Launch arguments: `--self-test` runs the 13-step automated self-test and prints `W3D-SELFTEST PASS {...}` or `W3D-SELFTEST FAIL {...}`; `--log-diagnostics` appends one JSON record per line to `Documents/w3d-diagnostics.jsonl` in the app's container and prints it to stdout with the prefix `W3D-DIAG ` (on by default in Debug builds); `--no-log-diagnostics` turns it off. The app enables file sharing, so the log is visible in the Files app and in Finder, or can be copied with `xcrun devicectl device copy from --domain-type appDataContainer ...`.
+Launch arguments: `--self-test` runs the 21-step automated self-test and prints `W3D-SELFTEST PASS {...}` or `W3D-SELFTEST FAIL {...}`; `--log-diagnostics` appends one JSON record per line to `Documents/w3d-diagnostics.jsonl` in the app's container and prints it to stdout with the prefix `W3D-DIAG ` (on by default in Debug builds); `--no-log-diagnostics` turns it off. The app enables file sharing, so the log is visible in the Files app and in Finder, or can be copied with `xcrun devicectl device copy from --domain-type appDataContainer ...`.
 
 ## Troubleshooting
 

@@ -101,5 +101,5 @@ fn every_constant_is_listed_once() {
     let count = names.len();
     names.dedup();
     assert_eq!(names.len(), count);
-    assert_eq!(ALL_LAYOUTS.len(), 16);
+    assert_eq!(ALL_LAYOUTS.len(), 18);
 }

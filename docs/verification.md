@@ -736,6 +736,31 @@ Local lights with `LocalLight::shadows` cast when `RenderSettings::local_shadow_
   - imageblocks: the sums are ordinary memoryless colour attachments read with framebuffer fetch. wgpu cannot declare an imageblock layout for its render passes, and on Apple GPUs memoryless attachments also stay in tile memory;
   - GitHub Actions.
 
+### The optional passes through the Apple host, the C ABI and Swift (branch `feat/ios-render-features`, on top of `feat/metal-oit-tile-lights`, not released)
+
+The depth prepass, occlusion culling, tiled lighting and order-independent transparency (`RenderSettings`), ambient occlusion (`Scene::set_ambient_occlusion`) and levels of detail (`Node::lod`) are reachable from the iOS host (`SceneClient::set_render_settings`, `set_ambient_occlusion`, `set_node_lod`), the C ABI (`w3d_engine_set_render_features`, `w3d_scene_set_ambient_occlusion`, `w3d_node_set_lod`, `w3d_engine_render_stats`) and Swift, with their nine counters.
+
+- **Tests:**
+  - `engine-ios`: 2 new unit tests (levels of detail mapped from mesh ids and refused before sending; ambient occlusion and render settings checked, applied in order, the last settings winning). `metal_lifecycle` switches every pass on through a `SceneClient` while the host presents on Metal, checks each counter (prepass 2 draw calls, ambient occlusion 2 passes, 1 node reduced, then 1 culled by distance, 1 draw and 1 instance tested by occlusion culling, 260 light tiles, and with `experimental-metal` 1 summed transparency draw), then switches them off: every counter 0 again, the scene drawn as before (1 draw call, 12 triangles), no render error. Run with and without `experimental-metal`.
+  - `engine-ffi`: the C entry points refuse unknown feature bits, out-of-range ambient occlusion, unordered or non-positive distances, a cull distance not beyond the last level, more than 64 levels, a null array with a count, and a mesh of another engine. `metal_e2e` does the same switch on and off through the C ABI on Metal (7 prepass draws, 2 ambient occlusion passes, 1 node reduced, 3 draws and 6 instances tested, 300 tiles, 1 summed transparency draw; all 0 afterwards).
+  - Swift: a unit test of the new calls and their errors, and the windowless host test switches the passes on and off while it ticks. On macOS (Apple GPU) it requires a summed transparency draw; on the simulator it requires none.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace; `engine-ffi` without default features; `engine-ios` with `experimental-metal`);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 658 tests, 0 failures;
+  - `cargo check --workspace --all-targets` for Linux, and on Rust 1.87.0, passed.
+
+  Header conformance passed with 66 functions. The C structures are unchanged; `W3DRenderStats` and `W3DLodLevel` are new, and `W3D_ABI_VERSION` stays 1. `Cargo.lock` is unchanged.
+- **C ABI and Swift:** the XCFramework built and exports 66 `_w3d_` symbols in each of its three slices. `swift test` (macOS) and `xcodebuild test` on the iPhone 18 Pro simulator (iOS 27.2) passed 21 tests, 0 failures each.
+- **iOS simulator** (iPhone 18 Pro, iOS 27.2): the demo built and passed its self-test, 21 steps in 18.0 s. Each feature step saw its counter non-zero with the feature on and after 30 more frames, then 0 with it off, with no render error. Figures with each feature on: depth prepass 7 draw calls; ambient occlusion 2 passes; level of detail 1 node reduced, then 1 culled; occlusion culling 7 draws and 78 instances tested (14 prepass draw calls); tiled lighting 12 464 tiles. Order-independent transparency was skipped (the simulator has no framebuffer fetch). `errorsQueued` and `framesDropped` were 0, and every safety counter was 0.
+- **Physical iPhone 18 Pro** (iOS 27.2.1, Release build of the demo at this commit): the self-test passed, 21 steps in 14.2 s, every feature step included. Each feature step saw its counter non-zero with the feature on and after 30 more frames, then 0 with it off, with `errorsQueued` 0. Figures with each feature on: depth prepass 7 draw calls; ambient occlusion 2 passes; level of detail 1 node reduced, then 1 culled; occlusion culling 7 draws and 78 instances tested (14 prepass draw calls); tiled lighting 12 464 tiles; order-independent transparency 1 summed transparency draw, so it ran on the device's Apple GPU rather than falling back. The renderer's `framesDropped` was 0. The host diagnostics counted 13 773 command buffers committed, 0 errored, 5 surfaces released (none with an error), 5 epochs closed out and 3 frames dropped by the host; `commitsAfterClose`, `commitsOutsideSections`, `createdAfterClose`, `unseen`, `missingReason`, `forwarded`, `handlerFailures`, `handlersAfterLetGo`, `admissionsRefused` and `deviceLosses` were all 0, and the host did not halt.
+- **Not run:**
+  - the iPhone 13 (it was not connected), and a steady continuous run with the passes on;
+  - local lights through the host: it adds none, so `local_lights` was 0 everywhere and tiled lighting shaded no local light;
+  - performance of any of these passes on iOS;
+  - GitHub Actions.
+
 ## Continuous integration
 
 The workflow runs on `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) pass. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.

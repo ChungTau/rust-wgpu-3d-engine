@@ -176,6 +176,77 @@ struct SelfTest {
                 return ["presented": EngineHost.status.presented]
             }
 
+            // The renderer's optional passes, one at a time, each switched on while the scene
+            // runs (continuous, animated, with the native overlay) and off again; its counter
+            // must follow, and no render error may be queued.
+            guard let engine = model.engine, let scene = model.scene else {
+                throw Failure(step: "render-features", reason: "no engine")
+            }
+            try await step("depth-prepass") {
+                try await checkFeature("depth-prepass", engine,
+                                       on: { try engine.setRenderFeatures(.depthPrepass) },
+                                       active: { $0.prepassDrawCalls > 0 },
+                                       off: { try engine.setRenderFeatures([]) },
+                                       inactive: { $0.prepassDrawCalls == 0 })
+            }
+            try await step("ambient-occlusion") {
+                try await checkFeature("ambient-occlusion", engine,
+                                       on: { try engine.setAmbientOcclusion(AmbientOcclusion()) },
+                                       active: { $0.ambientOcclusionPasses == 2 },
+                                       off: { try engine.setAmbientOcclusion(nil) },
+                                       inactive: { $0.ambientOcclusionPasses == 0 })
+            }
+            try await step("lod-reduced") {
+                try await checkFeature("lod-reduced", engine,
+                                       on: { try scene.setBobberDetail(.coarse) },
+                                       active: { $0.nodesLODReduced > 0 },
+                                       off: { try scene.setBobberDetail(.full) },
+                                       inactive: { $0.nodesLODReduced == 0 })
+            }
+            try await step("lod-culled") {
+                try await checkFeature("lod-culled", engine,
+                                       on: { try scene.setBobberDetail(.culled) },
+                                       active: { $0.nodesLODCulled > 0 },
+                                       off: { try scene.setBobberDetail(.full) },
+                                       inactive: { $0.nodesLODCulled == 0 })
+            }
+            try await step("occlusion-culling") {
+                try await checkFeature("occlusion-culling", engine,
+                                       on: { try engine.setRenderFeatures(.occlusionCulling) },
+                                       active: {
+                                           $0.occlusionCulledDraws > 0
+                                               && $0.occlusionTestedInstances > 0
+                                       },
+                                       off: { try engine.setRenderFeatures([]) },
+                                       inactive: { $0.occlusionCulledDraws == 0 })
+            }
+            try await step("tiled-lighting") {
+                try await checkFeature("tiled-lighting", engine,
+                                       on: { try engine.setRenderFeatures(.tiledLighting) },
+                                       active: { $0.lightTiles > 0 },
+                                       off: { try engine.setRenderFeatures([]) },
+                                       inactive: { $0.lightTiles == 0 })
+            }
+            try await step("order-independent-transparency") {
+                #if targetEnvironment(simulator)
+                // Framebuffer fetch needs an Apple GPU; the simulator ignores the feature.
+                return ["skipped": "simulator"]
+                #else
+                return try await checkFeature(
+                    "order-independent-transparency", engine,
+                    on: {
+                        try scene.setGlassVisible(true)
+                        try engine.setRenderFeatures(.orderIndependentTransparency)
+                    },
+                    active: { $0.transparencyDrawCalls > 0 },
+                    off: {
+                        try engine.setRenderFeatures([])
+                        try scene.setGlassVisible(false)
+                    },
+                    inactive: { $0.transparencyDrawCalls == 0 })
+                #endif
+            }
+
             try await step("invariants") {
                 try await sleep(0.5)
                 guard let d = EngineHost.diagnostics else {
@@ -239,6 +310,8 @@ struct SelfTest {
         value["diagnostics"] = EngineHost.diagnostics.map { DiagnosticsLog.object($0) } ?? NSNull()
         if let engine = model.engine {
             value["stats"] = DiagnosticsLog.object(engine.stats)
+            value["renderStats"] = DiagnosticsLog.object(engine.renderStats)
+            value["renderFeatures"] = engine.renderFeatures.rawValue
         }
         return value
     }
@@ -262,6 +335,36 @@ struct SelfTest {
             FileHandle.standardOutput.write(Data((prefix + line + "\n").utf8))
         }
         model.finishSelfTest(pass ? "SELF-TEST PASS" : "SELF-TEST FAIL: \(fields["step"] ?? "")")
+    }
+
+    /// Turns a render feature on, waits until the counters of the latest frame show it
+    /// (`active`) and 30 more frames are presented, turns it off and waits until they no longer
+    /// show it (`inactive`). Fails if a render error was queued meanwhile.
+    private func checkFeature(_ name: String, _ engine: Engine,
+                              on: () throws -> Void, active: (RenderStats) -> Bool,
+                              off: () throws -> Void,
+                              inactive: (RenderStats) -> Bool) async throws -> [String: Any] {
+        let errors = engine.stats.errorsQueued
+        try on()
+        try await waitUntil("\(name) on", timeout: 5) { active(engine.renderStats) }
+        let seen = engine.renderStats
+        let presented = EngineHost.status.presented
+        try await waitUntil("\(name) frames", timeout: 5) {
+            EngineHost.status.presented >= presented + 30
+        }
+        let still = engine.renderStats
+        try off()
+        try await waitUntil("\(name) off", timeout: 5) { inactive(engine.renderStats) }
+        let queued = engine.stats.errorsQueued - errors
+        let details: [String: Any] = [
+            "on": DiagnosticsLog.object(seen), "after30Frames": DiagnosticsLog.object(still),
+            "off": DiagnosticsLog.object(engine.renderStats), "errorsQueued": queued,
+        ]
+        guard active(still), queued == 0, EngineHost.status.halt == .none else {
+            throw Failure(step: name, reason: "\(queued) render errors, or the feature stopped: "
+                          + DiagnosticsLog.json(details))
+        }
+        return details
     }
 
     private func sleep(_ seconds: Double) async throws {

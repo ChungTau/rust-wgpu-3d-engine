@@ -3,9 +3,12 @@
 use engine_core::glam::Mat4;
 use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, MeshData};
 use engine_render::shader::ValidatedShader;
-use engine_render::{FrameHooks, ImmediateData, InstanceTransform, MeshUsage, TextureOptions};
+use engine_render::{
+    AmbientOcclusion, FrameHooks, ImmediateData, InstanceTransform, MeshUsage, RenderSettings,
+    TextureOptions,
+};
 
-use super::{BufferId, MaterialId, MaterialSpec, MeshId, NodeId, ShaderId, TextureId};
+use super::{BufferId, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId, ShaderId, TextureId};
 #[cfg(doc)]
 use super::{SceneClient, SceneInbox};
 
@@ -147,6 +150,13 @@ pub enum SceneCommand {
         /// The bytes.
         immediates: Option<ImmediateData>,
     },
+    /// Sets or (`None`) clears a node's levels of detail.
+    SetNodeLod {
+        /// The node.
+        id: NodeId,
+        /// The levels, validated.
+        lod: Option<LodSpec>,
+    },
     /// Removes a node.
     DestroyNode(NodeId),
     /// Replaces the camera.
@@ -157,6 +167,10 @@ pub enum SceneCommand {
     SetAmbientLight(AmbientLight),
     /// Replaces the clear colour (linear).
     SetClearColor(Color),
+    /// Replaces the screen-space ambient occlusion; `None` turns it off.
+    SetAmbientOcclusion(Option<AmbientOcclusion>),
+    /// Replaces the settings of the renderer that draws the scene, from the next frame on.
+    SetRenderSettings(RenderSettings),
     /// Changes nothing; asks for one more frame.
     RequestFrame,
     /// Replaces the frame hooks of the painter that draws the scene; `None` removes them. The
