@@ -12,9 +12,16 @@
 //! copied at all — the queue holds a reference-counted handle to the
 //! scene's CPU copy until the flush. In the steady state staging allocates
 //! nothing.
+//!
+//! Completion: the writes a renderer stages for one frame form a *batch*,
+//! whose ticket ([`Batch`]) the renderer keeps. Flushing commits the batch,
+//! [`UploadQueue::defer_into`] hands it to the later queue (which commits or
+//! discards it in turn), and discarding or dropping the queue discards it.
+//! The renderer reads the ticket before its next frame instead of guessing
+//! from which queue it is given.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use engine_core::MeshData;
 
@@ -121,6 +128,112 @@ pub struct UploadStats {
 
 static NEXT_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// What became of a batch of staged writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchState {
+    /// Staged, and neither flushed, deferred nor discarded yet.
+    Pending,
+    /// Handed to a later queue by [`UploadQueue::defer_into`]; that queue
+    /// commits or discards it.
+    Deferred,
+    /// Flushed: the writes were performed.
+    Committed,
+    /// Dropped without being performed.
+    Discarded,
+}
+
+/// A CPU copy that a scene released when the batch staged its upload
+/// ([`ResourceRetention::ReleaseAfterUpload`](crate::ResourceRetention)),
+/// kept by the batch until it is committed, so a discarded batch can give it
+/// back to the scene.
+pub(crate) enum Source {
+    /// A mesh's data.
+    Mesh {
+        /// [`Scene::id`](crate::Scene) of the scene it belongs to.
+        scene: u64,
+        index: u32,
+        generation: u32,
+        /// The mesh's revision and vertex revision when it was released.
+        revision: u64,
+        vertex_revision: u64,
+        data: Arc<MeshData>,
+    },
+    /// A texture's levels.
+    Texture {
+        /// [`Scene::id`](crate::Scene) of the scene it belongs to.
+        scene: u64,
+        index: u32,
+        generation: u32,
+        /// The texture's revision when it was released.
+        revision: u64,
+        levels: Arc<TextureLevels>,
+    },
+}
+
+struct BatchInner {
+    state: BatchState,
+    sources: Vec<Source>,
+}
+
+/// The ticket of one batch of staged writes (see the module documentation),
+/// shared by the queue holding the writes and the renderer that staged
+/// them.
+pub(crate) struct Batch {
+    inner: Mutex<BatchInner>,
+}
+
+impl Batch {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(BatchInner {
+                state: BatchState::Pending,
+                sources: Vec::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BatchInner> {
+        // The data stays consistent whatever panicked while it was held.
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What became of the batch.
+    pub(crate) fn state(&self) -> BatchState {
+        self.lock().state
+    }
+
+    /// Moves the batch to `state`. Committing releases the CPU copies it
+    /// kept: they are on the GPU now.
+    fn set(&self, state: BatchState) {
+        let mut inner = self.lock();
+        inner.state = state;
+        if state == BatchState::Committed {
+            inner.sources.clear();
+        }
+    }
+
+    /// Keeps `source` until the batch is committed.
+    pub(crate) fn keep(&self, source: Source) {
+        let mut inner = self.lock();
+        if inner.state == BatchState::Committed {
+            return;
+        }
+        inner.sources.push(source);
+    }
+
+    /// The CPU copies kept by the batch (none once committed).
+    pub(crate) fn take_sources(&self) -> Vec<Source> {
+        std::mem::take(&mut self.lock().sources)
+    }
+
+    /// Makes a resolved ticket that nobody else holds pending again.
+    fn reset(&self) {
+        let mut inner = self.lock();
+        inner.state = BatchState::Pending;
+        inner.sources.clear();
+    }
+}
+
 /// Staged buffer and texture writes, performed by [`UploadQueue::flush`].
 ///
 /// Writes are applied in staging order (buffer writes first, then texture
@@ -133,6 +246,11 @@ pub struct UploadQueue {
     buffer_writes: Vec<BufferWrite>,
     texture_writes: Vec<TextureWrite>,
     pending_bytes: u64,
+    /// The ticket of the writes staged since the last flush, deferral or
+    /// discard, once a renderer has asked for it.
+    batch: Option<Arc<Batch>>,
+    /// The tickets of batches deferred into this queue.
+    carried: Vec<Arc<Batch>>,
 }
 
 impl Default for UploadQueue {
@@ -141,9 +259,17 @@ impl Default for UploadQueue {
     }
 }
 
+impl Drop for UploadQueue {
+    /// Writes still staged are never performed: their batches are discarded.
+    fn drop(&mut self) {
+        self.resolve(BatchState::Discarded);
+    }
+}
+
 impl std::fmt::Debug for UploadQueue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UploadQueue")
+            .field("id", &self.id)
             .field("buffer_writes", &self.buffer_writes.len())
             .field("texture_writes", &self.texture_writes.len())
             .field("pending_bytes", &self.pending_bytes)
@@ -172,6 +298,36 @@ impl UploadQueue {
             buffer_writes: Vec::new(),
             texture_writes: Vec::new(),
             pending_bytes: 0,
+            batch: None,
+            carried: Vec::new(),
+        }
+    }
+
+    /// The ticket of the batch now being staged, made if there is none yet
+    /// (from `recycled` if it is given and nobody else holds it: then the
+    /// steady state allocates nothing).
+    pub(crate) fn observe(&mut self, recycled: &mut Option<Arc<Batch>>) -> Arc<Batch> {
+        if let Some(batch) = &self.batch {
+            return Arc::clone(batch);
+        }
+        let batch = match recycled.take() {
+            Some(ticket) if Arc::strong_count(&ticket) == 1 => {
+                ticket.reset();
+                ticket
+            }
+            _ => Arc::new(Batch::new()),
+        };
+        self.batch = Some(Arc::clone(&batch));
+        batch
+    }
+
+    /// Moves the open batch and the carried ones to `state`.
+    fn resolve(&mut self, state: BatchState) {
+        if let Some(batch) = self.batch.take() {
+            batch.set(state);
+        }
+        for batch in self.carried.drain(..) {
+            batch.set(state);
         }
     }
 
@@ -419,7 +575,8 @@ impl UploadQueue {
             stats.texture_writes += 1;
             stats.bytes += data.len() as u64;
         }
-        self.discard();
+        self.resolve(BatchState::Committed);
+        self.clear();
         self.flushes += 1;
         stats
     }
@@ -431,12 +588,25 @@ impl UploadQueue {
     /// example because GPU work stopped being allowed between encoding and
     /// submitting). [`Renderer::encode`](crate::Renderer::encode) assumes
     /// the writes of the frame it encoded reach the GPU before anything that
-    /// reads them; after a [`discard`](Self::discard) it re-creates every
-    /// GPU resource instead, which loses resources whose CPU copies were
-    /// released. Deferring keeps those writes instead: flush `later` first,
-    /// then this queue, before submitting the next frame. Writes keep their
-    /// order, so a newer write to the same bytes wins.
+    /// reads them; after a [`discard`](Self::discard) it re-creates the
+    /// resources those writes created or updated instead. Deferring keeps
+    /// the writes: flush `later` first, then this queue, before submitting
+    /// the next frame. Writes keep their order, so a newer write to the same
+    /// bytes wins. The renderer counts deferred writes as on their way;
+    /// should `later` be discarded or dropped instead, its next frame
+    /// re-creates what they created or updated.
+    ///
+    /// A queue that holds no bytes to write is committed instead of
+    /// deferred, as a flush would: there is nothing to perform, and nothing
+    /// a discard of `later` would have to roll back. So frames dropped
+    /// while staging nothing do not grow `later` by a ticket each.
     pub fn defer_into(&mut self, later: &mut UploadQueue) {
+        if self.pending_bytes == 0 {
+            self.resolve(BatchState::Committed);
+            self.clear();
+            self.flushes += 1;
+            return;
+        }
         let base = later.arena.len();
         later.arena.extend_from_slice(&self.arena);
         let rebase = |bytes: Bytes| match bytes {
@@ -459,17 +629,44 @@ impl UploadQueue {
             });
         }
         later.pending_bytes += self.pending_bytes;
-        self.discard();
+        if let Some(batch) = self.batch.take() {
+            batch.set(BatchState::Deferred);
+            later.carried.push(batch);
+        }
+        later.carried.append(&mut self.carried);
+        self.clear();
         self.flushes += 1;
     }
 
     /// Drops every staged write without performing it (e.g. when a frame
-    /// is abandoned). Allocations are kept.
+    /// is abandoned). Allocations are kept. The renderer that staged the
+    /// writes notices: its next frame re-creates the resources they created
+    /// or updated, from the scene's CPU copies (including copies the scene
+    /// released after the upload, which the discarded writes still held).
     pub fn discard(&mut self) {
+        self.resolve(BatchState::Discarded);
+        self.clear();
+    }
+
+    /// Empties the queue, keeping its allocations.
+    fn clear(&mut self) {
         self.buffer_writes.clear();
         self.texture_writes.clear();
         self.arena.clear();
         self.pending_bytes = 0;
+    }
+
+    /// Gives back the memory the queue keeps for reuse beyond what it holds
+    /// now (staging keeps the capacity of the largest batch, so that the
+    /// steady state allocates nothing). The staged writes and the batches
+    /// the queue carries are unchanged: unlike replacing the queue with a
+    /// new one, which drops it and so discards its batches (and makes the
+    /// renderer re-create what they created or updated).
+    pub fn shrink_to_fit(&mut self) {
+        self.arena.shrink_to_fit();
+        self.buffer_writes.shrink_to_fit();
+        self.texture_writes.shrink_to_fit();
+        self.carried.shrink_to_fit();
     }
 
     /// Returns `true` if nothing is staged.
@@ -490,11 +687,6 @@ impl UploadQueue {
     /// Number of completed flushes.
     pub fn flush_count(&self) -> u64 {
         self.flushes
-    }
-
-    /// A process-unique id of this queue.
-    pub(crate) fn id(&self) -> u64 {
-        self.id
     }
 
     /// Current capacities of the internal vectors (for allocation tests).
@@ -542,5 +734,233 @@ mod tests {
             len: 4,
         };
         assert_eq!(shared.get(&arena), &[9, 9, 9, 9]);
+    }
+
+    /// A device and its queue, or `None` (test skipped) without a GPU.
+    fn gpu() -> Option<crate::GpuContext> {
+        match crate::GpuContext::new_headless(&crate::GpuConfig::default()) {
+            Ok(context) => Some(context),
+            Err(error) => {
+                if std::env::var("W3D_REQUIRE_GPU").is_ok_and(|v| v == "1") {
+                    panic!("W3D_REQUIRE_GPU=1 but no GPU is available: {error}");
+                }
+                eprintln!("SKIPPED (no GPU adapter): {error}");
+                None
+            }
+        }
+    }
+
+    fn buffer(context: &crate::GpuContext) -> wgpu::Buffer {
+        context.device().create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn source() -> (Source, Arc<MeshData>) {
+        let data = Arc::new(engine_core::primitives::triangle());
+        let source = Source::Mesh {
+            scene: 1,
+            index: 0,
+            generation: 1,
+            revision: 1,
+            vertex_revision: 1,
+            data: Arc::clone(&data),
+        };
+        (source, data)
+    }
+
+    #[test]
+    fn a_flush_commits_its_batch() {
+        let Some(context) = gpu() else { return };
+        let target = buffer(&context);
+        let mut uploads = UploadQueue::new();
+        let mut recycled = None;
+        let batch = uploads.observe(&mut recycled);
+        assert!(
+            Arc::ptr_eq(&batch, &uploads.observe(&mut recycled)),
+            "one per batch"
+        );
+        let (kept, data) = source();
+        batch.keep(kept);
+        uploads.stage_buffer(&target, 0, &[1; 16]).unwrap();
+        assert_eq!(batch.state(), BatchState::Pending);
+        uploads.flush(context.queue());
+        assert_eq!(batch.state(), BatchState::Committed);
+        assert_eq!(Arc::strong_count(&data), 1, "the CPU copy is released");
+        assert!(batch.take_sources().is_empty());
+        // The next batch is another one, made from the resolved ticket.
+        let mut recycled = Some(batch);
+        let next = uploads.observe(&mut recycled);
+        assert!(recycled.is_none());
+        assert_eq!(next.state(), BatchState::Pending);
+    }
+
+    #[test]
+    fn a_discard_keeps_the_sources_for_a_rollback() {
+        let mut uploads = UploadQueue::new();
+        let batch = uploads.observe(&mut None);
+        let (kept, data) = source();
+        batch.keep(kept);
+        uploads.discard();
+        assert_eq!(batch.state(), BatchState::Discarded);
+        assert_eq!(Arc::strong_count(&data), 2, "kept for the rollback");
+        let sources = batch.take_sources();
+        assert!(matches!(&sources[..], [Source::Mesh { data: d, .. }] if Arc::ptr_eq(d, &data)));
+        // A ticket someone else still holds is not reused.
+        let mut held = Some(Arc::clone(&batch));
+        let next = uploads.observe(&mut held);
+        assert!(!Arc::ptr_eq(&next, &batch));
+    }
+
+    #[test]
+    fn deferring_transfers_the_batch_to_the_later_queue() {
+        let Some(context) = gpu() else { return };
+        let target = buffer(&context);
+        for commit in [true, false] {
+            let mut uploads = UploadQueue::new();
+            let mut later = UploadQueue::new();
+            let first = uploads.observe(&mut None);
+            uploads.stage_buffer(&target, 0, &[1; 16]).unwrap();
+            uploads.defer_into(&mut later);
+            assert_eq!(first.state(), BatchState::Deferred);
+            assert!(uploads.is_empty() && !later.is_empty());
+            // A second deferral, through a queue in between.
+            let second = uploads.observe(&mut None);
+            assert!(!Arc::ptr_eq(&first, &second));
+            uploads.stage_buffer(&target, 0, &[2; 16]).unwrap();
+            let mut between = UploadQueue::new();
+            uploads.defer_into(&mut between);
+            between.defer_into(&mut later);
+            assert_eq!(second.state(), BatchState::Deferred);
+            if commit {
+                later.flush(context.queue());
+            } else {
+                later.discard();
+            }
+            let expected = if commit {
+                BatchState::Committed
+            } else {
+                BatchState::Discarded
+            };
+            assert_eq!((first.state(), second.state()), (expected, expected));
+        }
+    }
+
+    #[test]
+    fn shrinking_keeps_the_writes_and_the_batches() {
+        let Some(context) = gpu() else { return };
+        let target = buffer(&context);
+        let mut uploads = UploadQueue::new();
+        let mut later = UploadQueue::new();
+        let deferred = uploads.observe(&mut None);
+        uploads.stage_buffer(&target, 0, &[3; 16]).unwrap();
+        uploads.defer_into(&mut later);
+        let open = uploads.observe(&mut None);
+        for _ in 0..64 {
+            uploads.stage_buffer(&target, 0, &[1; 16]).unwrap();
+        }
+        uploads.flush(context.queue());
+        let [arena, buffer_writes, _] = uploads.capacities();
+        assert!(arena > 0 && buffer_writes > 0, "kept for reuse");
+        uploads.shrink_to_fit();
+        later.shrink_to_fit();
+        assert_eq!(uploads.capacities(), [0, 0, 0], "the memory is given back");
+        assert_eq!((later.len(), later.pending_bytes()), (1, 16));
+        assert_eq!(open.state(), BatchState::Committed);
+        assert_eq!(deferred.state(), BatchState::Deferred, "still carried");
+        later.flush(context.queue());
+        assert_eq!(deferred.state(), BatchState::Committed);
+        // Writes still staged stay staged.
+        uploads.stage_buffer(&target, 0, &[2; 16]).unwrap();
+        uploads.shrink_to_fit();
+        assert_eq!((uploads.len(), uploads.pending_bytes()), (1, 16));
+    }
+
+    #[test]
+    fn dropping_a_queue_with_staged_writes_discards_its_batch() {
+        let Some(context) = gpu() else { return };
+        let target = buffer(&context);
+        let mut uploads = UploadQueue::new();
+        let open = uploads.observe(&mut None);
+        let mut later = UploadQueue::new();
+        let mut deferring = UploadQueue::new();
+        let carried = deferring.observe(&mut None);
+        deferring.stage_buffer(&target, 0, &[1; 16]).unwrap();
+        deferring.defer_into(&mut later);
+        drop(uploads);
+        drop(later);
+        assert_eq!(open.state(), BatchState::Discarded);
+        assert_eq!(carried.state(), BatchState::Discarded);
+        // A resolved queue resolves nothing more when dropped.
+        let mut flushed = UploadQueue::new();
+        let batch = flushed.observe(&mut None);
+        flushed.discard();
+        drop(flushed);
+        assert_eq!(batch.state(), BatchState::Discarded);
+    }
+
+    #[test]
+    fn deferring_nothing_commits_instead_of_carrying() {
+        // Frames dropped while staging nothing (for example while the host keeps refusing GPU
+        // work): `later` must not gain a ticket per frame with no byte count to bound it.
+        let (kept, data) = source();
+        let mut later = UploadQueue::new();
+        let mut tickets = Vec::new();
+        for _ in 0..1000 {
+            let mut uploads = UploadQueue::new();
+            let batch = uploads.observe(&mut None);
+            uploads.defer_into(&mut later);
+            assert_eq!(uploads.flush_count(), 1, "counts as a flush");
+            tickets.push(batch);
+        }
+        assert!(later.carried.is_empty(), "nothing carried");
+        assert!(later.is_empty() && later.pending_bytes() == 0);
+        assert!(tickets.iter().all(|t| t.state() == BatchState::Committed));
+        // A batch carried through an empty queue in between is committed with it: it had
+        // nothing to perform either.
+        let mut between = UploadQueue::new();
+        let mut uploads = UploadQueue::new();
+        let through = uploads.observe(&mut None);
+        through.keep(kept);
+        uploads.defer_into(&mut between);
+        between.defer_into(&mut later);
+        assert_eq!(through.state(), BatchState::Committed);
+        assert_eq!(
+            Arc::strong_count(&data),
+            1,
+            "a committed batch keeps no copy"
+        );
+        // A discard of `later` afterwards rolls nothing back.
+        later.discard();
+        assert!(tickets.iter().all(|t| t.state() == BatchState::Committed));
+    }
+
+    #[test]
+    fn deferring_writes_still_carries_them_for_a_rollback() {
+        let Some(context) = gpu() else { return };
+        let target = buffer(&context);
+        let mut later = UploadQueue::new();
+        let mut uploads = UploadQueue::new();
+        let empty = uploads.observe(&mut None);
+        uploads.defer_into(&mut later);
+        let staged = uploads.observe(&mut None);
+        let (kept, data) = source();
+        staged.keep(kept);
+        uploads.stage_buffer(&target, 0, &[1; 16]).unwrap();
+        uploads.defer_into(&mut later);
+        assert_eq!(empty.state(), BatchState::Committed);
+        assert_eq!(staged.state(), BatchState::Deferred);
+        assert_eq!(later.carried.len(), 1);
+        later.discard();
+        assert_eq!(staged.state(), BatchState::Discarded);
+        assert_eq!(Arc::strong_count(&data), 2, "kept for the rollback");
+        assert_eq!(
+            empty.state(),
+            BatchState::Committed,
+            "committed stays committed"
+        );
     }
 }

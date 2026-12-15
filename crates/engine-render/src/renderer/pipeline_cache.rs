@@ -36,7 +36,9 @@ pub(super) enum DrawStage {
 
 /// The fragment entry point of a built-in shader that adds to the
 /// order-independent transparency sums, for a pipeline of `key` that draws
-/// into them.
+/// into them. Built-in shaders only: they declare no `@group(2)`, so the
+/// storage-binding reflection, which covers `vs_main` and `fs_main`, misses
+/// nothing an application's material binds.
 fn oit_entry(key: &PipelineKey) -> Option<&'static str> {
     if !key.target.oit || key.depth_only || !key.shader.is_builtin() || !key.state.color_write {
         return None;
@@ -151,23 +153,25 @@ pub(super) fn resolve_pipeline(
                     Group2Key::Buffers(n) => Some(pipelines.buffer_layout(device, *n).clone()),
                     Group2Key::Raw(layout) => Some(layout.clone()),
                 };
-                let layout = pipelines
-                    .layouts
-                    .entry((key.group2.clone(), immediate_size))
-                    .or_insert_with(|| {
-                        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                            label: Some("engine material pipeline"),
-                            bind_group_layouts: &[
-                                Some(&core.frame_layout),
-                                Some(&core.material_layout),
-                                group2_layout.as_ref(),
-                                Some(&core.shadow_layout),
-                            ],
-                            immediate_size,
-                        })
-                    })
-                    .clone();
                 let (pipeline, error) = scope::capture(device, || {
+                    // In the scope too: a raw bind group layout of another
+                    // (lost) device fails here.
+                    let layout = pipelines
+                        .layouts
+                        .entry((key.group2.clone(), immediate_size))
+                        .or_insert_with(|| {
+                            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                                label: Some("engine material pipeline"),
+                                bind_group_layouts: &[
+                                    Some(&core.frame_layout),
+                                    Some(&core.material_layout),
+                                    group2_layout.as_ref(),
+                                    Some(&core.shadow_layout),
+                                ],
+                                immediate_size,
+                            })
+                        })
+                        .clone();
                     pipeline::create_render_pipeline(
                         device,
                         &PipelineDesc {

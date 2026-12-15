@@ -277,6 +277,18 @@ impl Gpu for Wgpu {
             self.parked.push(device);
         }
     }
+
+    fn service(&mut self, painter: &mut Self::Painter) -> bool {
+        painter.service()
+    }
+
+    fn error_message(&self) -> Option<String> {
+        self.device.as_ref()?.error_message()
+    }
+
+    fn device_error(&mut self, painter: &mut Self::Painter, message: &str) {
+        painter.device_error(message);
+    }
 }
 
 /// The sRGB variant of the surface's default format when the surface supports it (on Metal,

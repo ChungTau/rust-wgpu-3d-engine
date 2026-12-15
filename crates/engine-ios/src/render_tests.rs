@@ -36,6 +36,8 @@ struct Brush {
     fails: bool,
     /// Its upload writes, which needs a buffer of staged writes.
     writes: bool,
+    /// What it was told of device errors.
+    device_errors: Vec<String>,
 }
 
 struct FakePainter(Rc<RefCell<Brush>>);
@@ -267,6 +269,14 @@ impl Gpu for FakeGpu {
     fn lose(&mut self) {
         self.call("lose");
         self.world.borrow_mut().reported = Some(Reported::Lost);
+    }
+
+    fn error_message(&self) -> Option<String> {
+        (self.world.borrow().reported == Some(Reported::Error)).then(|| "injected".to_owned())
+    }
+
+    fn device_error(&mut self, painter: &mut FakePainter, message: &str) {
+        Self::brush(painter).device_errors.push(message.to_owned());
     }
 
     fn park_device(&mut self) {
@@ -641,6 +651,29 @@ fn a_submit_error_presents_nothing_and_fails() {
     assert_eq!(rig.ended(), Some((SectionKind::Frame, Present::Error)));
     assert_eq!(rig.halt(), Halt::Failed);
     assert_eq!(rig.presented(), 1);
+}
+
+#[test]
+fn a_device_error_reaches_every_painter() {
+    let mut rig = Rig::running();
+    // Another engine's painter, registered but not attached.
+    let other = Rc::new(RefCell::new(Brush::default()));
+    let painter = FakePainter(Rc::clone(&other));
+    rig.painters
+        .send(PainterMail::Register(PainterId(2), painter))
+        .unwrap();
+    rig.report_in("submit", Reported::Error);
+    rig.frame(16.0);
+    assert_eq!(rig.halt(), Halt::Failed);
+    assert_eq!(rig.brush.borrow().device_errors, ["injected"]);
+    assert_eq!(
+        other.borrow().device_errors,
+        ["injected"],
+        "not only the attached one"
+    );
+    // Told once: the host stays failed.
+    rig.frame(32.0);
+    assert_eq!(rig.brush.borrow().device_errors.len(), 1);
 }
 
 #[test]
@@ -1038,6 +1071,128 @@ fn a_missing_record_retains_for_ever_and_no_generation_follows() {
         );
     }
     assert_eq!(rig.layer.retains(), 2, "the host keeps its retain");
+}
+
+/// Running, one more frame, then a record goes missing and the app resigns without detaching: the
+/// render thread acknowledges the close and every known buffer finishes. Calls and events taken.
+fn incomplete_after_a_resign() -> Rig {
+    let mut rig = Rig::running();
+    rig.frame(16.0);
+    rig.ledger.borrow_mut().missing = Some(MissingReason::Unseen);
+    rig.resign(17.0);
+    rig.phase(Phase::Inactive, 17.0);
+    rig.turn(18.0);
+    assert_eq!(rig.mail.acknowledged(), 1);
+    assert_eq!(rig.halt(), Halt::Retained, "at the incomplete snapshot");
+    rig.finish(20.0);
+    rig.turn(21.0);
+    assert_eq!(rig.mail.closed_out(), 0, "never closed out");
+    let diagnostics = rig.mail.diagnostics().expect("published");
+    assert_eq!(diagnostics.retained_reason, Some(MissingReason::Unseen));
+    assert_eq!(diagnostics.generations_retained, 0, "nothing detached");
+    assert_eq!(diagnostics.frames_in_flight, 0, "known work drained");
+    rig.phase(Phase::Active, 30.0);
+    rig.calls();
+    rig.events();
+    rig
+}
+
+/// The review's reproduction (finding H2) through the host: before the fix the activation opened
+/// epoch 2 and admitted a frame.
+#[test]
+fn a_missing_record_after_a_resign_admits_no_further_frame() {
+    let mut rig = incomplete_after_a_resign();
+    let handle = rig.ui.handle();
+    let retains = rig.layer.retains();
+    for ms in [80.0, 200.0, 2_000.0] {
+        let ticked = rig.frame(ms);
+        assert_eq!(
+            (ticked.refusal, ticked.opened, ticked.handle),
+            (Some(Refusal::Halted), 0, handle)
+        );
+    }
+    assert_eq!(
+        rig.calls(),
+        [""; 0],
+        "nothing acquired, encoded or committed"
+    );
+    assert_eq!(rig.events(), [""; 0]);
+    assert_eq!(rig.presented(), 2);
+    assert_eq!(rig.state(), State::Running, "still attached");
+    // Nothing keeps the render thread looking while nothing runs.
+    assert_eq!(rig.turn(2_001.0), Pause::UntilWoken);
+    // A later detach retains the generation: missing proof never drops the surface.
+    assert_eq!(rig.destroy(handle), Destroyed::Refused);
+    rig.detach(2_010.0);
+    rig.turn(2_011.0);
+    rig.turn(2_012.0);
+    assert_eq!(rig.state(), State::Retained);
+    assert!(!rig.calls().contains(&"drop_surface"));
+    assert_eq!(rig.destroy(handle), Destroyed::Refused);
+    assert_eq!(rig.layer.retains(), retains, "the host keeps its retain");
+    let diagnostics = rig.mail.diagnostics().expect("published");
+    assert_eq!(diagnostics.generations_retained, 1);
+    assert_eq!(diagnostics.generations_dropped, 0);
+    assert_eq!(rig.frame(3_000.0).refusal, Some(Refusal::Halted));
+}
+
+#[test]
+fn a_resize_under_a_missing_record_configures_nothing() {
+    // After a resign and an activation.
+    let mut rig = incomplete_after_a_resign();
+    let retains = rig.layer.retains();
+    rig.size = (500, 400);
+    for ms in [80.0, 200.0] {
+        assert_eq!(rig.frame(ms).refusal, Some(Refusal::Halted));
+    }
+    assert_eq!(rig.calls(), [""; 0]);
+    assert_eq!(rig.world.borrow().size, VIEW.size, "not configured");
+    assert_eq!(rig.layer.retains(), retains);
+    // While the epoch stays open: the resize waits, and the pass that finds the record missing
+    // halts.
+    let mut rig = Rig::running();
+    rig.frame(16.0);
+    rig.calls();
+    rig.ledger.borrow_mut().missing = Some(MissingReason::Forwarded);
+    let retains = rig.layer.retains();
+    rig.size = (500, 400);
+    rig.frame(32.0);
+    assert_eq!(rig.halt(), Halt::Retained);
+    assert_eq!(rig.state(), State::ResizePending);
+    rig.finish(40.0);
+    for ms in [48.0, 64.0, 500.0] {
+        rig.frame(ms);
+    }
+    assert_eq!(rig.calls(), [""; 0], "no configure, no frame");
+    assert_eq!(rig.world.borrow().size, VIEW.size);
+    assert_eq!(rig.layer.retains(), retains);
+    let diagnostics = rig.mail.diagnostics().expect("published");
+    assert_eq!(diagnostics.retained_reason, Some(MissingReason::Forwarded));
+}
+
+#[test]
+fn a_record_missing_while_open_stops_frames_at_the_next_admission() {
+    let mut rig = Rig::running();
+    rig.ledger.borrow_mut().missing = Some(MissingReason::Handler);
+    // The frame under way when it is found is dropped at its admission, before any commit.
+    rig.frame(16.0);
+    assert_eq!(
+        rig.calls(),
+        [
+            "frame_begin",
+            "acquire",
+            "encode",
+            "drop_commands",
+            "drop_texture",
+            "frame_dropped"
+        ]
+    );
+    assert_eq!(rig.halt(), Halt::Retained);
+    for ms in [32.0, 48.0] {
+        rig.frame(ms);
+    }
+    assert_eq!(rig.calls(), [""; 0]);
+    assert_eq!(rig.presented(), 1);
 }
 
 #[test]

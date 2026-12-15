@@ -1,14 +1,15 @@
 //! GPU tests of levels of detail: the level follows the camera's distance (with hysteresis and the
 //! scene's bias), the cull distance hides the node, shadows use the same level, frustum culling
-//! uses the level's bounds, instanced nodes switch together, a reused node slot starts afresh and
-//! a removed level mesh skips the node.
+//! uses the level's bounds, instanced nodes switch together, a reused node slot starts afresh, a
+//! removed level mesh skips the node, and a renderer moved to another scene (or a node given other
+//! levels) picks levels as a fresh renderer would.
 
 mod common;
 
 use common::*;
-use engine_core::{AmbientLight, Camera, DirectionalLight};
+use engine_core::{AmbientLight, Camera, DirectionalLight, LocalLight};
 use engine_render::prelude::*;
-use engine_render::{OffscreenTarget, RenderSettings, RenderStats};
+use engine_render::{NoHooks, OffscreenTarget, RenderSettings, RenderStats};
 
 const SIZE: u32 = 64;
 
@@ -341,4 +342,169 @@ fn shadows_use_the_same_level() {
     let (no_shadow, far) = shadow_pixels(&mut engine, 20.0);
     assert_eq!((far.nodes_lod_culled, far.shadow_casters), (1, 0));
     assert_eq!(no_shadow, 0);
+}
+
+/// Encodes, flushes, submits and reads back one frame of `scene` with `renderer`.
+fn draw_with(
+    context: &GpuContext,
+    renderer: &mut Renderer,
+    scene: &mut Scene,
+    target: &OffscreenTarget,
+) -> (RenderStats, ImageData) {
+    let (device, queue) = (context.device(), context.queue());
+    let mut uploads = UploadQueue::new();
+    let frame = renderer
+        .encode(
+            device,
+            scene,
+            &target.frame_target(),
+            &mut NoHooks,
+            &mut uploads,
+        )
+        .expect("encode");
+    uploads.flush(queue);
+    queue.submit([frame.commands]);
+    let image = target.read_pixels(device, queue).expect("pixels");
+    let errors = renderer.take_errors();
+    assert!(errors.is_empty(), "{errors:?}");
+    (frame.stats, image)
+}
+
+/// A quad hidden from 5 units on (5% hysteresis), seen from `distance`.
+fn culled_from_five(distance: f32) -> Scene {
+    let mut scene = Scene::new();
+    scene.set_clear_color(Color::BLACK);
+    scene.set_camera(camera_at(distance));
+    let mesh = scene.add_mesh(primitives::quad(Vec2::ONE)).expect("mesh");
+    let material = scene
+        .add_material(Material::unlit(Color::GREEN))
+        .expect("material");
+    let lod = Lod::new(vec![])
+        .expect("lod")
+        .with_cull_distance(5.0)
+        .expect("cull");
+    scene.add_node(Node::new(mesh, material).with_lod(lod));
+    scene
+}
+
+#[test]
+fn lod_history_does_not_cross_scenes() {
+    let Some(context) = context() else { return };
+    let device = context.device();
+    let target = OffscreenTarget::new(device, SIZE, SIZE, wgpu::TextureFormat::Rgba8UnormSrgb)
+        .expect("target");
+    let settings = RenderSettings {
+        sample_count: 1,
+        ..RenderSettings::default()
+    };
+    let mut reused = Renderer::new(device, settings);
+    let (first, _) = draw_with(&context, &mut reused, &mut culled_from_five(6.0), &target);
+    assert_eq!((first.nodes_lod_culled, first.nodes_drawn), (1, 0));
+    // Another scene whose node sits in the same slot, inside the hysteresis
+    // band of the first scene's culled node: a first selection draws it.
+    let (stats, image) = draw_with(&context, &mut reused, &mut culled_from_five(4.9), &target);
+    let mut fresh = Renderer::new(device, settings);
+    let (expected, expected_image) =
+        draw_with(&context, &mut fresh, &mut culled_from_five(4.9), &target);
+    assert_eq!((expected.nodes_lod_culled, expected.nodes_drawn), (0, 1));
+    assert_eq!((stats.nodes_lod_culled, stats.nodes_drawn), (0, 1));
+    assert_eq!(image.pixels, expected_image.pixels);
+}
+
+/// A cube that casts directional and local shadows on a ground plane,
+/// hidden from 8 units on, seen from `distance`.
+fn shadowed_scene(distance: f32) -> Scene {
+    let mut scene = Scene::new();
+    scene.set_clear_color(Color::BLACK);
+    scene.set_camera(Camera::default().looking_at(
+        Vec3::new(0.0, 2.0, distance),
+        Vec3::ZERO,
+        Vec3::Y,
+    ));
+    scene.set_ambient(AmbientLight::new(Color::WHITE, 0.0));
+    scene.set_directional(DirectionalLight::new(
+        Vec3::new(1.0, -1.0, 0.0),
+        Color::WHITE,
+        1.0,
+    ));
+    scene.add_light(
+        LocalLight::point(Vec3::new(-1.0, 1.5, 0.0), Color::WHITE, 6.0).with_shadows(true),
+    );
+    let lit = scene
+        .add_material(Material::lit(Color::WHITE))
+        .expect("material");
+    let ground = scene
+        .add_mesh(primitives::plane(Vec2::splat(8.0), 1))
+        .expect("mesh");
+    scene.add_node(
+        Node::new(ground, lit)
+            .with_transform(Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0)))
+            .with_cast_shadows(false),
+    );
+    let cube = scene.add_mesh(primitives::cube(0.5)).expect("mesh");
+    let lod = Lod::new(vec![])
+        .expect("lod")
+        .with_cull_distance(8.0)
+        .expect("cull")
+        .with_hysteresis(0.2);
+    scene.add_node(Node::new(cube, lit).with_lod(lod));
+    scene
+}
+
+#[test]
+fn the_first_shadow_views_of_a_new_scene_match_a_fresh_renderer() {
+    let Some(context) = context() else { return };
+    let device = context.device();
+    let target = OffscreenTarget::new(device, SIZE, SIZE, wgpu::TextureFormat::Rgba8UnormSrgb)
+        .expect("target");
+    let settings = RenderSettings {
+        sample_count: 1,
+        shadow_map_size: 512,
+        local_shadow_map_size: 256,
+        ..RenderSettings::default()
+    };
+    let mut reused = Renderer::new(device, settings);
+    let (first, _) = draw_with(&context, &mut reused, &mut shadowed_scene(9.0), &target);
+    assert_eq!(first.nodes_lod_culled, 1);
+    assert_eq!((first.shadow_casters, first.local_shadow_casters), (0, 0));
+    // Inside the first scene's hysteresis band (8 x 0.8 = 6.4 < 7.5 < 8).
+    let (stats, image) = draw_with(&context, &mut reused, &mut shadowed_scene(7.5), &target);
+    let mut fresh = Renderer::new(device, settings);
+    let (expected, expected_image) =
+        draw_with(&context, &mut fresh, &mut shadowed_scene(7.5), &target);
+    assert_eq!(expected.nodes_lod_culled, 0);
+    assert_eq!(expected.shadow_casters, 1);
+    assert!(expected.local_shadow_casters >= 1);
+    assert_eq!(
+        (
+            stats.nodes_lod_culled,
+            stats.shadow_casters,
+            stats.local_shadow_casters
+        ),
+        (
+            expected.nodes_lod_culled,
+            expected.shadow_casters,
+            expected.local_shadow_casters
+        )
+    );
+    assert_eq!(image.pixels, expected_image.pixels);
+}
+
+#[test]
+fn changing_a_nodes_lod_policy_resets_its_history() {
+    let Some((mut engine, levels)) = engine() else {
+        return;
+    };
+    let node = Node::new(levels.meshes[0], levels.material).with_lod(lod(&levels));
+    let handle = engine.scene_mut().add_node(node.clone());
+    assert_eq!(level(&levels, &stats_at(&mut engine, 12.0)), 1);
+    // A wider band (20%) for the same node: its previous level belongs to
+    // the old levels, so 9.5 is a first selection and picks level 0 (the
+    // old level and the new band would have kept level 1).
+    let wider = node.clone().with_lod(lod(&levels).with_hysteresis(0.2));
+    engine.scene_mut().set_node(handle, wider).expect("set");
+    assert_eq!(level(&levels, &stats_at(&mut engine, 9.5)), 0);
+    // Unchanged levels keep their history.
+    assert_eq!(level(&levels, &stats_at(&mut engine, 12.0)), 1);
+    assert_eq!(level(&levels, &stats_at(&mut engine, 9.5)), 1);
 }

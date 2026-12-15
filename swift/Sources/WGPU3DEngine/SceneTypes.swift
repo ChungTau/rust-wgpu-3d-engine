@@ -306,7 +306,8 @@ public struct MaterialDescriptor: Equatable, Sendable {
         MaterialDescriptor(kind: .lit, baseColor: color, textures: texture.map { [$0] } ?? [])
     }
 
-    /// A custom shader with its uniform block given as raw bytes.
+    /// A custom shader with its uniform block given as raw bytes, every byte initialized
+    /// (``PackedBytes/data`` is).
     public static func custom(shader: Shader, parameters: Data = Data(),
                               textures: [Texture] = [], buffers: [StorageBuffer] = [])
         -> MaterialDescriptor {
@@ -315,7 +316,11 @@ public struct MaterialDescriptor: Equatable, Sendable {
     }
 
     /// A custom shader with its uniform block given as a trivial value (for example a struct
-    /// of `SIMD4<Float>` fields that mirrors the WGSL struct).
+    /// of `SIMD4<Float>` fields that mirrors the WGSL struct): its `MemoryLayout.size` bytes.
+    ///
+    /// Expert API: `Parameters` must have no internal padding (no gaps between fields, no
+    /// `SIMD3` field). Otherwise build the block with ``PackedBytes`` and pass its
+    /// ``PackedBytes/data`` as `parameters`.
     public static func custom<Parameters>(shader: Shader, parameters: Parameters,
                                           textures: [Texture] = [],
                                           buffers: [StorageBuffer] = [])

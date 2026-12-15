@@ -233,9 +233,13 @@ impl App {
 }
 
 #[cfg(feature = "experimental-metal")]
-/// What the native hooks saw, written on the render thread.
+/// What the native hooks saw, written on the render thread. The callbacks are `extern "C"` and
+/// must not unwind (a panic in one aborts the test process instead of failing the test), so they
+/// record what they find wrong here and the test asserts after the calls.
 #[derive(Default)]
 struct NativeSeen {
+    /// Problems a callback found, as a bit each (`PROBLEM_*`).
+    problems: AtomicU64,
     ready: AtomicU64,
     family: AtomicU64,
     encoded: AtomicU64,
@@ -249,6 +253,7 @@ struct NativeSeen {
 
 #[cfg(feature = "experimental-metal")]
 static NATIVE: NativeSeen = NativeSeen {
+    problems: AtomicU64::new(0),
     ready: AtomicU64::new(0),
     family: AtomicU64::new(0),
     encoded: AtomicU64::new(0),
@@ -257,6 +262,36 @@ static NATIVE: NativeSeen = NativeSeen {
     last_pass: AtomicPtr::new(null_mut()),
     fail: AtomicBool::new(false),
 };
+
+/// `device_ready` was given no device.
+#[cfg(feature = "experimental-metal")]
+const PROBLEM_NO_DEVICE: u64 = 1;
+/// `w3d_native_pass_render_encoder` accepted an object that is not a render pass descriptor.
+#[cfg(feature = "experimental-metal")]
+const PROBLEM_WRONG_DESCRIPTOR_ACCEPTED: u64 = 2;
+
+/// Records a problem found inside a callback, for the test to assert on afterwards.
+#[cfg(feature = "experimental-metal")]
+fn problem(bit: u64) {
+    NATIVE.problems.fetch_or(bit, Ordering::Relaxed);
+}
+
+/// Fails the test if a callback recorded a problem.
+#[cfg(feature = "experimental-metal")]
+fn assert_no_native_problems() {
+    let problems = NATIVE.problems.load(Ordering::Relaxed);
+    assert_eq!(
+        problems & PROBLEM_NO_DEVICE,
+        0,
+        "device_ready was given a null device"
+    );
+    assert_eq!(
+        problems & PROBLEM_WRONG_DESCRIPTOR_ACCEPTED,
+        0,
+        "an object that is not a render pass descriptor got an encoder"
+    );
+    assert_eq!(problems, 0, "unknown problems {problems:#x}");
+}
 
 #[cfg(feature = "experimental-metal")]
 unsafe extern "C" fn native_stages(_: *mut c_void) -> u32 {
@@ -269,7 +304,9 @@ unsafe extern "C" fn native_stages(_: *mut c_void) -> u32 {
 unsafe extern "C" fn native_ready(_: *mut c_void, info: *const W3DNativeDeviceInfo) {
     // SAFETY: valid for the call.
     let info = unsafe { &*info };
-    assert!(!info.device.is_null());
+    if info.device.is_null() {
+        problem(PROBLEM_NO_DEVICE);
+    }
     NATIVE
         .family
         .store(u64::from(info.apple_gpu_family), Ordering::Relaxed);
@@ -303,7 +340,9 @@ unsafe extern "C" fn native_encode(
             // Not a render pass descriptor: refused.
             // SAFETY: a live object.
             let wrong = unsafe { w3d_native_pass_render_encoder(pass, frame.scene_color) };
-            assert!(wrong.is_null());
+            if !wrong.is_null() {
+                problem(PROBLEM_WRONG_DESCRIPTOR_ACCEPTED);
+            }
             let descriptor = Retained::as_ptr(&descriptor).cast_mut().cast();
             // SAFETY: a live MTLRenderPassDescriptor.
             unsafe { w3d_native_pass_render_encoder(pass, descriptor) }
@@ -340,6 +379,13 @@ fn native_hooks() -> W3DNativeHooks {
 /// released, the error queued, and frames go on without them.
 #[cfg(feature = "experimental-metal")]
 fn native_step(app: &mut App, engine: W3DEngine) {
+    // A macOS build with the feature has every capability (the simulator would lack the last two).
+    assert_eq!(
+        w3d_library_capabilities(),
+        W3D_CAPABILITY_NATIVE_METAL
+            | W3D_CAPABILITY_MSL_FRAGMENT
+            | W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY
+    );
     let missing = W3DNativeHooks {
         encode: None,
         ..native_hooks()
@@ -357,6 +403,7 @@ fn native_step(app: &mut App, engine: W3DEngine) {
     });
     assert_eq!(NATIVE.ready.load(Ordering::Relaxed), 1);
     assert!(NATIVE.family.load(Ordering::Relaxed) >= 1);
+    assert_no_native_problems();
     let last = NATIVE.last_pass.load(Ordering::Relaxed);
     assert!(
         w3d_native_pass_blit_encoder(last).is_null(),
@@ -381,15 +428,18 @@ fn native_step(app: &mut App, engine: W3DEngine) {
     assert!(reported.unwrap().contains("returned false"));
     assert_eq!(NATIVE.encoded.load(Ordering::Relaxed), failing_from + 1);
     assert_eq!(NATIVE.released.load(Ordering::Relaxed), 2);
+    assert_no_native_problems();
     let native_end = diagnostics();
     assert_eq!(native_end.unseen, 0);
     assert_eq!(native_end.commits_outside_sections, 0);
     assert_eq!(native_end.missing_reason, 0);
 }
 
-/// Without `experimental-metal` the experimental functions exist and refuse.
+/// Without `experimental-metal` the experimental functions exist and refuse, as the build's
+/// capabilities say.
 #[cfg(not(feature = "experimental-metal"))]
 fn native_step(_: &mut App, engine: W3DEngine) {
+    assert_eq!(w3d_library_capabilities(), 0);
     // SAFETY: null removes hooks (none can be installed).
     assert_eq!(
         unsafe { w3d_engine_set_native_hooks(engine, null()) },

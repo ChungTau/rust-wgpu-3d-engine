@@ -61,6 +61,14 @@ impl Renderer {
                     continue;
                 }
             }
+            // A material whose raw bind group was in a frame that failed
+            // validation stays skipped (reported then) until it changes.
+            let mut quarantined = false;
+            if !self.quarantine.is_empty() {
+                let current = (index, generation, entry.revision);
+                self.quarantine.retain(|q| q.0 != index || *q == current);
+                quarantined = self.quarantine.contains(&current);
+            }
             let params = previous.and_then(|m| m.params).unwrap_or_else(|| {
                 create_buffer(
                     device,
@@ -69,9 +77,16 @@ impl Renderer {
                     wgpu::BufferUsages::UNIFORM,
                 )
             });
-            let gpu = match self.build_material(device, core, scene, material, &params, uploads) {
+            let built = if quarantined {
+                Err(None)
+            } else {
+                self.build_material(device, core, scene, material, &params, uploads)
+                    .map_err(Some)
+            };
+            let gpu = match built {
                 Ok(gpu) => Some(gpu),
-                Err(message) => {
+                Err(None) => None,
+                Err(Some(message)) => {
                     errors.push(RenderError::Scene(
                         crate::error::SceneError::InvalidMaterial(format!(
                             "material {index}: {message}"
@@ -180,6 +195,7 @@ impl Renderer {
                 .ok_or_else(|| format!("storage buffer {i} does not exist"))?;
                 buffers.push(&m.buffer);
             }
+            check_storage_bindings(&shader.info, &buffers)?;
             let count = buffers.len() as u8;
             let layout = self.pipelines.buffer_layouts[usize::from(count)]
                 .as_ref()
@@ -218,6 +234,42 @@ impl Renderer {
             prepass: prepass_eligible(material),
         })
     }
+}
+
+/// Checks the storage buffers a material binds against what `info`'s entry
+/// points read from them: every `@group(2)` binding they use must be a
+/// `var<storage, read>` buffer, bound, and at least as large as its type.
+/// wgpu would otherwise only notice when the frame's commands are finished,
+/// which invalidates the whole frame.
+fn check_storage_bindings(
+    info: &crate::shader::ShaderInfo,
+    buffers: &[&wgpu::Buffer],
+) -> Result<(), String> {
+    let name = &info.name;
+    for used in &info.storage_bindings {
+        let at = used.binding;
+        if !used.read_only_storage {
+            return Err(format!(
+                "shader `{name}` @group(2) @binding({at}) is not a var<storage, read> buffer, \
+                 which is all a material's storage buffers can fill (use a raw bind group)"
+            ));
+        }
+        let Some(buffer) = buffers.get(at as usize) else {
+            return Err(format!(
+                "shader `{name}` reads @group(2) @binding({at}) but the material binds {} \
+                 storage buffer(s)",
+                buffers.len()
+            ));
+        };
+        let (min, actual) = (used.min_size, buffer.size());
+        if actual < min {
+            return Err(format!(
+                "shader `{name}` @group(2) @binding({at}) needs at least {min} bytes; the \
+                 buffer bound there has {actual}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether the depth prepass can draw `material`'s depth ahead of the main

@@ -366,6 +366,9 @@ fn a_missing_record_retains_the_surface_for_good() {
     rig.close(CloseReason::Detach, 2);
     rig.barrier.detach(ms(2));
     assert!(rig.acknowledge());
+    // Halted at the incomplete snapshot already, before the detach decides anything.
+    assert_eq!(rig.barrier.halt(), Halt::Retained);
+    assert_eq!(rig.diagnostics().generations_retained, 0);
     assert_eq!(
         rig.release(),
         Release::Wait,
@@ -417,10 +420,228 @@ fn a_record_the_test_says_is_missing_retains_too() {
         rig.close(CloseReason::Detach, 2);
         rig.barrier.detach(ms(2));
         assert!(rig.acknowledge());
+        assert_eq!(rig.barrier.halt(), Halt::Retained, "{}", reason.name());
         assert_eq!(rig.release(), Release::Wait);
         rig.finish_all();
         assert_eq!(rig.release(), Release::Retain(reason), "{}", reason.name());
+        rig.barrier.retained(reason, ms(2));
+        assert_eq!(rig.diagnostics().generations_retained, 1);
     }
+}
+
+// An incomplete ledger, without a detach.
+
+/// What the UI thread would decide with the render thread's published numbers, the app settled
+/// and the view shown.
+fn may_reopen(rig: &Rig) -> Result<(), Refusal> {
+    let conditions = OpenConditions {
+        now: ms(1_000),
+        word: rig.gate.word(),
+        view: Some(shown()),
+        settled: true,
+        detaching: false,
+        closed_out: rig.barrier.closed_out(),
+        halt: rig.barrier.halt(),
+    };
+    may_open(&conditions, &SurfaceRetries::default())
+}
+
+/// The state of a barrier that may not open another epoch for lack of proof, and has retained no
+/// generation (nothing was detached).
+fn assert_incomplete(rig: &mut Rig, reason: MissingReason) {
+    let epoch = rig.barrier.acknowledged();
+    assert_eq!(rig.barrier.halt(), Halt::Retained, "{}", reason.name());
+    assert_ne!(rig.barrier.closed_out(), epoch, "{}", reason.name());
+    assert_eq!(may_reopen(rig), Err(Refusal::Halted), "{}", reason.name());
+    let diagnostics = rig.diagnostics();
+    assert_eq!(diagnostics.retained_reason, Some(reason));
+    assert_eq!(diagnostics.generations_retained, 0, "nothing was detached");
+    assert_eq!(diagnostics.epochs_closed_out, 0);
+    assert_eq!(diagnostics.last_closed.and_then(|c| c.closed_out_at), None);
+}
+
+/// The review's reproduction (finding H2): a record goes missing in an open epoch, the app resigns
+/// without detaching, every known buffer finishes and the app becomes active again.
+#[test]
+fn an_unseen_record_after_a_resign_opens_no_epoch() {
+    let mut rig = rig();
+    assert!(rig.frame());
+    rig.fake.unseen(0);
+    rig.close(CloseReason::Resign, 2);
+    rig.at(2);
+    assert!(rig.acknowledge());
+    rig.at(3);
+    rig.finish_all();
+    rig.close_out();
+    assert_eq!(
+        rig.diagnostics().ledger.missing,
+        Some(MissingReason::Unseen)
+    );
+    assert_incomplete(&mut rig, MissingReason::Unseen);
+    // Nor does the gate admit anything in a newer epoch, if one were opened all the same.
+    rig.open();
+    assert!(!rig.frame(), "no frame without proof");
+}
+
+#[test]
+fn an_incomplete_snapshot_halts_at_the_acknowledgment() {
+    let mut rig = rig();
+    assert!(rig.frame());
+    rig.fake.unseen(0);
+    rig.close(CloseReason::Resign, 2);
+    assert_eq!(rig.barrier.halt(), Halt::None, "nothing looked yet");
+    assert!(rig.acknowledge());
+    assert_eq!(rig.barrier.halt(), Halt::Retained, "before any close-out");
+    assert_eq!(rig.barrier.acknowledged(), 1, "acknowledged all the same");
+    // Nothing runs any more, so nothing keeps the render thread looking.
+    rig.at(2);
+    rig.finish_all();
+    rig.close_out();
+    assert!(!rig.barrier.is_waiting(Phase::Active));
+    assert_incomplete(&mut rig, MissingReason::Unseen);
+}
+
+#[test]
+fn a_record_that_goes_missing_after_the_acknowledgment_blocks_the_close_out() {
+    let mut rig = rig();
+    assert!(rig.frame());
+    rig.close(CloseReason::Resign, 2);
+    assert!(rig.acknowledge());
+    assert_eq!(rig.barrier.halt(), Halt::None, "complete at the snapshot");
+    rig.fake.unseen(0);
+    rig.at(3);
+    rig.finish_all();
+    rig.close_out();
+    assert_incomplete(&mut rig, MissingReason::Unseen);
+    // Also a record missing only after the close-out halts before the next epoch.
+    let mut rig = Rig::start(BarrierConfig::default());
+    assert!(rig.frame());
+    rig.close(CloseReason::Resign, 2);
+    assert!(rig.acknowledge());
+    rig.at(3);
+    rig.finish_all();
+    rig.close_out();
+    assert_eq!(rig.barrier.closed_out(), 1);
+    rig.fake.forward(0);
+    rig.close_out();
+    assert_eq!(rig.barrier.halt(), Halt::Retained);
+    assert_eq!(may_reopen(&rig), Err(Refusal::Halted));
+    assert_eq!(
+        rig.diagnostics().retained_reason,
+        Some(MissingReason::Forwarded)
+    );
+}
+
+#[test]
+fn a_forwarded_selector_blocks_the_next_epoch() {
+    for reason in [
+        MissingReason::Forwarded,
+        MissingReason::HandlerAfterLetGo,
+        MissingReason::Handler,
+        MissingReason::Presents,
+        MissingReason::Uncommitted,
+    ] {
+        let mut rig = rig();
+        assert!(rig.frame());
+        rig.fake.missing = Some(reason);
+        rig.close(CloseReason::Resign, 2);
+        assert!(rig.acknowledge());
+        rig.at(3);
+        rig.finish_all();
+        rig.close_out();
+        assert_incomplete(&mut rig, reason);
+    }
+    // The observer's own count, not the test's word.
+    let mut rig = rig();
+    assert!(rig.frame());
+    rig.fake.forward(0);
+    rig.close(CloseReason::Resign, 2);
+    assert!(rig.acknowledge());
+    rig.at(3);
+    rig.finish_all();
+    rig.close_out();
+    assert_incomplete(&mut rig, MissingReason::Forwarded);
+}
+
+#[test]
+fn a_late_handler_failure_refuses_admission() {
+    let mut rig = rig();
+    assert!(rig.frame());
+    rig.at(2);
+    rig.finish_all();
+    let refused = rig.diagnostics().admissions_refused;
+    // The gate is still open: nothing was closed or acknowledged.
+    rig.fake.missing = Some(MissingReason::Handler);
+    let gate = Arc::clone(&rig.gate);
+    assert!(rig
+        .barrier
+        .admit(&gate, rig.epoch, false, &rig.fake)
+        .is_none());
+    let diagnostics = rig.diagnostics();
+    assert_eq!(diagnostics.admissions_refused, refused + 1);
+    assert_eq!(diagnostics.halt, Halt::Retained);
+    assert_eq!(diagnostics.retained_reason, Some(MissingReason::Handler));
+    // For good.
+    rig.fake.missing = None;
+    assert!(!rig.frame());
+}
+
+#[test]
+fn a_completed_handler_that_fails_while_open_refuses_admission() {
+    let mut rig = rig();
+    assert!(rig.frame());
+    // The frame's encoded buffer: its completed handler panics.
+    rig.fake.buffers[1].panicked = true;
+    rig.at(2);
+    rig.look(Phase::Active);
+    assert_eq!(rig.barrier.halt(), Halt::None, "nothing admitted yet");
+    assert!(!rig.frame());
+    assert_eq!(rig.barrier.halt(), Halt::Retained);
+    assert_eq!(
+        rig.diagnostics().retained_reason,
+        Some(MissingReason::Handler)
+    );
+    // A detach still retains the generation, once the rest finished.
+    rig.close(CloseReason::Detach, 3);
+    rig.barrier.detach(ms(3));
+    assert!(rig.acknowledge());
+    rig.finish_all();
+    assert_eq!(rig.release(), Release::Retain(MissingReason::Handler));
+}
+
+#[test]
+fn an_incomplete_ledger_still_drains_and_a_later_detach_retains() {
+    let mut rig = rig();
+    assert!(rig.frame());
+    assert!(rig.frame());
+    rig.fake.unseen(0);
+    rig.close(CloseReason::Resign, 2);
+    assert!(rig.acknowledge());
+    assert_eq!(rig.barrier.halt(), Halt::Retained);
+    assert_eq!(rig.barrier.frames_in_flight(), 2);
+    assert!(rig.barrier.is_waiting(Phase::Inactive), "known work drains");
+    rig.at(3);
+    rig.finish_all();
+    rig.close_out();
+    assert_eq!(rig.barrier.frames_in_flight(), 0, "drained");
+    assert_eq!(
+        rig.diagnostics().ledger.listed,
+        0,
+        "every known record settled"
+    );
+    assert!(!rig.barrier.is_waiting(Phase::Inactive));
+    // The app detaches later: missing proof retains, never drops.
+    rig.barrier.detach(ms(4));
+    assert!(rig.barrier.is_detaching());
+    assert!(rig.barrier.is_waiting(Phase::Inactive));
+    assert_eq!(rig.release(), Release::Retain(MissingReason::Unseen));
+    rig.barrier.retained(MissingReason::Unseen, ms(4));
+    let diagnostics = rig.diagnostics();
+    assert_eq!(diagnostics.generations_retained, 1);
+    assert_eq!(diagnostics.generations_dropped, 0);
+    assert_eq!(diagnostics.retained_reason, Some(MissingReason::Unseen));
+    assert_eq!(diagnostics.halt, Halt::Retained);
+    assert!(!rig.barrier.is_detaching());
 }
 
 #[test]

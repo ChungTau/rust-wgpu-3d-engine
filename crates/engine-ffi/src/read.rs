@@ -1,5 +1,11 @@
 //! Reading what C hands over, and writing what it gets back. Every read copies, byte-wise or
 //! with `read_unaligned`, so no pointer needs any alignment.
+//!
+//! What no check here can establish, and the caller of each entry point therefore guarantees:
+//! the memory is live, one allocation covers the whole range, nothing writes to it during the
+//! call, and it is initialized: for raw bytes every byte, padding included (a Rust `&[u8]` may
+//! not cover an uninitialized byte); for typed values every field. A null check or a finite-value
+//! check says nothing about these.
 use std::ffi::c_void;
 
 use crate::guard::{invalid, Outcome};
@@ -22,8 +28,9 @@ pub(crate) fn out_ptr<T>(ptr: *mut T, what: &str) -> Outcome {
 ///
 /// # Safety
 ///
-/// `ptr` is null or valid for a read of `size_of::<T>()` bytes holding a valid `T` (any bit
-/// pattern of the plain-data structures of this crate is valid).
+/// `ptr` is null or valid for a read of `size_of::<T>()` bytes holding a valid `T`: live, in one
+/// allocation, not written during the call, every field initialized (any bit pattern of the
+/// plain-data structures of this crate is valid; a typed copy does not read padding).
 pub(crate) unsafe fn value<T: Copy>(ptr: *const T, what: &str) -> Outcome<T> {
     non_null(ptr, what)?;
     // SAFETY: non-null, and readable by the caller's contract; no alignment is assumed.
@@ -34,7 +41,7 @@ pub(crate) unsafe fn value<T: Copy>(ptr: *const T, what: &str) -> Outcome<T> {
 ///
 /// # Safety
 ///
-/// `ptr` is null or valid for a read of `N` floats.
+/// `ptr` is null or valid for a read of `N` initialized floats, as for [`value`].
 pub(crate) unsafe fn floats<const N: usize>(ptr: *const f32, what: &str) -> Outcome<[f32; N]> {
     // SAFETY: forwarded.
     let values = unsafe { value(ptr.cast::<[f32; N]>(), what) }?;
@@ -49,7 +56,10 @@ pub(crate) unsafe fn floats<const N: usize>(ptr: *const f32, what: &str) -> Outc
 ///
 /// # Safety
 ///
-/// `ptr` is null or valid for a read of `len` bytes.
+/// `ptr` is null or valid for a read of `len` bytes: live, in one allocation, not written during
+/// the call, and **every byte initialized, padding included** (the bytes are viewed as a
+/// `&[u8]` before they are copied). An application that uploads a structure must define its
+/// padding bytes, for example by zero-filling the buffer first.
 pub(crate) unsafe fn bytes(ptr: *const c_void, len: usize, what: &str) -> Outcome<Vec<u8>> {
     if len == 0 {
         return Ok(Vec::new());
@@ -58,8 +68,8 @@ pub(crate) unsafe fn bytes(ptr: *const c_void, len: usize, what: &str) -> Outcom
     if len > isize::MAX as usize {
         return Err(invalid(format!("`{what}`: {len} bytes")));
     }
-    // SAFETY: non-null, readable for `len <= isize::MAX` bytes by the caller's contract; bytes
-    // need no alignment.
+    // SAFETY: non-null, readable and initialized for `len <= isize::MAX` bytes in one
+    // allocation by the caller's contract; bytes need no alignment.
     Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec())
 }
 
@@ -67,7 +77,8 @@ pub(crate) unsafe fn bytes(ptr: *const c_void, len: usize, what: &str) -> Outcom
 ///
 /// # Safety
 ///
-/// `ptr` is null or valid for a read of `count` values of `T` (plain data).
+/// `ptr` is null or valid for a read of `count` values of `T` (plain data), each as for
+/// [`value`].
 pub(crate) unsafe fn values<T: Copy>(ptr: *const T, count: usize, what: &str) -> Outcome<Vec<T>> {
     if count == 0 {
         return Ok(Vec::new());

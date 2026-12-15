@@ -218,6 +218,11 @@ fn msl_fragment_stages_need_passthrough_shaders() {
     assert!(engine.take_errors().is_empty(), "reported once");
 }
 
+/// Exercises part (a) of the safety contract of
+/// `add_shader_with_msl_fragment` only: MSL that does not compile is not a
+/// safety violation, it is reported and its material skipped. Part (b) (a
+/// fragment that matches the interface and stays in bounds) cannot be
+/// tested from here; it is the caller's guarantee.
 #[test]
 fn msl_that_does_not_compile_is_reported_not_fatal() {
     let Some(mut engine) = engine_with_passthrough() else {
@@ -225,7 +230,8 @@ fn msl_that_does_not_compile_is_reported_not_fatal() {
     };
     let scene = engine.scene_mut();
     let mesh = scene.add_mesh(quad()).expect("mesh");
-    // SAFETY: invalid on purpose; it never compiles, so it never runs.
+    // SAFETY: invalid on purpose; it never compiles, so it never runs
+    // (compile failure is allowed by the contract).
     let shader = unsafe {
         scene.add_shader_with_msl_fragment("broken", DIFFERENCE_WGSL, "fragment fs_main( {")
     }

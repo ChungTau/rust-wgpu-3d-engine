@@ -759,6 +759,18 @@ impl<B: Buffer> Ledger for Records<B> {
         }
     }
 
+    /// What [`Records::missing`] finds on any device, or else a committed buffer whose completed
+    /// handler failed: its end will never be known, whichever generation it belongs to. Both stay.
+    fn missing(&self) -> Option<MissingReason> {
+        let failed = |record: &Record<B>| record.commit.is_some() && record.outcome.failed();
+        Records::missing(self).or_else(|| {
+            self.list
+                .iter()
+                .any(failed)
+                .then_some(MissingReason::Handler)
+        })
+    }
+
     fn diagnostics(&mut self) -> LedgerDiagnostics {
         self.settle();
         let sum = |count: fn(&Counters) -> u64| -> u64 {

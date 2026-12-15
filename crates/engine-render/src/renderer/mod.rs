@@ -1,5 +1,6 @@
 //! The renderer: realises a [`Scene`] on a device and encodes frames.
 
+mod batches;
 mod bloom;
 mod draws;
 mod encode;
@@ -24,6 +25,7 @@ mod timestamps;
 mod tone_map;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::draw_list::DrawItem;
 use crate::error::RenderError;
@@ -33,6 +35,7 @@ use crate::hooks::FrameContext;
 use crate::scene::Scene;
 use crate::target::Attachments;
 use crate::texture::SamplerDesc;
+use crate::upload::Batch;
 #[cfg(doc)]
 use crate::upload::UploadQueue;
 
@@ -50,6 +53,14 @@ use timestamps::Destination;
 
 /// Maximum number of errors kept by [`Renderer::take_errors`].
 const MAX_ERRORS: usize = 64;
+
+/// The ticket of a batch of uploads a frame staged, and the renderer's
+/// serial number for it (mirrors remember the serial of the batch that
+/// created or last updated them).
+struct PendingBatch {
+    ticket: Arc<Batch>,
+    serial: u64,
+}
 
 /// Realises a [`Scene`] on a device and encodes frames.
 ///
@@ -95,8 +106,24 @@ pub struct Renderer {
     next_epoch: u64,
     frame_index: u64,
     time_seconds: f32,
-    /// `(queue id, flushes)` of the upload queue used by the last encode.
-    last_upload_mark: Option<(u64, u64)>,
+    /// The batch of uploads of the last encode, until it is flushed,
+    /// deferred or discarded.
+    pending: Option<PendingBatch>,
+    /// Batches deferred into a later queue ([`UploadQueue::defer_into`]),
+    /// until that queue is flushed or discarded.
+    deferred: Vec<PendingBatch>,
+    /// Unresolved batches of a device that was let go
+    /// ([`Renderer::invalidate_device`]): only the CPU copies they keep
+    /// still matter.
+    orphans: Vec<Arc<Batch>>,
+    /// A resolved ticket for the next batch (no allocation per frame).
+    recycled: Option<Arc<Batch>>,
+    /// The serial of the last batch.
+    batch_serial: u64,
+    /// Materials with a raw bind group that were drawn in a frame that
+    /// failed validation: `(slot, generation, revision)`. They are skipped
+    /// until their revision changes.
+    quarantine: Vec<(u32, u32, u64)>,
     scratch_growth: u64,
     /// The sample count resolved by [`Renderer::resolve_sample_count`].
     resolved_samples: Option<(SampleKey, u32)>,
@@ -175,7 +202,12 @@ impl Renderer {
             next_epoch: 1,
             frame_index: 0,
             time_seconds: 0.0,
-            last_upload_mark: None,
+            pending: None,
+            deferred: Vec::new(),
+            orphans: Vec::new(),
+            recycled: None,
+            batch_serial: 0,
+            quarantine: Vec::new(),
             scratch_growth: 0,
             resolved_samples: None,
             scene_color_generation: 0,
@@ -316,7 +348,18 @@ impl Renderer {
     /// Everything is re-created from the scene's CPU copies by the next
     /// [`Renderer::encode`] — with the same device or a new one (device-loss
     /// recovery). Resources whose CPU data was released are reported as
-    /// [`RenderError::ResourceUnavailable`] and skipped.
+    /// [`RenderError::ResourceUnavailable`] and skipped, unless their upload
+    /// is still staged in a queue that is then discarded (the discarded
+    /// writes give the copy back).
+    ///
+    /// Only the renderer's own objects are re-created. GPU objects the
+    /// application made with the old device — the bind groups of
+    /// [`RawBindGroup`](crate::RawBindGroup)s in its scene's materials, and
+    /// whatever its [`FrameHooks`](crate::FrameHooks) hold — are not: the
+    /// scene keeps them (and so parts of the old device) alive until the
+    /// application replaces them. A material whose raw bind group belongs to
+    /// another device makes its frame fail validation once and is then
+    /// skipped until the material changes (see [`Renderer::encode`]).
     pub fn invalidate_device(&mut self) {
         self.bloomer = None;
         self.ssao = None;
@@ -332,7 +375,15 @@ impl Renderer {
         self.attachments.clear();
         self.synced_revision = 0;
         self.synced_removal_epoch = 0;
-        self.last_upload_mark = None;
+        // The staged writes of the old device's resources are of no use,
+        // except for the CPU copies a discarded batch gives back.
+        let unresolved = self
+            .pending
+            .take()
+            .into_iter()
+            .chain(self.deferred.drain(..));
+        self.orphans.extend(unresolved.map(|batch| batch.ticket));
+        self.quarantine.clear();
         self.resolved_samples = None;
         self.timestamp_destination = None;
         self.tone_mapper = None;

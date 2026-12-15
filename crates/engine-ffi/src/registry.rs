@@ -46,11 +46,15 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
-    /// After a change was sent: on Apple platforms the host is asked for a frame (which also
-    /// wakes the render thread); elsewhere the change is applied at once.
+    /// After a change was sent: on Apple platforms the render thread is woken. On demand, the
+    /// painter of this engine's scene decides whether it needs a frame (only if it is attached
+    /// and the change altered what it drew), and the host's global frame request is left alone,
+    /// so editing one engine never makes another engine's idle view draw. In continuous mode a
+    /// frame is requested, as before ([`engine_ios::wake`]). Elsewhere the change is applied at
+    /// once.
     pub(crate) fn changed(&mut self) {
         #[cfg(target_vendor = "apple")]
-        engine_ios::request_frame();
+        engine_ios::wake();
         #[cfg(not(target_vendor = "apple"))]
         self.inbox.apply(usize::MAX);
     }

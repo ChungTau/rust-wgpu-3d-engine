@@ -241,6 +241,7 @@ scene.update_buffer(table, 0, bytemuck::bytes_of(&[1.0f32, 2.0, 3.0, 4.0]))?;
 
 - Up to four buffers per material, bound read-only at `@group(2) @binding(i)` in the order added: `@group(2) @binding(0) var<storage, read> table: Table;`.
 - Buffers are zero-padded to a multiple of 4 bytes with a minimum of 16.
+- Before drawing, every `@group(2)` binding the shader's entry points use is checked: it must be a `var<storage, read>` buffer, the material must bind a buffer there, and the buffer must be at least as large as the declared type (`ShaderInfo::storage_bindings`, with `StorageBinding::min_size` as wgpu computes it; a runtime-sized array counts one element). A material that fails is skipped and reported as `SceneError::InvalidMaterial`, naming the shader, the binding and both sizes; the rest of the frame is drawn. Bindings declared but not used are not checked. Shrinking a buffer with `replace_buffer` below what a material's shader needs skips that material from the next frame.
 - Only the changed byte range is uploaded. `replace_buffer` changes the contents and the size.
 - Several materials may share a buffer.
 - Inside hooks, `FrameContext::storage_buffer(handle)` returns the GPU buffer, created with `STORAGE | COPY_DST` usage so that compute passes can write it. Mesh vertex buffers (`vertex_buffer`) and textures (`texture_view`) are reachable the same way.
@@ -326,7 +327,12 @@ An Apple M5 Pro Mac (macOS 27.3) showed the same ordering (10 000 nodes changed 
 
 Fixed-function blending only combines the new colour with the target's colour by the few formulas of `BlendMode`. Apple GPUs can do more: a Metal fragment function may read the colour attachment it is about to overwrite (`[[color(0)]]`, "framebuffer fetch") and compute any blend itself. WGSL cannot express that, so the engine lets a material shader replace its fragment stage with Metal Shading Language, passed to Metal unchecked through wgpu's passthrough shaders.
 
-**This is experimental and unsafe.** Nothing checks the MSL: a shader that does not match the WGSL vertex stage or the engine's resource slots, or that reads out of bounds, can produce garbage, GPU errors or device loss. The API is outside the semver guarantees and needs the `experimental-metal` feature of `engine-render` or `engine-ios` ([experimental features](getting-started.md#experimental-features)); the C ABI and the Swift package have it by default.
+**This is experimental and unsafe.** Nothing checks the MSL; it runs as native GPU code. The contract, stated the same way in the Rust API (`ValidatedShader::with_msl_fragment`), the C header and Swift:
+
+- *MSL that does not compile is not a breach of it.* It is reported later (`ShaderError::Device` from `Renderer::take_errors`, `w3d_engine_poll_error`, `Engine.drainErrors()`), without Metal's diagnostic, and the materials that use the shader are skipped.
+- *The caller guarantees the rest:* that the `fs_main` entry point and its `[[stage_in]]` members match the WGSL vertex outputs and the engine's resource slots (below), that every resource access stays within what is bound to that slot, and that the source is trusted, as trusted as native GPU code the application runs itself. Breaking this can produce garbage, GPU errors, device loss, or reads and writes of memory outside the bound resources.
+
+The API is outside the semver guarantees and needs the `experimental-metal` feature of `engine-render` or `engine-ios` ([experimental features](getting-started.md#experimental-features)); the C ABI and the Swift package have it by default, and report whether the build can run it with `w3d_library_capabilities()` (`W3D_CAPABILITY_MSL_FRAGMENT`, Swift `EngineHost.capabilities.contains(.mslFragment)`).
 
 ```rust
 use engine_render::{BlendMode, GpuConfig, Material};
@@ -386,8 +392,8 @@ Raw bind groups (`@group(2)` built by the application) take the buffer, texture 
 - With `RenderSettings::order_independent_transparency` the main pass has two more colour attachments, 1 and 2, holding the transparency sums ([rust-api.md](rust-api.md#order-independent-transparency-experimental-apple-gpus)). An MSL fragment stage must not write them; programmable materials are drawn after the sums are composited, so `[[color(0)]]` already holds the transparent surfaces.
 - `GpuCapabilities::msl_fragment_shaders` tells whether the device has passthrough shaders on Metal. Without them a shader with an MSL fragment stage is reported once as `ShaderError::Interface` naming `GpuConfig::passthrough_shaders`, and its materials are skipped. Other backends are not supported.
 - MSL that does not compile is reported as `ShaderError::Device` without Metal's diagnostic text (wgpu does not pass it on); its materials are skipped and the device stays usable. Compile the MSL with `xcrun metal` to see the compiler's messages.
-- The iOS simulator cannot read render targets in a fragment function: the pipeline is rejected ("reading from a rendertarget is not supported"), reported as a render error, and the material skipped. Programmable blending runs on Macs with Apple GPUs and on iPhones.
-- On iOS the host enables passthrough shaders whenever Metal offers them, so nothing needs configuring: register the shader with `Engine.makeShader(wgsl:mslFragment:name:)` in Swift (`w3d_shader_create_with_msl_fragment` in C) and use `BlendMode.programmable` (`W3D_BLEND_MODE_PROGRAMMABLE`).
+- The iOS simulator cannot read render targets in a fragment function (Metal rejects the pipeline: "reading from a rendertarget is not supported"). The C ABI and Swift therefore refuse such a shader there up front: `w3d_shader_create_with_msl_fragment` returns `W3D_STATUS_UNSUPPORTED` and `Engine.makeShader(wgsl:mslFragment:name:)` throws `.unsupported`, before the WGSL is validated and with nothing registered, as they do off Apple platforms and without the feature. Through the Rust API (`SceneClient::create_shader_with_msl_fragment`) the shader is registered, and the rejected pipeline is reported as a render error and its materials skipped. Programmable blending runs on Macs with Apple GPUs and on iPhones.
+- On iOS the host enables passthrough shaders whenever Metal offers them, in builds with `experimental-metal`, so nothing needs configuring: register the shader with `Engine.makeShader(wgsl:mslFragment:name:)` in Swift (`w3d_shader_create_with_msl_fragment` in C) and use `BlendMode.programmable` (`W3D_BLEND_MODE_PROGRAMMABLE`).
 
 ### Cost
 
@@ -448,7 +454,9 @@ fn add_raw_material(engine: &mut Engine, shader: ShaderHandle) -> Result<(), Box
 }
 ```
 
-The layout is part of the pipeline layout, so the shader's `@group(2)` declarations must match it. A raw bind group belongs to the device it was created on: after a device loss ([resource-lifecycle.md](resource-lifecycle.md#device-loss)) you must build new ones and assign them. Write to your buffers through the `UploadQueue` when you run inside a host that gates queue access (hooks receive it as `ctx.uploads`); calling `queue.write_buffer` yourself is only appropriate when you own the queue, as with `Engine` on a desktop. A material uses either `buffers` or a raw bind group, not both.
+The layout is part of the pipeline layout, so the shader's `@group(2)` declarations must match it. Unlike storage buffers, a raw bind group cannot be checked against its shader before drawing (sizes, binding types, device: wgpu does not expose what a bind group holds). If a frame that draws it fails validation, `encode` returns `RenderError::Validation` with no command buffer, and every raw-bind-group material that frame drew is reported (`SceneError::InvalidMaterial`) and skipped until it changes (it is quarantined: wgpu cannot say which draw failed), so the next frame draws the rest.
+
+A raw bind group is the one exception to the scene being CPU-only: it belongs to the device it was created on, and the scene keeps that device's objects alive until the material changes. After a device loss ([resource-lifecycle.md](resource-lifecycle.md#device-loss)) you must build new ones and assign them with `Scene::set_material`; `Engine::device_generation()` counts the recoveries (0 for the first device), so compare it with the generation you built them in. Until you do, the old layout is refused when the material's pipeline is made (`ShaderError::Device`) or, at the latest, when the frame is finished (one frame fails validation as above); the material is reported once and skipped, and the rest is drawn. Write to your buffers through the `UploadQueue` when you run inside a host that gates queue access (hooks receive it as `ctx.uploads`); calling `queue.write_buffer` yourself is only appropriate when you own the queue, as with `Engine` on a desktop. A material uses either `buffers` or a raw bind group, not both.
 
 ## Frame hooks
 
@@ -466,6 +474,8 @@ pub trait FrameHooks: Any {
     fn device_lost(&mut self) {}
 }
 ```
+
+**Hooks are trusted code**, not a sandbox: the device they are given also gives them its queue (wgpu's `Device::queue`), so nothing stops a hook from writing or submitting outside the frame or keeping GPU objects past it. The rules below are a contract the hook keeps; a host's guarantees about what is submitted when (such as the Apple host's admission gate and its counters) assume it and do not cover a hook that breaks it. Code that must not have that power should use the scene API only. See [trusted extensions](architecture.md#trusted-extensions).
 
 `FrameContext` gives a hook the device, the command encoder, the `UploadQueue`, the output view and format, the size, the scene colour view and format, the frame-globals bind group and its layout (for application pipelines that want the same globals), the scene, the time and frame index, and accessors for scene buffers, textures and vertex buffers. `scene_color_generation` identifies the scene colour view: equal values mean the same view (see [Post-processing](#post-processing-with-a-fullscreen-pass)).
 
@@ -571,7 +581,8 @@ The calls:
 
 - `stages`, `encode` and `frame_dropped` (`frameDropped`) run on the render thread, never on the main thread, while a frame is encoded.
 - `device_ready` (`deviceReady`) gives the `MTLDevice`, the pixel formats of the scene colour and output textures (on the iOS host the output is `BGRA8Unorm_sRGB`: write linear colour and the hardware encodes), and the device's capabilities: the highest Apple GPU family, and whether tile shaders and imageblocks are available (Apple GPU family 4 or later, not the simulator). It is called again when the device or a format changes, after `device_lost` (`deviceLost`) if the device changed. Build pipeline states here.
-- `encode` gets the stage, the size, the time and frame index, the camera's view and projection matrices, the scene colour and output textures (valid for that call), and a `NativePass` that hands out render, compute and blit encoders on the stage's command buffer. Asking for an encoder ends the previous one; the engine ends the last. Returning an error (`false`) drops the frame, removes the hooks and queues the error.
+- `encode` gets the stage, the size, the time and frame index, the camera's view and projection matrices, the scene colour and output textures (valid for that call), and a `NativePass` that hands out render, compute and blit encoders on the stage's command buffer. Asking for an encoder ends the previous one; the engine ends the last. Returning an error (`false`) drops the frame, removes the hooks and queues the error. A stage that fails or panics with an encoder open has it ended by the engine (a panic is caught by the render thread and poisons the host, as for any painter panic); the pass is lent for the stage only, and taken back also on unwind.
+- Native stages are trusted code like frame hooks: the `MTLDevice` they are given can make a command queue of its own, which the host cannot stop, and work submitted that way is outside its guarantees ([trusted extensions](architecture.md#trusted-extensions)).
 
 The contract, which nothing but the last point can check:
 

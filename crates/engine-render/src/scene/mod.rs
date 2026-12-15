@@ -23,9 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use engine_core::{AmbientLight, Camera, Color, DirectionalLight, LocalLight};
 
-#[cfg(doc)]
 use crate::error::SceneError;
-use crate::handle::{ShaderHandle, Slots};
+use crate::handle::{Scoped, ShaderHandle, Slots};
 use shaders::builtin_entry;
 
 pub(crate) use buffers::BufferEntry;
@@ -185,6 +184,23 @@ impl Scene {
     #[inline]
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// `handle`, marked as this scene's (see [`Scoped`]). Any handle can be
+    /// scoped; whether it is live is checked where it is used.
+    pub fn scoped<H: Copy>(&self, handle: H) -> Scoped<H> {
+        Scoped::new(self.id, handle)
+    }
+
+    /// The handle of `scoped` if this scene scoped it, else
+    /// [`SceneError::ForeignHandle`]. Whether the handle is still live is
+    /// checked where it is used ([`SceneError::StaleHandle`]).
+    pub fn resolve<H: Copy>(&self, scoped: Scoped<H>) -> Result<H, SceneError> {
+        if scoped.scene() == self.id {
+            Ok(scoped.handle())
+        } else {
+            Err(SceneError::ForeignHandle)
+        }
     }
 
     /// A monotonically increasing counter bumped by every change (see
@@ -648,5 +664,54 @@ mod tests {
         })));
         assert!(scene.set_environment(None));
         assert!(scene.environment().is_none());
+    }
+
+    /// Locks in (and documents) that plain handles carry no scene: the
+    /// first mesh of two scenes has the same handle, and each scene takes
+    /// the other's.
+    #[test]
+    fn plain_handles_are_scene_local() {
+        let (mut a, mut b) = (Scene::new(), Scene::new());
+        let in_a = a.add_mesh(primitives::triangle()).unwrap();
+        let in_b = b
+            .add_mesh(primitives::quad(engine_core::glam::Vec2::ONE))
+            .unwrap();
+        assert_eq!(in_a, in_b);
+        assert_eq!(b.mesh(in_a).map(|m| m.positions().count()), Some(4));
+        assert_eq!(b.remove_mesh(in_a), Ok(()), "not detected");
+        assert!(a.mesh(in_a).is_some());
+    }
+
+    #[test]
+    fn a_scoped_handle_of_another_scene_is_refused() {
+        let (mut a, mut b) = (Scene::new(), Scene::new());
+        let in_a = a.add_mesh(primitives::triangle()).unwrap();
+        b.add_mesh(primitives::triangle()).unwrap();
+        let scoped = a.scoped(in_a);
+        assert_eq!(b.resolve(scoped), Err(SceneError::ForeignHandle));
+        assert_eq!(scoped.handle(), in_a);
+        // Built-in shaders exist in every scene, and are still scene-scoped.
+        let unlit = a.scoped(ShaderHandle::UNLIT);
+        assert_eq!(b.resolve(unlit), Err(SceneError::ForeignHandle));
+        assert_eq!(
+            SceneError::ForeignHandle.to_string(),
+            "the handle belongs to another scene"
+        );
+    }
+
+    #[test]
+    fn a_scoped_handle_resolves_in_its_own_scene() {
+        let mut a = Scene::new();
+        let mesh = a.add_mesh(primitives::triangle()).unwrap();
+        let material = a
+            .add_material(Material::unlit(engine_core::Color::RED))
+            .unwrap();
+        assert_eq!(a.resolve(a.scoped(mesh)), Ok(mesh));
+        assert_eq!(a.resolve(a.scoped(material)), Ok(material));
+        // Resolving says nothing about liveness: a removed resource's handle
+        // resolves, and is then stale where it is used.
+        a.remove_mesh(mesh).unwrap();
+        let stale = a.resolve(a.scoped(mesh)).unwrap();
+        assert_eq!(a.remove_mesh(stale), Err(SceneError::StaleHandle));
     }
 }

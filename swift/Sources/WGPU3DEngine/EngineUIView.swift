@@ -142,17 +142,15 @@ public final class EngineUIView: UIView {
     // MARK: Window and layout
 
     public override func willMove(toWindow newWindow: UIWindow?) {
-        if newWindow == nil, let surface {
-            EngineHost.detach(surface)  // First: closes GPU submission.
-            handOff(surface)
+        if newWindow == nil {
+            surrender(tearingDown: false)  // First: closes GPU submission.
         }
         super.willMove(toWindow: newWindow)
     }
 
     public override func didMoveToWindow() {
-        if window == nil, let surface {
-            EngineHost.detach(surface)
-            handOff(surface)
+        if window == nil {
+            surrender(tearingDown: false)
         }
         super.didMoveToWindow()
         if let window, !torn {
@@ -187,12 +185,11 @@ public final class EngineUIView: UIView {
     /// Detaches the surface (first), stops the display link and drops the callbacks. The view
     /// does not tick again. `EngineView` calls this when SwiftUI dismantles the view; call it
     /// yourself before discarding a view that is still in a window.
+    ///
+    /// Calling it again, also from a callback that this call runs (``EngineHost/onSurfaceEvent``,
+    /// ``onStateChange``), does nothing more.
     public func tearDown() {
-        if let surface {
-            EngineHost.detach(surface)
-            handOff(surface)
-        }
-        torn = true
+        surrender(tearingDown: true)  // First: closes GPU submission.
         driver.invalidate()
         onFrame = nil
         onStateChange = nil
@@ -234,8 +231,11 @@ public final class EngineUIView: UIView {
             // it, but detached and retired at once.
             if window == nil || torn {
                 if let opened = result.opened, opened != surface {
-                    EngineHost.detach(opened)  // First: closes GPU submission.
+                    let closed = EngineHost.closeSurface(opened)  // First: closes GPU submission.
                     SurfaceArbiter.shared.retire(opened, engine: engine, keepAlive: self)
+                    if closed {
+                        EngineHost.reportDetached(opened)
+                    }
                 }
                 return
             }
@@ -298,11 +298,28 @@ public final class EngineUIView: UIView {
         return false
     }
 
-    private func handOff(_ surface: SurfaceHandle) {
+    /// Gives up the view's surface, the one path for leaving the window and for ``tearDown()``.
+    ///
+    /// Closing GPU submission is the first thing it does. Then, before any application code runs
+    /// (``EngineHost/onSurfaceEvent``, ``onStateChange``), the view lets go of the surface, marks
+    /// itself torn down if asked, and hands the surface to the arbiter: a callback that reenters
+    /// the view (tears it down, removes it from its window) finds no surface to detach or retire
+    /// again. Without a surface it only marks the view torn down if asked.
+    private func surrender(tearingDown: Bool) {
+        guard let surface else {
+            if tearingDown { torn = true }
+            return
+        }
+        let closed = EngineHost.closeSurface(surface)
         self.surface = nil
+        if tearingDown { torn = true }
         SurfaceArbiter.shared.retire(surface, engine: engine, keepAlive: self)
         driver.invalidate()
         lastTimestamp = nil
+        // Application code from here on: the view's state has already changed.
+        if closed {
+            EngineHost.reportDetached(surface)
+        }
         var next = state
         next.surface = nil
         next.surfaceState = .detaching

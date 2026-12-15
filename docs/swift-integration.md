@@ -33,21 +33,25 @@ Options (`tools/build/build-xcframework.sh --help` prints them):
 | Option | Effect |
 |---|---|
 | `--release` | Optimised build (default). |
-| `--debug` | Debug build, no stripping. |
+| `--debug` | Debug build. |
 | `--ios-only` | Skip the macOS slice. Without the macOS slice, `swift build` and `swift test` cannot run on the Mac. |
 | `--deployment-target X.Y` | Minimum iOS version of the Rust code (default 15.0, or `IPHONEOS_DEPLOYMENT_TARGET`). |
-| `--no-strip` | Keep debug symbols in release builds. |
+| `--strip` | Strip debug symbols from the archives of a release build (`strip -S`). Opt-in: with Xcode 27.2 a stripped archive did not link into apps (duplicate symbols). The link matrix still decides; it cannot be skipped with `--strip`. |
+| `--no-strip` | Keep debug symbols (the default; kept for compatibility). |
+| `--skip-link-check` | Do not run `tools/build/link-matrix.sh` on the result. For quick local iterations only; not with `--strip` or `--zip`. |
 | `--zip` | Also write `build/WGPU3DEngineFFI.xcframework.zip` and print its SwiftPM checksum. |
 
 Environment: `CARGO_TARGET_DIR` (default `<repo>/target`) and `MACOSX_DEPLOYMENT_TARGET` (default 12.0).
 
-The script checks that the tools and Rust targets exist and tells you what to install if not. Slices of the result:
+The script checks that the tools and Rust targets exist and tells you what to install if not. It ends with `tools/build/link-matrix.sh`, which checks the final XCFramework the way an app consumes it: for every architecture of every slice, the slice's `w3d_engine.h` and module map must be identical to the repository's, the archive must export exactly the functions the header declares, and a minimal C, C++ and Swift client (`tools/build/fixtures/`) must link against it with default flags, without duplicate-symbol or deployment-target warnings. `tools/release/prepare-release.sh` runs it again on the unzipped release archive and `tools/release/verify-release.sh` on the downloaded asset. Slices of the result:
 
-| Slice | Contents | Stripped size (release) |
+| Slice | Contents | Size (release, not stripped) |
 |---|---|---:|
-| `ios-arm64` | iOS devices | 19.7 MiB |
-| `ios-arm64_x86_64-simulator` | iOS simulator, arm64 and x86_64 | 38.7 MiB |
-| `macos-arm64` | macOS on Apple silicon, for `swift build` / `swift test` rather than for shipping Mac apps | 19.6 MiB |
+| `ios-arm64` | iOS devices | 37.0 MiB |
+| `ios-arm64_x86_64-simulator` | iOS simulator, arm64 and x86_64 | 72.5 MiB |
+| `macos-arm64` | macOS on Apple silicon, for `swift build` / `swift test` rather than for shipping Mac apps | 37.3 MiB |
+
+The archives are not stripped by default, so each slice is about 1.75 times the size of the stripped archives of earlier releases (the release zip is 42.1 MiB); the linker of an app drops what it does not use. These sizes were measured for this change with Xcode 27.2 and are not a guarantee for other toolchains.
 
 The `x86_64` simulator slice is built; it has not been run (see [verification.md](verification.md)). Each XCFramework also carries `LICENSES/` (`LICENSE-MIT`, `LICENSE-APACHE` and `THIRD-PARTY-LICENSES.txt`).
 
@@ -207,7 +211,24 @@ final class CubeViewController: UIViewController {
 
 ## Scene API tour
 
-All scene calls are methods of `Engine`. They validate their arguments before returning and throw `EngineError`; the render thread applies the change before the next frame. In on-demand mode every successful change also wakes the hosting views, so one frame follows.
+All scene calls are methods of `Engine`. They validate their arguments before returning and throw `EngineError`; the render thread applies the change before the next frame. In on-demand mode a change that changes something draws one frame in that engine's view; a change that leaves the scene as it was draws nothing, and editing one engine never makes another engine's idle view draw. A call that carries data (meshes, vertices, textures, storage buffers and writes to them, shaders, instances, immediate data) throws `.refused` when the changes waiting for the render thread would pass 512 MiB with it; nothing changed, so try again later, once the render thread has applied what waits (it starts with the first view shown, so a scene larger than that cannot be loaded before).
+
+**Raw bytes.** Every byte handed to the engine must be initialized, padding included: the library reads all of them. Build vertices, storage buffer elements and immediate blocks with `PackedBytes`, which starts zero-filled and writes fields at explicit byte offsets (`write(_:element:offset:)` for integers, `Float`, SIMD vectors and `simd_float4x4`; a `SIMD3<Float>` takes 12 bytes, never the 16 of its in-memory form), and pass it to the `packed:` overloads of `makeMesh`, `updateVertices`, `makeStorageBuffer`, `updateStorageBuffer` and `setImmediates`. A write outside an element traps:
+
+```swift
+// position (float32x3) at 0, weight (float32) at 12: stride 16.
+var vertices = PackedBytes(count: positions.count, stride: 16)
+for (i, position) in positions.enumerated() {
+    vertices.write(position, element: i, offset: 0)   // SIMD3<Float>: 12 bytes
+    vertices.write(weights[i], element: i, offset: 12)
+}
+let mesh = try engine.makeMesh(packed: vertices, attributes: [
+    VertexAttribute(.position, format: .float32x3, offset: 0, shaderLocation: 0),
+    VertexAttribute(.custom(id: 1), format: .float32, offset: 12, shaderLocation: 5),
+])
+```
+
+The overloads generic over a trivial Swift type (arrays of structs, `SIMD4<Float>` values) are an expert API: they zero each element's tail padding, but the type must have no internal padding (no gaps between fields and no `SIMD3` field, whose fourth lane is padding) and its layout must match the shader's.
 
 **Meshes.** `makeMesh(_ primitive:)` creates a procedural mesh: `.triangle`, `.quad`, `.plane`, `.box`, `.sphere`, `.cylinder`, `.torus`. `makeMesh(vertices: [StandardVertex], indices:usage:)` takes the standard layout (location 0 position, 1 normal, 2 uv, 3 colour). Custom vertex layouts go through `makeMesh(vertices:attributes:indices:topology:usage:)`, which accepts an array of trivial structs (or raw bytes or `Data`) and a `[VertexAttribute]`. A `.float32x3` position at location 0 is required; locations 0...10 are available and 11...15 belong to instance data:
 
@@ -251,7 +272,7 @@ The demo's [`DemoScene.swift`](../examples/ios-demo/Sources/DemoScene.swift) con
 
 **Immediate data.** `setImmediates(_:of:)` gives a node a few bytes (4 to 256, a multiple of 4; a trivial value such as `SIMD4<Float>` or a struct mirroring the WGSL one) that its custom shader reads from a `var<immediate>` block when the node is drawn; `clearImmediates(of:)` removes them. The device only enables it when the host is configured for it, before anything else: `try EngineHost.configure(HostConfiguration(immediateSize: 32))`. See [per-node immediate data](custom-rendering.md#per-node-immediate-data).
 
-**Programmable blending (experimental).** `makeShader(wgsl:mslFragment:name:)` registers a shader whose vertex stage comes from WGSL (validated as above) and whose fragment stage is Metal Shading Language, passed to Metal unchecked; it may read the colour already in the target as `float4 dst [[color(0)]]`. Use its material with `blend: .programmable`. MSL errors are not thrown: they arrive later as render errors and the material is skipped. Real devices only; the simulator rejects such pipelines. Slot rules and limits: [MSL fragment stages and programmable blending](custom-rendering.md#experimental-msl-fragment-stages-and-programmable-blending).
+**Programmable blending (experimental).** `makeShader(wgsl:mslFragment:name:)` registers a shader whose vertex stage comes from WGSL (validated as above) and whose fragment stage is Metal Shading Language, passed to Metal unchecked; it may read the colour already in the target as `float4 dst [[color(0)]]`. Use its material with `blend: .programmable`. MSL that does not compile is not thrown: it arrives later as a render error (`drainErrors()`) and the material is skipped. The caller guarantees that `fs_main` matches the WGSL vertex outputs and the resource slots, that every access stays in bounds and that the source is trusted. Real devices and Apple-silicon Macs only: in the simulator the call throws `.unsupported` (the library lacks `LibraryCapabilities.mslFragment`), so check `EngineHost.capabilities` first and fall back to a WGSL shader. Slot rules and limits: [MSL fragment stages and programmable blending](custom-rendering.md#experimental-msl-fragment-stages-and-programmable-blending).
 
 **Native Metal passes (experimental).** `setNativeHooks(_:)` installs an object conforming to `NativeMetalHooks` whose `encode(_:pass:)` encodes Metal into stages of every frame (before or after the main pass, or at the end of the frame), with encoders the engine creates on its own command buffer (`NativePass.renderEncoder(descriptor:)`, `computeEncoder()`, `blitEncoder()`). Its methods run on the render thread, so the type must be `Sendable` and guard state shared with the main thread. It must never commit, present, wait or make a command queue; returning false drops the frame and removes the hooks. On GPUs with tile shaders (`NativeDeviceInfo.tileShaders`; never the simulator) the pass may use tile shaders and imageblocks. See [native Metal passes](custom-rendering.md#experimental-native-metal-passes) and [tile shaders and imageblocks](custom-rendering.md#tile-shaders-and-imageblocks).
 
@@ -293,7 +314,7 @@ try engine.destroy(torch)
 
 ## Threading
 
-Everything in the package that talks to the library is `@MainActor`: `Engine`, `EngineHost`, `EngineView`, `EngineUIView`. The C ABI requires the UI thread (on iOS the main thread) and answers any other thread with `W3D_STATUS_WRONG_THREAD`, changing nothing. The exceptions that may be used from any thread are `EngineHost.abiVersion`, `headerABIVersion`, `version`, `now` and `verifyABI()`. Calls never block on the GPU, a drawable or the render thread. The engine has one render thread of its own, which applies scene changes in order before it encodes a frame.
+Everything in the package that talks to the library is `@MainActor`: `Engine`, `EngineHost`, `EngineView`, `EngineUIView`. The C ABI requires the UI thread (on iOS the main thread) and answers any other thread with `W3D_STATUS_WRONG_THREAD`, changing nothing. The exceptions that may be used from any thread are `EngineHost.abiVersion`, `headerABIVersion`, `version`, `now`, `capabilities` and `verifyABI()`. Calls never block on the GPU, a drawable or the render thread. The engine has one render thread of its own, which applies scene changes in order before it encodes a frame.
 
 ## Lifecycle
 
@@ -313,7 +334,9 @@ Everything in the package that talks to the library is `@MainActor`: `Engine`, `
 
 If you drive the lifecycle yourself (a custom host, or macOS), see the doc comments of `EngineHost.close(_:)`, `setAppPhase(_:)`, `detach(_:)` and `destroy(_:)`, and [resource-lifecycle.md](resource-lifecycle.md#apple-surface-lifecycle) for the guarantees and the obligations.
 
-`EngineHost.onLifecycleEvent` and `onSurfaceEvent` report every lifecycle notification the observer handles and every surface opened, detached or retired, for logging. They must not call `close` or `setAppPhase`.
+`EngineHost.onLifecycleEvent` and `onSurfaceEvent` report every lifecycle notification the observer handles and every surface opened, detached or retired, for logging. They must not call `close` or `setAppPhase`. A surface is reported `.detached` at most once, also when `EngineHost.detach(_:)` is called again before it retires. When `EngineUIView` reports a surface event, it has already given the surface up, so calling `tearDown()` or removing the view from its window inside `onSurfaceEvent` is safe: it detaches and retires nothing twice.
+
+**Capabilities.** `EngineHost.capabilities` (a `LibraryCapabilities` set: `.nativeMetal`, `.mslFragment`, `.orderIndependentTransparency`) says what the linked library has compiled in; it is constant for the process and may be read from any thread. In the iOS simulator only `.nativeMetal` is present. Without a capability the API still exists: `setNativeHooks(_:)` and `makeShader(wgsl:mslFragment:name:)` throw `.unsupported`, and `.orderIndependentTransparency` is accepted and ignored. See [capabilities of a build](getting-started.md#capabilities-of-a-build).
 
 ## Diagnostics
 
@@ -346,7 +369,9 @@ The header [`include/w3d_engine.h`](../include/w3d_engine.h) is authoritative; i
 - **Ownership.** The library copies every buffer it is given (vertices, indices, pixels, shader source, parameter blocks) once, before the call returns. Output parameters are written only when the call returns `W3D_STATUS_OK`, unless stated otherwise.
 - **Errors.** Functions return a `W3DStatus`. After a failure `w3d_last_error_message` describes it for the calling thread. A Rust panic never crosses the boundary; it is reported as `W3D_STATUS_PANIC`. Errors found later on the render thread are read with `w3d_engine_poll_error`.
 - **Mathematics.** Column-major `float[16]` matrices, right-handed, +Y up, camera looking down -Z, radians, linear RGBA colours unless stated, screen positions in pixels from the top-left corner.
-- **Versioning.** `w3d_abi_version()` returns the revision of the linked library (this header: `W3D_ABI_VERSION` 1). Compare before calling anything else; a mismatch means the header and the library do not belong together. `Engine.init` does this check in Swift.
+- **Raw bytes.** Every byte of a buffer given as raw bytes (and the pixels, vertices and parameter blocks of descriptions) must be initialized, padding included, and stay unchanged for the duration of the call.
+- **Queue budget.** The functions that send a payload return `W3D_STATUS_REFUSED`, with the counts in `w3d_last_error_message`, when the engine's waiting changes would pass 512 MiB with it; nothing changed, retry later.
+- **Versioning.** `w3d_abi_version()` returns the revision of the linked library (this header: `W3D_ABI_VERSION` 1). Compare before calling anything else; a mismatch means the header and the library do not belong together. `Engine.init` does this check in Swift. What the build has compiled in is `w3d_library_capabilities()`, which does not change the revision.
 
 Calling sequence for a host that does not use the Swift package:
 

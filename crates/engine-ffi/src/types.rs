@@ -293,6 +293,15 @@ constants! {
     /// `W3DRenderFeature`: order-independent transparency (experimental, Apple GPUs).
     W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY: u32 = 8;
 
+    /// `W3DCapability`: this build installs native Metal hooks (`w3d_engine_set_native_hooks`).
+    W3D_CAPABILITY_NATIVE_METAL: u32 = 1;
+    /// `W3DCapability`: this build registers shaders with an MSL fragment stage
+    /// (`w3d_shader_create_with_msl_fragment`).
+    W3D_CAPABILITY_MSL_FRAGMENT: u32 = 2;
+    /// `W3DCapability`: this build has order-independent transparency
+    /// (`W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY`).
+    W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY: u32 = 4;
+
     /// `W3DLightKind`: a point light, shining in every direction.
     W3D_LIGHT_KIND_POINT: u32 = 0;
     /// `W3DLightKind`: a spot light, shining in a cone.
@@ -875,4 +884,5 @@ pub const ALL_ENUMS: &[&str] = &[
     "W3DNativeStage",
     "W3DRenderFeature",
     "W3DLightKind",
+    "W3DCapability",
 ];

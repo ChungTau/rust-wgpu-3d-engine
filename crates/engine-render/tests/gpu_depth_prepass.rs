@@ -1,8 +1,8 @@
 //! GPU tests of the depth prepass: it changes no pixel (with and without MSAA, with blended,
 //! alpha-cutout, non-writing, `<`-compared and custom-shader materials in the scene, none of which
 //! may take part),
-//! only eligible draws take part, it needs the setting and a depth buffer, and it follows setting
-//! changes and device recovery.
+//! only eligible draws take part, it needs the setting and a depth buffer, it follows setting
+//! changes and device recovery, and a depth mask occludes the same surfaces with and without it.
 
 mod common;
 
@@ -12,7 +12,8 @@ use common::*;
 use engine_render::prelude::*;
 use engine_render::shader::SHADER_PRELUDE;
 use engine_render::{
-    BlendMode, DepthCompare, OffscreenTarget, RenderSettings, RenderState, RenderStats,
+    AmbientOcclusion, BlendMode, DepthCompare, OffscreenTarget, RenderSettings, RenderState,
+    RenderStats,
 };
 
 const SIZE: u32 = 96;
@@ -279,4 +280,92 @@ fn the_prepass_follows_setting_changes_and_device_recovery() {
     let (again, stats) = render_stats(&mut engine);
     assert_eq!(stats.prepass_draw_calls, ELIGIBLE);
     assert_same(&first, &again, "recovered");
+}
+
+/// How the depth prepass runs in [`a_depth_mask_occludes_the_same_with_and_without_the_prepass`].
+#[derive(Clone, Copy, Debug)]
+enum Prepass {
+    Off,
+    /// [`RenderSettings::depth_prepass`].
+    Explicit,
+    /// Ambient occlusion, which runs the prepass for its depth.
+    ForAmbientOcclusion,
+}
+
+/// A green quad, a depth mask (a lit material without colour, so another
+/// pipeline) in front of its centre and a red quad in front of the mask
+/// covering only its right part; the mask is added first or last.
+fn masked_scene(engine: &mut Engine, mask_first: bool) {
+    let scene = engine.scene_mut();
+    scene.set_camera(ortho_camera());
+    scene.set_clear_color(Color::BLACK);
+    let mut mask = Material::lit(Color::WHITE);
+    mask.render_state.color_write = false;
+    let mask = (primitives::quad(Vec2::splat(0.5)), mask, Vec3::Z);
+    let others = [
+        (
+            primitives::quad(Vec2::splat(1.0)),
+            Material::unlit(Color::GREEN),
+            Vec3::ZERO,
+        ),
+        (
+            primitives::quad(Vec2::splat(1.0)),
+            Material::unlit(Color::RED),
+            Vec3::new(0.75, 0.0, 2.0),
+        ),
+    ];
+    let mut nodes = Vec::new();
+    if mask_first {
+        nodes.push(mask.clone());
+    }
+    nodes.extend(others);
+    if !mask_first {
+        nodes.push(mask);
+    }
+    for (mesh, material, at) in nodes {
+        add(engine, mesh, material, Mat4::from_translation(at));
+    }
+}
+
+#[test]
+fn a_depth_mask_occludes_the_same_with_and_without_the_prepass() {
+    for samples in [1, 4] {
+        let mut reference: Option<ImageData> = None;
+        for prepass in [
+            Prepass::Off,
+            Prepass::Explicit,
+            Prepass::ForAmbientOcclusion,
+        ] {
+            for mask_first in [true, false] {
+                let explicit = matches!(prepass, Prepass::Explicit);
+                let Some(mut engine) = engine_with(SIZE, SIZE, settings(samples, explicit)) else {
+                    return;
+                };
+                masked_scene(&mut engine, mask_first);
+                if matches!(prepass, Prepass::ForAmbientOcclusion) {
+                    assert!(engine
+                        .scene_mut()
+                        .set_ambient_occlusion(Some(AmbientOcclusion::default())));
+                }
+                let (image, stats) = render_stats(&mut engine);
+                let what = format!("{samples}x-{prepass:?}-mask-first-{mask_first}");
+                assert_eq!(stats.nodes_drawn, 3, "{what}");
+                assert_eq!(
+                    stats.prepass_draw_calls > 0,
+                    !matches!(prepass, Prepass::Off),
+                    "{what}"
+                );
+                // The mask hides the green quad's centre; the red quad in
+                // front of it shows; the green quad shows around the mask.
+                let centre = SIZE / 2;
+                assert_px(&image, centre, centre, [0, 0, 0], 1);
+                assert_px(&image, SIZE * 5 / 6, centre, [255, 0, 0], 1);
+                assert_px(&image, SIZE * 5 / 16, centre, [0, 255, 0], 1);
+                match &reference {
+                    None => reference = Some(image),
+                    Some(reference) => assert_same(reference, &image, &what),
+                }
+            }
+        }
+    }
 }

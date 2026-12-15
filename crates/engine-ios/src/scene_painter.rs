@@ -11,8 +11,8 @@ use crate::scene_client::{scene_channel, SceneClient, SceneHooks, SceneInbox, Sc
 use crate::time::Nanos;
 use crate::UploadSink;
 
-/// Commands applied per call of `wants_frame` or `encode`, so that a burst delays a frame by a
-/// bounded amount of work. What is left waits for the next call, and the frame after.
+/// Commands applied per call of `service`, `wants_frame` or `encode`, so that a burst delays a
+/// frame by a bounded amount of work. What is left waits for the next call, and the frame after.
 pub const COMMANDS_PER_CALL: usize = 4096;
 
 /// Bytes of dropped frames kept for later, by default, at most
@@ -34,8 +34,14 @@ pub const MAX_DEFERRED_BYTES: u64 = 256 << 20;
 /// [`SceneClient`]), a [`Renderer`] made with the first device, and two upload queues. Every call
 /// is made on the render thread:
 ///
-/// * [`wants_frame`](Painter::wants_frame) and [`encode`](Painter::encode) apply waiting
-///   commands, a bounded number per call, in the order they were sent;
+/// * [`service`](Painter::service), on every pass of the render thread whether or not the
+///   painter's view is attached, and [`wants_frame`](Painter::wants_frame) and
+///   [`encode`](Painter::encode) apply waiting commands, a bounded number per call, in the
+///   order they were sent;
+/// * `wants_frame` asks for a frame only if the commands changed what the last admitted frame
+///   drew (the scene's revision, the render settings or the frame hooks), or one was requested
+///   ([`SceneClient::request_frame`]): commands that leave everything as it was draw nothing,
+///   and count as drawn ([`SceneClient::is_idle`]);
 /// * `encode` builds the frame with [`Renderer::encode`], which records commands and stages
 ///   every write without touching a queue;
 /// * [`upload`](Painter::upload), inside the frame's admitted section, performs the staged
@@ -46,7 +52,13 @@ pub const MAX_DEFERRED_BYTES: u64 = 256 << 20;
 ///   re-creating everything would lose what was released after its upload;
 /// * [`device_lost`](Painter::device_lost) forgets every GPU object (dropping commits nothing)
 ///   and the deferred writes of the lost device; the next device gets the scene again from its
-///   CPU copies.
+///   CPU copies;
+/// * [`device_error`](Painter::device_error) queues the device's error for the UI thread
+///   ([`SceneClient::poll_error`]); the same error of `encode` in consecutive frames is queued
+///   once;
+/// * [`trim`](Painter::trim) also gives back the memory its upload queues keep beyond what they
+///   hold ([`UploadQueue::shrink_to_fit`]); it keeps the queues, and with them the batches of
+///   dropped frames.
 ///
 /// The painter publishes which of the client's commands the last admitted frame drew, so the UI
 /// thread can tell an idle scene ([`SceneClient::is_idle`]) without asking the render thread.
@@ -64,12 +76,17 @@ pub struct ScenePainter {
     uploads: UploadQueue,
     /// What dropped frames staged, written before the next admitted frame's own writes.
     deferred: UploadQueue,
-    /// The commands the frame last encoded covers, until it is admitted or dropped.
-    encoded: Option<u64>,
-    /// The commands covered by the last admitted frame.
+    /// What the frame last encoded covers, until it is admitted or dropped.
+    encoded: Option<Covered>,
+    /// The commands covered by the last admitted frame (or found to change nothing it drew).
     satisfied: u64,
-    /// A frame is owed whatever the commands: a new device.
+    /// The scene's revision that the last admitted frame drew.
+    drawn: u64,
+    /// A frame is owed whatever the scene's revision says: a new device, new frame hooks, new
+    /// render settings or a frame request.
     redraw: bool,
+    /// The last error of `encode`, queued once while it repeats.
+    encode_error: Option<String>,
     /// When the first frame began; the shaders' time counts from it.
     start: Option<Nanos>,
     /// The frame hooks, if any.
@@ -92,7 +109,9 @@ impl ScenePainter {
             deferred: UploadQueue::new(),
             encoded: None,
             satisfied: 0,
+            drawn: 0,
             redraw: true,
+            encode_error: None,
             start: None,
             hooks: None,
             deferred_limit: MAX_DEFERRED_BYTES,
@@ -162,10 +181,14 @@ impl ScenePainter {
         }
     }
 
-    /// Applies waiting commands, and takes the frame hooks and render settings they set.
-    fn apply(&mut self) {
-        self.inbox.apply(COMMANDS_PER_CALL);
+    /// Applies waiting commands, and takes the frame hooks, render settings and frame requests
+    /// they set. Returns how many it applied.
+    fn apply(&mut self) -> usize {
+        let applied = self.inbox.apply(COMMANDS_PER_CALL);
         if let Some(settings) = self.inbox.take_render_settings() {
+            if settings != self.settings {
+                self.redraw = true;
+            }
             self.settings = settings;
             if let Some(renderer) = &mut self.renderer {
                 renderer.set_settings(settings);
@@ -175,6 +198,33 @@ impl ScenePainter {
             // The hooks replaced are dropped here, on the render thread.
             self.hooks = hooks;
             self.redraw = true;
+        }
+        if self.inbox.take_frame_request() {
+            self.redraw = true;
+        }
+        applied
+    }
+
+    /// The frame last encoded is admitted: what it covers is drawn.
+    fn admitted(&mut self) {
+        self.reported_over_limit = false;
+        if let Some(Covered { covered, revision }) = self.encoded.take() {
+            self.satisfied = covered;
+            self.drawn = revision;
+            self.redraw = false;
+            self.inbox
+                .shared()
+                .satisfied
+                .store(covered, Ordering::Release);
+        }
+    }
+
+    /// Queues an error of `encode` for the UI thread, unless it is the one the last frame
+    /// queued: a failure that repeats every frame (a hook, a raw binding) is reported once.
+    fn report_encode_error(&mut self, message: String) {
+        if self.encode_error.as_ref() != Some(&message) {
+            self.inbox.report(message.clone());
+            self.encode_error = Some(message);
         }
     }
 
@@ -214,8 +264,30 @@ impl Painter for ScenePainter {
 
     fn wants_frame(&mut self) -> bool {
         self.apply();
-        let requested = self.inbox.shared().requested.load(Ordering::Acquire);
-        self.redraw || requested > self.satisfied
+        if self.redraw {
+            return true;
+        }
+        let shared = self.inbox.shared();
+        let requested = shared.requested.load(Ordering::Acquire);
+        if requested <= self.satisfied {
+            return false;
+        }
+        if self.inbox.scene().revision() != self.drawn {
+            // A change: drawn by a frame.
+            return true;
+        }
+        let received = self.inbox.received();
+        if received < requested {
+            // Commands not applied yet (still on their way, or more than one call applies):
+            // nothing to draw until they change the scene. A later pass applies them, woken by
+            // the sender's wake or soon after a backlog (`service`).
+            return false;
+        }
+        // Everything sent was applied and left the scene as the last admitted frame drew it
+        // (an equal value set again, for example): satisfied without a frame.
+        self.satisfied = received;
+        shared.satisfied.store(received, Ordering::Release);
+        false
     }
 
     fn encode(
@@ -264,6 +336,8 @@ impl Painter for ScenePainter {
             hooks,
             &mut self.uploads,
         );
+        // After the encode, which may change the scene (releasing CPU copies, for example).
+        let revision = self.inbox.scene().revision();
         self.inbox
             .shared()
             .frames_encoded
@@ -272,7 +346,8 @@ impl Painter for ScenePainter {
         match encoded {
             Ok(frame) => {
                 self.publish(&frame.stats);
-                self.encoded = Some(covered);
+                self.encoded = Some(Covered { covered, revision });
+                self.encode_error = None;
                 commands.extend(frame.commands);
                 Ok(())
             }
@@ -283,7 +358,7 @@ impl Painter for ScenePainter {
                     self.redraw = true;
                 }
                 let message = format!("encoding a frame: {error}");
-                self.inbox.report(message.clone());
+                self.report_encode_error(message.clone());
                 Err(PaintError(message))
             }
         }
@@ -300,12 +375,7 @@ impl Painter for ScenePainter {
         shared
             .deferred_bytes
             .fetch_add(deferred.bytes, Ordering::Relaxed);
-        self.reported_over_limit = false;
-        if let Some(covered) = self.encoded.take() {
-            self.satisfied = covered;
-            self.redraw = false;
-            shared.satisfied.store(covered, Ordering::Release);
-        }
+        self.admitted();
     }
 
     fn frame_dropped(&mut self) {
@@ -350,7 +420,30 @@ impl Painter for ScenePainter {
         if let Some(renderer) = &mut self.renderer {
             renderer.trim();
         }
+        // An upload queue keeps the capacity of the largest frame it staged: give back what
+        // it does not hold now. The queues are kept, not replaced: dropping one would discard
+        // the batches of dropped frames it carries, and the renderer would re-create everything
+        // they created or updated.
+        self.uploads.shrink_to_fit();
+        self.deferred.shrink_to_fit();
     }
+
+    fn service(&mut self) -> bool {
+        self.apply() >= COMMANDS_PER_CALL
+    }
+
+    fn device_error(&mut self, message: &str) {
+        self.inbox.report(format!(
+            "the GPU device reported an error and the host stopped drawing: {message}"
+        ));
+    }
+}
+
+/// What an encoded frame covers: the commands taken so far, and the scene's revision.
+#[derive(Clone, Copy, Debug)]
+struct Covered {
+    covered: u64,
+    revision: u64,
 }
 
 /// What a dropped frame does with the writes kept for later.
@@ -378,6 +471,217 @@ fn over_cap(retention: ResourceRetention, pending: u64, limit: u64) -> Deferred 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine_core::glam::Mat4;
+    use engine_core::{primitives, Color};
+    use engine_render::MeshUsage;
+
+    use crate::MaterialSpec;
+
+    fn painter() -> (ScenePainter, SceneClient) {
+        ScenePainter::new(ScenePainterConfig::default())
+    }
+
+    /// What an encoded frame that the host admitted leaves behind, without a device: the
+    /// bookkeeping of `encode_all` and `upload`.
+    fn draw(painter: &mut ScenePainter) {
+        painter.apply();
+        painter.encoded = Some(Covered {
+            covered: painter.inbox.received(),
+            revision: painter.inbox.scene().revision(),
+        });
+        painter.admitted();
+    }
+
+    #[test]
+    fn an_idempotent_command_needs_no_frame() {
+        let (mut painter, mut client) = painter();
+        assert!(painter.wants_frame(), "the first frame");
+        draw(&mut painter);
+        assert!(!painter.wants_frame());
+        assert!(client.is_idle());
+        let clear = painter.inbox().scene().clear_color();
+        client.set_clear_color(clear).unwrap();
+        assert!(!client.is_idle(), "sent, not yet looked at");
+        assert!(!painter.wants_frame(), "the same colour draws nothing");
+        assert!(client.is_idle(), "and counts as drawn");
+        client.set_clear_color(Color::rgb(0.5, 0.0, 0.0)).unwrap();
+        assert!(painter.wants_frame(), "a new colour draws");
+        assert!(painter.wants_frame(), "until a frame is admitted");
+        assert!(!client.is_idle());
+        draw(&mut painter);
+        assert!(!painter.wants_frame());
+        assert!(client.is_idle());
+    }
+
+    #[test]
+    fn commands_not_applied_yet_draw_nothing_until_they_change_something() {
+        let (mut painter, mut client) = painter();
+        draw(&mut painter);
+        // More than one call applies, all of them leaving the scene as drawn.
+        let clear = painter.inbox().scene().clear_color();
+        for _ in 0..COMMANDS_PER_CALL + 1 {
+            client.set_clear_color(clear).unwrap();
+        }
+        assert!(!painter.wants_frame(), "one left to apply, nothing changed");
+        assert!(!client.is_idle());
+        assert!(
+            !painter.wants_frame(),
+            "the rest applied: satisfied without a frame"
+        );
+        assert!(client.is_idle());
+        // A change among commands still waiting draws at once.
+        client.set_clear_color(Color::rgb(0.0, 0.0, 0.5)).unwrap();
+        for _ in 0..COMMANDS_PER_CALL {
+            client.set_clear_color(Color::rgb(0.0, 0.0, 0.5)).unwrap();
+        }
+        assert!(painter.wants_frame(), "a change applied");
+        draw(&mut painter);
+        assert!(!painter.wants_frame());
+        assert!(client.is_idle());
+    }
+
+    #[test]
+    fn an_equal_level_of_detail_needs_no_frame() {
+        let (mut painter, mut client) = painter();
+        let mesh = client
+            .create_mesh(primitives::cube(1.0), MeshUsage::Static)
+            .unwrap();
+        let coarse = client
+            .create_mesh(primitives::cube(0.5), MeshUsage::Static)
+            .unwrap();
+        let material = client
+            .create_material(MaterialSpec::lit(Color::RED))
+            .unwrap();
+        let node = client.create_node(mesh, material, Mat4::IDENTITY).unwrap();
+        let lod = || crate::LodSpec::new(vec![crate::LodLevelSpec::new(coarse, 10.0)]);
+        client.set_node_lod(node, Some(lod())).unwrap();
+        assert!(painter.wants_frame());
+        draw(&mut painter);
+        let revision = painter.inbox().scene().revision();
+        client.set_node_lod(node, Some(lod())).unwrap();
+        client.set_node_lod(node, Some(lod())).unwrap();
+        assert!(!painter.wants_frame(), "the same policy draws nothing");
+        assert_eq!(painter.inbox().scene().revision(), revision);
+        assert!(client.is_idle());
+        client.set_node_lod(node, None).unwrap();
+        assert!(painter.wants_frame(), "a change draws");
+        draw(&mut painter);
+        client.set_node_lod(node, None).unwrap();
+        assert!(!painter.wants_frame(), "cleared twice draws once");
+    }
+
+    #[test]
+    fn an_explicit_frame_request_still_draws() {
+        let (mut painter, mut client) = painter();
+        draw(&mut painter);
+        client.request_frame();
+        assert!(painter.wants_frame());
+        // A dropped frame satisfies nothing: the request stays.
+        painter.encoded = None;
+        assert!(painter.wants_frame());
+        draw(&mut painter);
+        assert!(!painter.wants_frame());
+        assert!(client.is_idle());
+    }
+
+    #[test]
+    fn equal_render_settings_need_no_frame_and_new_ones_do() {
+        let (mut painter, mut client) = painter();
+        draw(&mut painter);
+        let settings = painter.settings;
+        client.set_render_settings(settings).unwrap();
+        assert!(!painter.wants_frame());
+        let mut other = settings;
+        other.sample_count = if settings.sample_count == 1 { 4 } else { 1 };
+        client.set_render_settings(other).unwrap();
+        assert!(painter.wants_frame());
+    }
+
+    #[test]
+    fn a_change_dropped_with_its_frame_is_drawn_later() {
+        let (mut painter, mut client) = painter();
+        draw(&mut painter);
+        client.set_clear_color(Color::rgb(0.0, 0.5, 0.0)).unwrap();
+        assert!(painter.wants_frame());
+        // Encoded, then dropped: not admitted.
+        painter.encoded = Some(Covered {
+            covered: painter.inbox.received(),
+            revision: painter.inbox.scene().revision(),
+        });
+        painter.encoded = None;
+        assert!(painter.wants_frame(), "still owed");
+        assert!(!client.is_idle());
+    }
+
+    #[test]
+    fn service_applies_what_waits_without_a_frame() {
+        let (mut painter, mut client) = painter();
+        let mesh = client
+            .create_mesh(primitives::cube(1.0), MeshUsage::Static)
+            .unwrap();
+        let material = client
+            .create_material(MaterialSpec::lit(Color::RED))
+            .unwrap();
+        client.create_node(mesh, material, Mat4::IDENTITY).unwrap();
+        assert!(client.stats().queued_bytes > 0);
+        assert!(!painter.service(), "all of it in one call");
+        assert_eq!(painter.inbox().scene().node_count(), 1);
+        assert_eq!(client.stats().queued_bytes, 0);
+        assert!(!client.is_idle(), "applied is not drawn");
+        // More than one call applies: the render thread is told to look again.
+        for _ in 0..COMMANDS_PER_CALL + 1 {
+            client.set_clear_color(Color::BLACK).unwrap();
+        }
+        assert!(painter.service());
+        assert!(!painter.service());
+        assert_eq!(client.stats().queued_commands, 0);
+    }
+
+    #[test]
+    fn a_device_error_reaches_the_application() {
+        let (mut painter, client) = painter();
+        painter.device_error("Buffer is too small for @binding(0)");
+        let error = client.poll_error().unwrap();
+        assert!(
+            error.contains("Buffer is too small for @binding(0)"),
+            "{error}"
+        );
+        assert_eq!(client.poll_error(), None);
+    }
+
+    #[test]
+    fn the_same_encode_error_is_reported_once_while_it_repeats() {
+        let (mut painter, client) = painter();
+        for _ in 0..3 {
+            painter.report_encode_error("encoding a frame: a".to_owned());
+        }
+        painter.report_encode_error("encoding a frame: b".to_owned());
+        painter.report_encode_error("encoding a frame: a".to_owned());
+        let errors: Vec<String> = std::iter::from_fn(|| client.poll_error()).collect();
+        assert_eq!(
+            errors,
+            [
+                "encoding a frame: a",
+                "encoding a frame: b",
+                "encoding a frame: a"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_trim_keeps_the_upload_queues() {
+        let (mut painter, _client) = painter();
+        // Both queues used, both empty. Replacing the deferred queue would discard the batches
+        // of dropped frames it carries (see `engine_render::upload`).
+        let ScenePainter {
+            uploads, deferred, ..
+        } = &mut painter;
+        uploads.defer_into(deferred);
+        assert_eq!(painter.uploads.flush_count(), 1);
+        painter.trim();
+        assert_eq!(painter.uploads.flush_count(), 1, "the same queue, shrunk");
+        assert!(painter.uploads.is_empty() && painter.deferred.is_empty());
+    }
 
     #[test]
     fn over_cap_keeps_what_a_released_scene_cannot_upload_again() {

@@ -130,6 +130,8 @@ pub struct Engine {
     image_target: Option<OffscreenTarget>,
     /// With [`EngineConfig::gpu_timing`] on a device that can.
     timer: Option<GpuTimer>,
+    /// Successful [`Engine::recover_device`] calls.
+    device_generation: u64,
 }
 
 impl std::fmt::Debug for Engine {
@@ -137,6 +139,7 @@ impl std::fmt::Debug for Engine {
         f.debug_struct("Engine")
             .field("config", &self.config)
             .field("submissions", &self.submissions)
+            .field("device_generation", &self.device_generation)
             .field("renderer", &self.renderer)
             .finish_non_exhaustive()
     }
@@ -206,6 +209,7 @@ impl Engine {
             time: 0.0,
             image_target: None,
             timer,
+            device_generation: 0,
         };
         engine.apply_sample_count();
         Ok(engine)
@@ -731,8 +735,17 @@ impl Engine {
     /// Rebuilds the device after loss: requests a new adapter and device
     /// from the same instance, drops every GPU object of the renderer
     /// (re-created from the scene's CPU copies on the next frame),
-    /// reconfigures the surface and requests a frame. GPU objects owned by
-    /// hooks must be re-created by the application.
+    /// reconfigures the surface, requests a frame and, once it succeeded,
+    /// increments [`Engine::device_generation`].
+    ///
+    /// The GPU objects the application made on the old device are its own
+    /// to re-create: those of its hooks, and every
+    /// [`RawBindGroup`](crate::RawBindGroup) in the scene (replace it with
+    /// [`Scene::set_material`]; until then the scene keeps the old device's
+    /// objects alive). A frame that draws such a material fails validation
+    /// ([`RenderError::Validation`], nothing submitted); the material is
+    /// then reported and skipped until it changes, and the next frames draw
+    /// the rest (see [`Renderer::encode`]).
     pub fn recover_device(&mut self) -> Result<(), RenderError> {
         self.context
             .recreate_device(self.surface.as_ref().map(RenderSurface::surface))?;
@@ -760,7 +773,17 @@ impl Engine {
         self.apply_sample_count();
         self.rendered_revision = None;
         self.scheduler.request_frame();
+        self.device_generation += 1;
         Ok(())
+    }
+
+    /// How many times [`Engine::recover_device`] has rebuilt the device: 0
+    /// for the device the engine was created with. GPU objects the
+    /// application made (raw bind groups, hook resources) belong to the
+    /// generation they were made in; compare it to know when to re-create
+    /// them.
+    pub fn device_generation(&self) -> u64 {
+        self.device_generation
     }
 
     /// Takes the renderer's recorded errors plus the device's uncaptured

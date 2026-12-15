@@ -54,6 +54,14 @@ pub struct RenderSettings {
     /// depth tested and written with `<=` and without an alpha cutoff take
     /// part; the others are drawn by the main pass alone, as before. Needs
     /// a depth buffer.
+    ///
+    /// Depth masks (opaque materials that write depth but no colour, see
+    /// [`RenderState::color_write`](crate::RenderState::color_write)) are
+    /// drawn before every other opaque draw, with or without the prepass,
+    /// so they hide the same surfaces either way. Apart from that the order
+    /// of opaque draws is not defined: an opaque material whose depth
+    /// compare is not `Less` or `LessEqual` depends on it, and with the
+    /// prepass it is tested against the complete opaque depth.
     pub depth_prepass: bool,
     /// Tests every instance of the depth prepass's nodes against the view
     /// and a hierarchical depth buffer on the GPU, and draws only the

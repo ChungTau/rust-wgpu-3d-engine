@@ -8,10 +8,10 @@ use std::sync::Arc;
 
 use engine_render::{
     BufferHandle, LightHandle, Lod, LodLevel, Material, MaterialHandle, MeshHandle, Node,
-    NodeHandle, RenderSettings, Scene, ShaderHandle, TextureHandle,
+    NodeHandle, RenderSettings, Scene, SceneError, ShaderHandle, TextureHandle,
 };
 
-use super::shared::Shared;
+use super::shared::{Queued, Shared};
 use super::{
     BufferId, LightId, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId, SceneCommand, SceneHooks,
     ShaderId, TextureId, MAX_QUEUED_ERRORS,
@@ -27,7 +27,7 @@ fn stale<H>(make: fn(u32, u32) -> H) -> H {
 #[derive(Debug)]
 pub struct SceneInbox {
     pub(super) scene: Scene,
-    pub(super) receiver: Receiver<SceneCommand>,
+    pub(super) receiver: Receiver<Queued>,
     pub(super) shared: Arc<Shared>,
     pub(super) meshes: HashMap<MeshId, MeshHandle>,
     pub(super) textures: HashMap<TextureId, TextureHandle>,
@@ -38,6 +38,9 @@ pub struct SceneInbox {
     pub(super) lights: HashMap<LightId, LightHandle>,
     /// Commands taken from the channel.
     pub(super) received: u64,
+    /// A frame request ([`SceneCommand::RequestFrame`]) was applied since the painter last
+    /// asked.
+    pub(super) frame_requested: bool,
     /// Errors not yet handed to the UI thread.
     pub(super) backlog: Vec<String>,
     /// Frame hooks applied but not yet taken by the painter (`Some(None)`: removed).
@@ -53,10 +56,10 @@ impl SceneInbox {
         let mut applied = 0;
         while applied < limit {
             match self.receiver.try_recv() {
-                Ok(command) => {
+                Ok(queued) => {
                     self.received += 1;
                     applied += 1;
-                    self.apply_one(command);
+                    self.apply_one(queued.open());
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
@@ -74,6 +77,14 @@ impl SceneInbox {
     /// removed them, `None` if they changed nothing.
     pub fn take_frame_hooks(&mut self) -> Option<Option<SceneHooks>> {
         self.hooks.take()
+    }
+
+    /// Whether a frame request ([`SceneClient::request_frame`]) was applied since the last
+    /// call. A request is drawn even if nothing changed.
+    ///
+    /// [`SceneClient::request_frame`]: super::SceneClient::request_frame
+    pub fn take_frame_request(&mut self) -> bool {
+        std::mem::take(&mut self.frame_requested)
     }
 
     /// The render settings that the commands applied since the last call set, if any (the
@@ -310,24 +321,26 @@ impl SceneInbox {
                     Err(error) => Err(failed("creating a material", &error)),
                 }
             }
+            // The setters compare: an equal value leaves the scene's revision alone, so the
+            // painter draws no frame for it.
             SceneCommand::SetMaterialColor { id, color } => {
                 let handle = material(self, id);
-                match self.scene.material_mut(handle) {
-                    Some(material) => {
-                        material.set_base_color(color);
-                        Ok(())
+                match self.scene.set_material_color(handle, color) {
+                    Ok(_) => Ok(()),
+                    Err(SceneError::StaleHandle) => {
+                        Err("setting a material colour: no such material".to_owned())
                     }
-                    None => Err("setting a material colour: no such material".to_owned()),
+                    Err(error) => Err(failed("setting a material colour", &error)),
                 }
             }
             SceneCommand::SetMaterialParams { id, params } => {
                 let handle = material(self, id);
-                match self.scene.material_mut(handle) {
-                    Some(material) => {
-                        material.params = params;
-                        Ok(())
+                match self.scene.set_material_params(handle, params) {
+                    Ok(_) => Ok(()),
+                    Err(SceneError::StaleHandle) => {
+                        Err("setting material parameters: no such material".to_owned())
                     }
-                    None => Err("setting material parameters: no such material".to_owned()),
+                    Err(error) => Err(failed("setting material parameters", &error)),
                 }
             }
             SceneCommand::DestroyMaterial(id) => {
@@ -355,29 +368,34 @@ impl SceneInbox {
                     .map(|_| ())
                     .map_err(|error| failed("moving a node", &error))
             }
-            SceneCommand::SetNodeTint { id, tint } => self.edit_node(node(self, id), |node| {
-                node.tint = tint;
-            }),
+            SceneCommand::SetNodeTint { id, tint } => {
+                let handle = node(self, id);
+                node_set(self.scene.set_node_tint(handle, tint))
+            }
             SceneCommand::SetNodeVisible { id, visible } => {
-                self.edit_node(node(self, id), |node| node.visible = visible)
+                let handle = node(self, id);
+                node_set(self.scene.set_node_visible(handle, visible))
             }
             SceneCommand::SetNodeMaterial {
                 id,
                 material: material_id,
             } => {
-                let material = material(self, material_id);
-                self.edit_node(node(self, id), |node| node.material = material)
+                let (handle, material) = (node(self, id), material(self, material_id));
+                node_set(self.scene.set_node_material(handle, material))
             }
             SceneCommand::SetNodeInstances { id, instances } => {
-                self.edit_node(node(self, id), |node| node.instances = instances)
+                // Replaced instances are freed here, on the render thread.
+                let handle = node(self, id);
+                node_set(self.scene.set_node_instances(handle, instances))
             }
             SceneCommand::SetNodeImmediates { id, immediates } => {
-                self.edit_node(node(self, id), |node| node.immediates = immediates)
+                let handle = node(self, id);
+                node_set(self.scene.set_node_immediates(handle, immediates))
             }
             SceneCommand::SetNodeLod { id, lod } => match lod.map(|spec| self.lod(&spec)) {
                 Some(Err(message)) => Err(message),
-                Some(Ok(lod)) => self.edit_node(node(self, id), |node| node.lod = Some(lod)),
-                None => self.edit_node(node(self, id), |node| node.lod = None),
+                Some(Ok(lod)) => self.set_node_lod(node(self, id), Some(lod)),
+                None => self.set_node_lod(node(self, id), None),
             },
             SceneCommand::DestroyNode(id) => {
                 let handle = self.nodes.remove(&id);
@@ -431,7 +449,10 @@ impl SceneInbox {
                 self.settings = Some(settings);
                 Ok(())
             }
-            SceneCommand::RequestFrame => Ok(()),
+            SceneCommand::RequestFrame => {
+                self.frame_requested = true;
+                Ok(())
+            }
             SceneCommand::SetFrameHooks(hooks) => {
                 self.hooks = Some(hooks);
                 Ok(())
@@ -439,6 +460,15 @@ impl SceneInbox {
         };
         if let Err(message) = result {
             self.report(message);
+        }
+    }
+
+    /// Sets a node's level of detail, changing the scene's revision only if the policy differs
+    /// (like the scene's own node setters): an equal policy sent again draws nothing.
+    fn set_node_lod(&mut self, handle: NodeHandle, lod: Option<Lod>) -> Result<(), String> {
+        match self.scene.node(handle) {
+            Some(node) if node.lod == lod => Ok(()),
+            _ => self.edit_node(handle, |node| node.lod = lod),
         }
     }
 
@@ -454,5 +484,24 @@ impl SceneInbox {
             }
             None => Err("editing a node: no such node".to_owned()),
         }
+    }
+}
+
+/// The result of a node setter as the inbox reports it.
+fn node_set(set: Result<bool, SceneError>) -> Result<(), String> {
+    match set {
+        Ok(_) => Ok(()),
+        Err(SceneError::StaleHandle) => Err("editing a node: no such node".to_owned()),
+        Err(error) => Err(format!("editing a node: {error}")),
+    }
+}
+
+impl Drop for SceneInbox {
+    /// What still waits in the channel is dropped with the inbox, on this thread, and no longer
+    /// counts against the client's queue limit. A command sent while the inbox drops is dropped
+    /// with the channel, or refused, and its count undone either way ([`Queued`]).
+    fn drop(&mut self) {
+        // Each envelope taken is dropped at once, which undoes its count.
+        while self.receiver.try_recv().is_ok() {}
     }
 }

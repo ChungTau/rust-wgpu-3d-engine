@@ -16,6 +16,11 @@ protocol TickTarget: AnyObject {
 /// (iOS). Every scene change is applied asynchronously, in order, by the render thread before it
 /// encodes the next frame; problems found there are read with ``drainErrors()``.
 ///
+/// Changes that carry data (meshes, vertices, textures, storage buffers and writes to them,
+/// shaders, instances, immediate data) throw ``EngineError/Code-swift.enum/refused`` when the
+/// changes waiting for the render thread would pass 512 MiB with them. Nothing changed: try again
+/// later, once the render thread has applied what waits (it starts with the first view shown).
+///
 /// All members run on the main actor, because the C ABI requires the UI thread. Releasing the
 /// last reference destroys the engine and every resource it owns. If a surface of the engine is
 /// still being retired at that moment, the destruction waits for the retirement.

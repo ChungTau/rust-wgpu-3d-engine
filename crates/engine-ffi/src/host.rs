@@ -338,15 +338,18 @@ pub unsafe extern "C" fn w3d_host_diagnostics(out: *mut W3DDiagnostics) -> W3DSt
 }
 
 /// The host clock in nanoseconds: monotonic, the time base of every `*_ns` field. Any thread.
+/// It has no status: it runs inside a fallback guard and would answer 0 rather than unwind.
 #[no_mangle]
 pub extern "C" fn w3d_host_now_ns() -> u64 {
-    #[cfg(target_vendor = "apple")]
-    {
-        engine_ios::now().get()
-    }
-    #[cfg(not(target_vendor = "apple"))]
-    {
-        use engine_ios::Clock;
-        engine_ios::MonotonicClock.now().get()
-    }
+    crate::library::or_fallback(0, || {
+        #[cfg(target_vendor = "apple")]
+        {
+            engine_ios::now().get()
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            use engine_ios::Clock;
+            engine_ios::MonotonicClock.now().get()
+        }
+    })
 }

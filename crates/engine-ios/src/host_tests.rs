@@ -445,6 +445,32 @@ fn every_tick_phase_change_and_detach_wakes_the_render_thread() {
 }
 
 #[test]
+fn a_wake_sets_no_frame_request() {
+    let mut rig = Rig::active();
+    rig.tick(50);
+    assert!(woken());
+    // An on-demand tick asks for nothing; the request of a continuous one is taken here.
+    let _ = rig.mail.take_request();
+    rig.ui.wake();
+    assert!(woken(), "woken");
+    assert!(!rig.mail.take_request(), "a wake is not a frame request");
+    rig.ui.request_frame();
+    assert!(woken());
+    assert!(rig.mail.take_request(), "the host's own request");
+    // A change: on demand only a wake, continuous (painters are not asked) a frame.
+    rig.ui.set_render_mode(crate::RenderMode::OnDemand);
+    assert!(woken());
+    rig.ui.changed();
+    assert!(woken());
+    assert!(!rig.mail.take_request(), "the painter decides");
+    rig.ui.set_render_mode(crate::RenderMode::Continuous);
+    assert!(woken());
+    rig.ui.changed();
+    assert!(woken());
+    assert!(rig.mail.take_request(), "continuous: a frame");
+}
+
+#[test]
 fn a_memory_warning_asks_for_a_trim_and_a_frame() {
     let rig = Rig::active();
     rig.ui.memory_warning();

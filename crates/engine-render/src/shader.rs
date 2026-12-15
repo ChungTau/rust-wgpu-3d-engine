@@ -78,6 +78,22 @@ pub struct ShaderVertexInput {
     pub components: u32,
 }
 
+/// One `@group(2)` binding that a material shader's entry points use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StorageBinding {
+    /// The `@binding(n)`.
+    pub binding: u32,
+    /// The fewest bytes a buffer bound there must have, as wgpu computes
+    /// it: the size of the declared type, with one element for a
+    /// runtime-sized array (so a struct ending in one counts its fixed
+    /// members and one element). 0 for a binding that is not a buffer.
+    pub min_size: u64,
+    /// Whether the binding is a `var<storage, read>` buffer, the only kind
+    /// that [`Material::with_buffer`](crate::Material::with_buffer) can
+    /// fill. Raw bind groups may bind anything.
+    pub read_only_storage: bool,
+}
+
 /// What the engine learned about a material shader by reflection.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShaderInfo {
@@ -94,6 +110,10 @@ pub struct ShaderInfo {
     pub params_size: Option<u32>,
     /// `true` if the shader declares any `@group(2)` binding.
     pub uses_group2: bool,
+    /// The `@group(2)` bindings that the vertex or fragment entry point
+    /// actually uses, sorted by binding. A binding that is declared but
+    /// never used is not listed, and nothing checks what is bound there.
+    pub storage_bindings: Vec<StorageBinding>,
     /// Size in bytes of the shader's immediate data block
     /// (`var<immediate>`), rounded up to a multiple of 4, if it declares
     /// one. Filled per draw from [`Node::immediates`](crate::Node::immediates).
@@ -208,7 +228,7 @@ fn input_kind(inner: &naga::TypeInner) -> Option<(InputKind, u32)> {
 
 /// Validates a material shader and checks it against the engine interface.
 pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, ShaderError> {
-    let module = validate_wgsl(name, source)?;
+    let (module, analysis) = validate_wgsl_with_info(name, source)?;
     let missing = |stage: &str| ShaderError::MissingEntryPoint {
         name: name.to_owned(),
         stage: stage.to_owned(),
@@ -252,12 +272,26 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
     }
     vertex_inputs.sort_by_key(|i| i.location);
 
+    // What the two entry points use, by global variable.
+    let entry_index = |entry: &naga::EntryPoint| {
+        module
+            .entry_points
+            .iter()
+            .position(|e| e.stage == entry.stage && e.name == entry.name)
+    };
+    let used_by: Vec<&naga::valid::FunctionInfo> = [Some(vertex), fragment]
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry_index(entry).map(|i| analysis.get_entry_point(i)))
+        .collect();
+
     // Resource bindings.
     let gctx = module.to_ctx();
     let mut params_size = None;
     let mut uses_group2 = false;
+    let mut storage_bindings = Vec::new();
     let mut immediate_size = None;
-    for (_, var) in module.global_variables.iter() {
+    for (handle, var) in module.global_variables.iter() {
         if var.space == naga::AddressSpace::Immediate {
             let size = module.types[var.ty].inner.size(gctx).next_multiple_of(4);
             if size > MAX_IMMEDIATE_SIZE {
@@ -336,7 +370,12 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
                     ))
                 }
             },
-            2 => uses_group2 = true,
+            2 => {
+                uses_group2 = true;
+                if used_by.iter().any(|info| !info[handle].is_empty()) {
+                    storage_bindings.push(group2_binding(name, &at, index, var, inner, gctx)?);
+                }
+            }
             3 => {
                 let ok = match index {
                     0 => matches!(
@@ -435,7 +474,44 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
         vertex_inputs,
         params_size,
         uses_group2,
+        storage_bindings: {
+            storage_bindings.sort_by_key(|b: &StorageBinding| b.binding);
+            storage_bindings
+        },
         immediate_size,
+    })
+}
+
+/// What a `@group(2)` binding at `index` (written `at`) needs from the
+/// resource bound there.
+fn group2_binding(
+    name: &str,
+    at: &str,
+    index: u32,
+    var: &naga::GlobalVariable,
+    inner: &naga::TypeInner,
+    gctx: naga::proc::GlobalCtx<'_>,
+) -> Result<StorageBinding, ShaderError> {
+    let buffer = matches!(
+        var.space,
+        naga::AddressSpace::Storage { .. } | naga::AddressSpace::Uniform
+    );
+    let min_size = if buffer {
+        inner
+            .try_size(gctx)
+            .map(u64::from)
+            .ok_or_else(|| interface(name, format!("{at}: the buffer type is too large")))?
+    } else {
+        0
+    };
+    let read_only_storage = matches!(
+        var.space,
+        naga::AddressSpace::Storage { access } if !access.contains(naga::StorageAccess::STORE)
+    );
+    Ok(StorageBinding {
+        binding: index,
+        min_size,
+        read_only_storage,
     })
 }
 
@@ -490,10 +566,18 @@ impl ValidatedShader {
     ///
     /// # Safety
     ///
-    /// Nothing checks the MSL. The caller guarantees that it compiles, that
-    /// `fs_main` matches the WGSL vertex outputs and the engine's resource
-    /// slots, and that it does not read or write out of bounds. A wrong
-    /// shader can produce garbage, GPU errors or device loss.
+    /// Nothing checks the MSL; it runs as native GPU code.
+    ///
+    /// - **Compile failure is not a safety violation.** MSL that Metal does
+    ///   not compile is reported ([`ShaderError::Device`]) and the shader's
+    ///   materials are skipped.
+    /// - **The caller guarantees** that `fs_main` matches the WGSL vertex
+    ///   outputs and the engine's resource slots, that every resource access
+    ///   stays within what is bound, and that the source is trusted (as
+    ///   trusted as native GPU code the application runs itself).
+    ///
+    /// Breaking those guarantees can produce garbage, GPU errors, device
+    /// loss, or reads and writes of memory outside the bound resources.
     ///
     /// Requires the `experimental-metal` feature; outside the semver
     /// guarantees.
@@ -659,6 +743,9 @@ mod tests {
         let locs: Vec<u32> = pbr.vertex_inputs.iter().map(|i| i.location).collect();
         assert_eq!(locs, vec![0, 1, 2, 3, 4, 11, 12, 13, 14, 15]);
         assert!(!pbr.uses_group2);
+        // Only the built-in shaders have the OIT fragment entries (`fs_oit*`), which the
+        // storage-binding reflection does not look at: none of them may declare group 2.
+        assert!(!unlit.uses_group2);
     }
 
     #[test]
@@ -928,6 +1015,61 @@ mod tests {
                 return vec4<f32>(imm.x);
             }}"
         )
+    }
+
+    #[test]
+    fn group2_storage_sizes_are_reflected() {
+        let source = "
+            struct Tail { scale: vec4<f32>, items: array<vec2<f32>> }
+            @group(2) @binding(0) var<storage, read> tint: array<vec4<f32>, 4>;
+            @group(2) @binding(1) var<storage, read> open: array<vec4<f32>>;
+            @group(2) @binding(2) var<storage, read> unused: array<vec4<f32>, 64>;
+            @group(2) @binding(3) var<storage, read> tail: Tail;
+            @group(2) @binding(4) var<uniform> block: vec4<f32>;
+            @vertex fn vs_main(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> {
+                return vec4<f32>(p, 1.0) * open[1].x;
+            }
+            @fragment fn fs_main() -> @location(0) vec4<f32> {
+                return tint[0] + tail.scale * tail.items[2].x + block;
+            }";
+        let info = reflect_material_shader("storage", source).unwrap();
+        assert!(info.uses_group2);
+        let shape: Vec<(u32, u64, bool)> = info
+            .storage_bindings
+            .iter()
+            .map(|b| (b.binding, b.min_size, b.read_only_storage))
+            .collect();
+        // A fixed array: its size; a runtime array: one element; a struct
+        // ending in one: its fixed part and one element; the unused binding
+        // is not listed; a uniform is a buffer but not read-only storage.
+        assert_eq!(
+            shape,
+            [(0, 64, true), (1, 16, true), (3, 32, true), (4, 16, false)]
+        );
+        let none = reflect_material_shader(
+            "plain",
+            "@vertex fn vs_main(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> {
+                return vec4<f32>(p, 1.0);
+            }",
+        )
+        .unwrap();
+        assert!(none.storage_bindings.is_empty() && !none.uses_group2);
+        let writable = reflect_material_shader(
+            "writable",
+            "@group(2) @binding(0) var<storage, read_write> data: array<u32, 2>;
+            @vertex fn vs_main(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> {
+                return vec4<f32>(p, f32(data[0]));
+            }",
+        )
+        .unwrap();
+        assert_eq!(
+            writable.storage_bindings,
+            [StorageBinding {
+                binding: 0,
+                min_size: 8,
+                read_only_storage: false
+            }]
+        );
     }
 
     #[test]

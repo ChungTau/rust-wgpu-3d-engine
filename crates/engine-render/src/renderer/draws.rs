@@ -187,7 +187,11 @@ impl Renderer {
                 let centre = view * centre;
                 draw_list::blended_key(-centre.z, pipeline)
             } else {
-                draw_list::opaque_key(pipeline, material_index, mesh_index)
+                // A depth mask (depth written, no colour) occludes the other
+                // opaque draws: it is drawn before all of them.
+                let state = &gpu.state;
+                let mask = state.depth_write && !state.color_write;
+                draw_list::opaque_key(pipeline, material_index, mesh_index, mask)
             };
             draws.push(DrawItem {
                 key,

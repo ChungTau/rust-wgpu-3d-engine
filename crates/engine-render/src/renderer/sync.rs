@@ -15,7 +15,7 @@ use crate::scene::{EnvironmentSource, ResourceRetention, Scene, ShaderEntry};
 use crate::scope;
 use crate::shader::{device_immediate_size, MSL_FRAGMENT_ENTRY};
 use crate::texture::texture_format;
-use crate::upload::{MeshPart, UploadQueue};
+use crate::upload::{MeshPart, Source, UploadQueue};
 
 impl Renderer {
     pub(super) fn sync_resources(
@@ -35,6 +35,10 @@ impl Renderer {
             // The baked environment's key is a texture slot of the old
             // scene: bake again from this one.
             self.environment = None;
+            // Levels of detail are kept per node slot: the previous scene's
+            // levels would steer this one's hysteresis (and its shadows).
+            self.lod_levels.clear();
+            self.quarantine.clear();
             self.synced_revision = 0;
             self.synced_removal_epoch = 0;
             self.synced_scene = Some(scene.id());
@@ -70,6 +74,7 @@ impl Renderer {
             }
             _ => None,
         };
+        let (scene_id, serial) = (scene.id(), self.batch_serial);
         for (index, generation, entry) in scene.textures.iter_mut() {
             let current = lookup(&self.mirrors.textures, index, generation, |m| m.generation);
             if current.is_some_and(|m| m.revision == entry.revision) {
@@ -101,7 +106,16 @@ impl Renderer {
                 uploads.stage_level(&texture, &levels, level);
             }
             if release && environment != Some((index, generation)) {
-                entry.levels = None;
+                // The batch keeps the copy until it is committed.
+                if let (Some(batch), Some(levels)) = (&self.pending, entry.levels.take()) {
+                    batch.ticket.keep(Source::Texture {
+                        scene: scene_id,
+                        index,
+                        generation,
+                        revision: entry.revision,
+                        levels,
+                    });
+                }
             }
             let sampler = {
                 let desc = info.options.sampler.normalized();
@@ -115,6 +129,7 @@ impl Renderer {
                 generation,
                 revision: entry.revision,
                 epoch: self.next_epoch,
+                created_batch: serial,
                 view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
                 sampler,
             });
@@ -127,6 +142,7 @@ impl Renderer {
         scene: &mut Scene,
         uploads: &mut UploadQueue,
     ) {
+        let serial = self.batch_serial;
         for (index, generation, entry) in scene.buffers.iter_mut() {
             let mirror = slot(&mut self.mirrors.buffers, index);
             match mirror {
@@ -141,6 +157,7 @@ impl Renderer {
                             (end - start) as usize,
                         );
                         m.write_revision = entry.write_revision;
+                        m.patched_batch = serial;
                     }
                 }
                 _ => {
@@ -158,6 +175,8 @@ impl Renderer {
                         revision: entry.revision,
                         write_revision: entry.write_revision,
                         epoch: self.next_epoch,
+                        created_batch: serial,
+                        patched_batch: 0,
                         buffer,
                     });
                 }
@@ -230,6 +249,7 @@ impl Renderer {
         uploads: &mut UploadQueue,
         release: bool,
     ) {
+        let (scene_id, serial) = (scene.id(), self.batch_serial);
         for (index, generation, entry) in scene.meshes.iter_mut() {
             let existing = lookup(&self.mirrors.meshes, index, generation, |m| m.generation);
             let up_to_date = existing.is_some_and(|m| m.revision == entry.revision);
@@ -262,6 +282,7 @@ impl Renderer {
                     }
                 }
                 m.vertex_revision = entry.vertex_revision;
+                m.patched_batch = serial;
                 continue;
             }
             let Some(data) = entry.data.clone() else {
@@ -312,12 +333,24 @@ impl Renderer {
             entry.dirty = None;
             entry.patches.clear();
             if release {
-                entry.data = None;
+                // The batch keeps the copy until it is committed.
+                if let (Some(batch), Some(data)) = (&self.pending, entry.data.take()) {
+                    batch.ticket.keep(Source::Mesh {
+                        scene: scene_id,
+                        index,
+                        generation,
+                        revision: entry.revision,
+                        vertex_revision: entry.vertex_revision,
+                        data,
+                    });
+                }
             }
             *slot(&mut self.mirrors.meshes, index) = Some(MeshMirror {
                 generation,
                 revision: entry.revision,
                 vertex_revision: entry.vertex_revision,
+                created_batch: serial,
+                patched_batch: 0,
                 vertex,
                 index: index_buffer,
                 element_count: data.element_count() as u32,

@@ -278,6 +278,16 @@ pub trait Ledger {
     /// missing. One whose completed handler failed never will: it makes the answer `Missing`.
     fn finished(&mut self, generation: u64) -> Finished;
 
+    /// Why the ledger is incomplete for good, as far as is known now, if it is: a buffer may exist
+    /// without a record, or a committed buffer's end can never be learned. Once `Some`, it stays
+    /// `Some`. The barrier then admits nothing and closes out no epoch: without a complete
+    /// ledger there is no proof that the GPU finished anything (see [`MissingReason`]).
+    ///
+    /// Looks at nothing new: a buffer whose commit was not yet seen counts from the next look.
+    /// Every implementation must answer: there is deliberately no default, which would claim a
+    /// complete ledger.
+    fn missing(&self) -> Option<MissingReason>;
+
     /// Counters and times, for diagnostics only.
     fn diagnostics(&mut self) -> LedgerDiagnostics;
 }
@@ -655,6 +665,10 @@ pub mod fake {
             }
         }
 
+        fn missing(&self) -> Option<MissingReason> {
+            Ledger::missing(&*self.records()).or(self.missing)
+        }
+
         fn diagnostics(&mut self) -> LedgerDiagnostics {
             let mut diagnostics = self.records().diagnostics();
             diagnostics.missing = diagnostics.missing.or(self.missing);
@@ -689,6 +703,9 @@ pub mod fake {
         }
         fn finished(&mut self, generation: u64) -> Finished {
             self.borrow_mut().finished(generation)
+        }
+        fn missing(&self) -> Option<MissingReason> {
+            self.borrow().missing()
         }
         fn diagnostics(&mut self) -> LedgerDiagnostics {
             self.borrow_mut().diagnostics()
@@ -751,6 +768,19 @@ pub mod fake {
             assert_eq!(fake.finished(1), Finished::Missing(MissingReason::Unseen));
             assert!(!fake.snapshot(1).complete);
             assert_eq!(fake.diagnostics().missing, Some(MissingReason::Unseen));
+            assert_eq!(fake.missing(), Some(MissingReason::Unseen));
+        }
+
+        #[test]
+        fn what_the_records_find_missing_is_missing_through_the_trait() {
+            let fake = Rc::new(RefCell::new(Fake::default()));
+            fake.borrow_mut().create();
+            assert_eq!(fake.missing(), None);
+            fake.borrow().forward(0);
+            assert_eq!(fake.missing(), Some(MissingReason::Forwarded));
+            // The records' own reason comes first.
+            fake.borrow_mut().missing = Some(MissingReason::Presents);
+            assert_eq!(fake.missing(), Some(MissingReason::Forwarded));
         }
     }
 }

@@ -8,9 +8,11 @@ use crate::handle::MeshHandle;
 use crate::scene::{MeshUsage, Scene};
 use crate::Node;
 
-/// The level chosen for each node slot this frame: `(generation, level)`,
-/// `None` for slots whose node has no [`Lod`](crate::Lod).
-pub(super) type LodLevels = Vec<Option<(u32, u16)>>;
+/// The level chosen for each node slot this frame: `(generation, stamp of
+/// the node's [`Lod`](crate::Lod), level)`, `None` for slots whose node has
+/// no `Lod`. Cleared when the renderer moves to another scene, whose slots
+/// and generations are unrelated.
+pub(super) type LodLevels = Vec<Option<(u32, u64, u16)>>;
 
 /// Where a node's distance to the camera is measured from: the centre of
 /// its own mesh's bounds under its transform, or its origin when those are
@@ -28,7 +30,7 @@ fn centre(scene: &Scene, node: &Node) -> Vec3 {
 impl Renderer {
     /// Picks the frame's level of every node with levels of detail, from
     /// the previous frame's level (for the hysteresis) where the slot still
-    /// holds the same node.
+    /// holds the same node with the same levels.
     pub(super) fn select_lods(&mut self, scene: &Scene) {
         let camera = scene.camera().position();
         let bias = scene.lod_bias();
@@ -42,12 +44,13 @@ impl Renderer {
                 levels[slot] = None;
                 continue;
             };
+            let stamp = lod.stamp();
             let previous = levels[slot]
-                .filter(|(g, _)| *g == generation)
-                .map(|(_, level)| usize::from(level));
+                .filter(|(g, s, _)| *g == generation && *s == stamp)
+                .map(|(_, _, level)| usize::from(level));
             let distance = camera.distance(centre(scene, node)) / bias;
             let level = lod.select(distance, previous);
-            levels[slot] = Some((generation, level.min(usize::from(u16::MAX)) as u16));
+            levels[slot] = Some((generation, stamp, level.min(usize::from(u16::MAX)) as u16));
         }
     }
 }
@@ -65,7 +68,7 @@ pub(super) fn node_mesh(levels: &LodLevels, index: u32, node: &Node) -> Option<(
         .get(index as usize)
         .copied()
         .flatten()
-        .map_or(0, |(_, level)| level);
+        .map_or(0, |(_, _, level)| level);
     if lod.is_culled(usize::from(level)) {
         return None;
     }

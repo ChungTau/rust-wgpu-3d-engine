@@ -1034,6 +1034,55 @@ fn a_handler_panic_is_judged_at_the_proof() {
     }
 }
 
+/// What admission and close-out ask: known at once, before anything else finished, and for good.
+#[test]
+fn the_ledger_is_incomplete_as_soon_as_a_committed_buffers_completed_handler_failed() {
+    let live = |rig: &Rig| Ledger::missing(&rig.records);
+    // The completed one's panic, in an open epoch.
+    let mut rig = Rig::open();
+    rig.frame(1, 1, 1);
+    assert_eq!(live(&rig), None);
+    rig.panic(2);
+    assert_eq!(live(&rig), Some(M::Handler));
+    assert_eq!(rig.records.missing(), None, "the proof waits for the rest");
+    assert_eq!(rig.records.finished(1), Finished::Waiting);
+    rig.finish_but(2, 1.0);
+    rig.set(2.0);
+    assert_eq!(rig.records.finished(1), Finished::Missing(M::Handler));
+    assert_eq!(live(&rig), Some(M::Handler), "it stays");
+    // A completed handler that read neither Completed nor Error.
+    for status in NOT_ENQUEUED..COMPLETED {
+        let mut rig = Rig::open();
+        rig.upload(1, 1);
+        rig.completed(2, 1.0, status);
+        rig.made[2].0.status.set(COMMITTED);
+        assert_eq!(live(&rig), Some(M::Handler), "status {status}");
+    }
+    // The scheduled one's panic is not: its completed handler is still waited for.
+    let mut rig = Rig::open();
+    rig.frame(1, 1, 1);
+    rig.made[2].1.scheduled_panicked();
+    assert_eq!(live(&rig), None);
+    rig.finish(1.0);
+    rig.set(2.0);
+    assert_eq!(rig.records.finished(1), Finished::Completed);
+    assert_eq!(live(&rig), None);
+}
+
+#[test]
+fn the_ledger_is_incomplete_whenever_a_device_is() {
+    for (reason, raise) in RAISES {
+        let mut rig = Rig::open();
+        rig.frame(1, 1, 1);
+        rig.open_device(SectionKind::Rebuild, 2, 2);
+        assert_eq!(Ledger::missing(&rig.records), None);
+        // On the parked device too.
+        raise(&rig.counters[0]);
+        assert_eq!(Ledger::missing(&rig.records), Some(reason));
+        assert!(!rig.snapshot(1.0, 1).complete);
+    }
+}
+
 #[test]
 fn a_record_of_the_generation_that_is_not_committed_taints() {
     let mut rig = Rig::open();

@@ -5,6 +5,16 @@
 //! and is rejected by all lookups (never a panic, never a different
 //! resource). Generations start at 1, so [`to_bits`](MeshHandle::to_bits)
 //! never returns 0 and 0 can serve as an "invalid id" in foreign APIs.
+//!
+//! # Handles are scene-local
+//!
+//! A handle names a slot of the [`Scene`](crate::Scene) that issued it and
+//! nothing else: every scene numbers its slots from the same start, so a
+//! handle of one scene used with another is not detected — it can refer to
+//! a different, live resource of that scene. Applications with several
+//! scenes keep each handle with its scene, or carry it as a [`Scoped`]
+//! handle ([`Scene::scoped`](crate::Scene::scoped)), which
+//! [`Scene::resolve`](crate::Scene::resolve) refuses in any other scene.
 
 macro_rules! define_handle {
     ($(#[$meta:meta])* $name:ident) => {
@@ -17,7 +27,8 @@ macro_rules! define_handle {
 
         impl $name {
             /// Builds a handle from its raw parts. A handle that was never
-            /// returned by the scene is simply stale.
+            /// returned by the scene is simply stale. The parts say nothing
+            /// about the scene: see [Handles are scene-local](crate::Scoped#handles-are-scene-local).
             #[inline]
             pub const fn from_raw_parts(index: u32, generation: u32) -> Self {
                 Self { index, generation }
@@ -42,7 +53,8 @@ macro_rules! define_handle {
                 ((self.generation as u64) << 32) | self.index as u64
             }
 
-            /// Unpacks a handle produced by [`Self::to_bits`].
+            /// Unpacks a handle produced by [`Self::to_bits`] (of the same
+            /// scene: the bits do not say which).
             #[inline]
             pub const fn from_bits(bits: u64) -> Self {
                 Self {
@@ -97,6 +109,58 @@ impl ShaderHandle {
     #[inline]
     pub const fn is_builtin(self) -> bool {
         self.index <= 2 && self.generation == 1
+    }
+}
+
+/// A handle together with the identity of the [`Scene`](crate::Scene) that
+/// issued it, made by [`Scene::scoped`](crate::Scene::scoped).
+/// [`Scene::resolve`](crate::Scene::resolve) gives the handle back only in
+/// that scene, and [`SceneError::ForeignHandle`](crate::SceneError::ForeignHandle)
+/// in any other (a plain handle cannot tell; see
+/// [Handles are scene-local](crate::Scoped#handles-are-scene-local)).
+///
+/// The scene identity is process-wide and never reused; it is not part of
+/// a handle's [`to_bits`](MeshHandle::to_bits) form.
+///
+/// # Handles are scene-local
+///
+/// A plain handle ([`MeshHandle`], [`MaterialHandle`], …) names a slot of
+/// the scene that issued it and nothing else: every scene numbers its slots
+/// from the same start, so a handle of one scene used with another is not
+/// detected — it can refer to a different, live resource of that scene
+/// rather than fail with [`SceneError::StaleHandle`](crate::SceneError::StaleHandle).
+/// Applications with several scenes keep each handle with its scene, or
+/// carry it as a `Scoped` handle.
+///
+/// ```
+/// use engine_render::{Material, Scene, SceneError};
+/// use engine_render::engine_core::Color;
+///
+/// let (mut a, b) = (Scene::new(), Scene::new());
+/// let red = a.add_material(Material::unlit(Color::RED)).unwrap();
+/// let scoped = a.scoped(red);
+/// assert_eq!(a.resolve(scoped), Ok(red));
+/// assert_eq!(b.resolve(scoped), Err(SceneError::ForeignHandle));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Scoped<H> {
+    scene: u64,
+    handle: H,
+}
+
+impl<H: Copy> Scoped<H> {
+    pub(crate) fn new(scene: u64, handle: H) -> Self {
+        Self { scene, handle }
+    }
+
+    pub(crate) fn scene(&self) -> u64 {
+        self.scene
+    }
+
+    /// The handle, without the check of
+    /// [`Scene::resolve`](crate::Scene::resolve).
+    pub fn handle(&self) -> H {
+        self.handle
     }
 }
 

@@ -16,12 +16,15 @@ Prepares release VERSION (MAJOR.MINOR.PATCH, equal to [workspace.package] versio
 Cargo.toml):
 
   1. builds build/WGPU3DEngineFFI.xcframework.zip and build/THIRD-PARTY-LICENSES.txt
-     (tools/build/build-xcframework.sh --release --zip);
-  2. computes the archive's checksum (swift package compute-checksum);
-  3. rewrites the block between `// BEGIN binary-target` and `// END binary-target` in
+     (tools/build/build-xcframework.sh --release --zip: unstripped archives, checked by
+     tools/build/link-matrix.sh before they are zipped);
+  2. unzips the archive into a temporary directory and runs tools/build/link-matrix.sh on
+     that copy, the bytes that will be published;
+  3. computes the archive's checksum (swift package compute-checksum);
+  4. rewrites the block between `// BEGIN binary-target` and `// END binary-target` in
      Package.swift to download the archive from the GitHub release vVERSION;
-  4. checks that the rewritten manifest parses and has exactly that URL and checksum;
-  5. writes release notes to build/release-notes-vVERSION.md and prints the git and gh
+  5. checks that the rewritten manifest parses and has exactly that URL and checksum;
+  6. writes release notes to build/release-notes-vVERSION.md and prints the git and gh
      commands that publish the release, for the maintainer to review and run.
 
 It never commits, tags, pushes or calls gh. The release commit is meant to live only on the
@@ -36,7 +39,7 @@ Options:
                    prepared release) and exit.
   -h, --help       Show this help.
 
-Requires git, swift, python3 and what tools/build/build-xcframework.sh requires.
+Requires git, swift, python3, unzip and what tools/build/build-xcframework.sh requires.
 EOF
 }
 
@@ -76,7 +79,7 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
-for tool in git python3; do
+for tool in git python3 unzip; do
     command -v "$tool" >/dev/null 2>&1 || { echo "error: $tool is required" >&2; exit 1; }
 done
 
@@ -178,8 +181,10 @@ if [[ "$branch" != "main" ]]; then
 fi
 
 # ---------------------------------------------------------------------------------------------
-# Build and checksum
+# Build, link matrix and checksum
 
+# Unstripped: the default. A stripped archive fails to link into C and C++ apps (see
+# tools/build/link-matrix.sh); the build runs the link matrix before it zips.
 "$root/tools/build/build-xcframework.sh" --release --zip
 
 archive="build/$name.xcframework.zip"
@@ -187,6 +192,12 @@ licenses="build/THIRD-PARTY-LICENSES.txt"
 for file in "$archive" "$licenses"; do
     [[ -f "$root/$file" ]] || { echo "error: the build did not produce $file" >&2; exit 1; }
 done
+
+# Once more on what is published: the XCFramework as it comes out of the archive.
+mkdir "$work/unzipped"
+unzip -q "$root/$archive" -d "$work/unzipped"
+"$root/tools/build/link-matrix.sh" --xcframework "$work/unzipped/$name.xcframework"
+
 checksum="$(swift package compute-checksum "$root/$archive")"
 if ! [[ "$checksum" =~ ^[0-9a-f]{64}$ ]]; then
     echo "error: unexpected checksum: $checksum" >&2

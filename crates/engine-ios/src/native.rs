@@ -125,8 +125,8 @@ impl Current {
 /// textures, each borrowed until the next call or the end of [`NativeMetal::encode`].
 ///
 /// Each of [`render`](Self::render), [`compute`](Self::compute) and [`blit`](Self::blit) ends the
-/// encoder handed out before; the last one is ended when `encode` returns. Never call
-/// `endEncoding` on them.
+/// encoder handed out before; the last one is ended when `encode` returns, with an error too, and
+/// when the pass is dropped, so also when `encode` panics. Never call `endEncoding` on them.
 pub struct NativePass<'a> {
     buffer: &'a ProtocolObject<dyn MTLCommandBuffer>,
     scene_color: &'a ProtocolObject<dyn MTLTexture>,
@@ -140,6 +140,15 @@ impl std::fmt::Debug for NativePass<'_> {
         f.debug_struct("NativePass")
             .field("info", &self.info)
             .finish_non_exhaustive()
+    }
+}
+
+/// Ends the encoder still open: on the normal path it was ended already (ending is idempotent);
+/// when [`NativeMetal::encode`] unwinds, this is what ends it, so Metal never sees an encoder
+/// released while active.
+impl Drop for NativePass<'_> {
+    fn drop(&mut self) {
+        self.end_current();
     }
 }
 
@@ -162,6 +171,7 @@ impl NativePass<'_> {
         self.output
     }
 
+    /// Ends the encoder handed out last, if any. Idempotent.
     fn end_current(&mut self) {
         if let Some(current) = self.current.take() {
             current.end();
@@ -230,7 +240,9 @@ pub unsafe trait NativeMetal: Send + 'static {
     /// The device is gone: forget every object created on it.
     fn device_lost(&mut self);
 
-    /// Encodes `stage`. An error drops the whole frame and removes the hooks.
+    /// Encodes `stage`. An error drops the whole frame and removes the hooks. A panic is a bug, not a
+    /// way to fail a stage: the pass's open encoder is ended while unwinding, and under the host
+    /// the render thread catches the panic and poisons the host, as for any painter panic.
     fn encode(&mut self, stage: FrameStage, pass: &mut NativePass<'_>) -> Result<(), String>;
 
     /// The frame last encoded was dropped: none of its stages will run. Effects on the CPU, such
@@ -349,6 +361,7 @@ impl<N: NativeMetal> FrameHooks for NativeMetalHooks<N> {
                     info,
                     current: None,
                 };
+                // If `encode` panics, dropping `pass` while unwinding ends its open encoder.
                 let encoded = native.encode(stage, &mut pass);
                 pass.end_current();
                 // The contract, as far as it can be checked: nothing enqueued the buffer.

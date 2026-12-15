@@ -99,7 +99,8 @@ pub use engine::{Engine, EngineConfig, FrameOutcome, SkipReason};
 pub use engine_core::{FramePacing, FrameScheduler, RenderMode};
 pub use error::{GpuError, RenderError, SceneError, ShaderError};
 pub use handle::{
-    BufferHandle, LightHandle, MaterialHandle, MeshHandle, NodeHandle, ShaderHandle, TextureHandle,
+    BufferHandle, LightHandle, MaterialHandle, MeshHandle, NodeHandle, Scoped, ShaderHandle,
+    TextureHandle,
 };
 pub use hooks::{FrameContext, FrameHooks, FrameStage, FrameStages, NoHooks};
 pub use material::{

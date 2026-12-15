@@ -45,6 +45,8 @@ impl From<ClientError> for Failure {
             ClientError::InvalidArgument(_) => W3D_STATUS_INVALID_ARGUMENT,
             ClientError::InvalidData(_) => W3D_STATUS_INVALID_DATA,
             ClientError::Shader(_) => W3D_STATUS_SHADER_ERROR,
+            // Recoverable: the render thread has not applied enough of what waits yet.
+            ClientError::Busy { .. } => W3D_STATUS_REFUSED,
         };
         fail(status, error.to_string())
     }
