@@ -125,9 +125,9 @@ impl Device {
         self.device.destroy();
     }
 
-    /// One command buffer, in the frame's section.
-    pub(crate) fn submit_frame(&self, _: &Section<'_>, commands: wgpu::CommandBuffer) {
-        self.queue.submit([commands]);
+    /// The frame's command buffers, in order, by one submit in the frame's section.
+    pub(crate) fn submit_frame(&self, _: &Section<'_>, commands: Vec<wgpu::CommandBuffer>) {
+        self.queue.submit(commands);
     }
 
     /// The paired present of the frame's section.

@@ -25,9 +25,11 @@ use engine_ios::{
     Painter, PainterId, Phase, RenderMode, SceneClient, ScenePainter, ScenePainterConfig,
     SceneStats, State, Status, Ticked, UploadSink, View,
 };
-use engine_render::{MeshUsage, TextureOptions};
+use engine_ios::{NativeDevice, NativeMetal, NativeMetalHooks, NativePass};
+use engine_render::{FrameStage, FrameStages, MeshUsage, TextureOptions};
 use objc2::msg_send;
 use objc2::rc::Retained;
+use objc2_metal::{MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction};
 use objc2_quartz_core::CAMetalLayer;
 
 const SETTLE_NS: u64 = 50_000_000;
@@ -119,7 +121,16 @@ impl Painter for Held {
         device: &wgpu::Device,
         target: &PaintTarget<'_>,
     ) -> Result<wgpu::CommandBuffer, PaintError> {
-        let encoded = self.inner.encode(device, target);
+        self.inner.encode(device, target)
+    }
+
+    fn encode_all(
+        &mut self,
+        device: &wgpu::Device,
+        target: &PaintTarget<'_>,
+        commands: &mut Vec<wgpu::CommandBuffer>,
+    ) -> Result<(), PaintError> {
+        let encoded = self.inner.encode_all(device, target, commands);
         if self.armed.swap(false, Ordering::AcqRel) {
             // Encoded and not yet admitted: the UI thread closes the gate meanwhile.
             let _ = self.held.send(());
@@ -138,6 +149,69 @@ impl Painter for Held {
 
     fn trim(&mut self) {
         self.inner.trim();
+    }
+}
+
+/// What the native stages saw, from the render thread.
+#[derive(Default)]
+struct NativeCounts {
+    ready: AtomicU64,
+    lost: AtomicU64,
+    encoded: AtomicU64,
+    dropped: AtomicU64,
+}
+
+/// Native Metal work in every stage: an empty compute encoder before the main pass, a render
+/// pass that loads and stores the scene after it, and an empty blit encoder at the end. It draws
+/// nothing; what matters is that its command buffers go through the observer and the gate. With
+/// `fail`, every stage fails.
+struct Native {
+    counts: Arc<NativeCounts>,
+    fail: bool,
+}
+
+// SAFETY: it encodes only into the encoders it is given and keeps nothing.
+unsafe impl NativeMetal for Native {
+    fn stages(&mut self) -> FrameStages {
+        FrameStages::ALL
+    }
+
+    fn device_ready(&mut self, _: &NativeDevice<'_>) {
+        self.counts.ready.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn device_lost(&mut self) {
+        self.counts.lost.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn encode(&mut self, stage: FrameStage, pass: &mut NativePass<'_>) -> Result<(), String> {
+        self.counts.encoded.fetch_add(1, Ordering::Relaxed);
+        if self.fail {
+            return Err("a native stage failed on purpose".into());
+        }
+        match stage {
+            FrameStage::BeforeMainPass => {
+                pass.compute().ok_or("no compute encoder")?;
+            }
+            FrameStage::AfterMainPass => {
+                let descriptor = MTLRenderPassDescriptor::new();
+                // SAFETY: index 0 is a colour attachment of every render pass descriptor.
+                let attachment =
+                    unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+                attachment.setTexture(Some(pass.scene_color()));
+                attachment.setLoadAction(MTLLoadAction::Load);
+                attachment.setStoreAction(MTLStoreAction::Store);
+                pass.render(&descriptor).ok_or("no render encoder")?;
+            }
+            FrameStage::AfterFrame => {
+                pass.blit().ok_or("no blit encoder")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn frame_dropped(&mut self) {
+        self.counts.dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -488,6 +562,31 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
     let scene_buffers = buffers_per_frame(&mut app, 30);
     println!("command buffers per frame: triangle {triangle_buffers:.2}, scene {scene_buffers:.2}");
 
+    // 12b. Native Metal stages: their command buffers are made by the observed queue during the
+    // encode, and committed by the frame's one submit inside its section.
+    let native = Arc::new(NativeCounts::default());
+    client.set_frame_hooks(Some(Box::new(NativeMetalHooks::new(Native {
+        counts: Arc::clone(&native),
+        fail: false,
+    }))));
+    let before = status().presented;
+    app.until("native stages", |s| {
+        s.presented >= before + 5 && native.encoded.load(Ordering::Relaxed) >= 15
+    });
+    assert_eq!(native.ready.load(Ordering::Relaxed), 1);
+    let native_buffers = buffers_per_frame(&mut app, 30);
+    println!("command buffers per frame with native stages: {native_buffers:.2}");
+    assert!(native_buffers >= scene_buffers + 4.0, "{native_buffers}");
+    // Room for one more section is more than a frame makes.
+    assert!(
+        native_buffers < engine_ios::records::ROOM as f64,
+        "{native_buffers}"
+    );
+    let d = app.diagnostics();
+    assert_eq!((d.ledger.unseen, d.ledger.forwarded), (0, 0));
+    assert_eq!(d.ledger.commits_outside_sections, 0);
+    assert_eq!(client.poll_error(), None);
+
     // 13. On demand: an idle scene commits nothing; a transform draws exactly one frame.
     set_render_mode(RenderMode::OnDemand);
     app.idle(15);
@@ -649,6 +748,31 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
     assert_eq!(gpu_counts(&stats)[..4], realised[..4], "{stats:?}");
     assert_eq!(stats.draw_calls, 2);
     assert_eq!(client.poll_error(), None);
+    // The native stages were told of the dropped frame (step 17) and of the new device.
+    assert!(native.dropped.load(Ordering::Relaxed) >= 1);
+    assert_eq!(native.lost.load(Ordering::Relaxed), 1);
+    assert_eq!(native.ready.load(Ordering::Relaxed), 2);
+
+    // 18b. A failing native stage drops its frame, is removed and reported; the frames that
+    // follow draw without it, and the dropped frame's buffers were let go, not left behind.
+    let failing = Arc::new(NativeCounts::default());
+    client.set_frame_hooks(Some(Box::new(NativeMetalHooks::new(Native {
+        counts: Arc::clone(&failing),
+        fail: true,
+    }))));
+    let dropped_before = app.diagnostics().ledger.frames_dropped;
+    let before = status().presented;
+    let mut reported = None;
+    app.until("the failing hooks removed", |s| {
+        reported = reported.take().or_else(|| client.poll_error());
+        reported.is_some() && s.presented >= before + 3
+    });
+    let message = reported.unwrap();
+    assert!(message.contains("failed on purpose"), "{message}");
+    assert_eq!(failing.encoded.load(Ordering::Relaxed), 1, "not retried");
+    assert_eq!(failing.dropped.load(Ordering::Relaxed), 0, "removed before");
+    assert_eq!(app.diagnostics().ledger.frames_dropped, dropped_before + 1);
+    client.set_frame_hooks(None);
 
     // 19. The triangle again, on the rebuilt device.
     detach(rebuilt.handle);

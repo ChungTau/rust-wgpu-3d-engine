@@ -87,8 +87,8 @@ Shader inputs that a mesh does not provide read constant defaults supplied by an
    - (re)create the transient MSAA, depth and optional intermediate attachments if the size, format or sample count changed;
    - build the draw list from visible nodes, resolving pipelines (cached; created on first use); sort and merge it (opaque by pipeline, material, mesh; blended back to front, after the opaque draws);
    - stage the instance records for all draws in one buffer, and the frame globals;
-   - run `FrameHooks::before_main_pass`, the main render pass, then `FrameHooks::after_main_pass`.
-5. `UploadQueue::flush`, `queue.submit`, present. If encoding failed, discard the staged writes.
+   - run `FrameHooks::before_main_pass`, the main render pass, then `FrameHooks::after_main_pass`; each [frame stage](custom-rendering.md#frame-stages) the hooks name is recorded into a command encoder of its own, splitting the frame into several command buffers.
+5. `UploadQueue::flush`, one `queue.submit` of the frame's command buffers in order, present. If encoding failed, discard the staged writes.
 6. Report `FrameOutcome::Rendered(RenderStats)` or `Skipped(SkipReason)`. `RenderStats` includes the CPU time of `encode` (`encode_time`) and of the flush and submit (`submit_time`). It is distinct from `engine_core::FrameStats`, the scheduler's statistics.
 
 Headless engines render into an internal `OffscreenTarget` instead of a surface. `Engine::render_to(&target)` and `render_to_image` render immediately, ignoring the scheduler, at the engine's scene time (`Engine::time`, set with `set_time` or by the last rendered `render_frame`). `render_to_image` keeps its target and reuses it for later calls of the same size. Without a surface nothing presents frames, so every headless submission is followed by one non-blocking device poll; `Engine::maintain` does the same on request.
@@ -118,7 +118,7 @@ The guarantees and what an application must do in return are in [resource-lifecy
 
 ### Painters and the scene painter
 
-What the host draws comes from a `Painter` registered from any thread. It encodes one command buffer per frame; the render thread submits it inside an admitted section. The painter's writes go through an `UploadSink` that exists only inside that section, and it never sees submit, present or poll. `ScenePainter` is the standard painter: it owns a `Scene` and a `Renderer` and draws them.
+What the host draws comes from a `Painter` registered from any thread. It encodes each frame's command buffers (usually one; one more per side of each frame stage); the render thread submits them with one submit inside an admitted section, or drops them all. The painter's writes go through an `UploadSink` that exists only inside that section, and it never sees submit, present or poll. `ScenePainter` is the standard painter: it owns a `Scene` and a `Renderer` and draws them.
 
 Scenes are edited from the UI thread through a `SceneClient`. The client allocates the id of every resource itself (so a creation returns at once), validates meshes, images, materials and WGSL on the calling thread (so those errors are synchronous), and sends one command per change over an unbounded channel. The render thread applies the commands in order, a bounded number per call. Errors that can only be found there are queued for the UI thread.
 
@@ -144,7 +144,8 @@ Using the ABI directly, and the Swift package built on it, are described in [swi
 | `VertexSemantic::Custom` attributes | Per-vertex data the engine does not interpret (locations 5..=10). |
 | Application storage buffers (`Scene::add_buffer`, `Material::with_buffer`) | Read-only data tables in `@group(2)`, rewritten from the CPU or written by compute. |
 | `RawBindGroup` | A complete application-built `@group(2)`. |
-| `FrameHooks` | Code that runs inside the frame's encoder before and after the main pass. Installed hooks are reachable by type (`Engine::hooks`, `hooks_mut`, `take_hooks`). |
+| `FrameHooks` | Code that runs inside the frame's encoder before and after the main pass, and frame stages recorded into encoders of their own. Installed hooks are reachable by type (`Engine::hooks`, `hooks_mut`, `take_hooks`). |
+| `NativeMetal` (Apple host, experimental) | Metal encoded into frame stages with encoders the engine creates, ends and submits; never a command buffer, queue or drawable. |
 | `FullscreenPass` | Post-processing: a fullscreen triangle with your fragment shader. The pass owns the sRGB output encoding and caches pipelines per output format. |
 | `ComputeTask` | Compute dispatches from hooks. |
 | `ModelLoader` trait | Loaders for other model formats; the output is plain `ModelData`. |

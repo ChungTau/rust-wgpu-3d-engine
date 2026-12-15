@@ -246,6 +246,13 @@ pub enum RenderError {
     ResourceUnavailable(String),
     /// Reading back pixels failed.
     Readback(String),
+    /// A [`FrameHooks`](crate::FrameHooks) stage failed, or hooks that
+    /// record stages were given to
+    /// [`Renderer::encode`](crate::Renderer::encode), which makes one
+    /// command buffer only (use
+    /// [`Renderer::encode_frame`](crate::Renderer::encode_frame)). The frame
+    /// is not produced.
+    Hook(String),
 }
 
 impl fmt::Display for RenderError {
@@ -268,6 +275,7 @@ impl fmt::Display for RenderError {
             RenderError::Validation(msg) => write!(f, "GPU validation error: {msg}"),
             RenderError::ResourceUnavailable(msg) => write!(f, "resource unavailable: {msg}"),
             RenderError::Readback(msg) => write!(f, "readback failed: {msg}"),
+            RenderError::Hook(msg) => write!(f, "frame hook failed: {msg}"),
         }
     }
 }

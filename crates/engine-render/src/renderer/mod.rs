@@ -24,7 +24,7 @@ use crate::texture::SamplerDesc;
 #[cfg(doc)]
 use crate::upload::UploadQueue;
 
-pub use encode::{needs_manual_srgb, EncodedFrame};
+pub use encode::{needs_manual_srgb, EncodedFrame, EncodedFrames};
 pub(crate) use mirrors::Mirrors;
 pub use settings::RenderSettings;
 pub use stats::{RenderStats, ResourceCounts};

@@ -274,8 +274,9 @@ extension Engine {
     /// `[[user(locN)]]` after the WGSL vertex outputs at `@location(N)`. Fragment resources:
     /// `buffer(0)` frame globals, `buffer(1)` material parameters, `texture(i)` and `sampler(i)`
     /// material texture `i`, `buffer(2 + i)` storage buffer `i`; if the WGSL declares
-    /// `var<immediate>`, its block is `buffer(0)` and the buffers above move up by one. MSL errors are not thrown here: they arrive later as render errors, and the
-    /// material's nodes are skipped. A wrong shader can produce garbage or GPU errors.
+    /// `var<immediate>`, its block is `buffer(0)` and the buffers above move up by one. MSL
+    /// errors are not thrown here: they arrive later as render errors, and the material's nodes
+    /// are skipped. A wrong shader can produce garbage or GPU errors.
     public func makeShader(wgsl: String, mslFragment: String, name: String? = nil) throws -> Shader {
         var source = wgsl
         var msl = mslFragment

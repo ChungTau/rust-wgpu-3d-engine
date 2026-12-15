@@ -274,6 +274,13 @@ constants! {
     W3D_CULL_MODE_NONE: u32 = 1;
     /// `W3DCullMode`: front faces culled.
     W3D_CULL_MODE_FRONT: u32 = 2;
+
+    /// `W3DNativeStage`: before the main pass.
+    W3D_NATIVE_STAGE_BEFORE_MAIN_PASS: u32 = 1;
+    /// `W3DNativeStage`: after the main pass and its MSAA resolve.
+    W3D_NATIVE_STAGE_AFTER_MAIN_PASS: u32 = 2;
+    /// `W3DNativeStage`: at the end of the frame.
+    W3D_NATIVE_STAGE_AFTER_FRAME: u32 = 4;
 }
 
 /// Process-wide host settings.
@@ -595,6 +602,86 @@ pub struct W3DMaterialDesc {
     pub reserved: [u8; 6],
 }
 
+/// The Metal device, as native hooks are told of it (experimental). Filled in by the library.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct W3DNativeDeviceInfo {
+    /// `id<MTLDevice>`, borrowed for the call.
+    pub device: *mut c_void,
+    /// The `MTLPixelFormat` of the scene colour texture.
+    pub scene_color_format: u64,
+    /// The `MTLPixelFormat` of the output texture.
+    pub output_format: u64,
+    /// The highest `MTLGPUFamilyAppleN` supported (0: none).
+    pub apple_gpu_family: u32,
+    /// Tile shaders and imageblocks are available.
+    pub tile_shaders: bool,
+    /// The process runs in the iOS simulator.
+    pub simulator: bool,
+    /// Zero.
+    pub reserved: [u8; 2],
+}
+
+/// One stage of one frame, as native hooks see it (experimental). Filled in by the library.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct W3DNativeFrameInfo {
+    /// A `W3DNativeStage`.
+    pub stage: u32,
+    /// Output width in pixels.
+    pub width: u32,
+    /// Output height in pixels.
+    pub height: u32,
+    /// The scene time, in seconds.
+    pub time_seconds: f32,
+    /// Frames encoded before this one.
+    pub frame_index: u64,
+    /// The camera's view matrix, column-major.
+    pub view: [f32; 16],
+    /// The camera's projection matrix, column-major (depth 0..1).
+    pub projection: [f32; 16],
+    /// `id<MTLTexture>` the main pass renders into, borrowed for the call.
+    pub scene_color: *mut c_void,
+    /// `id<MTLTexture>` of the frame's output, borrowed for the call.
+    pub output: *mut c_void,
+}
+
+/// The stages a native hook encodes this frame: a mask of `W3DNativeStage` values.
+pub type W3DNativeStagesFn = Option<unsafe extern "C" fn(context: *mut c_void) -> u32>;
+/// A device is ready, or the frame's pixel formats changed.
+pub type W3DNativeDeviceReadyFn =
+    Option<unsafe extern "C" fn(context: *mut c_void, info: *const W3DNativeDeviceInfo)>;
+/// Encodes one stage into `pass`; false drops the frame and removes the hooks.
+pub type W3DNativeEncodeFn = Option<
+    unsafe extern "C" fn(
+        context: *mut c_void,
+        frame: *const W3DNativeFrameInfo,
+        pass: *mut c_void,
+    ) -> bool,
+>;
+/// A notification with the hooks' context only.
+pub type W3DNativeContextFn = Option<unsafe extern "C" fn(context: *mut c_void)>;
+
+/// Native Metal hooks (experimental). Filled in by the caller; copied by the library.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct W3DNativeHooks {
+    /// Passed to every function.
+    pub context: *mut c_void,
+    /// Required.
+    pub stages: W3DNativeStagesFn,
+    /// May be null.
+    pub device_ready: W3DNativeDeviceReadyFn,
+    /// May be null.
+    pub device_lost: W3DNativeContextFn,
+    /// Required.
+    pub encode: W3DNativeEncodeFn,
+    /// May be null.
+    pub frame_dropped: W3DNativeContextFn,
+    /// May be null. Called once, after the last other call.
+    pub release: W3DNativeContextFn,
+}
+
 /// One instance of an instanced node.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -661,6 +748,16 @@ layouts! {
         params_len, disable_depth_test, disable_depth_write, reserved,
     }
     W3DInstance { transform, tint }
+    W3DNativeDeviceInfo {
+        device, scene_color_format, output_format, apple_gpu_family, tile_shaders, simulator,
+        reserved,
+    }
+    W3DNativeFrameInfo {
+        stage, width, height, time_seconds, frame_index, view, projection, scene_color, output,
+    }
+    W3DNativeHooks {
+        context, stages, device_ready, device_lost, encode, frame_dropped, release,
+    }
 }
 
 /// The names of the header's enumeration types; each is 32 bits wide.
@@ -685,4 +782,5 @@ pub const ALL_ENUMS: &[&str] = &[
     "W3DMaterialKind",
     "W3DBlendMode",
     "W3DCullMode",
+    "W3DNativeStage",
 ];

@@ -308,13 +308,13 @@ fn the_list_is_nearly_full_before_it_is_full_and_gives_none_up() {
 }
 
 #[test]
-fn the_list_is_nearly_full_at_241() {
+fn the_list_is_nearly_full_at_225() {
     let mut rig = Rig::new();
     rig.counters.push(Arc::default());
     rig.records.add_device(Arc::clone(&rig.counters[0]));
     for listed in 1..=256 {
         rig.create("");
-        assert_eq!(rig.records.nearly_full(), listed >= 241, "{listed}");
+        assert_eq!(rig.records.nearly_full(), listed >= 225, "{listed}");
     }
 }
 

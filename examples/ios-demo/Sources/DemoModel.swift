@@ -10,6 +10,8 @@ final class DemoModel: ObservableObject {
     let options: LaunchOptions
     let engine: Engine?
     private(set) var scene: DemoScene?
+    /// Native Metal work drawn into every frame (experimental).
+    private(set) var nativeOverlay: NativeOverlay?
     private(set) var log: DiagnosticsLog?
 
     /// The engine view is in the hierarchy.
@@ -45,6 +47,9 @@ final class DemoModel: ObservableObject {
             let engine = try Engine(configuration: EngineConfiguration(sampleCount: 4))
             created = engine
             scene = try DemoScene(engine: engine)
+            let overlay = NativeOverlay()
+            try engine.setNativeHooks(overlay)
+            nativeOverlay = overlay
         } catch {
             setupError = "\(error)"
         }

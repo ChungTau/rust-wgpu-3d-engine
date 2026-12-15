@@ -389,6 +389,11 @@ pub trait FrameHooks: Any {
     fn intermediate_format(&self) -> Option<wgpu::TextureFormat> { None }
     fn before_main_pass(&mut self, ctx: &mut FrameContext<'_>) {}
     fn after_main_pass(&mut self, ctx: &mut FrameContext<'_>) {}
+    // Stages: see "Frame stages" below.
+    fn stages(&mut self) -> FrameStages { FrameStages::NONE }
+    fn encode_stage(&mut self, stage: FrameStage, ctx: &mut FrameContext<'_>) -> Result<(), String> { Ok(()) }
+    fn frame_dropped(&mut self) {}
+    fn device_lost(&mut self) {}
 }
 ```
 
@@ -417,6 +422,196 @@ Rules:
   ```
 
 - **Device loss** drops the renderer's GPU objects but not yours; objects owned by hooks must be recreated by the application.
+
+### Frame stages
+
+`before_main_pass` and `after_main_pass` record into the frame's one command encoder. Some work cannot share an encoder with wgpu's own commands: wgpu forbids raw (`as_hal_mut`) encoding on an encoder that wgpu calls have recorded into. For that, hooks name *stages* (`FrameStage::BeforeMainPass`, `AfterMainPass`, `AfterFrame`) in `stages()`, and `encode_stage` records each into an encoder of its own:
+
+| Stage | Runs | Scene colour |
+|---|---|---|
+| `BeforeMainPass` | after `before_main_pass`, before the main pass | undefined (the main pass clears it) |
+| `AfterMainPass` | after the main pass and its MSAA resolve, before `after_main_pass` | the scene |
+| `AfterFrame` | after everything else | the scene; the output holds the frame |
+
+A frame with stages is several command buffers: the work before a stage, the stage, and the work after it, in that order (`AfterFrame` has nothing after it). `Renderer::encode_frame` returns them as `EncodedFrames`, to be submitted in one `queue.submit`; `Engine` and the iOS host do so. `Renderer::encode` still returns one buffer and refuses hooks with stages (`RenderError::Hook`).
+
+If `encode_stage` returns an error the whole frame is dropped (nothing it recorded is submitted) and `encode_frame` returns `RenderError::Hook`. The iOS host then removes the hooks and queues the error. `frame_dropped` tells hooks that the frame they last encoded will never run (the iOS host drops frames it cannot admit), and `device_lost` that their GPU objects are gone.
+
+On iOS, Rust hooks of any kind are installed with `SceneClient::set_frame_hooks(Some(Box::new(hooks)))` and run on the render thread; they must be `Send`.
+
+## Experimental: native Metal passes
+
+On Apple platforms a frame stage can be encoded with Metal directly, for work wgpu does not expose: tile shaders and imageblocks, Metal-only formats or encoder state, or an existing Metal renderer. The engine creates the stage's command buffer and every encoder, hands the encoders to the application, ends them and submits the buffer with the rest of the frame. The application never sees the command buffer, the command queue or the drawable.
+
+**This is experimental and unsafe.** The API may change.
+
+In Rust (`engine-ios`), implement the `unsafe` trait `NativeMetal` and install it wrapped in `NativeMetalHooks`:
+
+```rust
+use engine_ios::{NativeDevice, NativeMetal, NativeMetalHooks, NativePass};
+use engine_render::{FrameStage, FrameStages};
+
+struct Overlay { /* pipeline states built in device_ready */ }
+
+// SAFETY: encodes only into the encoders `NativePass` returns, keeps nothing beyond the call,
+// never reaches a command buffer, queue or drawable, and never blocks.
+unsafe impl NativeMetal for Overlay {
+    fn stages(&mut self) -> FrameStages { FrameStages::NONE.with(FrameStage::AfterMainPass) }
+    fn device_ready(&mut self, device: &NativeDevice<'_>) { /* build pipelines on device.device */ }
+    fn device_lost(&mut self) { /* drop them */ }
+    fn encode(&mut self, stage: FrameStage, pass: &mut NativePass<'_>) -> Result<(), String> {
+        // pass.info() has the size, time and matrices; pass.scene_color() and pass.output()
+        // the textures. let encoder = pass.render(&descriptor).ok_or("no encoder")?; ...
+        Ok(())
+    }
+}
+
+client.set_frame_hooks(Some(Box::new(NativeMetalHooks::new(Overlay { /* ... */ }))));
+```
+
+In Swift, conform to `NativeMetalHooks` and call `Engine.setNativeHooks(_:)` (`nil` removes them). In C, fill a `W3DNativeHooks` table and call `w3d_engine_set_native_hooks`; encoders come from `w3d_native_pass_render_encoder`, `w3d_native_pass_compute_encoder` and `w3d_native_pass_blit_encoder`.
+
+```swift
+final class Overlay: NativeMetalHooks, @unchecked Sendable {
+    private var pipeline: MTLRenderPipelineState?   // render thread only
+
+    func stages() -> NativeStages { .afterFrame }
+
+    func deviceReady(_ info: NativeDeviceInfo) {
+        // Compile the MSL and build `pipeline` for info.outputFormat here, never in encode.
+    }
+
+    func encode(_ frame: NativeFrameInfo, pass: NativePass) -> Bool {
+        guard let pipeline else { return true }
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = frame.output
+        descriptor.colorAttachments[0].loadAction = .load
+        descriptor.colorAttachments[0].storeAction = .store
+        guard let encoder = pass.renderEncoder(descriptor: descriptor) else { return false }
+        encoder.setRenderPipelineState(pipeline)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        return true   // the engine ends the encoder
+    }
+}
+
+try engine.setNativeHooks(Overlay())
+```
+
+The calls:
+
+- `stages`, `encode` and `frame_dropped` (`frameDropped`) run on the render thread, never on the main thread, while a frame is encoded.
+- `device_ready` (`deviceReady`) gives the `MTLDevice`, the pixel formats of the scene colour and output textures, and the device's capabilities: the highest Apple GPU family, and whether tile shaders and imageblocks are available (Apple GPU family 4 or later, not the simulator). It is called again when the device or a format changes, after `device_lost` (`deviceLost`) if the device changed. Build pipeline states here.
+- `encode` gets the stage, the size, the time and frame index, the camera's view and projection matrices, the scene colour and output textures (valid for that call), and a `NativePass` that hands out render, compute and blit encoders on the stage's command buffer. Asking for an encoder ends the previous one; the engine ends the last. Returning an error (`false`) drops the frame, removes the hooks and queues the error.
+
+The contract, which nothing but the last point can check:
+
+- Encode only into the encoders the pass returns; never end them, and keep no encoder, texture or pass beyond the call.
+- Never commit, enqueue, present or wait, never add completion or scheduled handlers, and make no command queue of your own. The host proves that every command buffer it committed has finished before it frees a surface, and holds GPU work back while the app is in the background ([resource-lifecycle.md](resource-lifecycle.md#apple-surface-lifecycle)); work outside its command buffers escapes both.
+- Do not block: no waiting for the GPU or the main thread.
+- After each stage the engine checks that its command buffer was neither enqueued nor committed, and drops the frame and removes the hooks if it was.
+
+Each stage adds command buffers to the frame, which count against the host's in-flight records. On an iPhone 18 Pro the demo's scene commits 8 Metal command buffers per frame, 10 with one `AfterFrame` stage, and 13 with an `AfterMainPass` and an `AfterFrame` stage. The iOS demo draws a ring this way in `AfterFrame` and a tile-shader effect in `AfterMainPass` (`examples/ios-demo/Sources/NativeOverlay.swift`).
+
+### Cost of stages
+
+Measured with a scratch benchmark (not in the repository) on a headless engine: 1206 x 2622, 4x MSAA, five modes interleaved frame by frame, 200 frames each after 30 warm-up rounds, each frame waiting for the GPU (so the time includes the CPU-GPU round trip). Median frame time; on an iPhone 18 Pro (iOS 27.2.1, release build) two runs, both shown:
+
+| Mode | 1 node | 1 000 nodes |
+|---|---|---|
+| No stages (one command buffer) | 0.368 / 0.458 ms | 0.992 / 0.951 ms |
+| `AfterFrame`, no encoder | 0.371 / 0.433 ms | 1.033 / 0.981 ms |
+| All three stages, no encoder | 0.377 / 0.449 ms | 1.064 / 0.998 ms |
+| All three stages, one load/store render pass each | 0.429 / 0.500 ms | 1.037 / 0.984 ms |
+| `AfterMainPass`, full-screen tile kernel (16 x 16 tile average) | 0.837 / 1.025 ms | 1.353 / 1.300 ms |
+
+On an Apple M5 Pro Mac (macOS 27.3, one run) the same modes took 0.200, 0.203, 0.227, 0.246 and 0.363 ms with 1 node, and 0.494, 0.496, 0.512, 0.529 and 0.660 ms with 1 000 nodes. CPU encode and submit together stayed under 0.1 ms in every mode on both machines.
+
+The stages themselves (the extra command buffers) cost a few hundredths of a millisecond, about as much as the difference between two runs. What a stage encodes is what costs: a render pass that loads and stores the full-screen attachment, or the tile kernel's work. These runs used the headless engine, so they do not include the iOS host's per-command-buffer bookkeeping (one observer record and one completion handler per buffer); the host's continuous run with two stages (13 command buffers per frame) held 119.99 fps on the same iPhone, but its time per buffer was not measured. Short runs without thermal monitoring; measure your own scene.
+
+### Tile shaders and imageblocks
+
+Apple GPUs render in tiles held in on-chip memory. A *tile shader* is a compute kernel dispatched inside a render pass (`dispatchThreadsPerTile`): it runs once per tile, between draws, with the tile's pixels in that memory and threadgroup memory shared by the tile's threads. An *imageblock* is that per-pixel tile memory as shaders see it: implicitly the colour attachments, or explicitly a struct of the application's own that exists only in tile memory, never in a texture. Both avoid writing intermediate results to memory and reading them back.
+
+The engine's own passes do not use them, but a native stage can: its render pass is the application's, so it sets the tile size, the imageblock sample length and the threadgroup memory on the descriptor. `NativeMetalCaps::tile_shaders` (`NativeDeviceInfo.tileShaders`, `W3DNativeDeviceInfo.tile_shaders`) tells whether the GPU has them: Apple GPU family 4 or later (every Apple-silicon Mac and every iPhone since the A11), never the simulator or a Mac with an Intel or AMD GPU. Build the pipelines only then, and leave the stage out otherwise.
+
+The iOS demo pixelates a disc of the scene in `AfterMainPass`. A tile kernel reads each 16 x 16 tile of the scene colour from the implicit imageblock, sums it in threadgroup memory and writes the average back:
+
+<img src="images/tile-mosaic-iphone.png" width="320" alt="A scene in which a disc over a box and a ripple surface is drawn in 16-pixel blocks">
+
+```metal
+struct Pixel {
+    half4 color [[color(0)]];                       // the colour attachment
+};
+
+kernel void mosaic(imageblock<Pixel, imageblock_layout_implicit> pixels,
+                   constant float4& disc [[buffer(0)]],
+                   threadgroup float4* sums [[threadgroup(0)]],
+                   ushort2 lid [[thread_position_in_threadgroup]],
+                   ushort2 size [[threads_per_threadgroup]],
+                   uint2 tile [[threadgroup_position_in_grid]]) {
+    float2 center = (float2(tile) + 0.5) * float2(size);
+    if (distance(center, disc.xy) > disc.z) { return; } // the whole tile returns together
+    uint index = lid.y * size.x + lid.x;
+    uint count = size.x * size.y;
+    Pixel pixel = pixels.read(lid);
+    sums[index] = float4(pixel.color);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = count / 2; stride > 0; stride /= 2) {
+        if (index < stride) { sums[index] += sums[index + stride]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    pixel.color = half4(sums[0] / float(count));
+    pixels.write(pixel, lid);
+}
+```
+
+```swift
+// deviceReady, when info.tileShaders:
+let tile = MTLTileRenderPipelineDescriptor()
+tile.tileFunction = library.makeFunction(name: "mosaic")!
+tile.colorAttachments[0].pixelFormat = info.sceneColorFormat
+tile.threadgroupSizeMatchesTileSize = true
+mosaic = try info.device.makeRenderPipelineState(tileDescriptor: tile, options: [], reflection: nil)
+
+// encode, in the .afterMainPass stage:
+let descriptor = MTLRenderPassDescriptor()
+descriptor.colorAttachments[0].texture = frame.sceneColor
+descriptor.colorAttachments[0].loadAction = .load
+descriptor.colorAttachments[0].storeAction = .store
+descriptor.tileWidth = 16
+descriptor.tileHeight = 16
+descriptor.threadgroupMemoryLength = 16 * 16 * MemoryLayout<SIMD4<Float>>.size
+guard let encoder = pass.renderEncoder(descriptor: descriptor) else { return false }
+encoder.setRenderPipelineState(mosaic)
+encoder.setTileBytes(&disc, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+encoder.setThreadgroupMemoryLength(16 * 16 * MemoryLayout<SIMD4<Float>>.size, offset: 0, index: 0)
+encoder.dispatchThreadsPerTile(MTLSize(width: 16, height: 16, depth: 1))
+```
+
+An explicit imageblock holds data of the application's own. Its members cannot be colour attachments, and fragment functions that read or write it need a raster order group on each member. Fragment functions take and return it with `[[imageblock_data]]`, tile kernels see it as `imageblock<T>` (`blocks.data(lid)` points to a pixel's value), and the pass needs `imageblockSampleLength` of at least the largest `imageblockSampleLength` of its pipeline states. A typical pass clears the block with a tile kernel, accumulates into it with several draws, reduces or sorts it with another tile kernel, and resolves it into the colour attachment with a last fullscreen draw. `crates/engine-ios/tests/metal_tile.rs` does exactly that and checks the pixels:
+
+```metal
+struct Block {
+    float weight [[raster_order_group(0)]];        // tile memory only
+};
+struct BlockOut {
+    Block block [[imageblock_data]];
+};
+
+fragment BlockOut accumulate(Vertex in [[stage_in]], Block block [[imageblock_data]],
+                             constant float& weight [[buffer(0)]]) { /* block.weight += ... */ }
+kernel void average(imageblock<Block> blocks, threadgroup float* sums [[threadgroup(0)]],
+                    ushort2 lid [[thread_position_in_threadgroup]],
+                    ushort2 size [[threads_per_threadgroup]]) { /* blocks.data(lid)->weight = ... */ }
+fragment half4 resolve(Block block [[imageblock_data]]) { return half4(half3(block.weight), 1.0h); }
+```
+
+Notes:
+
+- The pass is single-sampled: the scene colour is the main pass's resolve target. Tile work over the multisampled attachment would need the engine's main pass itself, which this hook cannot reach.
+- The scene colour and output pixel formats are given in `device_ready`; tile pipelines must match the pass's attachments.
+- On the simulator, compile no tile functions: they are not supported there.
+- A full-screen tile kernel averaging every 16 x 16 tile added about 0.35 to 0.6 ms per frame on an iPhone 18 Pro and about 0.16 ms on an M5 Pro Mac ([cost of stages](#cost-of-stages)). The demo's disc covers far less of the screen.
 
 ## Post-processing with a fullscreen pass
 

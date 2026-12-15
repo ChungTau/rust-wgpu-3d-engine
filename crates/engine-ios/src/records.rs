@@ -51,8 +51,9 @@ pub const PENDING_WRITES_LABEL: &str = "(wgpu internal) PendingWrites";
 /// let go: admission is refused instead (see [`Records::nearly_full`]).
 pub const CAPACITY: usize = 256;
 /// Room kept free for one more section: more than a frame, an upload or the opening of a device
-/// makes.
-pub const ROOM: usize = 16;
+/// makes. A frame of the scene painter makes 8 on Metal with wgpu 31, and 16 with native Metal
+/// work in every frame stage (both measured by the Metal lifecycle test, which checks this bound).
+pub const ROOM: usize = 32;
 
 const NO_ERROR: i64 = i64::MIN;
 

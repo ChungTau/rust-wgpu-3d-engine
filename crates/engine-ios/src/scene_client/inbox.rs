@@ -13,8 +13,8 @@ use engine_render::{
 
 use super::shared::Shared;
 use super::{
-    BufferId, MaterialId, MaterialSpec, MeshId, NodeId, SceneCommand, ShaderId, TextureId,
-    MAX_QUEUED_ERRORS,
+    BufferId, MaterialId, MaterialSpec, MeshId, NodeId, SceneCommand, SceneHooks, ShaderId,
+    TextureId, MAX_QUEUED_ERRORS,
 };
 
 /// A placeholder handle that no scene ever issues (generation 0): every lookup misses.
@@ -39,6 +39,8 @@ pub struct SceneInbox {
     pub(super) received: u64,
     /// Errors not yet handed to the UI thread.
     pub(super) backlog: Vec<String>,
+    /// Frame hooks applied but not yet taken by the painter (`Some(None)`: removed).
+    pub(super) hooks: Option<Option<SceneHooks>>,
 }
 
 impl SceneInbox {
@@ -63,6 +65,12 @@ impl SceneInbox {
         }
         self.hand_over_errors();
         applied
+    }
+
+    /// The frame hooks that the commands applied since the last call set: `Some(None)` if they
+    /// removed them, `None` if they changed nothing.
+    pub fn take_frame_hooks(&mut self) -> Option<Option<SceneHooks>> {
+        self.hooks.take()
     }
 
     /// The scene, as the commands applied so far made it.
@@ -352,6 +360,10 @@ impl SceneInbox {
                 Ok(())
             }
             SceneCommand::RequestFrame => Ok(()),
+            SceneCommand::SetFrameHooks(hooks) => {
+                self.hooks = Some(hooks);
+                Ok(())
+            }
         };
         if let Err(message) = result {
             self.report(message);

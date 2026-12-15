@@ -8,11 +8,14 @@
 
 use std::ffi::{c_char, c_void};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use engine_ffi::*;
 use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
 use objc2::{msg_send, Encode, Encoding};
+use objc2_metal::{MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction, MTLTexture};
 use objc2_quartz_core::CAMetalLayer;
 
 const TICK: Duration = Duration::from_millis(16);
@@ -146,6 +149,16 @@ struct App {
     ticks: u64,
 }
 
+/// The oldest queued render-thread error of `engine`.
+fn app_error(engine: W3DEngine) -> Option<String> {
+    let mut buf = [0 as c_char; 512];
+    let mut len = 0;
+    // SAFETY: a writable buffer of its length and a valid output.
+    ok(unsafe { w3d_engine_poll_error(engine, buf.as_mut_ptr(), buf.len(), &mut len) });
+    let bytes: Vec<u8> = buf[..len.min(511)].iter().map(|c| *c as u8).collect();
+    (len > 0).then(|| String::from_utf8_lossy(&bytes).into_owned())
+}
+
 impl App {
     fn tick(&mut self) -> W3DTick {
         let layer = pointer(&self.layer);
@@ -205,6 +218,101 @@ impl App {
         ok(unsafe { w3d_engine_poll_error(self.engine, buf.as_mut_ptr(), buf.len(), &mut len) });
         let bytes: Vec<u8> = buf[..len.min(511)].iter().map(|c| *c as u8).collect();
         (len > 0).then(|| String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// What the native hooks saw, written on the render thread.
+#[derive(Default)]
+struct NativeSeen {
+    ready: AtomicU64,
+    family: AtomicU64,
+    encoded: AtomicU64,
+    encoders: AtomicU64,
+    released: AtomicU64,
+    /// The last pass handed to `encode`: dead once the call returned.
+    last_pass: AtomicPtr<c_void>,
+    /// Every stage fails.
+    fail: AtomicBool,
+}
+
+static NATIVE: NativeSeen = NativeSeen {
+    ready: AtomicU64::new(0),
+    family: AtomicU64::new(0),
+    encoded: AtomicU64::new(0),
+    encoders: AtomicU64::new(0),
+    released: AtomicU64::new(0),
+    last_pass: AtomicPtr::new(null_mut()),
+    fail: AtomicBool::new(false),
+};
+
+unsafe extern "C" fn native_stages(_: *mut c_void) -> u32 {
+    W3D_NATIVE_STAGE_BEFORE_MAIN_PASS
+        | W3D_NATIVE_STAGE_AFTER_MAIN_PASS
+        | W3D_NATIVE_STAGE_AFTER_FRAME
+}
+
+unsafe extern "C" fn native_ready(_: *mut c_void, info: *const W3DNativeDeviceInfo) {
+    // SAFETY: valid for the call.
+    let info = unsafe { &*info };
+    assert!(!info.device.is_null());
+    NATIVE
+        .family
+        .store(u64::from(info.apple_gpu_family), Ordering::Relaxed);
+    NATIVE.ready.fetch_add(1, Ordering::Relaxed);
+}
+
+unsafe extern "C" fn native_encode(
+    _: *mut c_void,
+    frame: *const W3DNativeFrameInfo,
+    pass: *mut c_void,
+) -> bool {
+    NATIVE.encoded.fetch_add(1, Ordering::Relaxed);
+    if NATIVE.fail.load(Ordering::Relaxed) {
+        return false;
+    }
+    // SAFETY: valid for the call.
+    let frame = unsafe { &*frame };
+    NATIVE.last_pass.store(pass, Ordering::Relaxed);
+    let encoder = match frame.stage {
+        W3D_NATIVE_STAGE_BEFORE_MAIN_PASS => w3d_native_pass_compute_encoder(pass),
+        W3D_NATIVE_STAGE_AFTER_MAIN_PASS => {
+            let descriptor = MTLRenderPassDescriptor::new();
+            // SAFETY: index 0 is a colour attachment of every render pass descriptor.
+            let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+            // SAFETY: an id<MTLTexture> borrowed for the call.
+            let texture = unsafe { &*frame.scene_color.cast::<ProtocolObject<dyn MTLTexture>>() };
+            attachment.setTexture(Some(texture));
+            attachment.setLoadAction(MTLLoadAction::Load);
+            attachment.setStoreAction(MTLStoreAction::Store);
+            // Not a render pass descriptor: refused.
+            // SAFETY: a live object.
+            let wrong = unsafe { w3d_native_pass_render_encoder(pass, frame.scene_color) };
+            assert!(wrong.is_null());
+            let descriptor = Retained::as_ptr(&descriptor).cast_mut().cast();
+            // SAFETY: a live MTLRenderPassDescriptor.
+            unsafe { w3d_native_pass_render_encoder(pass, descriptor) }
+        }
+        _ => w3d_native_pass_blit_encoder(pass),
+    };
+    if !encoder.is_null() {
+        NATIVE.encoders.fetch_add(1, Ordering::Relaxed);
+    }
+    !encoder.is_null()
+}
+
+unsafe extern "C" fn native_release(_: *mut c_void) {
+    NATIVE.released.fetch_add(1, Ordering::Relaxed);
+}
+
+fn native_hooks() -> W3DNativeHooks {
+    W3DNativeHooks {
+        context: null_mut(),
+        stages: Some(native_stages),
+        device_ready: Some(native_ready),
+        device_lost: None,
+        encode: Some(native_encode),
+        frame_dropped: None,
+        release: Some(native_release),
     }
 }
 
@@ -543,6 +651,55 @@ fn an_application_drives_the_engine_through_the_c_abi_on_metal() {
     assert_eq!(stats.instances, 8);
     assert!(stats.triangles > 1000);
     assert_eq!(app.poll_error(), None);
+
+    // Native Metal hooks: every stage gets its encoder on the render thread; a pass used on
+    // another thread and an object that is not a render pass descriptor are refused; removing the hooks releases them once. Then hooks that fail: the frame is dropped,
+    // the hooks removed and released, the error queued, and frames go on without them.
+    let missing = W3DNativeHooks {
+        encode: None,
+        ..native_hooks()
+    };
+    // SAFETY: a valid structure.
+    assert_eq!(
+        unsafe { w3d_engine_set_native_hooks(engine, &missing) },
+        W3D_STATUS_INVALID_ARGUMENT
+    );
+    // SAFETY: a valid structure whose functions follow the contract.
+    ok(unsafe { w3d_engine_set_native_hooks(engine, &native_hooks()) });
+    let before = status().presented;
+    app.until("native stages", |_, status| {
+        status.presented >= before + 5 && NATIVE.encoders.load(Ordering::Relaxed) >= 15
+    });
+    assert_eq!(NATIVE.ready.load(Ordering::Relaxed), 1);
+    assert!(NATIVE.family.load(Ordering::Relaxed) >= 1);
+    let last = NATIVE.last_pass.load(Ordering::Relaxed);
+    assert!(
+        w3d_native_pass_blit_encoder(last).is_null(),
+        "not on this thread"
+    );
+    assert_eq!(app.poll_error(), None);
+    // SAFETY: null removes them.
+    ok(unsafe { w3d_engine_set_native_hooks(engine, null()) });
+    app.until("released", |_, _| {
+        NATIVE.released.load(Ordering::Relaxed) == 1
+    });
+    NATIVE.fail.store(true, Ordering::Relaxed);
+    let failing_from = NATIVE.encoded.load(Ordering::Relaxed);
+    // SAFETY: as above.
+    ok(unsafe { w3d_engine_set_native_hooks(engine, &native_hooks()) });
+    let mut reported = None;
+    let before = status().presented;
+    app.until("failing hooks removed", |_, status| {
+        reported = reported.take().or_else(|| app_error(engine));
+        reported.is_some() && status.presented >= before + 3
+    });
+    assert!(reported.unwrap().contains("returned false"));
+    assert_eq!(NATIVE.encoded.load(Ordering::Relaxed), failing_from + 1);
+    assert_eq!(NATIVE.released.load(Ordering::Relaxed), 2);
+    let native_end = diagnostics();
+    assert_eq!(native_end.unseen, 0);
+    assert_eq!(native_end.commits_outside_sections, 0);
+    assert_eq!(native_end.missing_reason, 0);
 
     // Screen-space calls use the tick's view size, and follow it when it changes (a rotation):
     // the ray through the centre is the camera's forward direction, the rays through the

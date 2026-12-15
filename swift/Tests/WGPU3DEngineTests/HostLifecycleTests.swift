@@ -1,9 +1,53 @@
 import Foundation
+import Metal
 import QuartzCore
 import simd
 import WGPU3DEngineFFI
 import XCTest
 @testable import WGPU3DEngine
+
+/// Native Metal work for the test: a render pass that loads and stores the scene after the main
+/// pass, counted. Its state is behind a lock: every call comes from the render thread, and the
+/// test reads it on the main thread.
+final class CountingNativeHooks: NativeMetalHooks, @unchecked Sendable {
+    private let lock = NSLock()
+    private var counts = (ready: 0, encoded: 0, encoders: 0, family: 0)
+    private var onDeinit: () -> Void
+
+    init(onDeinit: @escaping () -> Void) {
+        self.onDeinit = onDeinit
+    }
+
+    deinit {
+        onDeinit()
+    }
+
+    var snapshot: (ready: Int, encoded: Int, encoders: Int, family: Int) {
+        lock.withLock { counts }
+    }
+
+    func stages() -> NativeStages { .afterMainPass }
+
+    func deviceReady(_ info: NativeDeviceInfo) {
+        lock.withLock {
+            counts.ready += 1
+            counts.family = info.appleGPUFamily
+        }
+    }
+
+    func encode(_ frame: NativeFrameInfo, pass: NativePass) -> Bool {
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = frame.sceneColor
+        descriptor.colorAttachments[0].loadAction = .load
+        descriptor.colorAttachments[0].storeAction = .store
+        let encoder = pass.renderEncoder(descriptor: descriptor)
+        lock.withLock {
+            counts.encoded += 1
+            if encoder != nil { counts.encoders += 1 }
+        }
+        return encoder != nil
+    }
+}
 
 /// Drives the process-wide host with a window-less `CAMetalLayer`: open, present, idle in
 /// on-demand mode, one requested frame, detach, retire. The only test that opens a surface
@@ -44,6 +88,29 @@ final class HostLifecycleTests: XCTestCase {
         XCTAssertEqual(EngineHost.status.halt, .none)
         XCTAssertGreaterThan(engine.stats.framesEncoded, 0)
         XCTAssertGreaterThan(engine.stats.drawCalls, 0)
+
+        // Native Metal hooks: encoded on the render thread into every frame, then removed and
+        // released there.
+        var released = false
+        var hooks: CountingNativeHooks? = CountingNativeHooks { released = true }
+        try engine.setNativeHooks(hooks)
+        let counted = try pump(timeout: 5) {
+            _ = try engine.tick(layer: layer, view: shown)
+            return (hooks?.snapshot.encoders ?? 0) >= 10
+        }
+        let seen = try XCTUnwrap(hooks?.snapshot)
+        XCTAssertTrue(counted, "native stages: \(seen)")
+        XCTAssertEqual(seen.ready, 1)
+        XCTAssertEqual(seen.encoded, seen.encoders)
+        XCTAssertGreaterThan(seen.family, 0)
+        try engine.setNativeHooks(nil)
+        hooks = nil
+        let gone = try pump(timeout: 5) {
+            _ = try engine.tick(layer: layer, view: shown)
+            return released
+        }
+        XCTAssertTrue(gone, "the hooks were never released")
+        XCTAssertEqual(engine.drainErrors(), [])
 
         try engine.frameSphere(center: .zero, radius: 1)
         try engine.orbitPan(dxPixels: 10, dyPixels: -5)

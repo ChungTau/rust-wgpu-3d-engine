@@ -474,7 +474,7 @@ impl Engine {
                 height,
             };
             self.renderer.set_time(self.time);
-            let encoded = match self.renderer.encode(
+            let encoded = match self.renderer.encode_frame(
                 device,
                 &mut self.scene,
                 &target,
@@ -489,7 +489,7 @@ impl Engine {
             };
             let started = Instant::now();
             self.uploads.flush(queue);
-            queue.submit([encoded.commands]);
+            queue.submit(encoded.commands);
             let mut stats = encoded.stats;
             stats.submit_time = started.elapsed();
             self.submissions += 1;
@@ -527,7 +527,7 @@ impl Engine {
         time: f64,
     ) -> Result<RenderStats, RenderError> {
         renderer.set_time(time);
-        let encoded = match renderer.encode(context.device(), scene, target, hooks, uploads) {
+        let encoded = match renderer.encode_frame(context.device(), scene, target, hooks, uploads) {
             Ok(encoded) => encoded,
             Err(e) => {
                 uploads.discard();
@@ -536,7 +536,7 @@ impl Engine {
         };
         let started = Instant::now();
         uploads.flush(context.queue());
-        context.queue().submit([encoded.commands]);
+        context.queue().submit(encoded.commands);
         let mut stats = encoded.stats;
         stats.submit_time = started.elapsed();
         // Lets wgpu reclaim finished submissions; nothing else would
