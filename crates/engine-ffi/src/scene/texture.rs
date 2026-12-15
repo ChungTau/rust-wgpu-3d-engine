@@ -45,6 +45,9 @@ pub unsafe extern "C" fn w3d_texture_create(
             ));
         }
         let len = width as usize * height as usize * 4;
+        // Answer a wrong thread or engine before copying the payload.
+        ui_thread()?;
+        with_engine(engine, |_| Ok(()))?;
         // SAFETY: null or `len` bytes by the caller's contract.
         let pixels = unsafe { bytes(desc.pixels.cast(), len, "pixels") }?;
         let format = if flag(desc.srgb) {
@@ -65,7 +68,6 @@ pub unsafe extern "C" fn w3d_texture_create(
                 ..SamplerDesc::default()
             },
         };
-        ui_thread()?;
         let id = with_engine(engine, |engine| {
             let id = engine.client.create_texture(image, options)?;
             engine.changed();

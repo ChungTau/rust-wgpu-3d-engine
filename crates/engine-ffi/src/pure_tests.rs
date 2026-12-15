@@ -103,3 +103,94 @@ fn every_constant_is_listed_once() {
     assert_eq!(names.len(), count);
     assert_eq!(ALL_LAYOUTS.len(), 16);
 }
+
+/// The functions of a source file: `(name, is extern "C", body)`, the body running from the
+/// signature to the next function.
+fn functions(source: &str) -> Vec<(String, bool, String)> {
+    let mut starts = Vec::new();
+    for (at, _) in source.match_indices("fn ") {
+        let before = source[..at].chars().next_back();
+        if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let name: String = source[at + 3..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if name.is_empty() {
+            continue;
+        }
+        let line_start = source[..at].rfind('\n').map_or(0, |i| i + 1);
+        let is_extern = source[line_start..at].contains("extern \"C\"");
+        starts.push((at, name, is_extern));
+    }
+    let mut out = Vec::new();
+    for (i, (at, name, is_extern)) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).map_or(source.len(), |next| next.0);
+        out.push((name.clone(), *is_extern, source[*at..end].to_owned()));
+    }
+    out
+}
+
+/// The byte offset of the first call of `name(` in `body` (not part of a longer name, not the
+/// definition itself).
+fn first_call(body: &str, name: &str) -> Option<usize> {
+    let pattern = format!("{name}(");
+    body.match_indices(&pattern).map(|(at, _)| at).find(|&at| {
+        let before = body[..at].chars().next_back();
+        let part_of_name = before.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        !part_of_name && !body[..at].ends_with("fn ")
+    })
+}
+
+#[test]
+fn payloads_are_copied_only_after_the_thread_check() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/scene");
+    let mut checked = 0;
+    let mut late = Vec::new();
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .expect("src/scene")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|e| e == "rs"))
+        .collect();
+    files.sort();
+    for path in files {
+        let source = std::fs::read_to_string(&path).expect("source");
+        let functions = functions(&source);
+        // Helpers that copy a payload, directly or through another such helper.
+        let mut copiers = vec!["bytes".to_owned(), "values".to_owned()];
+        loop {
+            let before = copiers.len();
+            for (name, is_extern, body) in &functions {
+                if !is_extern
+                    && !copiers.contains(name)
+                    && copiers.iter().any(|c| first_call(body, c).is_some())
+                {
+                    copiers.push(name.clone());
+                }
+            }
+            if copiers.len() == before {
+                break;
+            }
+        }
+        for (name, is_extern, body) in &functions {
+            if !is_extern {
+                continue;
+            }
+            let Some(copy) = copiers.iter().filter_map(|c| first_call(body, c)).min() else {
+                continue;
+            };
+            checked += 1;
+            let thread = body.find("ui_thread()?");
+            if thread.is_none_or(|thread| thread > copy) {
+                let file = path.file_name().unwrap_or_default().to_string_lossy();
+                late.push(format!("{file}: {name}"));
+            }
+        }
+    }
+    assert!(
+        checked >= 10,
+        "only {checked} functions copy payloads: the scan is broken"
+    );
+    assert!(late.is_empty(), "copy before the thread check in {late:#?}");
+}

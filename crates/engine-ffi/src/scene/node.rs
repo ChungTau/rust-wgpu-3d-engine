@@ -170,6 +170,9 @@ pub unsafe extern "C" fn w3d_node_set_instances(
                 "{count} instances (at most {MAX_INSTANCES})"
             )));
         }
+        // Answer a wrong thread or engine before copying the payload.
+        ui_thread()?;
+        with_engine(engine, |_| Ok(()))?;
         let instances = if count == 0 {
             None
         } else {
@@ -206,14 +209,17 @@ pub unsafe extern "C" fn w3d_node_set_immediates(
     guard(|| {
         engine_handle(engine)?;
         nonzero(node, "node")?;
+        if len > MAX_IMMEDIATE_SIZE as usize {
+            return Err(invalid(format!(
+                "{len} bytes of immediate data (at most {MAX_IMMEDIATE_SIZE})"
+            )));
+        }
+        // Answer a wrong thread or engine before copying the payload.
+        ui_thread()?;
+        with_engine(engine, |_| Ok(()))?;
         let immediates = if len == 0 {
             None
         } else {
-            if len > MAX_IMMEDIATE_SIZE as usize {
-                return Err(invalid(format!(
-                    "{len} bytes of immediate data (at most {MAX_IMMEDIATE_SIZE})"
-                )));
-            }
             // SAFETY: null or `len` bytes by the caller's contract.
             let data = unsafe { self::bytes(bytes, len, "bytes") }?;
             Some(ImmediateData::new(data).map_err(|error| invalid(error.to_string()))?)
