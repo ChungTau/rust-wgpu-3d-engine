@@ -196,6 +196,7 @@ impl super::Renderer {
             scene,
             &self.mirrors,
             &self.pipelines,
+            &self.lod_levels,
             map,
             &frusta,
             &mut self.local_shadow_draws,

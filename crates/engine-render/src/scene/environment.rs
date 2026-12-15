@@ -312,6 +312,26 @@ impl Scene {
         true
     }
 
+    /// Divides the distances that select levels of detail
+    /// ([`Lod`](crate::Lod)): above 1 keeps finer levels farther away, below
+    /// 1 switches to coarser ones sooner. 1 by default.
+    #[inline]
+    pub fn lod_bias(&self) -> f32 {
+        self.lod_bias
+    }
+
+    /// Sets the level-of-detail bias (see [`Scene::lod_bias`]). Returns
+    /// whether it changed; a value that is not positive and finite is
+    /// ignored.
+    pub fn set_lod_bias(&mut self, bias: f32) -> bool {
+        if !bias.is_finite() || bias <= 0.0 || self.lod_bias == bias {
+            return false;
+        }
+        self.lod_bias = bias;
+        self.bump();
+        true
+    }
+
     /// The bloom, if any (none by default).
     #[inline]
     pub fn bloom(&self) -> Option<&Bloom> {

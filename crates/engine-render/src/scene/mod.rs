@@ -12,6 +12,7 @@ mod buffers;
 mod environment;
 mod immediates;
 mod lights;
+mod lod;
 mod materials;
 mod meshes;
 mod nodes;
@@ -28,6 +29,7 @@ use shaders::builtin_entry;
 pub(crate) use buffers::BufferEntry;
 pub use environment::{AmbientOcclusion, Bloom, Environment, EnvironmentSource, ShadowSettings};
 pub use immediates::ImmediateData;
+pub use lod::{Lod, LodLevel, DEFAULT_LOD_HYSTERESIS};
 pub(crate) use materials::MaterialEntry;
 pub(crate) use meshes::MeshEntry;
 pub use meshes::{MeshInfo, MeshUsage};
@@ -87,6 +89,7 @@ pub struct Scene {
     pub(crate) lights: Slots<LocalLight>,
     clear_color: Color,
     exposure: f32,
+    lod_bias: f32,
     shadows: ShadowSettings,
     environment: Option<Environment>,
     bloom: Option<Bloom>,
@@ -154,6 +157,7 @@ impl Scene {
             lights: Slots::default(),
             clear_color: Color::rgb(0.02, 0.02, 0.025),
             exposure: 1.0,
+            lod_bias: 1.0,
             shadows: ShadowSettings::default(),
             environment: None,
             bloom: None,
@@ -325,10 +329,18 @@ mod tests {
         // Exposure: changes bump, equal or invalid values do not.
         assert!(scene.set_exposure(2.0));
         assert!(!scene.set_exposure(2.0));
+        assert_eq!(scene.lod_bias(), 1.0);
+        assert!(scene.set_lod_bias(2.0));
+        assert!(!scene.set_lod_bias(2.0));
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(!scene.set_lod_bias(bad));
+        }
+        assert_eq!(scene.lod_bias(), 2.0);
         assert!(!scene.set_exposure(-1.0));
         assert!(!scene.set_exposure(f32::NAN));
         assert_eq!(scene.exposure(), 2.0);
-        assert_eq!(scene.revision(), r2 + 4);
+        // Exposure and LOD bias: one bump each.
+        assert_eq!(scene.revision(), r2 + 5);
         // Shadow settings: the same rule, and out-of-range values rejected.
         let shadows = ShadowSettings {
             cascades: 4,
@@ -365,7 +377,7 @@ mod tests {
             assert!(!scene.set_shadows(bad), "{bad:?}");
         }
         assert_eq!(scene.shadows(), &shadows);
-        assert_eq!(scene.revision(), r2 + 5);
+        assert_eq!(scene.revision(), r2 + 6);
         // Failed mutations do not bump.
         let r3 = scene.revision();
         assert!(scene.remove_node(NodeHandle::from_raw_parts(9, 9)).is_err());

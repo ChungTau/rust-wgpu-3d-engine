@@ -356,6 +356,23 @@ let settings = RenderSettings { depth_prepass: true, ..RenderSettings::default()
 
 The main pass then loads that depth, so each pixel is shaded once, by the surface in front, however the opaque draws are ordered. It pays when fragments are expensive (many lights, shadows, PBR) and opaque surfaces overlap on screen; otherwise it adds a second geometry pass for nothing, so measure (see [performance.md](performance.md)). Nodes take part when they use a built-in shader and their material is opaque, depth tested and written with `<=` (the default) and has no alpha cutoff, since then the vertex stage alone gives their depth; the built-in shaders mark their position `@invariant` so both passes compute the same depth. Every other node is drawn by the main pass alone, as without the prepass. The prepass uses the main pass's batches and depth-only variants of their pipelines; `RenderStats::prepass_draw_calls` counts its draw calls. The depth buffer is stored between the passes instead of being memoryless. GPU timing then measures from the start of the prepass to the end of the main pass. The setting needs a depth buffer and does not change any pixel.
 
+## Levels of detail
+
+A node can switch to coarser meshes as the camera moves away, and disappear beyond a distance:
+
+```rust
+let lod = Lod::new(vec![
+    LodLevel::new(medium_mesh, 20.0), // from 20 units on
+    LodLevel::new(low_mesh, 50.0),    // from 50 units on
+])
+.expect("positive, increasing distances")
+.with_cull_distance(120.0) // hidden from 120 units on
+.expect("beyond the last level");
+scene.add_node(Node::new(high_mesh, material).with_lod(lod));
+```
+
+The node's own mesh is level 0. Each frame the renderer measures the distance from the camera to the centre of the node's bounds (the node's origin for instanced nodes and dynamic meshes), divides it by `Scene::lod_bias` (1 by default; 2 keeps the finer levels twice as far, 0.5 switches twice as soon) and picks the level. To avoid flicker at a boundary, a node returns to a finer level only once it is closer than the boundary by `Lod::hysteresis` (5% by default, `Lod::with_hysteresis`). The chosen mesh replaces `Node::mesh` for that frame everywhere: drawing, frustum culling (with that mesh's bounds) and the directional and local shadow passes. The material, transform, tint, instances and immediate data stay the node's; levels can use any vertex layout. A level whose mesh was removed skips the node like a removed mesh. `RenderStats::nodes_lod_reduced` counts the nodes drawn with a coarser level and `nodes_lod_culled` those hidden by their cull distance. The distances are in world units, so they do not follow the camera's field of view or the target's size: scale `lod_bias` for those if needed.
+
 ## Render modes and frame scheduling
 
 ```rust

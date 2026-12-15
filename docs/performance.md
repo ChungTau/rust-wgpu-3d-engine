@@ -30,7 +30,9 @@ This document lists the design decisions in the renderer that matter for perform
 
 **Shader guidance.** Avoid module-scope `var<private>` in WGSL: some backends copy it per invocation. The engine's source records it as a measured hazard on Metal; `engine_render::shader::contains_private_var` detects it, and lookup tables belong in `const` declarations. No numbers about this are published here.
 
-**What the renderer does not do.** There is no occlusion culling, and frustum culling covers only the nodes described above; for the rest, culling is the application's job (`Node::visible`, `Frustum`, `Aabb`, `BoundingSphere`, camera helpers). There is no level-of-detail selection and no GPU-driven rendering. Draw submission is a single main pass (after the optional depth prepass) on a single thread.
+**Levels of detail.** Each frame, every node with a `Lod` gets a level from its distance to the camera (one bounds lookup and a few comparisons per node), shared by the main pass and the shadow passes, so a coarse level also makes its shadows cheaper and the cull distance removes the node from both. Different levels of one mesh are different meshes, so nodes at different levels do not batch together. Nodes without levels cost nothing extra.
+
+**What the renderer does not do.** There is no occlusion culling, and frustum culling covers only the nodes described above; for the rest, culling is the application's job (`Node::visible`, `Frustum`, `Aabb`, `BoundingSphere`, camera helpers). Level-of-detail selection is by distance, per node, on the CPU (below); there is no GPU-driven rendering. Draw submission is a single main pass (after the optional depth prepass) on a single thread.
 
 ## Measured results
 

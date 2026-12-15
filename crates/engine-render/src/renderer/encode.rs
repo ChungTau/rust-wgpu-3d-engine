@@ -248,6 +248,7 @@ impl Renderer {
             ..RenderStats::default()
         };
         let aspect = target.width as f32 / target.height as f32;
+        self.select_lods(scene);
         self.build_draws(device, scene, target_key, aspect, prepass_on, &mut stats);
         draw_list::sort(&mut self.draws);
 

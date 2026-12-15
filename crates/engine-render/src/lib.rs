@@ -113,8 +113,9 @@ pub use renderer::{
     ResourceCounts, ToneMapping, HDR_FORMAT, MAX_BLOOM_LEVELS, TONE_MAPPING_WGSL,
 };
 pub use scene::{
-    AmbientOcclusion, Bloom, Environment, EnvironmentSource, ImmediateData, InstanceTransform,
-    MeshInfo, MeshUsage, Node, ResourceRetention, Scene, ShadowSettings, TextureInfo,
+    AmbientOcclusion, Bloom, Environment, EnvironmentSource, ImmediateData, InstanceTransform, Lod,
+    LodLevel, MeshInfo, MeshUsage, Node, ResourceRetention, Scene, ShadowSettings, TextureInfo,
+    DEFAULT_LOD_HYSTERESIS,
 };
 pub use surface::{
     acquire_action, AcquireAction, AcquireOutcome, AcquireStatus, RenderSurface, SurfaceConfig,
@@ -136,9 +137,10 @@ pub mod prelude {
     pub use crate::{
         BlendMode, BufferHandle, CullMode, Engine, EngineConfig, FrameContext, FrameHooks,
         FrameOutcome, FrameTarget, GpuConfig, GpuContext, ImmediateData, InstanceTransform,
-        LightHandle, Material, MaterialHandle, MeshHandle, MeshUsage, Node, NodeHandle,
-        OffscreenTarget, PbrMaterial, RenderError, RenderSettings, RenderStats, Renderer, Scene,
-        ShaderHandle, SkipReason, TextureHandle, TextureOptions, ToneMapping, UploadQueue,
+        LightHandle, Lod, LodLevel, Material, MaterialHandle, MeshHandle, MeshUsage, Node,
+        NodeHandle, OffscreenTarget, PbrMaterial, RenderError, RenderSettings, RenderStats,
+        Renderer, Scene, ShaderHandle, SkipReason, TextureHandle, TextureOptions, ToneMapping,
+        UploadQueue,
     };
     pub use engine_core::prelude::*;
 }

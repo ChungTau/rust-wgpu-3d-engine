@@ -6,6 +6,7 @@ mod encode;
 mod ibl;
 mod lights;
 mod local_shadows;
+mod lod;
 mod materials;
 mod mirrors;
 mod pipeline_cache;
@@ -96,6 +97,9 @@ pub struct Renderer {
     /// The built-in tone-mapping pass, created when first needed.
     tone_mapper: Option<tone_map::ToneMapper>,
     bloomer: Option<bloom::Bloomer>,
+    /// Each node's level of detail this frame (and the previous level, for
+    /// the hysteresis).
+    lod_levels: lod::LodLevels,
     /// The ambient occlusion passes, created when first needed.
     ssao: Option<ssao::Ssao>,
     shadow_map: Option<shadows::ShadowMap>,
@@ -152,6 +156,7 @@ impl Renderer {
             timestamp_destination: None,
             tone_mapper: None,
             bloomer: None,
+            lod_levels: Vec::new(),
             ssao: None,
             shadow_map: None,
             local_shadow_map: None,

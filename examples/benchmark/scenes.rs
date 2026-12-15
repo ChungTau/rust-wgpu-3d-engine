@@ -3,8 +3,8 @@
 use engine_core::glam::{Mat4, Quat, Vec3};
 use engine_core::{primitives, Camera, Color, ImageData, LocalLight, MeshData, SkyGradient};
 use engine_render::{
-    AmbientOcclusion, Bloom, Environment, EnvironmentSource, InstanceTransform, Material,
-    MaterialHandle, MeshHandle, Node, NodeHandle, PbrMaterial, Scene, TextureHandle,
+    AmbientOcclusion, Bloom, Environment, EnvironmentSource, InstanceTransform, Lod, LodLevel,
+    Material, MaterialHandle, MeshHandle, Node, NodeHandle, PbrMaterial, Scene, TextureHandle,
 };
 use examples_common::{style, ExampleError};
 
@@ -86,6 +86,51 @@ pub fn pbr_shadowed_lights_nodes(scene: &mut Scene) -> Result<(), ExampleError> 
 pub fn pbr_occluded_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
     pbr_nodes(scene)?;
     scene.set_ambient_occlusion(Some(AmbientOcclusion::default()));
+    Ok(())
+}
+
+/// 1 000 PBR spheres of 9 024 triangles each in the node grid, the scene
+/// that [`pbr_lod_spheres`] reduces.
+pub fn pbr_dense_spheres(scene: &mut Scene) -> Result<(), ExampleError> {
+    dense_spheres(scene, false)
+}
+
+/// The spheres of [`pbr_dense_spheres`] with two coarser levels of detail
+/// (960 triangles from 18 units, 120 from 26) for the grid seen from 22
+/// units away, whose nodes are 12 to 33 units from the camera.
+pub fn pbr_lod_spheres(scene: &mut Scene) -> Result<(), ExampleError> {
+    dense_spheres(scene, true)
+}
+
+fn dense_spheres(scene: &mut Scene, reduce: bool) -> Result<(), ExampleError> {
+    style::apply(scene);
+    let fine = scene.add_mesh(primitives::uv_sphere(0.5, 96, 48))?;
+    let levels = vec![
+        LodLevel::new(scene.add_mesh(primitives::uv_sphere(0.5, 32, 16))?, 18.0),
+        LodLevel::new(scene.add_mesh(primitives::uv_sphere(0.5, 12, 6))?, 26.0),
+    ];
+    let lod = Lod::new(levels).ok_or("level distances")?;
+    let lod = reduce.then_some(lod);
+    let materials = (0..8)
+        .map(|i| {
+            scene.add_material(
+                PbrMaterial {
+                    roughness: 0.2 + 0.1 * i as f32,
+                    ..PbrMaterial::new(style::palette(i))
+                }
+                .into_material(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for i in 0..SIDE * SIDE * SIDE {
+        let node =
+            Node::new(fine, materials[i % materials.len()]).with_transform(node_transform(i, 0.0));
+        scene.add_node(match &lod {
+            Some(lod) => node.with_lod(lod.clone()),
+            None => node,
+        });
+    }
+    camera(scene, 22.0);
     Ok(())
 }
 

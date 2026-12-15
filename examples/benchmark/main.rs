@@ -709,6 +709,20 @@ fn run() -> Result<(), ExampleError> {
         false,
         &mut rows,
     )?;
+    steady_state(
+        &config,
+        "1 000 static spheres of 9 024 triangles, PBR",
+        scenes::pbr_dense_spheres,
+        false,
+        &mut rows,
+    )?;
+    steady_state(
+        &config,
+        "1 000 static spheres of 9 024 triangles, PBR, 3 levels of detail",
+        scenes::pbr_lod_spheres,
+        false,
+        &mut rows,
+    )?;
     steady_state_with(
         &config,
         "1 000 static nodes, PBR, 2048 shadow map, 3 cascades",

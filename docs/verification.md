@@ -522,6 +522,53 @@ Local lights with `LocalLight::shadows` cast when `RenderSettings::local_shadow_
   - a look at the occlusion at a phone's resolution;
   - GitHub Actions.
 
+### Levels of detail (branch `feat/lod`, on top of `feat/depth-prepass-ssao`, not released)
+
+`Node::lod` gives a node coarser meshes from camera distances on, and an optional cull distance. Each frame the renderer picks every such node's level from its distance to the centre of its bounds, divided by `Scene::lod_bias`, with a hysteresis band on the way back. The main pass, frustum culling and both shadow passes use that level.
+
+- **Tests:** 9 GPU tests in `gpu_lod.rs` and 3 unit tests of the selection rule. Spheres with different triangle counts show which level was drawn.
+  - A camera moving out and back in passes through every level and the cull distance, and keeps a level inside the hysteresis band.
+  - The bias divides the distance both ways.
+  - The distance is measured to the bounds' centre, not the node's origin.
+  - Nodes without levels always draw their own mesh.
+  - Instances switch together.
+  - A new node in a reused slot, and levels removed and given back, start without the previous level.
+  - A removed level mesh skips the node while the other levels still draw.
+  - Frustum culling uses the level's bounds.
+  - A cube's directional shadow shrinks with its smaller level and disappears with the cull distance.
+
+  Mutations that made tests fail:
+  - shadow casters using the node's own mesh and ignoring the cull distance;
+  - frustum culling with the own mesh's bounds;
+  - no hysteresis;
+  - the previous level kept across a slot's reuse;
+  - no bias;
+  - the distance measured to the origin;
+  - no `nodes_lod_reduced` count;
+  - no selection;
+  - a stale level kept for a node whose levels were removed.
+
+  No mutation survived.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 624 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 245 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test.
+- **Measurements:** two new benchmark rows are "1 000 static spheres of 9 024 triangles, PBR" and the same "with 3 levels of detail". They ran in the verification run on a machine shared with other work, so no numbers are recorded. (The run showed the labels' triangle count was wrong; it was corrected afterwards.)
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.9 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 65 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - Levels of detail are not exposed through the C ABI. This run shows the renderer change does not disturb the iOS host; it does not exercise levels of detail.
+- **Not run:**
+  - levels of detail on iOS (not exposed through the C ABI);
+  - GitHub Actions.
+
 ## Continuous integration
 
 The workflow runs on `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) pass. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.

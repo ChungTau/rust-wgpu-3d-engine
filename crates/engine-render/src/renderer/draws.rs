@@ -39,6 +39,7 @@ impl Renderer {
             mirrors,
             pipelines,
             core,
+            lod_levels,
             ..
         } = self;
         let Some(core) = core.as_ref() else {
@@ -52,10 +53,17 @@ impl Renderer {
             if instances == 0 {
                 continue;
             }
+            // The level of detail's mesh, unless it hides the node.
+            let Some((mesh_handle, level)) = super::lod::node_mesh(lod_levels, index, node) else {
+                stats.nodes_lod_culled += 1;
+                continue;
+            };
             // World bounds of a node that draws its mesh once, from a mesh
             // whose bounds stay true (dynamic meshes change their vertices
             // without updating them).
-            let entry = scene.meshes.get(node.mesh.index(), node.mesh.generation());
+            let entry = scene
+                .meshes
+                .get(mesh_handle.index(), mesh_handle.generation());
             let bounds: Option<Aabb> = match entry {
                 Some(entry)
                     if node.instances.is_none()
@@ -66,8 +74,8 @@ impl Renderer {
                 }
                 _ => None,
             };
-            let mesh_index = node.mesh.index();
-            let Some(mesh) = lookup(&mirrors.meshes, mesh_index, node.mesh.generation(), |m| {
+            let mesh_index = mesh_handle.index();
+            let Some(mesh) = lookup(&mirrors.meshes, mesh_index, mesh_handle.generation(), |m| {
                 m.generation
             }) else {
                 stats.nodes_skipped += 1;
@@ -183,6 +191,7 @@ impl Renderer {
                 prepass,
             });
             stats.nodes_drawn += 1;
+            stats.nodes_lod_reduced += u32::from(level > 0);
         }
         for e in new_errors {
             self.record(e);

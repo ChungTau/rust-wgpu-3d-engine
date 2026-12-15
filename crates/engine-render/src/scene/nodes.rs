@@ -4,7 +4,7 @@
 use engine_core::glam::Mat4;
 use engine_core::Color;
 
-use super::{ImmediateData, Scene};
+use super::{ImmediateData, Lod, Scene};
 use crate::error::SceneError;
 use crate::handle::{MaterialHandle, MeshHandle, NodeHandle};
 
@@ -72,6 +72,10 @@ pub struct Node {
     /// material cast; alpha-tested materials cast as if solid. On by
     /// default.
     pub cast_shadows: bool,
+    /// Coarser meshes for larger distances from the camera, and the distance
+    /// from which the node is hidden (see [`Lod`]); `None`, the default,
+    /// always draws [`Node::mesh`].
+    pub lod: Option<Lod>,
 }
 
 impl Node {
@@ -87,7 +91,15 @@ impl Node {
             immediates: None,
             cull: true,
             cast_shadows: true,
+            lod: None,
         }
+    }
+
+    /// Sets the levels of detail ([`Node::lod`]).
+    #[must_use]
+    pub fn with_lod(mut self, lod: Lod) -> Self {
+        self.lod = Some(lod);
+        self
     }
 
     /// Sets [`Node::cast_shadows`].

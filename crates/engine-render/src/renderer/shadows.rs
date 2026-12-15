@@ -660,10 +660,12 @@ pub(super) fn may_cast(light_frustum: &Frustum, bounds: Option<&Aabb>) -> bool {
 }
 
 /// The node's world bounds, when they are known (static, non-instanced).
-pub(super) fn node_bounds(scene: &Scene, node: &crate::Node) -> Option<Aabb> {
-    let entry = scene
-        .meshes
-        .get(node.mesh.index(), node.mesh.generation())?;
+pub(super) fn node_bounds(
+    scene: &Scene,
+    node: &crate::Node,
+    mesh: crate::handle::MeshHandle,
+) -> Option<Aabb> {
+    let entry = scene.meshes.get(mesh.index(), mesh.generation())?;
     (node.instances.is_none() && entry.info.usage == MeshUsage::Static)
         .then(|| entry.info.bounds.transformed(&node.transform))
 }
@@ -671,12 +673,15 @@ pub(super) fn node_bounds(scene: &Scene, node: &crate::Node) -> Option<Aabb> {
 /// Appends a draw for every node that casts into each of `frusta` (layer i
 /// for frustum i) to `draws` and returns the number of distinct casters:
 /// visible nodes with `cast_shadows`, a built-in, unblended material and a
-/// triangle mesh, whose bounds (when known) reach the layer.
+/// triangle mesh, whose bounds (when known) reach the layer. Nodes cast
+/// with the level of detail the main view draws them with (`lods`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn collect_casters(
     device: &wgpu::Device,
     scene: &Scene,
     mirrors: &Mirrors,
     pipelines: &super::pipeline_cache::Pipelines,
+    lods: &super::lod::LodLevels,
     map: &mut ShadowMap,
     frusta: &[Frustum],
     draws: &mut Vec<ShadowDraw>,
@@ -703,10 +708,15 @@ pub(super) fn collect_casters(
         if !gpu.shader.is_builtin() || gpu.state.blend.is_blended() {
             continue;
         }
+        // The level of detail the main view draws (none when it hides
+        // the node).
+        let Some((mesh_handle, _)) = super::lod::node_mesh(lods, index, node) else {
+            continue;
+        };
         let Some(mesh) = super::mirrors::lookup(
             &mirrors.meshes,
-            node.mesh.index(),
-            node.mesh.generation(),
+            mesh_handle.index(),
+            mesh_handle.generation(),
             |m| m.generation,
         ) else {
             continue;
@@ -720,7 +730,7 @@ pub(super) fn collect_casters(
         let Some(pipeline) = map.pipeline(device, mesh.mesh_layout, layout, &gpu.state) else {
             continue;
         };
-        let bounds = node_bounds(scene, node);
+        let bounds = node_bounds(scene, node, mesh_handle);
         let mut cast = false;
         for (layer, frustum) in frusta.iter().enumerate() {
             if may_cast(frustum, bounds.as_ref()) {
@@ -728,7 +738,7 @@ pub(super) fn collect_casters(
                 draws.push(ShadowDraw {
                     cascade: layer as u32,
                     pipeline,
-                    mesh: node.mesh.index(),
+                    mesh: mesh_handle.index(),
                     node: index,
                     instances,
                 });
@@ -800,6 +810,7 @@ impl super::Renderer {
             scene,
             &self.mirrors,
             &self.pipelines,
+            &self.lod_levels,
             map,
             &frusta,
             &mut self.shadow_draws,

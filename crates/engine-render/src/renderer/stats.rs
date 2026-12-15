@@ -26,6 +26,12 @@ pub struct RenderStats {
     /// Visible nodes not drawn because their bounds are outside the
     /// camera's view ([`RenderSettings::frustum_culling`](super::RenderSettings::frustum_culling)).
     pub nodes_culled: u32,
+    /// Visible nodes drawn with one of their coarser levels of detail
+    /// ([`Node::lod`](crate::Node::lod)).
+    pub nodes_lod_reduced: u32,
+    /// Visible nodes not drawn because they are beyond their level of
+    /// detail's cull distance ([`Lod::with_cull_distance`](crate::Lod::with_cull_distance)).
+    pub nodes_lod_culled: u32,
     /// Visible nodes skipped because their mesh, material, shader or
     /// pipeline was unavailable, or their immediate data is larger than
     /// their shader's immediate block.
