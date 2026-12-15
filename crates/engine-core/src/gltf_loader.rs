@@ -50,6 +50,7 @@ impl ModelLoader for GltfLoader {
         let gltf::Gltf { document, blob } =
             gltf::Gltf::from_slice(bytes).map_err(|e| AssetError::Parse(e.to_string()))?;
         let buffers = load_buffers(&document, blob)?;
+        validate_ranges(&document, &buffers)?;
         let (images, image_remap) = load_images(&document, &buffers)?;
         let materials = document
             .materials()
@@ -102,6 +103,85 @@ fn load_buffers(
         buffers.push(data);
     }
     Ok(buffers)
+}
+
+/// Checks that every buffer view lies inside its buffer and every accessor
+/// (and sparse index and value range) inside its view, before anything reads
+/// them: the image decoder slices views without checking.
+fn validate_ranges(
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+) -> Result<(), AssetError> {
+    for view in document.views() {
+        let available = buffers.get(view.buffer().index()).map_or(0, |b| b.0.len());
+        let end = view.offset().checked_add(view.length());
+        if end.is_none_or(|end| end > available) {
+            return Err(AssetError::Parse(format!(
+                "buffer view {}: bytes {}..+{} are outside buffer {} of {available} bytes",
+                view.index(),
+                view.offset(),
+                view.length(),
+                view.buffer().index()
+            )));
+        }
+    }
+    for accessor in document.accessors() {
+        let what = || format!("accessor {}", accessor.index());
+        let size = accessor.size();
+        if let Some(view) = accessor.view() {
+            check_range(&view, accessor.offset(), accessor.count(), size, &what)?;
+        }
+        if let Some(sparse) = accessor.sparse() {
+            let indices = sparse.indices();
+            let index_size = indices.index_type().size();
+            let what_indices = || format!("{} sparse indices", what());
+            check_range(
+                &indices.view(),
+                indices.offset(),
+                sparse.count(),
+                index_size,
+                &what_indices,
+            )?;
+            let values = sparse.values();
+            let what_values = || format!("{} sparse values", what());
+            check_range(
+                &values.view(),
+                values.offset(),
+                sparse.count(),
+                size,
+                &what_values,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Checks that `count` elements of `size` bytes from `offset`, spaced by the
+/// view's stride (or packed), end inside `view`.
+fn check_range(
+    view: &gltf::buffer::View<'_>,
+    offset: usize,
+    count: usize,
+    size: usize,
+    what: &dyn Fn() -> String,
+) -> Result<(), AssetError> {
+    let stride = view.stride().unwrap_or(size);
+    let end = match count.checked_sub(1) {
+        None => Some(offset),
+        Some(last) => last
+            .checked_mul(stride)
+            .and_then(|start| start.checked_add(offset))
+            .and_then(|start| start.checked_add(size)),
+    };
+    if end.is_none_or(|end| end > view.length()) {
+        return Err(AssetError::Parse(format!(
+            "{}: {count} elements of {size} bytes from byte {offset} (stride {stride}) do not fit in buffer view {} of {} bytes",
+            what(),
+            view.index(),
+            view.length()
+        )));
+    }
+    Ok(())
 }
 
 /// Decodes the images used as base colour textures. Returns the decoded
@@ -355,7 +435,7 @@ fn convert_primitive(
         builder = builder.colors(&colors.into_rgba_f32().collect::<Vec<_>>());
     }
     if let Some(indices) = indices {
-        builder = builder.indices(Indices::from_u32_compact(indices));
+        builder = builder.indices(Indices::compact(indices, topology));
     }
     Ok(Some(builder.build_standard()?))
 }
@@ -481,13 +561,28 @@ mod tests {
         [0.0, 1.0, 0.0],
     ];
 
-    fn quad_glb() -> Vec<u8> {
+    /// The binary chunk of [`quad_glb`]: 48 bytes of positions, 12 of indices, then a PNG.
+    fn quad_bin() -> Vec<u8> {
         let mut bin: Vec<u8> = bytemuck::cast_slice(&QUAD_POSITIONS).to_vec();
         bin.extend_from_slice(bytemuck::cast_slice(&[0u16, 1, 2, 0, 2, 3]));
         assert_eq!(bin.len(), 60);
-        let png = png_rgba(2, 1, &[255, 0, 0, 255, 0, 0, 255, 128]);
-        let png_len = png.len();
-        bin.extend_from_slice(&png);
+        bin.extend_from_slice(&png_rgba(2, 1, &[255, 0, 0, 255, 0, 0, 255, 128]));
+        bin
+    }
+
+    /// The numbers of [`quad_glb`] that locate data: `byteOffset` and `byteLength` of the three
+    /// buffer views, then `byteOffset` and `count` of the two accessors.
+    fn quad_ranges() -> [u64; 10] {
+        let png_len = quad_bin().len() as u64 - 60;
+        [0, 48, 48, 12, 60, png_len, 0, 4, 0, 6]
+    }
+
+    fn quad_glb() -> Vec<u8> {
+        quad_glb_with(quad_ranges())
+    }
+
+    fn quad_glb_with(r: [u64; 10]) -> Vec<u8> {
+        let bin = quad_bin();
         let json = format!(
             r#"{{
   "asset": {{"version": "2.0"}},
@@ -509,15 +604,25 @@ mod tests {
   "images": [{{"bufferView": 2, "mimeType": "image/png"}}],
   "buffers": [{{"byteLength": {total}}}],
   "bufferViews": [
-    {{"buffer": 0, "byteOffset": 0, "byteLength": 48, "target": 34962}},
-    {{"buffer": 0, "byteOffset": 48, "byteLength": 12, "target": 34963}},
-    {{"buffer": 0, "byteOffset": 60, "byteLength": {png_len}}}
+    {{"buffer": 0, "byteOffset": {}, "byteLength": {}, "target": 34962}},
+    {{"buffer": 0, "byteOffset": {}, "byteLength": {}, "target": 34963}},
+    {{"buffer": 0, "byteOffset": {}, "byteLength": {}}}
   ],
   "accessors": [
-    {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}},
-    {{"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}}
+    {{"bufferView": 0, "byteOffset": {}, "componentType": 5126, "count": {}, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}},
+    {{"bufferView": 1, "byteOffset": {}, "componentType": 5123, "count": {}, "type": "SCALAR"}}
   ]
 }}"#,
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+            r[4],
+            r[5],
+            r[6],
+            r[7],
+            r[8],
+            r[9],
             total = bin.len()
         );
         glb(&json, &bin)
@@ -652,6 +757,99 @@ mod tests {
             GltfLoader.load(&bytes[..40]),
             Err(AssetError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn an_image_view_outside_its_buffer_is_a_parse_error() {
+        // A 4-byte buffer whose image view starts at its end.
+        let json = r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"data:application/octet-stream;base64,AAAAAA==","byteLength":4}],"bufferViews":[{"buffer":0,"byteOffset":4,"byteLength":4}],"images":[{"bufferView":0,"mimeType":"image/png"}],"textures":[{"source":0}],"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]}"#;
+        match GltfLoader.load(json.as_bytes()) {
+            Err(AssetError::Parse(message)) => assert!(message.contains("view 0"), "{message}"),
+            other => panic!("expected a parse error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_accessor_past_its_view_is_a_parse_error() {
+        let mut ranges = quad_ranges();
+        ranges[7] = 5; // five positions in a view of four
+        match GltfLoader.load(&quad_glb_with(ranges)) {
+            Err(AssetError::Parse(message)) => assert!(message.contains("accessor 0"), "{message}"),
+            other => panic!("expected a parse error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mutated_documents_never_panic() {
+        let valid = quad_ranges();
+        assert!(GltfLoader.load(&quad_glb_with(valid)).is_ok());
+        let total = quad_bin().len() as u64;
+        // A fixed-seed linear congruential generator: the same 500 documents every run.
+        let mut state: u64 = 0x5DEE_CE66_D1CE_4E5B;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state >> 33
+        };
+        let mut panicked = Vec::new();
+        for case in 0..500 {
+            let mut ranges = valid;
+            for value in ranges.iter_mut() {
+                let original = *value;
+                *value = match next() % 10 {
+                    0 => original,
+                    1 => original + 1,
+                    2 => original.saturating_sub(1),
+                    3 => 0,
+                    4 => total,
+                    5 => total + 1 + next() % 64,
+                    6 => u64::from(u32::MAX),
+                    7 => 1 << 31,
+                    _ => next() % (2 * total),
+                };
+            }
+            let document = quad_glb_with(ranges);
+            if std::panic::catch_unwind(|| GltfLoader.load(&document)).is_err() {
+                panicked.push((case, ranges));
+            }
+        }
+        assert!(
+            panicked.is_empty(),
+            "{} panics, first: {:?}",
+            panicked.len(),
+            panicked.first()
+        );
+    }
+
+    #[test]
+    fn a_strip_keeps_32_bit_indices_when_one_is_65535() {
+        // Index 65 535 must not become a 16-bit primitive restart.
+        let positions = vec![[0.0f32; 3]; 65_536];
+        let mut bin: Vec<u8> = bytemuck::cast_slice(&positions).to_vec();
+        bin.extend_from_slice(bytemuck::cast_slice(&[0u32, 1, 65_535, 2]));
+        let json = format!(
+            r#"{{
+  "asset": {{"version": "2.0"}},
+  "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}, "indices": 1, "mode": 5}}]}}],
+  "nodes": [{{"mesh": 0}}],
+  "buffers": [{{"byteLength": {total}}}],
+  "bufferViews": [
+    {{"buffer": 0, "byteOffset": 0, "byteLength": {positions}}},
+    {{"buffer": 0, "byteOffset": {positions}, "byteLength": 16}}
+  ],
+  "accessors": [
+    {{"bufferView": 0, "componentType": 5126, "count": 65536, "type": "VEC3", "min": [0, 0, 0], "max": [0, 0, 0]}},
+    {{"bufferView": 1, "componentType": 5125, "count": 4, "type": "SCALAR"}}
+  ]
+}}"#,
+            total = bin.len(),
+            positions = 65_536 * 12
+        );
+        let model = GltfLoader.load(&glb(&json, &bin)).unwrap();
+        let mesh = &model.primitives[0].mesh;
+        assert_eq!(mesh.topology, PrimitiveTopology::TriangleStrip);
+        assert_eq!(mesh.indices.as_ref().unwrap().format(), IndexFormat::Uint32);
     }
 
     #[test]

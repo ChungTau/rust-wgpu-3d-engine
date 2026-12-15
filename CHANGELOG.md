@@ -33,6 +33,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Breaking (Swift): `Engine.updateVertices(of:startingAt:…)` throws `.invalidArgument` for a negative `startingAt` or one past `UInt32.max` instead of clamping it (a negative index used to overwrite the start of the mesh), and `EngineHost.configure(_:)` throws `.invalidArgument` for a NaN or infinite `settleInterval` instead of trapping; intervals of 2^64 ns or more mean the longest interval. `makeTexture` reports an overflowing width × height as `.invalidData` instead of trapping while building the error message. Counts that do not fit in 32 bits throw instead of trapping. The native-pass matrices are read without assuming 16-byte alignment.
+- `GltfLoader` checks that every buffer view lies inside its buffer and every accessor (and sparse range) inside its view before reading any of them: a malformed document is `AssetError::Parse` instead of a panic in the image decoder. An accessor that does not fit its view, which used to drop the primitive silently, is now also a parse error.
+- Strips loaded from glTF keep 32-bit indices when an index is 65 535, which a 16-bit strip reads as a primitive restart. New: `Indices::compact(indices, topology)`.
 
 ## 0.1.1 - 2026-12-15
 
