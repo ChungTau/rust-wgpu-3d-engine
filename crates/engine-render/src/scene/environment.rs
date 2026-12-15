@@ -5,6 +5,48 @@ use engine_core::{AmbientLight, Camera, Color, DirectionalLight, SkyGradient};
 use super::Scene;
 use crate::handle::TextureHandle;
 
+/// Glow around bright parts of the image ("bloom").
+///
+/// Needs high dynamic range: it applies only while
+/// [`RenderSettings::tone_mapping`](crate::RenderSettings::tone_mapping) is
+/// not [`ToneMapping::None`](crate::ToneMapping::None). Before tone mapping,
+/// the renderer takes the part of each pixel's colour (times the scene's
+/// exposure) above `threshold`, blurs it at several scales and adds
+/// `intensity` times the result.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bloom {
+    /// Fraction of the bright part that is added back, blurred: 0 adds
+    /// nothing, 1 adds as much light as was above the threshold.
+    pub intensity: f32,
+    /// Brightness (the largest channel, after exposure) where bloom starts.
+    pub threshold: f32,
+    /// Width of the soft transition below `threshold`, 0 for a hard cut.
+    pub knee: f32,
+    /// Scale of the blur filter between levels, 0.25 to 4.
+    pub radius: f32,
+}
+
+impl Default for Bloom {
+    /// Intensity 0.1, threshold 1, knee 0.5, radius 1.
+    fn default() -> Self {
+        Self {
+            intensity: 0.1,
+            threshold: 1.0,
+            knee: 0.5,
+            radius: 1.0,
+        }
+    }
+}
+
+impl Bloom {
+    fn is_valid(&self) -> bool {
+        [self.intensity, self.threshold, self.knee]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0)
+            && (0.25..=4.0).contains(&self.radius)
+    }
+}
+
 /// Where an [`Environment`]'s light comes from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EnvironmentSource {
@@ -218,6 +260,24 @@ impl Scene {
             return false;
         }
         self.exposure = exposure;
+        self.bump();
+        true
+    }
+
+    /// The bloom, if any (none by default).
+    #[inline]
+    pub fn bloom(&self) -> Option<&Bloom> {
+        self.bloom.as_ref()
+    }
+
+    /// Replaces the bloom (`None` turns it off). Returns whether it changed;
+    /// a bloom with a negative or non-finite value or a radius outside
+    /// 0.25..=4 is ignored.
+    pub fn set_bloom(&mut self, bloom: Option<Bloom>) -> bool {
+        if bloom.is_some_and(|b| !b.is_valid()) || self.bloom == bloom {
+            return false;
+        }
+        self.bloom = bloom;
         self.bump();
         true
     }

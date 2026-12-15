@@ -672,6 +672,14 @@ fn run() -> Result<(), ExampleError> {
         |s| s.tone_mapping = ToneMapping::Aces,
         &mut rows,
     )?;
+    steady_state_with(
+        &config,
+        "1 000 static nodes, HDR + ACES + bloom",
+        scenes::bloom_nodes,
+        false,
+        |s| s.tone_mapping = ToneMapping::Aces,
+        &mut rows,
+    )?;
     steady_state(
         &config,
         "1 000 static nodes, PBR",

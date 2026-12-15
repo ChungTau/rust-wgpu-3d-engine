@@ -3,8 +3,8 @@
 use engine_core::glam::{Mat4, Quat, Vec3};
 use engine_core::{primitives, Camera, Color, ImageData, LocalLight, MeshData, SkyGradient};
 use engine_render::{
-    Environment, EnvironmentSource, InstanceTransform, Material, MaterialHandle, MeshHandle, Node,
-    NodeHandle, PbrMaterial, Scene, TextureHandle,
+    Bloom, Environment, EnvironmentSource, InstanceTransform, Material, MaterialHandle, MeshHandle,
+    Node, NodeHandle, PbrMaterial, Scene, TextureHandle,
 };
 use examples_common::{style, ExampleError};
 
@@ -61,6 +61,13 @@ pub fn pbr_lit_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
         let position = Vec3::new(a.cos() * 6.0, (i as f32 - 7.5) * 0.9, a.sin() * 6.0);
         scene.add_light(LocalLight::point(position, style::palette(i), 4.0).with_range(6.0));
     }
+    Ok(())
+}
+
+/// The scene of [`nodes`] with the default bloom.
+pub fn bloom_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
+    nodes(scene)?;
+    scene.set_bloom(Some(Bloom::default()));
     Ok(())
 }
 

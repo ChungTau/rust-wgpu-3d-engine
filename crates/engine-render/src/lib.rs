@@ -110,11 +110,11 @@ pub use postfx::{
 };
 pub use renderer::{
     needs_manual_srgb, EncodedFrame, EncodedFrames, RenderSettings, RenderStats, Renderer,
-    ResourceCounts, ToneMapping, HDR_FORMAT, TONE_MAPPING_WGSL,
+    ResourceCounts, ToneMapping, HDR_FORMAT, MAX_BLOOM_LEVELS, TONE_MAPPING_WGSL,
 };
 pub use scene::{
-    Environment, EnvironmentSource, ImmediateData, InstanceTransform, MeshInfo, MeshUsage, Node,
-    ResourceRetention, Scene, ShadowSettings, TextureInfo,
+    Bloom, Environment, EnvironmentSource, ImmediateData, InstanceTransform, MeshInfo, MeshUsage,
+    Node, ResourceRetention, Scene, ShadowSettings, TextureInfo,
 };
 pub use surface::{
     acquire_action, AcquireAction, AcquireOutcome, AcquireStatus, RenderSurface, SurfaceConfig,

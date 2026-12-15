@@ -26,7 +26,7 @@ use crate::handle::{ShaderHandle, Slots};
 use shaders::builtin_entry;
 
 pub(crate) use buffers::BufferEntry;
-pub use environment::{Environment, EnvironmentSource, ShadowSettings};
+pub use environment::{Bloom, Environment, EnvironmentSource, ShadowSettings};
 pub use immediates::ImmediateData;
 pub(crate) use materials::MaterialEntry;
 pub(crate) use meshes::MeshEntry;
@@ -89,6 +89,7 @@ pub struct Scene {
     exposure: f32,
     shadows: ShadowSettings,
     environment: Option<Environment>,
+    bloom: Option<Bloom>,
     retention: ResourceRetention,
     revision: u64,
     /// Revision of the last resource (non-node) mutation.
@@ -154,6 +155,7 @@ impl Scene {
             exposure: 1.0,
             shadows: ShadowSettings::default(),
             environment: None,
+            bloom: None,
             retention: ResourceRetention::default(),
             revision: 1,
             resource_revision: 1,

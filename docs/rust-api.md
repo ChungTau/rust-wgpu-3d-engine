@@ -346,6 +346,18 @@ engine.scene_mut().set_exposure(2.0);
 
 The curves are `Clamp` (exposure only, then clipped), `Reinhard`, `Aces` (Krzysztof Narkowicz's fit of the ACES filmic curve) and `Neutral` (the Khronos PBR Neutral curve, which keeps base colours recognisable). `Scene::exposure` multiplies the scene colour before the curve; it is part of the scene, so changing it renders a new frame in on-demand mode. Hooks see the `Rgba16Float` scene colour as `FrameContext::scene_color` and find the output already tone-mapped, so overlays drawn into `ctx.output_view` stay untouched. Hooks that request an intermediate format of their own keep it and write the output themselves; the renderer does not tone map for them, and their passes can use the same curves from `engine_render::TONE_MAPPING_WGSL`. The cost is one fullscreen pass and twice the colour bandwidth of an 8-bit target; see [performance.md](performance.md#hdr-and-tone-mapping). Tone mapping is not yet configurable through the C ABI or Swift.
 
+### Bloom
+
+With tone mapping on, `Scene::set_bloom` adds a glow around bright parts of the image:
+
+```rust
+use engine_render::Bloom;
+
+scene.set_bloom(Some(Bloom { intensity: 0.15, threshold: 1.0, ..Bloom::default() }));
+```
+
+Before the curve, the part of each pixel above `threshold` (its largest channel, after exposure; with a quadratic `knee` below it, 0.5 by default) is blurred at several scales and `intensity` times the result is added. On a uniform area the added light is exactly `intensity` × the excess, so 1 adds as much as was above the threshold. The blur is a chain of half-resolution levels, down to about 4 texels and at most `MAX_BLOOM_LEVELS` (7): a 13-tap downsample (Jimenez, SIGGRAPH 2014), weighted on the first level by 1 / (1 + luminance) per 2 × 2 box so single very bright pixels do not flare, then a 3 × 3 tent upsample summed back up. `radius` (0.25 to 4, default 1) scales the tent: larger moves the glow outwards. `RenderStats::bloom_levels` reports the levels drawn (0 without bloom). Bloom is off by default and ignored while `tone_mapping` is `ToneMapping::None` or hooks request their own intermediate format. Memory is about a third of an `Rgba16Float` frame. `set_bloom` refuses negative or non-finite values and a radius outside 0.25..=4.
+
 ## Offscreen rendering
 
 `Engine::render_to_image(w, h)` renders the scene now, ignoring the scheduler, into a target of `EngineConfig::headless_format` and reads it back (blocking). The target is kept and reused by later calls of the same size (`image_target()` returns it); a different size replaces it, and `release_image_target()` or `trim()` frees it.

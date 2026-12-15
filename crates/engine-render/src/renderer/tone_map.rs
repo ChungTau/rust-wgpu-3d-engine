@@ -115,22 +115,27 @@ fn tone_map(color: vec3<f32>, tone_operator: u32) -> vec3<f32> {
 ";
 
 /// The fragment shader of the built-in tone-mapping pass. The scene colour
-/// has the output's size, so each pixel loads its own texel.
+/// has the output's size, so each pixel loads its own texel. The bloom (a
+/// black 1×1 texture without bloom) is already multiplied by the exposure.
 const PASS_WGSL: &str = "
 struct ToneParams {
     exposure: f32,
     tone_operator: u32,
-    _pad0: u32,
-    _pad1: u32,
+    bloom_intensity: f32,
+    _pad: u32,
 };
 
 @group(0) @binding(0) var scene_hdr: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> tone: ToneParams;
+@group(0) @binding(2) var bloom_texture: texture_2d<f32>;
+@group(0) @binding(3) var bloom_sampler: sampler;
 
 @fragment
 fn fs_main(v: FullscreenVertex) -> @location(0) vec4<f32> {
     let texel = textureLoad(scene_hdr, vec2<i32>(v.position.xy), 0);
-    let rgb = tone_map(texel.rgb * tone.exposure, tone.tone_operator);
+    let glow = textureSampleLevel(bloom_texture, bloom_sampler, v.uv, 0.0).rgb;
+    let hdr = texel.rgb * tone.exposure + glow * tone.bloom_intensity;
+    let rgb = tone_map(hdr, tone.tone_operator);
     return fullscreen_output(vec4<f32>(rgb, clamp(texel.a, 0.0, 1.0)));
 }
 ";
@@ -141,7 +146,16 @@ fn fs_main(v: FullscreenVertex) -> @location(0) vec4<f32> {
 struct ToneParams {
     exposure: f32,
     tone_operator: u32,
-    pad: [u32; 2],
+    bloom_intensity: f32,
+    pad: u32,
+}
+
+/// The bloom the tone-mapping pass adds: mip 0 of the chain, its id (for
+/// the bind group cache) and its weight.
+pub(crate) struct BloomInput<'a> {
+    pub view: &'a wgpu::TextureView,
+    pub id: u64,
+    pub intensity: f32,
 }
 
 /// The built-in tone-mapping pass of one device.
@@ -149,6 +163,11 @@ struct ToneParams {
 pub(crate) struct ToneMapper {
     pass: FullscreenPass,
     params: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    /// Bound instead of the bloom when there is none.
+    no_bloom: wgpu::TextureView,
+    /// The bind group and the (scene colour generation, bloom id) it binds.
+    group: Option<((u64, u64), wgpu::BindGroup)>,
 }
 
 impl ToneMapper {
@@ -175,7 +194,36 @@ impl ToneMapper {
             std::mem::size_of::<ToneParams>() as u64,
             wgpu::BufferUsages::UNIFORM,
         );
-        Ok(Self { pass, params })
+        let no_bloom = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("engine no bloom"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("engine bloom composite"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Ok(Self {
+            pass,
+            params,
+            sampler,
+            no_bloom,
+            group: None,
+        })
     }
 
     /// Stages this frame's parameters and records the pass from `scene_hdr`
@@ -194,6 +242,7 @@ impl ToneMapper {
         output_format: wgpu::TextureFormat,
         mapping: ToneMapping,
         exposure: f32,
+        bloom: Option<BloomInput<'_>>,
     ) -> Result<(), RenderError> {
         let Some(tone_operator) = mapping.wgsl_operator() else {
             return Ok(());
@@ -201,7 +250,8 @@ impl ToneMapper {
         let params = ToneParams {
             exposure,
             tone_operator,
-            pad: [0; 2],
+            bloom_intensity: bloom.as_ref().map_or(0.0, |b| b.intensity),
+            pad: 0,
         };
         uploads.stage_buffer(&self.params, 0, bytemuck::bytes_of(&params))?;
         let layout = self.pass.bind_group_layout(0).cloned().ok_or_else(|| {
@@ -210,9 +260,10 @@ impl ToneMapper {
                 message: "no bind group 0".to_owned(),
             })
         })?;
-        let buffer = &self.params;
-        let group = self.pass.bind_group(generation, |_| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let key = (generation, bloom.as_ref().map_or(0, |b| b.id));
+        if self.group.as_ref().is_none_or(|(k, _)| *k != key) {
+            let glow = bloom.as_ref().map_or(&self.no_bloom, |b| b.view);
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("engine tone mapping"),
                 layout: &layout,
                 entries: &[
@@ -222,18 +273,30 @@ impl ToneMapper {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: buffer.as_entire_binding(),
+                        resource: self.params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(glow),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
                     },
                 ],
-            })
-        });
+            });
+            self.group = Some((key, group));
+        }
+        let Some((_, group)) = &self.group else {
+            return Ok(());
+        };
         self.pass
             .draw(
                 device,
                 encoder,
                 output,
                 output_format,
-                &[&group],
+                &[group],
                 Some(wgpu::Color::BLACK),
             )
             .map_err(RenderError::Shader)

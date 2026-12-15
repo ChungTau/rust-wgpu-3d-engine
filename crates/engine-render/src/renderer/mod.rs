@@ -1,5 +1,6 @@
 //! The renderer: realises a [`Scene`] on a device and encodes frames.
 
+mod bloom;
 mod draws;
 mod encode;
 mod ibl;
@@ -29,6 +30,7 @@ use crate::texture::SamplerDesc;
 #[cfg(doc)]
 use crate::upload::UploadQueue;
 
+pub use bloom::MAX_BLOOM_LEVELS;
 pub use encode::{needs_manual_srgb, EncodedFrame, EncodedFrames};
 pub(crate) use mirrors::Mirrors;
 pub use settings::RenderSettings;
@@ -91,6 +93,7 @@ pub struct Renderer {
     timestamp_destination: Option<Destination>,
     /// The built-in tone-mapping pass, created when first needed.
     tone_mapper: Option<tone_map::ToneMapper>,
+    bloomer: Option<bloom::Bloomer>,
     shadow_map: Option<shadows::ShadowMap>,
     /// Per-device image-based lighting objects and the baked environment.
     ibl: Option<ibl::IblResources>,
@@ -141,6 +144,7 @@ impl Renderer {
             scene_color_generation: 0,
             timestamp_destination: None,
             tone_mapper: None,
+            bloomer: None,
             shadow_map: None,
             ibl: None,
             environment: None,
@@ -252,6 +256,7 @@ impl Renderer {
     /// recovery). Resources whose CPU data was released are reported as
     /// [`RenderError::ResourceUnavailable`] and skipped.
     pub fn invalidate_device(&mut self) {
+        self.bloomer = None;
         self.device = None;
         self.core = None;
         self.mirrors = Mirrors::default();
@@ -289,6 +294,9 @@ impl Renderer {
     /// use, transient attachments, scratch capacity). Call on memory
     /// pressure.
     pub fn trim(&mut self) {
+        if let Some(bloomer) = &mut self.bloomer {
+            bloomer.trim();
+        }
         self.pipelines.clear_pipelines();
         self.pipelines.layouts.clear();
         self.samplers.clear();

@@ -45,6 +45,10 @@ pub struct RenderStats {
     /// Times the environment was baked into its cube maps this frame (1
     /// after it or its texture changed, or on a new device; otherwise 0).
     pub environment_bakes: u32,
+    /// Levels of the bloom chain rendered this frame (0 without bloom, see
+    /// [`Scene::set_bloom`](crate::Scene::set_bloom); at most
+    /// [`MAX_BLOOM_LEVELS`](crate::MAX_BLOOM_LEVELS)).
+    pub bloom_levels: u32,
     /// Nodes drawn into the shadow map, each counted once however many
     /// cascades it is drawn into.
     pub shadow_casters: u32,

@@ -369,6 +369,49 @@ The shadow map becomes a 2D array with one layer per cascade (`ShadowSettings::c
   - The environment is not exposed through the C ABI, so the demo has none. This run covers the placeholder cube, table and sampler at `@group(3)` and the 1 552-byte frame block on the device, not the bake or the skybox.
 - **Not run:** image-based lighting on iOS (not exposed through the C ABI); equirectangular images larger than 128 × 64 in tests; GitHub Actions.
 
+### Bloom (branch `feat/bloom`, on top of `feat/skybox-ibl`, not released)
+
+`Scene::set_bloom` adds a glow before tone mapping. The part of the HDR scene colour above a threshold is filtered into a chain of half-resolution levels: a 13-tap downsample, Karis-weighted on the first level, then a summing tent upsample. The tone-mapping pass adds `intensity` × the result divided by the level count.
+
+- **Tests:** 9 GPU tests in `gpu_bloom.rs`, plus unit tests of the shader and the level count:
+  - Bloom is off by default, is ignored without tone mapping and turns on when tone mapping does.
+  - On a uniform field, the output gains exactly intensity × the excess, within 2 steps at the centre and at both corners. Four cases: hard threshold, hue kept, exposure applied first, the soft knee.
+  - The glow around a bright spot is symmetric left, right and down (within 2 steps) and fades with distance. Without bloom those pixels are black, and turning bloom on after frames without it brings the glow in.
+  - A larger radius makes the glow dimmer next to the spot and brighter far from it.
+  - Nothing below the threshold glows.
+  - The same light in one pixel glows less than spread over 4 × 4 (the Karis weights); without them both measured about the same (192 and 185).
+  - The chain follows the target size (4, 4, 7 and 1 levels), works with 4× MSAA and gives identical pixels after device recovery.
+  - Invalid settings are refused.
+
+  Ten mutations each made tests fail:
+  - no threshold;
+  - no exposure in the first level;
+  - no Karis weights;
+  - no division by the level count;
+  - an upsample that replaces instead of adding;
+  - the radius ignored;
+  - a linear knee;
+  - the downsample taps collapsed;
+  - the tone-mapping bind group not keyed on the chain;
+  - no upsample.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 575 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 196 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test (safety counters 0).
+- **Measurements:** a new benchmark row is "1 000 static nodes, HDR + ACES + bloom". It was run only as a short smoke test on a loaded machine, so no numbers are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.5 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 64 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - The demo does not tone-map, and bloom is not exposed through the C ABI, so this run does not exercise bloom on the device.
+- **Not run:** bloom on iOS; GitHub Actions.
+
 ## Continuous integration
 
 The workflow runs on `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) pass. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.

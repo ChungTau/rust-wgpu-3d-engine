@@ -6,10 +6,11 @@ use std::time::Instant;
 use engine_core::color::linear_to_srgb;
 use engine_core::{Color, Frustum};
 
+use super::bloom::Bloomer;
 use super::mirrors::{Group2Bind, Mirrors};
 use super::samples::SampleKey;
 use super::shared::create_buffer;
-use super::tone_map::ToneMapper;
+use super::tone_map::{BloomInput, ToneMapper};
 use super::{lights, shadows};
 use super::{RenderStats, Renderer, ToneMapping};
 use crate::draw_list;
@@ -237,6 +238,14 @@ impl Renderer {
         if tone_mapping != ToneMapping::None && self.tone_mapper.is_none() {
             self.tone_mapper =
                 Some(ToneMapper::new(device, target.format).map_err(RenderError::Shader)?);
+        }
+        // Bloom needs the floating-point scene colour of tone mapping.
+        let bloom = scene
+            .bloom()
+            .copied()
+            .filter(|b| b.intensity > 0.0 && tone_mapping != ToneMapping::None);
+        if bloom.is_some() && self.bloomer.is_none() {
+            self.bloomer = Some(Bloomer::new(device).map_err(RenderError::Shader)?);
         }
 
         let shadow = self.prepare_shadows(device, scene, aspect, &mut stats);
@@ -581,6 +590,28 @@ impl Renderer {
                 .filter(|_| tone_mapping != ToneMapping::None),
             self.attachments.intermediate.as_ref(),
         ) {
+            let glow = match (bloom, self.bloomer.as_mut()) {
+                (Some(bloom), Some(bloomer)) => bloomer
+                    .encode(
+                        device,
+                        &mut encoder,
+                        uploads,
+                        hdr,
+                        scene_color_generation,
+                        (target.width, target.height),
+                        &bloom,
+                        scene.exposure(),
+                    )?
+                    .map(|out| {
+                        stats.bloom_levels = out.levels;
+                        BloomInput {
+                            view: out.view,
+                            id: out.id,
+                            intensity: bloom.intensity / out.levels as f32,
+                        }
+                    }),
+                _ => None,
+            };
             mapper.encode(
                 device,
                 &mut encoder,
@@ -591,6 +622,7 @@ impl Renderer {
                 target.format,
                 tone_mapping,
                 scene.exposure(),
+                glow,
             )?;
         }
 
