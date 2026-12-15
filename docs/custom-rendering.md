@@ -510,9 +510,92 @@ The contract, which nothing but the last point can check:
 - Do not block: no waiting for the GPU or the main thread.
 - After each stage the engine checks that its command buffer was neither enqueued nor committed, and drops the frame and removes the hooks if it was.
 
-Each stage adds command buffers to the frame, which count against the host's in-flight records: on an iPhone 18 Pro the demo's scene commits 8 Metal command buffers per frame, and 10 with one `AfterFrame` stage. The iOS demo draws a ring this way in `AfterFrame` (`examples/ios-demo/Sources/NativeOverlay.swift`).
+Each stage adds command buffers to the frame, which count against the host's in-flight records. On an iPhone 18 Pro the demo's scene commits 8 Metal command buffers per frame, 10 with one `AfterFrame` stage, and 13 with an `AfterMainPass` and an `AfterFrame` stage. The iOS demo draws a ring this way in `AfterFrame` and a tile-shader effect in `AfterMainPass` (`examples/ios-demo/Sources/NativeOverlay.swift`).
 
-Tile shaders and imageblocks need a render pass of the application's own (`tileWidth`, `tileHeight`, `imageblockSampleLength` on the descriptor, then `dispatchThreadsPerTile`), which this hook already allows; the engine's main pass does not use them.
+### Tile shaders and imageblocks
+
+Apple GPUs render in tiles held in on-chip memory. A *tile shader* is a compute kernel dispatched inside a render pass (`dispatchThreadsPerTile`): it runs once per tile, between draws, with the tile's pixels in that memory and threadgroup memory shared by the tile's threads. An *imageblock* is that per-pixel tile memory as shaders see it: implicitly the colour attachments, or explicitly a struct of the application's own that exists only in tile memory, never in a texture. Both avoid writing intermediate results to memory and reading them back.
+
+The engine's own passes do not use them, but a native stage can: its render pass is the application's, so it sets the tile size, the imageblock sample length and the threadgroup memory on the descriptor. `NativeMetalCaps::tile_shaders` (`NativeDeviceInfo.tileShaders`, `W3DNativeDeviceInfo.tile_shaders`) tells whether the GPU has them: Apple GPU family 4 or later (every Apple-silicon Mac and every iPhone since the A11), never the simulator or a Mac with an Intel or AMD GPU. Build the pipelines only then, and leave the stage out otherwise.
+
+The iOS demo pixelates a disc of the scene in `AfterMainPass`. A tile kernel reads each 16 x 16 tile of the scene colour from the implicit imageblock, sums it in threadgroup memory and writes the average back:
+
+<img src="images/tile-mosaic-iphone.png" width="320" alt="A scene in which a disc over a box and a ripple surface is drawn in 16-pixel blocks">
+
+```metal
+struct Pixel {
+    half4 color [[color(0)]];                       // the colour attachment
+};
+
+kernel void mosaic(imageblock<Pixel, imageblock_layout_implicit> pixels,
+                   constant float4& disc [[buffer(0)]],
+                   threadgroup float4* sums [[threadgroup(0)]],
+                   ushort2 lid [[thread_position_in_threadgroup]],
+                   ushort2 size [[threads_per_threadgroup]],
+                   uint2 tile [[threadgroup_position_in_grid]]) {
+    float2 center = (float2(tile) + 0.5) * float2(size);
+    if (distance(center, disc.xy) > disc.z) { return; } // the whole tile returns together
+    uint index = lid.y * size.x + lid.x;
+    uint count = size.x * size.y;
+    Pixel pixel = pixels.read(lid);
+    sums[index] = float4(pixel.color);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = count / 2; stride > 0; stride /= 2) {
+        if (index < stride) { sums[index] += sums[index + stride]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    pixel.color = half4(sums[0] / float(count));
+    pixels.write(pixel, lid);
+}
+```
+
+```swift
+// deviceReady, when info.tileShaders:
+let tile = MTLTileRenderPipelineDescriptor()
+tile.tileFunction = library.makeFunction(name: "mosaic")!
+tile.colorAttachments[0].pixelFormat = info.sceneColorFormat
+tile.threadgroupSizeMatchesTileSize = true
+mosaic = try info.device.makeRenderPipelineState(tileDescriptor: tile, options: [], reflection: nil)
+
+// encode, in the .afterMainPass stage:
+let descriptor = MTLRenderPassDescriptor()
+descriptor.colorAttachments[0].texture = frame.sceneColor
+descriptor.colorAttachments[0].loadAction = .load
+descriptor.colorAttachments[0].storeAction = .store
+descriptor.tileWidth = 16
+descriptor.tileHeight = 16
+descriptor.threadgroupMemoryLength = 16 * 16 * MemoryLayout<SIMD4<Float>>.size
+guard let encoder = pass.renderEncoder(descriptor: descriptor) else { return false }
+encoder.setRenderPipelineState(mosaic)
+encoder.setTileBytes(&disc, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+encoder.setThreadgroupMemoryLength(16 * 16 * MemoryLayout<SIMD4<Float>>.size, offset: 0, index: 0)
+encoder.dispatchThreadsPerTile(MTLSize(width: 16, height: 16, depth: 1))
+```
+
+An explicit imageblock holds data of the application's own. Its members cannot be colour attachments, and fragment functions that read or write it need a raster order group on each member. Fragment functions take and return it with `[[imageblock_data]]`, tile kernels see it as `imageblock<T>` (`blocks.data(lid)` points to a pixel's value), and the pass needs `imageblockSampleLength` of at least the largest `imageblockSampleLength` of its pipeline states. A typical pass clears the block with a tile kernel, accumulates into it with several draws, reduces or sorts it with another tile kernel, and resolves it into the colour attachment with a last fullscreen draw. `crates/engine-ios/tests/metal_tile.rs` does exactly that and checks the pixels:
+
+```metal
+struct Block {
+    float weight [[raster_order_group(0)]];        // tile memory only
+};
+struct BlockOut {
+    Block block [[imageblock_data]];
+};
+
+fragment BlockOut accumulate(Vertex in [[stage_in]], Block block [[imageblock_data]],
+                             constant float& weight [[buffer(0)]]) { /* block.weight += ... */ }
+kernel void average(imageblock<Block> blocks, threadgroup float* sums [[threadgroup(0)]],
+                    ushort2 lid [[thread_position_in_threadgroup]],
+                    ushort2 size [[threads_per_threadgroup]]) { /* blocks.data(lid)->weight = ... */ }
+fragment half4 resolve(Block block [[imageblock_data]]) { return half4(half3(block.weight), 1.0h); }
+```
+
+Notes:
+
+- The pass is single-sampled: the scene colour is the main pass's resolve target. Tile work over the multisampled attachment would need the engine's main pass itself, which this hook cannot reach.
+- The scene colour and output pixel formats are given in `device_ready`; tile pipelines must match the pass's attachments.
+- On the simulator, compile no tile functions: they are not supported there.
+- No cost has been measured yet: the demo's effect runs at the display rate on an iPhone 18 Pro, which says nothing about its GPU time.
 
 ## Post-processing with a fullscreen pass
 

@@ -110,9 +110,12 @@ struct SelfTest {
                 let seen = overlay.snapshot
                 let details: [String: Any] = [
                     "ready": seen.ready, "encoded": seen.encoded, "dropped": seen.dropped,
+                    "tileEncoded": seen.tileEncoded,
                     "appleGPUFamily": seen.appleGPUFamily, "tileShaders": seen.tileShaders,
                 ]
+                // With tile shaders the mosaic's tile kernel must have run too.
                 guard seen.ready >= 1, seen.error == nil,
+                      !seen.tileShaders || seen.tileEncoded > 0,
                       (model.engine?.stats.errorsQueued ?? 0) == 0
                 else {
                     throw Failure(step: "native-pass",
@@ -208,6 +211,7 @@ struct SelfTest {
                     throw Failure(step: "invariants", reason: "the native overlay stopped")
                 }
                 return ["nativeReady": native?.ready ?? 0, "nativeEncoded": encoded,
+                        "nativeTileEncoded": native?.tileEncoded ?? 0,
                         "nativeDropped": native?.dropped ?? 0]
             }
 

@@ -51,5 +51,15 @@ objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["
 block2 = "0.6.2"
 pollster = "1.0.1"
 
+# Only the native Metal tests build libraries and pipeline states of their own.
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "MTLLibrary",
+    "MTLPipeline",
+    "MTLRenderPipeline",
+    "MTLTypes",
+] }
+
 [lints]
 workspace = true
