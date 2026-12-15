@@ -39,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Removing a shader skips the materials that use it from the next frame, as documented, with one error per material; they used to keep drawing from cached pipelines until `trim`. A new shader in the same slot does not revive them.
 - A renderer given another `Scene` (for example `*engine.scene_mut() = other`) re-creates its GPU mirrors from that scene instead of drawing the old scene's resources that happened to have equal slots, generations and revisions; `Engine::needs_frame` and on-demand rendering also notice the replacement. A renderer mirrors one scene at a time; switching scenes re-uploads from the CPU copies.
 - The instance buffer grows by doubling only up to the device's `max_buffer_size`; a frame whose instances need more fails to encode with `RenderError::ResourceUnavailable` instead of creating an invalid buffer (on the iOS host that validation error halted the host). Resource-unavailable errors now go through the 64-entry bound of `Renderer::take_errors` (`dropped_errors` counts the rest) instead of growing without limit.
+- Generated mip levels of odd-sized textures average the whole area each texel covers, with fractional weights at the edges; the last column or row of an odd level used to be dropped. Even sizes are unchanged.
 
 ## 0.1.1 - 2026-12-15
 
