@@ -11,7 +11,7 @@ use super::Mirrors;
 use super::Renderer;
 use crate::error::{RenderError, ShaderError};
 use crate::pipeline::MeshLayoutKey;
-use crate::scene::{ResourceRetention, Scene, ShaderEntry};
+use crate::scene::{EnvironmentSource, ResourceRetention, Scene, ShaderEntry};
 use crate::scope;
 use crate::shader::{device_immediate_size, MSL_FRAGMENT_ENTRY};
 use crate::texture::texture_format;
@@ -62,6 +62,14 @@ impl Renderer {
         uploads: &mut UploadQueue,
         release: bool,
     ) {
+        // An equirectangular environment's irradiance is computed from the
+        // CPU image at every bake: its texture keeps its CPU copy.
+        let environment = match scene.environment().map(|e| e.source) {
+            Some(EnvironmentSource::Equirect(handle)) => {
+                Some((handle.index(), handle.generation()))
+            }
+            _ => None,
+        };
         for (index, generation, entry) in scene.textures.iter_mut() {
             let current = lookup(&self.mirrors.textures, index, generation, |m| m.generation);
             if current.is_some_and(|m| m.revision == entry.revision) {
@@ -92,7 +100,7 @@ impl Renderer {
             for level in 0..levels.levels.len() {
                 uploads.stage_level(&texture, &levels, level);
             }
-            if release {
+            if release && environment != Some((index, generation)) {
                 entry.levels = None;
             }
             let sampler = {

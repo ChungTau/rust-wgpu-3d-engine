@@ -407,17 +407,42 @@ impl Growable {
         }
     }
 
-    /// Makes room for `size` bytes; returns whether the buffer was
-    /// re-created.
+    /// Makes room for `size` bytes (at most the device's `max_buffer_size`,
+    /// which [`fits_limits`] checks); returns whether the buffer was
+    /// re-created. Growth doubles the capacity, but never past the limit.
     fn ensure(&mut self, device: &wgpu::Device, size: u64) -> bool {
         if size <= self.capacity {
             return false;
         }
-        let capacity = size.max(self.capacity * 2).next_multiple_of(256);
+        let limit = device.limits().max_buffer_size;
+        let capacity = size
+            .max(self.capacity * 2)
+            .next_multiple_of(256)
+            .min(limit.max(size));
         self.buffer = create_buffer(device, self.label, capacity, self.usage);
         self.capacity = capacity;
         true
     }
+}
+
+/// Whether a frame of `instances` main-pass instances and `batch_bytes` of
+/// batch words fits the device: every buffer the cull passes bind within the
+/// storage binding and buffer size limits, and one workgroup per 64
+/// instances within the dispatch limit. A frame that does not fit is drawn
+/// without culling.
+fn fits_limits(limits: &wgpu::Limits, instances: u32, batch_bytes: u64) -> bool {
+    let instance_bytes = u64::from(instances) * INSTANCE_STRIDE;
+    let bindings = [
+        instance_bytes,
+        3 * instance_bytes,
+        batch_bytes,
+        u64::from(instances) * 4,
+    ];
+    let binding_limit = limits.max_storage_buffer_binding_size;
+    bindings
+        .iter()
+        .all(|&bytes| bytes <= binding_limit && bytes <= limits.max_buffer_size)
+        && instances.div_ceil(WORKGROUP) <= limits.max_compute_workgroups_per_dimension
 }
 
 /// One frame's culling: which batches are culled, by index in the frame's
@@ -684,7 +709,8 @@ impl Occlusion {
     /// marked by `Batch::cull`) of `instances` main-pass instances, whose
     /// records are in `records`, and stages its uploads. `mesh` gives a
     /// batch mesh's local bounds and element count. `None` when no batch is
-    /// culled.
+    /// culled, or when the frame's buffers or dispatch would not fit the
+    /// device's limits (see [`fits_limits`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
         &mut self,
@@ -731,6 +757,10 @@ impl Occlusion {
         }
         let batch_count = (self.words.len() / BATCH_WORDS) as u32;
         self.words.extend_from_slice(&[0; COUNTERS]);
+        let batch_bytes = (self.words.len() * 4) as u64;
+        if !fits_limits(&device.limits(), instances, batch_bytes) {
+            return Ok(None);
+        }
         self.ensure_pyramid(device, size);
         let Some(pyramid) = &self.pyramid else {
             return Ok(None);
@@ -747,7 +777,6 @@ impl Occlusion {
             levels,
         };
         uploads.stage_buffer(&self.params, 0, bytemuck::bytes_of(&params))?;
-        let batch_bytes = (self.words.len() * 4) as u64;
         let mut recreated = self.batches.ensure(device, batch_bytes);
         uploads.stage_buffer(&self.batches.buffer, 0, bytemuck::cast_slice(&self.words))?;
         let instance_bytes = u64::from(instances) * INSTANCE_STRIDE;
@@ -941,6 +970,27 @@ impl Occlusion {
 mod tests {
     use super::*;
     use crate::shader::validate_wgsl_with_info;
+
+    #[test]
+    fn frames_past_the_device_limits_are_not_culled() {
+        let limits = wgpu::Limits::downlevel_defaults();
+        let binding = limits.max_storage_buffer_binding_size;
+        // The culled lists hold three records per instance: the largest
+        // binding.
+        let most = (binding / (3 * INSTANCE_STRIDE)) as u32;
+        assert!(fits_limits(&limits, most, 1024));
+        assert!(!fits_limits(&limits, most + 1, 1024));
+        assert!(!fits_limits(&limits, 1000, binding + 4));
+        // The dispatch limit, with the bindings out of the way.
+        let roomy = wgpu::Limits {
+            max_storage_buffer_binding_size: u64::MAX,
+            max_buffer_size: u64::MAX,
+            ..limits.clone()
+        };
+        let groups = roomy.max_compute_workgroups_per_dimension;
+        assert!(fits_limits(&roomy, groups * WORKGROUP, 1024));
+        assert!(!fits_limits(&roomy, groups * WORKGROUP + 1, 1024));
+    }
 
     #[test]
     fn the_shaders_validate() {

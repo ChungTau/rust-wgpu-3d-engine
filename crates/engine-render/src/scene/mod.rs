@@ -49,7 +49,9 @@ pub enum ResourceRetention {
     /// ([`Renderer::invalidate_device`](crate::Renderer::invalidate_device)).
     #[default]
     KeepCpuCopies,
-    /// Free mesh and texture bytes after their first upload (less memory).
+    /// Free mesh and texture bytes after their first upload (less memory),
+    /// except the texture of an equirectangular environment: each bake
+    /// computes the irradiance from its CPU image.
     /// Such resources **cannot** be re-realised after device loss: they
     /// are skipped (and reported) until the application replaces them
     /// with [`Scene::replace_mesh`] / [`Scene::update_texture`]. Partial

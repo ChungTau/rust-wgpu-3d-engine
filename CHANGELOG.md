@@ -87,6 +87,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Occlusion culling: a frame whose cull buffers would pass the device's storage-binding or buffer-size limit (about 559 000 instances with the default 128 MiB binding limit), or whose dispatch would pass the workgroup limit, is drawn without culling. It failed device validation, which halts the Apple host. Cull buffers no longer grow past `max_buffer_size`.
+- Order-independent transparency: when the composite pipeline cannot be created for a target, blended draws are drawn sorted. They were summed into targets that never reached the image, so they disappeared.
+- Environment cube mips of odd sizes take four bilinear taps per texel and reach every texel of the level above; one tap skipped a row and column (for example from 5 × 5 to 2 × 2 with a `cube_size` of 20). Even sizes are unchanged.
+- With `ResourceRetention::ReleaseAfterUpload`, an equirectangular environment bakes: its texture keeps the CPU image the irradiance is computed from. It never baked, and nothing was reported. A texture released before it became the environment is reported once (`RenderError::ResourceUnavailable`) until `update_texture` replaces it.
 - Half-float (`Rgba16Float`) mip levels of odd sizes average every texel of the level above with the box filter the 8-bit formats use; they dropped the last row or column.
 - A renderer given another scene bakes that scene's environment again; it kept the old scene's bake when both had an equirectangular environment in the same texture slot, generation and revision.
 - The second directional shadow cascade covers the whole band in which the first blends into it. With the camera's near plane away from 0, the part of the band nearest the camera fell outside the second cascade and was lit.

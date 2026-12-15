@@ -861,3 +861,56 @@ fn one_pixel_objects_beside_occluders_are_found() {
         pair.frame(&format!("probe shut {i}"));
     }
 }
+
+/// `count` small cubes in a grid behind and beside a 4 × 4 wall.
+fn grid(count: u32) -> Vec<InstanceTransform> {
+    let side = (count as f32).sqrt().ceil() as u32;
+    (0..count)
+        .map(|i| {
+            let (x, y) = (i % side, i / side);
+            let at = Vec3::new(
+                (x as f32 / side as f32 - 0.5) * 12.0,
+                (y as f32 / side as f32 - 0.5) * 9.0,
+                -3.0,
+            );
+            InstanceTransform::new(Mat4::from_translation(at))
+        })
+        .collect()
+}
+
+/// A draw list whose cull buffers would pass the device's storage binding
+/// limit (three 80-byte records per instance; 128 MiB by default) is drawn
+/// without culling, with no device error, and is culled again once it fits.
+#[test]
+fn frames_past_the_device_limits_are_drawn_unculled() {
+    let Some(mut pair) = Pair::new(1, SIZE) else {
+        return;
+    };
+    let limit = pair
+        .culled
+        .device()
+        .limits()
+        .max_storage_buffer_binding_size;
+    // One more instance than the culled lists' binding holds.
+    let many = (limit / (3 * 80)) as u32 + 1;
+    let node = pair.edit(|scene| {
+        scene.set_camera(camera());
+        wall(scene, Vec2::splat(4.0), Vec3::ZERO);
+        let mesh = scene.add_mesh(primitives::cube(0.01)).expect("mesh");
+        let material = scene
+            .add_material(Material::unlit(Color::RED))
+            .expect("material");
+        scene.add_node(Node::new(mesh, material).with_instances(grid(many)))
+    });
+    let (stats, _) = pair.frame("past the limits");
+    assert_eq!(stats.occlusion_tested_instances, 0);
+    assert_eq!(stats.occlusion_culled_draws, 0);
+    pair.edit(|scene| {
+        scene
+            .set_node_instances(node, Some(grid(1000)))
+            .expect("instances");
+    });
+    pair.frame("within the limits");
+    let (stats, _) = pair.frame("within the limits, settled");
+    assert_eq!(stats.occlusion_tested_instances, 1001);
+}
