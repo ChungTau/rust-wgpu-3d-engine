@@ -7,7 +7,8 @@ use engine_core::color::linear_to_srgb;
 use engine_core::{Color, Frustum};
 
 use super::bloom::Bloomer;
-use super::mirrors::{Group2Bind, Mirrors};
+use super::mirrors::{Group2Bind, MeshMirror, Mirrors};
+use super::occlusion::{self, List, Occlusion};
 use super::samples::SampleKey;
 use super::shared::create_buffer;
 use super::ssao::Ssao;
@@ -79,6 +80,22 @@ fn clear_color(color: Color, encode: bool) -> wgpu::Color {
 
 fn mul_color(a: Color, b: Color) -> Color {
     Color::new(a.r * b.r, a.g * b.g, a.b * b.b, a.a * b.a)
+}
+
+/// Draws `mesh`: `instances` of the bound instance buffer, or as the
+/// indirect arguments at `indirect` say.
+fn draw_mesh(
+    pass: &mut wgpu::RenderPass<'_>,
+    mesh: &MeshMirror,
+    instances: std::ops::Range<u32>,
+    indirect: Option<(&wgpu::Buffer, u64)>,
+) {
+    match (indirect, mesh.index.is_some()) {
+        (Some((buffer, offset)), true) => pass.draw_indexed_indirect(buffer, offset),
+        (Some((buffer, offset)), false) => pass.draw_indirect(buffer, offset),
+        (None, true) => pass.draw_indexed(0..mesh.element_count, 0, instances),
+        (None, false) => pass.draw(0..mesh.element_count, instances),
+    }
 }
 
 impl Renderer {
@@ -180,6 +197,10 @@ impl Renderer {
             self.mirrors = Mirrors::default();
             self.synced_revision = 0;
             self.synced_removal_epoch = 0;
+            // The culling state written with those uploads never arrived.
+            if let Some(culler) = &mut self.occlusion {
+                culler.reset();
+            }
         }
         self.ensure_core(device, uploads);
         self.sync_resources(device, scene, uploads);
@@ -201,7 +222,11 @@ impl Renderer {
             .ambient_occlusion()
             .copied()
             .filter(|o| o.intensity > 0.0 && self.settings.depth_format.is_some());
-        let prepass_on = self.settings.depth_prepass || occlusion.is_some();
+        // Occlusion culling tests against the prepass's depth.
+        let culling = self.settings.occlusion_culling
+            && self.settings.depth_format.is_some()
+            && occlusion::supported(device);
+        let prepass_on = self.settings.depth_prepass || occlusion.is_some() || culling;
         let attachment_key = AttachmentKey {
             width: target.width,
             height: target.height,
@@ -210,7 +235,7 @@ impl Renderer {
             depth: self.settings.depth_format,
             // The depth prepass leaves its depth for the main pass (and
             // the occlusion pass), so the buffer cannot be memoryless then.
-            depth_usage: if occlusion.is_some() {
+            depth_usage: if occlusion.is_some() || culling {
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
             } else if prepass_on {
                 wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -267,6 +292,9 @@ impl Renderer {
         if occlusion.is_some() && self.ssao.is_none() {
             self.ssao = Some(Ssao::new(device).map_err(RenderError::Shader)?);
         }
+        if culling && self.occlusion.is_none() {
+            self.occlusion = Some(Occlusion::new(device).map_err(RenderError::Shader)?);
+        }
 
         let shadow = self.prepare_shadows(device, scene, aspect, &mut stats);
         let camera = scene.camera();
@@ -320,7 +348,8 @@ impl Renderer {
                 device,
                 "engine instances",
                 capacity,
-                wgpu::BufferUsages::VERTEX,
+                // Occlusion culling reads the records in a compute pass.
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
             );
             core.instance_capacity = capacity;
         }
@@ -355,6 +384,34 @@ impl Renderer {
                 }
             }
         })?;
+
+        // Occlusion culling: which batches the GPU tests.
+        let batches: Vec<draw_list::Batch> = draw_list::batches(&self.draws).collect();
+        let cull_plan = match (culling, self.occlusion.as_mut()) {
+            (true, Some(culler)) => {
+                let mirrors = &self.mirrors;
+                let meshes = &scene.meshes;
+                culler.prepare(
+                    device,
+                    uploads,
+                    &batches,
+                    |mesh| {
+                        let bounds = meshes.get_by_index(mesh)?.info.bounds;
+                        let elements = mirrors.meshes.get(mesh as usize)?.as_ref()?.element_count;
+                        Some((bounds, elements))
+                    },
+                    &core.instances,
+                    total_instances as u32,
+                    scene.camera().view_projection(aspect),
+                    (target.width, target.height),
+                )?
+            }
+            _ => None,
+        };
+        if let Some(plan) = &cull_plan {
+            stats.occlusion_culled_draws = plan.slots.iter().flatten().count() as u32;
+            stats.occlusion_tested_instances = plan.tested;
+        }
 
         let encode_srgb = needs_manual_srgb(main_format);
         let globals = FrameGlobals::new(&FrameGlobalsInput {
@@ -514,82 +571,141 @@ impl Renderer {
             .as_ref()
             .filter(|_| occlusion.is_some() || self.draws.iter().any(|d| d.prepass.is_some()));
         if let Some(depth) = prepass {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("engine depth prepass"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+            // With occlusion culling the prepass has two phases: the culled
+            // batches' instances visible in the previous frame, then (after
+            // the depth pyramid and the second cull pass) those that became
+            // visible. Other batches are drawn whole in the first phase.
+            let phases: &[List] = if cull_plan.is_some() {
+                &[List::FirstPhase, List::SecondPhase]
+            } else {
+                &[List::FirstPhase]
+            };
+            for &phase in phases {
+                let culler = self.occlusion.as_mut();
+                match (phase, &cull_plan, culler) {
+                    (List::FirstPhase, Some(plan), Some(culler)) => {
+                        culler.encode_first(&mut encoder, plan);
+                    }
+                    (List::SecondPhase, Some(plan), Some(culler)) => {
+                        if let Some(depth) = self.attachments.depth_sampled.as_ref() {
+                            culler.encode_second(
+                                device,
+                                &mut encoder,
+                                plan,
+                                depth,
+                                self.attachments.samples,
+                                self.attachments.generation,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                let first = phase == List::FirstPhase;
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("engine depth prepass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: if first {
+                                wgpu::LoadOp::Clear(1.0)
+                            } else {
+                                wgpu::LoadOp::Load
+                            },
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
                     }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: timestamp_destination
-                    .as_ref()
-                    .map(|d| d.pass_writes(true, false)),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_bind_group(0, Some(&core.frame_group), &[]);
-            pass.set_bind_group(3, shadow_group, &[]);
-            if main_instance_bytes > 0 {
-                pass.set_vertex_buffer(1, core.instances.slice(..main_instance_bytes));
-            }
-            let mut current_pipeline = u32::MAX;
-            let mut current_material = u32::MAX;
-            let mut current_mesh = u32::MAX;
-            for batch in draw_list::batches(&self.draws) {
-                let Some(prepass_pipeline) = batch.prepass else {
-                    continue;
-                };
-                let (Some(Some(pipeline)), Some(Some(material)), Some(Some(mesh))) = (
-                    self.pipelines
-                        .entries
-                        .get(prepass_pipeline as usize)
-                        .filter(|e| e.immediate_size == 0)
-                        .map(|e| e.pipeline.as_ref().map(|p| (p, e.needs_defaults))),
-                    self.mirrors
-                        .materials
-                        .get(batch.material as usize)
-                        .map(|m| m.as_ref().and_then(|m| m.gpu.as_ref())),
-                    self.mirrors
-                        .meshes
-                        .get(batch.mesh as usize)
-                        .map(Option::as_ref),
-                ) else {
-                    continue;
-                };
-                if prepass_pipeline != current_pipeline {
-                    pass.set_pipeline(pipeline.0);
-                    if pipeline.1 {
-                        pass.set_vertex_buffer(2, core.defaults_buffer.slice(..));
+                    timestamp_writes: timestamp_destination
+                        .as_ref()
+                        .filter(|_| first)
+                        .map(|d| d.pass_writes(true, false)),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, Some(&core.frame_group), &[]);
+                pass.set_bind_group(3, shadow_group, &[]);
+                let mut direct_bound = false;
+                let mut current_pipeline = u32::MAX;
+                let mut current_material = u32::MAX;
+                let mut current_mesh = u32::MAX;
+                for (position, batch) in batches.iter().enumerate() {
+                    let Some(prepass_pipeline) = batch.prepass else {
+                        continue;
+                    };
+                    let culled = cull_plan
+                        .as_ref()
+                        .and_then(|plan| plan.slots[position].map(|slot| (plan, slot)))
+                        .zip(self.occlusion.as_ref());
+                    // The second phase draws only the culled batches.
+                    if !first && culled.is_none() {
+                        continue;
                     }
-                    current_pipeline = prepass_pipeline;
-                }
-                if batch.material != current_material {
-                    pass.set_bind_group(1, Some(&material.group1), &[]);
-                    match &material.group2 {
-                        Group2Bind::None => {}
-                        Group2Bind::Owned(g) => pass.set_bind_group(2, Some(g), &[]),
-                        Group2Bind::Raw(g) => pass.set_bind_group(2, Some(&**g), &[]),
+                    let (Some(Some(pipeline)), Some(Some(material)), Some(Some(mesh))) = (
+                        self.pipelines
+                            .entries
+                            .get(prepass_pipeline as usize)
+                            .filter(|e| e.immediate_size == 0)
+                            .map(|e| e.pipeline.as_ref().map(|p| (p, e.needs_defaults))),
+                        self.mirrors
+                            .materials
+                            .get(batch.material as usize)
+                            .map(|m| m.as_ref().and_then(|m| m.gpu.as_ref())),
+                        self.mirrors
+                            .meshes
+                            .get(batch.mesh as usize)
+                            .map(Option::as_ref),
+                    ) else {
+                        continue;
+                    };
+                    if prepass_pipeline != current_pipeline {
+                        pass.set_pipeline(pipeline.0);
+                        if pipeline.1 {
+                            pass.set_vertex_buffer(2, core.defaults_buffer.slice(..));
+                        }
+                        current_pipeline = prepass_pipeline;
                     }
-                    current_material = batch.material;
-                }
-                if batch.mesh != current_mesh {
-                    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-                    if let Some((buffer, format)) = &mesh.index {
-                        pass.set_index_buffer(buffer.slice(..), *format);
+                    if batch.material != current_material {
+                        pass.set_bind_group(1, Some(&material.group1), &[]);
+                        match &material.group2 {
+                            Group2Bind::None => {}
+                            Group2Bind::Owned(g) => pass.set_bind_group(2, Some(g), &[]),
+                            Group2Bind::Raw(g) => pass.set_bind_group(2, Some(&**g), &[]),
+                        }
+                        current_material = batch.material;
                     }
-                    current_mesh = batch.mesh;
+                    if batch.mesh != current_mesh {
+                        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                        if let Some((buffer, format)) = &mesh.index {
+                            pass.set_index_buffer(buffer.slice(..), *format);
+                        }
+                        current_mesh = batch.mesh;
+                    }
+                    let indirect = match culled {
+                        Some(((plan, slot), culler)) => {
+                            pass.set_vertex_buffer(
+                                1,
+                                culler.instances(plan, phase, batch.first_instance),
+                            );
+                            direct_bound = false;
+                            Some(culler.args(slot, phase))
+                        }
+                        None => {
+                            if !direct_bound {
+                                pass.set_vertex_buffer(
+                                    1,
+                                    core.instances.slice(..main_instance_bytes),
+                                );
+                                direct_bound = true;
+                            }
+                            None
+                        }
+                    };
+                    let instances =
+                        batch.first_instance..batch.first_instance + batch.instance_count;
+                    draw_mesh(&mut pass, mesh, instances, indirect);
+                    stats.prepass_draw_calls += 1;
                 }
-                let instances = batch.first_instance..batch.first_instance + batch.instance_count;
-                if mesh.index.is_some() {
-                    pass.draw_indexed(0..mesh.element_count, 0, instances);
-                } else {
-                    pass.draw(0..mesh.element_count, instances);
-                }
-                stats.prepass_draw_calls += 1;
             }
         }
         if let (Some(settings), Some(ssao), Some(depth)) = (
@@ -650,9 +766,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, Some(&core.frame_group), &[]);
             pass.set_bind_group(3, shadow_group, &[]);
-            if main_instance_bytes > 0 {
-                pass.set_vertex_buffer(1, core.instances.slice(..main_instance_bytes));
-            }
+            let mut direct_bound = false;
             let mut current_pipeline = u32::MAX;
             let mut current_material = u32::MAX;
             let mut current_mesh = u32::MAX;
@@ -669,7 +783,7 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
                 stats.draw_calls += 1;
             }
-            for batch in draw_list::batches(&self.draws) {
+            for (position, batch) in batches.iter().enumerate() {
                 let (Some(Some(pipeline)), Some(Some(material)), Some(Some(mesh))) = (
                     self.pipelines
                         .entries
@@ -732,15 +846,37 @@ impl Renderer {
                     }
                     current_mesh = batch.mesh;
                 }
+                let culled = cull_plan
+                    .as_ref()
+                    .and_then(|plan| plan.slots[position].map(|slot| (plan, slot)))
+                    .zip(self.occlusion.as_ref());
+                let indirect = match culled {
+                    Some(((plan, slot), culler)) => {
+                        pass.set_vertex_buffer(
+                            1,
+                            culler.instances(plan, List::Main, batch.first_instance),
+                        );
+                        direct_bound = false;
+                        Some(culler.args(slot, List::Main))
+                    }
+                    None => {
+                        if !direct_bound && main_instance_bytes > 0 {
+                            pass.set_vertex_buffer(1, core.instances.slice(..main_instance_bytes));
+                            direct_bound = true;
+                        }
+                        None
+                    }
+                };
                 let instances = batch.first_instance..batch.first_instance + batch.instance_count;
-                if mesh.index.is_some() {
-                    pass.draw_indexed(0..mesh.element_count, 0, instances);
-                } else {
-                    pass.draw(0..mesh.element_count, instances);
-                }
+                draw_mesh(&mut pass, mesh, instances, indirect);
                 stats.draw_calls += 1;
                 stats.instances += batch.instance_count;
                 stats.triangles += mesh.triangles * u64::from(batch.instance_count);
+            }
+        }
+        if let (Some(plan), Some(culler)) = (&cull_plan, self.occlusion.as_ref()) {
+            if let Some((buffer, offset)) = self.occlusion_counts.take() {
+                culler.encode_counts(&mut encoder, plan, &buffer, offset);
             }
         }
 

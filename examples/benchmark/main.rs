@@ -723,6 +723,29 @@ fn run() -> Result<(), ExampleError> {
         false,
         &mut rows,
     )?;
+    steady_state(
+        &config,
+        "1 000 static spheres of 9 024 triangles behind a wall, PBR",
+        scenes::pbr_walled_spheres,
+        false,
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
+        "1 000 static spheres of 9 024 triangles behind a wall, PBR, occlusion culling",
+        scenes::pbr_walled_spheres,
+        false,
+        |s| s.occlusion_culling = true,
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
+        "1 000 static nodes, PBR, occlusion culling",
+        scenes::pbr_nodes,
+        false,
+        |s| s.occlusion_culling = true,
+        &mut rows,
+    )?;
     steady_state_with(
         &config,
         "1 000 static nodes, PBR, 2048 shadow map, 3 cascades",

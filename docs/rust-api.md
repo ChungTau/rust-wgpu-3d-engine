@@ -356,6 +356,18 @@ let settings = RenderSettings { depth_prepass: true, ..RenderSettings::default()
 
 The main pass then loads that depth, so each pixel is shaded once, by the surface in front, however the opaque draws are ordered. It pays when fragments are expensive (many lights, shadows, PBR) and opaque surfaces overlap on screen; otherwise it adds a second geometry pass for nothing, so measure (see [performance.md](performance.md)). Nodes take part when they use a built-in shader and their material is opaque, depth tested and written with `<=` (the default) and has no alpha cutoff, since then the vertex stage alone gives their depth; the built-in shaders mark their position `@invariant` so both passes compute the same depth. Every other node is drawn by the main pass alone, as without the prepass. The prepass uses the main pass's batches and depth-only variants of their pipelines; `RenderStats::prepass_draw_calls` counts its draw calls. The depth buffer is stored between the passes instead of being memoryless. GPU timing then measures from the start of the prepass to the end of the main pass. The setting needs a depth buffer and does not change any pixel.
 
+## Occlusion culling
+
+`RenderSettings::occlusion_culling` (off by default) skips instances hidden behind other opaque geometry, on the GPU:
+
+```rust
+let settings = RenderSettings { occlusion_culling: true, ..RenderSettings::default() };
+```
+
+It turns the depth prepass on and tests every instance of the prepass's nodes whose mesh is `MeshUsage::Static` and whose `Node::cull` is set (instanced nodes included, each instance on its own). Each frame, a compute pass copies the instances that were visible in the previous frame, and are in the view, into a compacted instance buffer and the prepass draws them with indirect draws. A hierarchical depth buffer (each level the farthest depth of the texels below it) is then built from their depth. A second compute pass tests every instance's bounds against the view and that pyramid: the visible ones go to the main pass's list, and those the first phase did not draw are added to the depth buffer before the main pass. So an object that comes into view is drawn in the same frame, and no pixel changes: an instance is skipped only when the nearest point of its bounds lies behind every depth the pyramid holds over its screen rectangle (widened by a pixel). Material shaders need no change, since they read the compacted records through the usual instance attributes; custom shaders are not culled.
+
+`RenderStats::occlusion_culled_draws` and `occlusion_tested_instances` count the draws and instances tested; `draw_calls`, `instances` and `triangles` count every tested instance, since how many were drawn is known on the GPU only. `Renderer::write_occlusion_culling_counts` copies a frame's GPU counters (tested, drawn by each prepass phase, drawn by the main pass) into a buffer of yours. Culling needs a depth buffer and compute shaders (four storage buffers per stage); without them the setting is ignored. The history is kept per batch layout, so adding, removing or re-ordering nodes starts it afresh (the next frame's first phase draws everything in view). Instances of one draw are written in the order the GPU finds them, so coplanar surfaces of instances of one draw may swap which is in front.
+
 ## Levels of detail
 
 A node can switch to coarser meshes as the camera moves away, and disappear beyond a distance:

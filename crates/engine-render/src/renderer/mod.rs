@@ -9,6 +9,7 @@ mod local_shadows;
 mod lod;
 mod materials;
 mod mirrors;
+mod occlusion;
 mod pipeline_cache;
 mod samples;
 mod settings;
@@ -102,6 +103,11 @@ pub struct Renderer {
     lod_levels: lod::LodLevels,
     /// The ambient occlusion passes, created when first needed.
     ssao: Option<ssao::Ssao>,
+    /// The occlusion culling passes, created with the first frame that
+    /// culls.
+    occlusion: Option<occlusion::Occlusion>,
+    /// Where the next frame that culls copies its counters.
+    occlusion_counts: Option<(wgpu::Buffer, u64)>,
     shadow_map: Option<shadows::ShadowMap>,
     /// The local lights' shadow map and its draws.
     local_shadow_map: Option<shadows::ShadowMap>,
@@ -158,6 +164,8 @@ impl Renderer {
             bloomer: None,
             lod_levels: Vec::new(),
             ssao: None,
+            occlusion: None,
+            occlusion_counts: None,
             shadow_map: None,
             local_shadow_map: None,
             local_shadow_draws: Vec::new(),
@@ -213,6 +221,21 @@ impl Renderer {
             first,
         });
         supported
+    }
+
+    /// Has the next encoded frame that culls occluded instances
+    /// ([`RenderSettings::occlusion_culling`](crate::RenderSettings::occlusion_culling))
+    /// copy its GPU counters into `buffer` at `offset`: four little-endian
+    /// `u32`s, the instances tested, those drawn by the depth prepass
+    /// before the depth pyramid was built (the ones visible in the previous
+    /// frame), those it drew after it (newly visible) and those drawn by the
+    /// main pass (visible). `buffer` must be of this renderer's device, have
+    /// [`wgpu::BufferUsages::COPY_DST`] and room for 16 bytes; `offset`
+    /// must be a multiple of 4. Reading it is the caller's, after the frame
+    /// has completed. A later call before such a frame replaces the
+    /// request; a new device drops it.
+    pub fn write_occlusion_culling_counts(&mut self, buffer: &wgpu::Buffer, offset: u64) {
+        self.occlusion_counts = Some((buffer.clone(), offset));
     }
 
     /// Number of frames encoded so far.
@@ -274,6 +297,8 @@ impl Renderer {
     pub fn invalidate_device(&mut self) {
         self.bloomer = None;
         self.ssao = None;
+        self.occlusion = None;
+        self.occlusion_counts = None;
         self.device = None;
         self.core = None;
         self.mirrors = Mirrors::default();
@@ -317,6 +342,9 @@ impl Renderer {
         }
         if let Some(ssao) = &mut self.ssao {
             ssao.trim();
+        }
+        if let Some(occlusion) = &mut self.occlusion {
+            occlusion.trim();
         }
         self.pipelines.clear_pipelines();
         self.pipelines.layouts.clear();

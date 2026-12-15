@@ -569,6 +569,70 @@ Local lights with `LocalLight::shadows` cast when `RenderSettings::local_shadow_
   - levels of detail on iOS (not exposed through the C ABI);
   - GitHub Actions.
 
+### GPU occlusion culling (branch `feat/hiz-gpu-driven`, on top of `feat/lod`, not released)
+
+`RenderSettings::occlusion_culling` turns the depth prepass on and culls its eligible instances on the GPU in two phases:
+- a compute pass compacts last frame's visible instances for indirect prepass draws;
+- a depth pyramid is built from their depth;
+- a second compute pass tests every instance against the view and the pyramid, feeding the main pass's indirect draws and adding newly visible instances to the depth first.
+
+- **Tests:** 16 GPU tests in `gpu_occlusion_culling.rs` and a unit test of the shaders. Every frame of every test is compared pixel for pixel with the same frame rendered without culling, and the GPU counters are read back.
+  - Behind a wall, 25 of 30 instances are culled, with 1 and 4 samples, in perspective and orthographic views. The first frame draws everything in its first phase; later frames draw only the 5 visible instances.
+  - When the wall moves away, the 25 cubes are drawn in the same frame by the second phase; when it returns, they are culled from the next frame on.
+  - Objects visible only through gaps are found:
+    - a slit opened at a new place every other frame, about a pixel wide, at 67 × 45 with 1 and 4 samples;
+    - a fence of slats with one-pixel gaps in front of 60 small cubes;
+    - pixel-exact probes beside occluders, in the pixels where pyramid ranges rounded down would map to the wrong texel.
+  - Objects crossing the camera's plane, including a long box whose corners in front of the camera are all far away, are drawn.
+  - Instances of an instanced node are culled one by one.
+  - Blended, opted-out, dynamic-mesh and custom-shader nodes are not tested.
+  - Batches that are not culled keep their own instance records between culled ones, in both passes.
+  - Ambient occlusion sees the depth of both prepass phases.
+  - Adding and removing nodes restarts the history; resizes and device recovery work; the setting and a depth buffer are needed.
+
+  Mutations that made tests fail:
+  - the screen rectangle's y not flipped;
+  - a looser depth test;
+  - no guard for corners behind the camera;
+  - a pyramid level too fine for a 2 × 2 read;
+  - the pyramid from sample 0 only;
+  - a wrong frustum plane;
+  - no second-phase list;
+  - the history never updated;
+  - a batch layout change ignored;
+  - the scene's instance buffer not re-bound after a culled batch, in the prepass and in the main pass;
+  - the main pass reading the wrong part of the compacted buffer;
+  - the second prepass phase clearing the depth;
+  - culling nodes with `Node::cull` off;
+  - culling nodes with dynamic meshes.
+
+  Three mutations survived each on its own: dropping the pixel margin on either side of the screen rectangle, and rounding the pyramid's texel ranges down. Each is covered by the other: the margin absorbs a range rounded down, and the rounded-up ranges cover a rectangle without margin. Dropping the margins and rounding down together made the pixel-exact probe test fail.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 641 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 262 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test.
+- **Measurements:** three new benchmark rows:
+  - "1 000 static spheres of 9 024 triangles behind a wall, PBR";
+  - the same with occlusion culling;
+  - "1 000 static nodes, PBR, occlusion culling".
+
+  They ran in the verification run on a machine shared with other work, so no numbers are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.4 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 65 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - Occlusion culling is not exposed through the C ABI. This run shows the change (the instance buffer's storage usage) does not disturb the iOS host; it does not run the culling passes on the phone.
+- **Not run:**
+  - occlusion culling on iOS (not exposed through the C ABI), so the compute and indirect paths have run on the Mac's GPU only;
+  - bindless materials and multi-draw indirect (not implemented);
+  - GitHub Actions.
+
 ## Continuous integration
 
 The workflow runs on `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) pass. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.

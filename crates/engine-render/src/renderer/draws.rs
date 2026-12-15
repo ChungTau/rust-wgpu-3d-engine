@@ -64,6 +64,10 @@ impl Renderer {
             let entry = scene
                 .meshes
                 .get(mesh_handle.index(), mesh_handle.generation());
+            // Bounds the GPU can place under each instance's transform.
+            let static_bounds = entry
+                .filter(|e| e.info.usage == MeshUsage::Static && !e.info.bounds.is_empty())
+                .is_some();
             let bounds: Option<Aabb> = match entry {
                 Some(entry)
                     if node.instances.is_none()
@@ -189,6 +193,7 @@ impl Renderer {
                 blended,
                 immediates: node.immediates.is_some(),
                 prepass,
+                cull: prepass.is_some() && node.cull && static_bounds,
             });
             stats.nodes_drawn += 1;
             stats.nodes_lod_reduced += u32::from(level > 0);

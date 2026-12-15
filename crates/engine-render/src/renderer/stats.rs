@@ -75,6 +75,14 @@ pub struct RenderStats {
     /// [`Scene::set_ambient_occlusion`](crate::Scene::set_ambient_occlusion),
     /// otherwise 0).
     pub ambient_occlusion_passes: u32,
+    /// Draws whose instances occlusion culling tested on the GPU (see
+    /// [`RenderSettings::occlusion_culling`](crate::RenderSettings::occlusion_culling)),
+    /// each drawn indirectly with the visible instances only.
+    pub occlusion_culled_draws: u32,
+    /// Instances of those draws, all tested. How many were drawn is known
+    /// on the GPU only (see
+    /// [`Renderer::write_occlusion_culling_counts`](crate::Renderer::write_occlusion_culling_counts)).
+    pub occlusion_tested_instances: u32,
     /// Pipeline changes in the main pass.
     pub pipeline_switches: u32,
     /// Immediate data writes (`set_immediates` calls). A draw that needs

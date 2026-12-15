@@ -1,0 +1,880 @@
+//! GPU-driven occlusion culling: two-phase, against a hierarchical depth
+//! buffer (Hi-Z) of the depth prepass.
+//!
+//! Every instance of a cullable batch (an opaque batch of the depth prepass
+//! whose nodes have static bounds and allow culling) is tested on the GPU.
+//! Each frame:
+//!
+//! 1. The first cull pass copies the instances that were visible in the
+//!    previous frame and are inside the view frustum into a compacted
+//!    instance buffer, counting them into indirect draw arguments; the
+//!    depth prepass draws them.
+//! 2. The Hi-Z pyramid is built from that depth: each level holds the
+//!    farthest depth of the texels it covers.
+//! 3. The second cull pass tests every instance against the frustum and
+//!    the pyramid. Visible ones go to the main pass's list; visible ones the
+//!    first phase did not draw also go to a second prepass list, drawn into
+//!    the depth buffer before the main pass. The result is kept as the next
+//!    frame's history.
+//!
+//! An instance is hidden only if the nearest depth of its world bounds is
+//! farther than every depth of the pyramid texels covering its screen
+//! rectangle (widened by a pixel), so culling does not change a pixel, and
+//! an instance that becomes visible is drawn in the same frame. The history
+//! only decides how much the first phase draws: when the batch layout
+//! changes it is reset to "all visible".
+//!
+//! The material shaders are unchanged: they read the compacted instance
+//! records through the usual instance vertex buffer.
+
+use engine_core::glam::Mat4;
+use engine_core::Aabb;
+
+use super::shared::create_buffer;
+use crate::draw_list::Batch;
+use crate::error::{RenderError, ShaderError};
+use crate::postfx::ComputeTask;
+use crate::uniforms::INSTANCE_STRIDE;
+use crate::upload::UploadQueue;
+
+/// Most Hi-Z levels (a 32 768-texel side).
+const MAX_LEVELS: usize = 16;
+/// `u32` words per batch in the batch buffer: three sets of five indirect
+/// arguments (first prepass phase, second prepass phase, main pass), the
+/// batch's first instance and its mesh's local bounds.
+const BATCH_WORDS: usize = 32;
+/// Byte size of [`BATCH_WORDS`].
+const BATCH_BYTES: u64 = BATCH_WORDS as u64 * 4;
+/// Offset of a list's indirect arguments in a batch's words.
+const ARGS_WORDS: usize = 5;
+const FIRST_INSTANCE_WORD: usize = 15;
+const BOUNDS_WORD: usize = 16;
+/// The state of an instance outside every cullable batch.
+const NOT_CULLED: u32 = 0x7fff_ffff;
+/// Threads per cull workgroup.
+const WORKGROUP: u32 = 64;
+/// Counters after the last batch: instances tested, drawn by the first
+/// prepass phase, by the second and by the main pass.
+pub(crate) const COUNTERS: usize = 4;
+
+/// The instance lists of a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum List {
+    /// Drawn by the depth prepass before the pyramid is built.
+    FirstPhase = 0,
+    /// Drawn by the depth prepass after the second cull pass.
+    SecondPhase = 1,
+    /// Drawn by the main pass.
+    Main = 2,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct CullParams {
+    view_proj: [[f32; 4]; 4],
+    /// `[width, height, Hi-Z levels, instances]`.
+    screen: [u32; 4],
+    /// `[batches, 0, 0, 0]`.
+    counts: [u32; 4],
+    /// Hi-Z level sizes, two per entry.
+    levels: [[u32; 4]; MAX_LEVELS / 2],
+}
+
+/// The pyramid build; `SOURCE` and `LOAD` are replaced for the depth
+/// buffer (single or multisampled) and for the previous level.
+const BUILD_WGSL: &str = "
+@group(0) @binding(0) var source: SOURCE;
+@group(0) @binding(1) var destination: texture_storage_2d<r32float, write>;
+
+fn load(p: vec2<i32>) -> f32 {
+    LOAD
+}
+
+// Each texel covers the source texels [floor(x s / d), ceil((x + 1) s / d)),
+// so every source texel is covered by texel floor(i d / s).
+@compute @workgroup_size(8, 8)
+fn build(@builtin(global_invocation_id) id: vec3<u32>) {
+    let dst = textureDimensions(destination);
+    if (id.x >= dst.x || id.y >= dst.y) {
+        return;
+    }
+    let src = textureDimensions(source);
+    let lo = id.xy * src / dst;
+    let hi = min(((id.xy + vec2<u32>(1u)) * src + dst - vec2<u32>(1u)) / dst, src);
+    var farthest = 0.0;
+    for (var y = lo.y; y < hi.y; y++) {
+        for (var x = lo.x; x < hi.x; x++) {
+            farthest = max(farthest, load(vec2<i32>(vec2<u32>(x, y))));
+        }
+    }
+    textureStore(destination, id.xy, vec4<f32>(farthest, 0.0, 0.0, 0.0));
+}
+";
+
+const CULL_WGSL: &str = "
+struct Record {
+    model: mat4x4<f32>,
+    tint: vec4<f32>,
+};
+struct Params {
+    view_proj: mat4x4<f32>,
+    screen: vec4<u32>,
+    counts: vec4<u32>,
+    levels: array<vec4<u32>, 8>,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> records: array<Record>;
+@group(0) @binding(2) var<storage, read_write> culled: array<Record>;
+@group(0) @binding(3) var<storage, read_write> batches: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> state: array<u32>;
+@group(0) @binding(5) var hiz: texture_2d<f32>;
+
+const BATCH_WORDS: u32 = 32u;
+const ARGS_WORDS: u32 = 5u;
+const FIRST_INSTANCE_WORD: u32 = 15u;
+const BOUNDS_WORD: u32 = 16u;
+const NOT_CULLED: u32 = 0x7fffffffu;
+const HIDDEN: u32 = 0x80000000u;
+
+fn word(i: u32) -> f32 {
+    return bitcast<f32>(atomicLoad(&batches[i]));
+}
+
+// The clip-space corners of the world bounds of batch `b`'s mesh under
+// `model`.
+fn corners(b: u32, model: mat4x4<f32>) -> array<vec4<f32>, 8> {
+    let base = b * BATCH_WORDS + BOUNDS_WORD;
+    let lo = vec3<f32>(word(base), word(base + 1u), word(base + 2u));
+    let hi = vec3<f32>(word(base + 3u), word(base + 4u), word(base + 5u));
+    let centre = (model * vec4<f32>((lo + hi) * 0.5, 1.0)).xyz;
+    let axes = mat3x3<f32>(abs(model[0].xyz), abs(model[1].xyz), abs(model[2].xyz));
+    let extent = axes * ((hi - lo) * 0.5);
+    var out: array<vec4<f32>, 8>;
+    for (var i = 0u; i < 8u; i++) {
+        let pick = vec3<bool>((i & 1u) != 0u, (i & 2u) != 0u, (i & 4u) != 0u);
+        let p = centre + select(-extent, extent, pick);
+        out[i] = params.view_proj * vec4<f32>(p, 1.0);
+    }
+    return out;
+}
+
+// Whether every corner is outside one of the six clip planes.
+fn outside(clip: array<vec4<f32>, 8>) -> bool {
+    var c = clip;
+    var left = true;
+    var right = true;
+    var bottom = true;
+    var top = true;
+    var near = true;
+    var far = true;
+    for (var i = 0u; i < 8u; i++) {
+        let p = c[i];
+        left = left && p.x < -p.w;
+        right = right && p.x > p.w;
+        bottom = bottom && p.y < -p.w;
+        top = top && p.y > p.w;
+        near = near && p.z < 0.0;
+        far = far && p.z > p.w;
+    }
+    return left || right || bottom || top || near || far;
+}
+
+fn level_size(level: u32) -> vec2<u32> {
+    let v = params.levels[level / 2u];
+    return select(v.xy, v.zw, (level & 1u) == 1u);
+}
+
+// Whether the bounds are behind the pyramid's depth everywhere they could
+// cover.
+fn occluded(clip: array<vec4<f32>, 8>) -> bool {
+    let levels = params.screen.z;
+    if (levels == 0u) {
+        return false;
+    }
+    var c = clip;
+    var lo = vec2<f32>(1e30);
+    var hi = vec2<f32>(-1e30);
+    var nearest = 1.0;
+    for (var i = 0u; i < 8u; i++) {
+        let p = c[i];
+        // Crossing the camera plane: no screen rectangle.
+        if (p.w <= 1e-6) {
+            return false;
+        }
+        let ndc = p.xyz / p.w;
+        lo = min(lo, ndc.xy);
+        hi = max(hi, ndc.xy);
+        nearest = min(nearest, ndc.z);
+    }
+    // Pixels: x to the right, y down; one pixel wider on every side.
+    let size = vec2<f32>(params.screen.xy);
+    let p0 = (vec2<f32>(lo.x, -hi.y) * 0.5 + 0.5) * size;
+    let p1 = (vec2<f32>(hi.x, -lo.y) * 0.5 + 0.5) * size;
+    let top = size - vec2<f32>(1.0);
+    var a = vec2<u32>(clamp(floor(p0) - 1.0, vec2<f32>(0.0), top));
+    var b = vec2<u32>(clamp(floor(p1) + 1.0, vec2<f32>(0.0), top));
+    // The first level where the rectangle spans at most 2 x 2 texels,
+    // mapping pixels down the levels as the build covers them.
+    var previous = params.screen.xy;
+    for (var level = 0u; level < levels; level++) {
+        let s = level_size(level);
+        a = a * s / previous;
+        b = b * s / previous;
+        previous = s;
+        if ((b.x - a.x <= 1u && b.y - a.y <= 1u) || level + 1u == levels) {
+            let l = i32(level);
+            let farthest = max(
+                max(textureLoad(hiz, vec2<i32>(a), l).r, textureLoad(hiz, vec2<i32>(vec2<u32>(b.x, a.y)), l).r),
+                max(textureLoad(hiz, vec2<i32>(vec2<u32>(a.x, b.y)), l).r, textureLoad(hiz, vec2<i32>(b), l).r),
+            );
+            return nearest > farthest;
+        }
+    }
+    return false;
+}
+
+fn append(b: u32, list: u32, record: Record) {
+    let base = b * BATCH_WORDS;
+    let slot = atomicAdd(&batches[base + list * ARGS_WORDS + 1u], 1u);
+    let first = atomicLoad(&batches[base + FIRST_INSTANCE_WORD]);
+    culled[list * params.screen.w + first + slot] = record;
+    atomicAdd(&batches[params.counts.x * BATCH_WORDS + 1u + list], 1u);
+}
+
+@compute @workgroup_size(64)
+fn first_phase(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= params.screen.w) {
+        return;
+    }
+    let s = state[i];
+    let b = s & NOT_CULLED;
+    if (b == NOT_CULLED || (s & HIDDEN) != 0u) {
+        return;
+    }
+    let record = records[i];
+    if (outside(corners(b, record.model))) {
+        return;
+    }
+    append(b, 0u, record);
+}
+
+@compute @workgroup_size(64)
+fn second_phase(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= params.screen.w) {
+        return;
+    }
+    let s = state[i];
+    let b = s & NOT_CULLED;
+    if (b == NOT_CULLED) {
+        return;
+    }
+    atomicAdd(&batches[params.counts.x * BATCH_WORDS], 1u);
+    let record = records[i];
+    let clip = corners(b, record.model);
+    let visible = !outside(clip) && !occluded(clip);
+    state[i] = b | select(HIDDEN, 0u, visible);
+    if (!visible) {
+        return;
+    }
+    append(b, 2u, record);
+    // The first phase drew the instances visible in the previous frame.
+    if ((s & HIDDEN) != 0u) {
+        append(b, 1u, record);
+    }
+}
+";
+
+/// Source of a pyramid build pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuildSource {
+    Depth,
+    DepthMultisampled,
+    Level,
+}
+
+impl BuildSource {
+    fn wgsl(self) -> String {
+        let (source, load) = match self {
+            Self::Depth => ("texture_depth_2d", "return textureLoad(source, p, 0);"),
+            Self::DepthMultisampled => (
+                "texture_depth_multisampled_2d",
+                "var farthest = 0.0;
+    for (var s = 0u; s < textureNumSamples(source); s++) {
+        farthest = max(farthest, textureLoad(source, p, i32(s)));
+    }
+    return farthest;",
+            ),
+            Self::Level => ("texture_2d<f32>", "return textureLoad(source, p, 0).r;"),
+        };
+        BUILD_WGSL.replace("SOURCE", source).replace("LOAD", load)
+    }
+
+    fn binding(self) -> wgpu::BindingType {
+        let (sample_type, multisampled) = match self {
+            Self::Depth => (wgpu::TextureSampleType::Depth, false),
+            Self::DepthMultisampled => (wgpu::TextureSampleType::Depth, true),
+            Self::Level => (wgpu::TextureSampleType::Float { filterable: false }, false),
+        };
+        wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled,
+        }
+    }
+}
+
+/// Whether `device` can run the culling passes: compute shaders with four
+/// storage buffers and a storage texture.
+pub(super) fn supported(device: &wgpu::Device) -> bool {
+    let limits = device.limits();
+    limits.max_storage_buffers_per_shader_stage >= 4
+        && limits.max_storage_textures_per_shader_stage >= 1
+        && limits.max_compute_invocations_per_workgroup >= WORKGROUP
+        && limits.max_compute_workgroup_size_x >= WORKGROUP
+}
+
+/// The Hi-Z pyramid of a target size.
+struct Pyramid {
+    /// Target size.
+    size: (u32, u32),
+    /// Level sizes, from half the target size down to 1 × 1.
+    levels: Vec<(u32, u32)>,
+    /// Storage views of each level.
+    storage: Vec<wgpu::TextureView>,
+    /// Bind groups building level `i + 1` from level `i`.
+    level_groups: Vec<wgpu::BindGroup>,
+    /// Every level, for the cull pass.
+    all: wgpu::TextureView,
+}
+
+/// A growable GPU buffer.
+struct Growable {
+    buffer: wgpu::Buffer,
+    capacity: u64,
+    label: &'static str,
+    usage: wgpu::BufferUsages,
+}
+
+impl Growable {
+    fn new(device: &wgpu::Device, label: &'static str, usage: wgpu::BufferUsages) -> Self {
+        Self {
+            buffer: create_buffer(device, label, 256, usage),
+            capacity: 256,
+            label,
+            usage,
+        }
+    }
+
+    /// Makes room for `size` bytes; returns whether the buffer was
+    /// re-created.
+    fn ensure(&mut self, device: &wgpu::Device, size: u64) -> bool {
+        if size <= self.capacity {
+            return false;
+        }
+        let capacity = size.max(self.capacity * 2).next_multiple_of(256);
+        self.buffer = create_buffer(device, self.label, capacity, self.usage);
+        self.capacity = capacity;
+        true
+    }
+}
+
+/// One frame's culling: which batches are culled, by index in the frame's
+/// batch order.
+pub(super) struct Plan {
+    /// For each batch of the frame, its cull slot, if it is culled.
+    pub(super) slots: Vec<Option<u32>>,
+    /// Instances of the main pass.
+    instances: u32,
+    /// Instances in cullable batches.
+    pub(super) tested: u32,
+    group: wgpu::BindGroup,
+}
+
+pub(super) struct Occlusion {
+    build: [ComputeTask; 3],
+    build_layouts: [wgpu::BindGroupLayout; 3],
+    first: ComputeTask,
+    second: ComputeTask,
+    cull_layout: wgpu::BindGroupLayout,
+    params: wgpu::Buffer,
+    pyramid: Option<Pyramid>,
+    /// Builds level 0 from the depth buffer, keyed by the depth buffer's
+    /// generation and variant.
+    depth_group: Option<(u64, wgpu::BindGroup)>,
+    batches: Growable,
+    state: Growable,
+    culled: Growable,
+    /// The batch layout the state buffer was written for:
+    /// `(first instance, instances, cull slot)` per batch.
+    layout: Vec<(u32, u32, Option<u32>)>,
+    words: Vec<u32>,
+}
+
+impl Occlusion {
+    pub(super) fn new(device: &wgpu::Device) -> Result<Self, ShaderError> {
+        let sources = [
+            BuildSource::Depth,
+            BuildSource::DepthMultisampled,
+            BuildSource::Level,
+        ];
+        let build_layouts = sources.map(|source| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("engine hi-z build"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: source.binding(),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::R32Float,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                ],
+            })
+        });
+        let build = [
+            ComputeTask::new(
+                device,
+                "engine hi-z build",
+                &sources[0].wgsl(),
+                "build",
+                Some(&[&build_layouts[0]]),
+            )?,
+            ComputeTask::new(
+                device,
+                "engine hi-z build",
+                &sources[1].wgsl(),
+                "build",
+                Some(&[&build_layouts[1]]),
+            )?,
+            ComputeTask::new(
+                device,
+                "engine hi-z build",
+                &sources[2].wgsl(),
+                "build",
+                Some(&[&build_layouts[2]]),
+            )?,
+        ];
+        let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("engine occlusion culling"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<CullParams>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                storage(1, true),
+                storage(2, false),
+                storage(3, false),
+                storage(4, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: BuildSource::Level.binding(),
+                    count: None,
+                },
+            ],
+        });
+        let first = ComputeTask::new(
+            device,
+            "engine occlusion culling",
+            CULL_WGSL,
+            "first_phase",
+            Some(&[&cull_layout]),
+        )?;
+        let second = ComputeTask::new(
+            device,
+            "engine occlusion culling",
+            CULL_WGSL,
+            "second_phase",
+            Some(&[&cull_layout]),
+        )?;
+        let storage_usage = wgpu::BufferUsages::STORAGE;
+        Ok(Self {
+            build,
+            build_layouts,
+            first,
+            second,
+            cull_layout,
+            params: create_buffer(
+                device,
+                "engine occlusion culling params",
+                std::mem::size_of::<CullParams>() as u64,
+                wgpu::BufferUsages::UNIFORM,
+            ),
+            pyramid: None,
+            depth_group: None,
+            batches: Growable::new(
+                device,
+                "engine occlusion culling batches",
+                storage_usage | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_SRC,
+            ),
+            state: Growable::new(device, "engine occlusion culling state", storage_usage),
+            culled: Growable::new(
+                device,
+                "engine occlusion culling instances",
+                storage_usage | wgpu::BufferUsages::VERTEX,
+            ),
+            layout: Vec::new(),
+            words: Vec::new(),
+        })
+    }
+
+    /// Forgets the history (every instance counts as visible next frame).
+    pub(super) fn reset(&mut self) {
+        self.layout.clear();
+    }
+
+    fn ensure_pyramid(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        if self.pyramid.as_ref().is_some_and(|p| p.size == size) {
+            return;
+        }
+        self.depth_group = None;
+        let mut levels = Vec::new();
+        let mut level = ((size.0 / 2).max(1), (size.1 / 2).max(1));
+        loop {
+            levels.push(level);
+            if level == (1, 1) || levels.len() == MAX_LEVELS {
+                break;
+            }
+            level = ((level.0 / 2).max(1), (level.1 / 2).max(1));
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("engine hi-z"),
+            size: wgpu::Extent3d {
+                width: levels[0].0,
+                height: levels[0].1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: levels.len() as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+        });
+        let level_view = |level: usize| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("engine hi-z level"),
+                base_mip_level: level as u32,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        };
+        let storage: Vec<_> = (0..levels.len()).map(level_view).collect();
+        let level_groups = (1..levels.len())
+            .map(|level| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("engine hi-z build"),
+                    layout: &self.build_layouts[2],
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&storage[level - 1]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&storage[level]),
+                        },
+                    ],
+                })
+            })
+            .collect();
+        let all = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.pyramid = Some(Pyramid {
+            size,
+            levels,
+            storage,
+            level_groups,
+            all,
+        });
+    }
+
+    /// Plans the frame's culling for its sorted `batches` (cullable ones
+    /// marked by `Batch::cull`) of `instances` main-pass instances, whose
+    /// records are in `records`, and stages its uploads. `mesh` gives a
+    /// batch mesh's local bounds and element count. `None` when no batch is
+    /// culled.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        uploads: &mut UploadQueue,
+        batches: &[Batch],
+        mesh: impl Fn(u32) -> Option<(Aabb, u32)>,
+        records: &wgpu::Buffer,
+        instances: u32,
+        view_proj: Mat4,
+        size: (u32, u32),
+    ) -> Result<Option<Plan>, RenderError> {
+        let mut slots = Vec::with_capacity(batches.len());
+        let mut layout = Vec::with_capacity(batches.len());
+        self.words.clear();
+        let mut tested = 0u32;
+        for batch in batches {
+            let slot = batch
+                .cull
+                .then(|| mesh(batch.mesh))
+                .flatten()
+                .map(|(aabb, elements)| {
+                    let slot = (self.words.len() / BATCH_WORDS) as u32;
+                    let mut words = [0u32; BATCH_WORDS];
+                    // The instance counts start at 0; the element count
+                    // is the same in every list.
+                    for list in 0..3 {
+                        words[list * ARGS_WORDS] = elements;
+                    }
+                    words[FIRST_INSTANCE_WORD] = batch.first_instance;
+                    let corners = [aabb.min, aabb.max];
+                    for (i, v) in corners.iter().flat_map(|c| c.to_array()).enumerate() {
+                        words[BOUNDS_WORD + i] = v.to_bits();
+                    }
+                    self.words.extend_from_slice(&words);
+                    tested += batch.instance_count;
+                    slot
+                });
+            slots.push(slot);
+            layout.push((batch.first_instance, batch.instance_count, slot));
+        }
+        if tested == 0 {
+            return Ok(None);
+        }
+        let batch_count = (self.words.len() / BATCH_WORDS) as u32;
+        self.words.extend_from_slice(&[0; COUNTERS]);
+        self.ensure_pyramid(device, size);
+        let Some(pyramid) = &self.pyramid else {
+            return Ok(None);
+        };
+        let mut levels = [[0u32; 4]; MAX_LEVELS / 2];
+        for (i, (w, h)) in pyramid.levels.iter().enumerate() {
+            levels[i / 2][(i % 2) * 2] = *w;
+            levels[i / 2][(i % 2) * 2 + 1] = *h;
+        }
+        let params = CullParams {
+            view_proj: view_proj.to_cols_array_2d(),
+            screen: [size.0, size.1, pyramid.levels.len() as u32, instances],
+            counts: [batch_count, 0, 0, 0],
+            levels,
+        };
+        uploads.stage_buffer(&self.params, 0, bytemuck::bytes_of(&params))?;
+        let batch_bytes = (self.words.len() * 4) as u64;
+        let mut recreated = self.batches.ensure(device, batch_bytes);
+        uploads.stage_buffer(&self.batches.buffer, 0, bytemuck::cast_slice(&self.words))?;
+        let instance_bytes = u64::from(instances) * INSTANCE_STRIDE;
+        self.culled.ensure(device, 3 * instance_bytes);
+        recreated |= self.state.ensure(device, u64::from(instances) * 4);
+        // A new batch layout (or a new state buffer) starts from "every
+        // instance visible".
+        if recreated || layout != self.layout {
+            let mut state = vec![NOT_CULLED; instances as usize];
+            for &(first, count, slot) in &layout {
+                if let Some(slot) = slot {
+                    state[first as usize..(first + count) as usize].fill(slot);
+                }
+            }
+            uploads.stage_buffer(&self.state.buffer, 0, bytemuck::cast_slice(&state))?;
+            self.layout = layout;
+        }
+        fn buffer(binding: u32, buffer: &wgpu::Buffer, size: u64) -> wgpu::BindGroupEntry<'_> {
+            wgpu::BindGroupEntry {
+                binding,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(size),
+                }),
+            }
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("engine occlusion culling"),
+            layout: &self.cull_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params.as_entire_binding(),
+                },
+                buffer(1, records, instance_bytes),
+                buffer(2, &self.culled.buffer, 3 * instance_bytes),
+                buffer(3, &self.batches.buffer, batch_bytes),
+                buffer(4, &self.state.buffer, u64::from(instances) * 4),
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&pyramid.all),
+                },
+            ],
+        });
+        Ok(Some(Plan {
+            slots,
+            instances,
+            tested,
+            group,
+        }))
+    }
+
+    fn dispatch(&self, encoder: &mut wgpu::CommandEncoder, plan: &Plan, task: &ComputeTask) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("engine occlusion culling"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(task.pipeline());
+        pass.set_bind_group(0, Some(&plan.group), &[]);
+        pass.dispatch_workgroups(plan.instances.div_ceil(WORKGROUP), 1, 1);
+    }
+
+    /// Records the first cull pass.
+    pub(super) fn encode_first(&self, encoder: &mut wgpu::CommandEncoder, plan: &Plan) {
+        self.dispatch(encoder, plan, &self.first);
+    }
+
+    /// Records the pyramid build from `depth` (`samples` samples, its
+    /// buffer's `generation`) and the second cull pass.
+    pub(super) fn encode_second(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &Plan,
+        depth: &wgpu::TextureView,
+        samples: u32,
+        generation: u64,
+    ) {
+        let variant = usize::from(samples > 1);
+        let key = generation * 2 + variant as u64;
+        let Some(pyramid) = &self.pyramid else {
+            return;
+        };
+        if self.depth_group.as_ref().is_none_or(|(k, _)| *k != key) {
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("engine hi-z build"),
+                layout: &self.build_layouts[variant],
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&pyramid.storage[0]),
+                    },
+                ],
+            });
+            self.depth_group = Some((key, group));
+        }
+        let Some((_, depth_group)) = &self.depth_group else {
+            return;
+        };
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("engine hi-z build"),
+                timestamp_writes: None,
+            });
+            for (level, (w, h)) in pyramid.levels.iter().enumerate() {
+                let (task, group) = match level {
+                    0 => (&self.build[variant], depth_group),
+                    _ => (&self.build[2], &pyramid.level_groups[level - 1]),
+                };
+                pass.set_pipeline(task.pipeline());
+                pass.set_bind_group(0, Some(group), &[]);
+                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            }
+        }
+        self.dispatch(encoder, plan, &self.second);
+    }
+
+    /// The indirect arguments of `list` for cull slot `slot`: the buffer and
+    /// the byte offset (indexed or not, the instance count is the second
+    /// word and the first instance 0).
+    pub(super) fn args(&self, slot: u32, list: List) -> (&wgpu::Buffer, u64) {
+        (
+            &self.batches.buffer,
+            u64::from(slot) * BATCH_BYTES + (list as u64) * ARGS_WORDS as u64 * 4,
+        )
+    }
+
+    /// The compacted instance records of `list` for the batch whose
+    /// instances start at `first_instance`.
+    pub(super) fn instances(
+        &self,
+        plan: &Plan,
+        list: List,
+        first_instance: u32,
+    ) -> wgpu::BufferSlice<'_> {
+        let start =
+            (list as u64 * u64::from(plan.instances) + u64::from(first_instance)) * INSTANCE_STRIDE;
+        let end = (list as u64 + 1) * u64::from(plan.instances) * INSTANCE_STRIDE;
+        self.culled.buffer.slice(start..end)
+    }
+
+    /// Copies the frame's counters (`[tested, drawn by the first prepass
+    /// phase, by the second, by the main pass]`) into `buffer` at
+    /// `offset`.
+    pub(super) fn encode_counts(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &Plan,
+        buffer: &wgpu::Buffer,
+        offset: u64,
+    ) {
+        let batches = plan.slots.iter().flatten().count() as u64;
+        encoder.copy_buffer_to_buffer(
+            &self.batches.buffer,
+            batches * BATCH_BYTES,
+            buffer,
+            offset,
+            Some(COUNTERS as u64 * 4),
+        );
+    }
+
+    /// Drops the pyramid (re-created by the next frame that culls).
+    pub(super) fn trim(&mut self) {
+        self.pyramid = None;
+        self.depth_group = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader::validate_wgsl_with_info;
+
+    #[test]
+    fn the_shaders_validate() {
+        for source in [
+            BuildSource::Depth,
+            BuildSource::DepthMultisampled,
+            BuildSource::Level,
+        ] {
+            validate_wgsl_with_info("build", &source.wgsl()).unwrap();
+        }
+        validate_wgsl_with_info("cull", CULL_WGSL).unwrap();
+        assert_eq!(std::mem::size_of::<CullParams>(), 224);
+        assert_eq!(INSTANCE_STRIDE, 80);
+    }
+}

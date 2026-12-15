@@ -55,11 +55,24 @@ pub struct RenderSettings {
     /// part; the others are drawn by the main pass alone, as before. Needs
     /// a depth buffer.
     pub depth_prepass: bool,
+    /// Tests every instance of the depth prepass's nodes against the view
+    /// and a hierarchical depth buffer on the GPU, and draws only the
+    /// visible ones (indirect draws of a compacted instance buffer). Off by
+    /// default. Turns the depth prepass on; nodes need a built-in shader,
+    /// a [`MeshUsage::Static`](crate::MeshUsage::Static) mesh and
+    /// [`Node::cull`](crate::Node::cull), instanced nodes included (each
+    /// instance is tested). The objects visible in the previous frame are
+    /// drawn first and the rest tested against their depth, so a node
+    /// that becomes visible is drawn in the same frame and no pixel
+    /// changes. Pays when much of a scene's geometry is hidden behind other
+    /// opaque geometry. Needs a depth buffer and compute shaders; ignored
+    /// otherwise.
+    pub occlusion_culling: bool,
 }
 
 impl Default for RenderSettings {
     /// 4× MSAA with a `Depth32Float` depth buffer, frustum culling on, no
-    /// tone mapping, no shadows, no depth prepass.
+    /// tone mapping, no shadows, no depth prepass, no occlusion culling.
     fn default() -> Self {
         Self {
             sample_count: 4,
@@ -69,6 +82,7 @@ impl Default for RenderSettings {
             shadow_map_size: 0,
             local_shadow_map_size: 0,
             depth_prepass: false,
+            occlusion_culling: false,
         }
     }
 }
@@ -87,5 +101,6 @@ mod tests {
         assert_eq!(s.shadow_map_size, 0);
         assert_eq!(s.local_shadow_map_size, 0);
         assert!(!s.depth_prepass);
+        assert!(!s.occlusion_culling);
     }
 }

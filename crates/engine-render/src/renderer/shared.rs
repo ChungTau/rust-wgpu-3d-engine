@@ -131,7 +131,8 @@ impl Renderer {
                 device,
                 "engine instances",
                 instance_capacity,
-                wgpu::BufferUsages::VERTEX,
+                // Occlusion culling reads the records in a compute pass.
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
             ),
             instance_capacity,
         });

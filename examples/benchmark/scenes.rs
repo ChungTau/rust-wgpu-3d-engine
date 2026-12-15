@@ -102,6 +102,24 @@ pub fn pbr_lod_spheres(scene: &mut Scene) -> Result<(), ExampleError> {
     dense_spheres(scene, true)
 }
 
+/// The spheres of [`pbr_dense_spheres`] behind a wall that hides all but
+/// the top two rows of the grid, the scene occlusion culling is for.
+pub fn pbr_walled_spheres(scene: &mut Scene) -> Result<(), ExampleError> {
+    dense_spheres(scene, false)?;
+    let wall = scene.add_mesh(primitives::cube(1.0))?;
+    let grey = scene.add_material(PbrMaterial::new(style::palette(0)).into_material())?;
+    // The camera looks at the grid from (0.6, 0.5, 1.0) x 22; the wall
+    // stands between them, facing the camera.
+    let eye = Vec3::new(0.6, 0.5, 1.0) * 22.0;
+    let towards = -eye.normalize();
+    scene.add_node(Node::new(wall, grey).with_transform(
+        Mat4::from_translation(eye * 0.55 + Vec3::new(0.0, -1.6, 0.0))
+            * Mat4::from_quat(Quat::from_rotation_arc(Vec3::Z, towards))
+            * Mat4::from_scale(Vec3::new(14.0, 9.0, 0.2)),
+    ));
+    Ok(())
+}
+
 fn dense_spheres(scene: &mut Scene, reduce: bool) -> Result<(), ExampleError> {
     style::apply(scene);
     let fine = scene.add_mesh(primitives::uv_sphere(0.5, 96, 48))?;

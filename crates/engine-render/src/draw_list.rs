@@ -32,6 +32,9 @@ pub(crate) struct DrawItem {
     /// The depth-only pipeline drawing the item in the depth prepass, if
     /// it is drawn there.
     pub prepass: Option<u32>,
+    /// Whether occlusion culling may test the item's instances (its
+    /// bounds are known and it is in the prepass).
+    pub cull: bool,
 }
 
 /// One draw call after batching.
@@ -46,6 +49,8 @@ pub(crate) struct Batch {
     pub immediates: Option<u32>,
     /// The depth-only pipeline of the depth prepass, if the draw is in it.
     pub prepass: Option<u32>,
+    /// Whether occlusion culling may test the draw's instances.
+    pub cull: bool,
 }
 
 const FIELD_BITS: u32 = 21;
@@ -97,6 +102,7 @@ pub(crate) fn batches(items: &[DrawItem]) -> impl Iterator<Item = Batch> + '_ {
             instance_count: first.instances,
             immediates: first.immediates.then_some(first.node),
             prepass: first.prepass,
+            cull: first.cull,
         };
         i += 1;
         while let Some(next) = items.get(i) {
@@ -105,6 +111,7 @@ pub(crate) fn batches(items: &[DrawItem]) -> impl Iterator<Item = Batch> + '_ {
                 || next.mesh != batch.mesh
                 || next.blended != first.blended
                 || next.prepass != first.prepass
+                || next.cull != first.cull
                 || first.immediates
                 || next.immediates
             {
@@ -134,6 +141,7 @@ mod tests {
             blended: false,
             immediates: false,
             prepass: None,
+            cull: false,
         }
     }
 
@@ -149,6 +157,7 @@ mod tests {
             blended: true,
             immediates: false,
             prepass: None,
+            cull: false,
         }
     }
 
