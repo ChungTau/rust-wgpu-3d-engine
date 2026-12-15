@@ -3,7 +3,7 @@
 use engine_core::glam::Mat4;
 use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, MeshData};
 use engine_render::shader::ValidatedShader;
-use engine_render::{ImmediateData, InstanceTransform, MeshUsage, TextureOptions};
+use engine_render::{FrameHooks, ImmediateData, InstanceTransform, MeshUsage, TextureOptions};
 
 use super::{BufferId, MaterialId, MaterialSpec, MeshId, NodeId, ShaderId, TextureId};
 #[cfg(doc)]
@@ -159,4 +159,16 @@ pub enum SceneCommand {
     SetClearColor(Color),
     /// Changes nothing; asks for one more frame.
     RequestFrame,
+    /// Replaces the frame hooks of the painter that draws the scene; `None` removes them. The
+    /// hooks replaced are dropped on the render thread.
+    SetFrameHooks(Option<SceneHooks>),
+}
+
+/// Frame hooks on their way to the render thread, where every call to them is made.
+pub struct SceneHooks(pub Box<dyn FrameHooks + Send>);
+
+impl std::fmt::Debug for SceneHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SceneHooks").finish_non_exhaustive()
+    }
 }

@@ -1,10 +1,12 @@
 //! The standard painter: an `engine-render` scene, drawn through the host.
 use std::sync::atomic::Ordering;
 
-use engine_render::{FrameTarget, NoHooks, RenderSettings, Renderer, UploadQueue};
+use engine_render::{
+    FrameHooks, FrameTarget, NoHooks, RenderError, RenderSettings, Renderer, UploadQueue,
+};
 
 use crate::painter::{PaintError, PaintTarget, Painter};
-use crate::scene_client::{scene_channel, SceneClient, SceneInbox, ScenePainterConfig};
+use crate::scene_client::{scene_channel, SceneClient, SceneHooks, SceneInbox, ScenePainterConfig};
 use crate::time::Nanos;
 use crate::UploadSink;
 
@@ -39,6 +41,11 @@ pub const MAX_DEFERRED_BYTES: u64 = 256 << 20;
 ///
 /// The painter publishes which of the client's commands the last admitted frame drew, so the UI
 /// thread can tell an idle scene ([`SceneClient::is_idle`]) without asking the render thread.
+///
+/// Frame hooks set with [`SceneClient::set_frame_hooks`] run in every frame it encodes, on the
+/// render thread; their stages ([`FrameHooks::stages`]) make the frame several command buffers,
+/// all submitted by the frame's one submit. A hook that fails a stage drops its frame and is
+/// removed (and the error reported), so a failing hook is not retried every frame.
 #[derive(Debug)]
 pub struct ScenePainter {
     inbox: SceneInbox,
@@ -56,6 +63,8 @@ pub struct ScenePainter {
     redraw: bool,
     /// When the first frame began; the shaders' time counts from it.
     start: Option<Nanos>,
+    /// The frame hooks, if any.
+    hooks: Option<SceneHooks>,
 }
 
 impl ScenePainter {
@@ -72,6 +81,7 @@ impl ScenePainter {
             satisfied: 0,
             redraw: true,
             start: None,
+            hooks: None,
         };
         (painter, client)
     }
@@ -118,6 +128,16 @@ impl ScenePainter {
         }
     }
 
+    /// Applies waiting commands, and takes the frame hooks they set.
+    fn apply(&mut self) {
+        self.inbox.apply(COMMANDS_PER_CALL);
+        if let Some(hooks) = self.inbox.take_frame_hooks() {
+            // The hooks replaced are dropped here, on the render thread.
+            self.hooks = hooks;
+            self.redraw = true;
+        }
+    }
+
     /// Hands the renderer's errors to the UI thread's queue.
     fn report_renderer_errors(&mut self) {
         let errors = self
@@ -142,6 +162,9 @@ impl Painter for ScenePainter {
         if let Some(renderer) = &mut self.renderer {
             renderer.invalidate_device();
         }
+        if let Some(SceneHooks(hooks)) = &mut self.hooks {
+            hooks.device_lost();
+        }
         // Writes to the lost device's resources: nothing may perform them on another device.
         self.uploads.discard();
         self.deferred.discard();
@@ -150,7 +173,7 @@ impl Painter for ScenePainter {
     }
 
     fn wants_frame(&mut self) -> bool {
-        self.inbox.apply(COMMANDS_PER_CALL);
+        self.apply();
         let requested = self.inbox.shared().requested.load(Ordering::Acquire);
         self.redraw || requested > self.satisfied
     }
@@ -160,7 +183,23 @@ impl Painter for ScenePainter {
         device: &wgpu::Device,
         target: &PaintTarget<'_>,
     ) -> Result<wgpu::CommandBuffer, PaintError> {
-        self.inbox.apply(COMMANDS_PER_CALL);
+        let mut commands = Vec::with_capacity(1);
+        self.encode_all(device, target, &mut commands)?;
+        match (commands.pop(), commands.is_empty()) {
+            (Some(commands), true) => Ok(commands),
+            _ => Err(PaintError(
+                "the frame hooks record stages: the frame is several command buffers".into(),
+            )),
+        }
+    }
+
+    fn encode_all(
+        &mut self,
+        device: &wgpu::Device,
+        target: &PaintTarget<'_>,
+        commands: &mut Vec<wgpu::CommandBuffer>,
+    ) -> Result<(), PaintError> {
+        self.apply();
         let covered = self.inbox.received();
         let start = *self.start.get_or_insert(target.time);
         let settings = self.settings;
@@ -174,11 +213,15 @@ impl Painter for ScenePainter {
             width: target.width,
             height: target.height,
         };
-        let encoded = renderer.encode(
+        let hooks: &mut dyn FrameHooks = match &mut self.hooks {
+            Some(SceneHooks(hooks)) => hooks.as_mut(),
+            None => &mut NoHooks,
+        };
+        let encoded = renderer.encode_frame(
             device,
             self.inbox.scene_mut(),
             &frame,
-            &mut NoHooks,
+            hooks,
             &mut self.uploads,
         );
         self.inbox
@@ -190,9 +233,15 @@ impl Painter for ScenePainter {
             Ok(frame) => {
                 self.publish(&frame.stats);
                 self.encoded = Some(covered);
-                Ok(frame.commands)
+                commands.extend(frame.commands);
+                Ok(())
             }
             Err(error) => {
+                if matches!(error, RenderError::Hook(_)) {
+                    // Dropped here, on the render thread; the frame without them follows.
+                    self.hooks = None;
+                    self.redraw = true;
+                }
                 let message = format!("encoding a frame: {error}");
                 self.inbox.report(message.clone());
                 Err(PaintError(message))
@@ -220,6 +269,9 @@ impl Painter for ScenePainter {
 
     fn frame_dropped(&mut self) {
         self.encoded = None;
+        if let Some(SceneHooks(hooks)) = &mut self.hooks {
+            hooks.frame_dropped();
+        }
         self.uploads.defer_into(&mut self.deferred);
         self.inbox
             .shared()

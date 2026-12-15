@@ -9,16 +9,16 @@ use engine_core::glam::Mat4;
 use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, MeshData};
 use engine_render::shader::{ValidatedShader, MATERIAL_BUFFER_SLOTS};
 use engine_render::{
-    ImmediateData, InstanceTransform, Material, MeshUsage, ResourceRetention, Scene, ShaderHandle,
-    TextureOptions,
+    FrameHooks, ImmediateData, InstanceTransform, Material, MeshUsage, ResourceRetention, Scene,
+    ShaderHandle, TextureOptions,
 };
 
 use super::ids::{allocate, Kind};
 use super::shared::Shared;
 use super::validate::{argument, check_camera, data, finite_color, finite_matrix};
 use super::{
-    BufferId, ClientError, MaterialId, MaterialSpec, MeshId, NodeId, SceneCommand, SceneInbox,
-    SceneStats, ShaderId, TextureId, MAX_BUFFER_SIZE, MAX_TEXTURE_SIZE,
+    BufferId, ClientError, MaterialId, MaterialSpec, MeshId, NodeId, SceneCommand, SceneHooks,
+    SceneInbox, SceneStats, ShaderId, TextureId, MAX_BUFFER_SIZE, MAX_TEXTURE_SIZE,
 };
 
 /// What the client knows of a mesh.
@@ -93,6 +93,7 @@ pub fn scene_channel(retention: ResourceRetention) -> (SceneInbox, SceneClient) 
         nodes: HashMap::new(),
         received: 0,
         backlog: Vec::new(),
+        hooks: None,
     };
     (inbox, client)
 }
@@ -103,6 +104,13 @@ impl SceneClient {
     pub(super) fn send(&mut self, command: SceneCommand) {
         self.shared.requested.fetch_add(1, Ordering::AcqRel);
         let _ = self.sender.send(command);
+    }
+
+    /// Replaces the frame hooks of the painter that draws the scene; `None` removes them. They
+    /// take effect in the order sent, after the commands sent before, and every call to them is
+    /// made on the render thread, which also drops them.
+    pub fn set_frame_hooks(&mut self, hooks: Option<Box<dyn FrameHooks + Send>>) {
+        self.send(SceneCommand::SetFrameHooks(hooks.map(SceneHooks)));
     }
 
     fn mesh(&self, id: MeshId) -> Result<MeshMeta, ClientError> {

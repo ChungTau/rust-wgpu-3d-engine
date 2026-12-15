@@ -44,7 +44,7 @@ mod spec;
 mod validate;
 
 pub use client::{scene_channel, SceneClient};
-pub use command::SceneCommand;
+pub use command::{SceneCommand, SceneHooks};
 pub use ids::{BufferId, MaterialId, MeshId, NodeId, ShaderId, TextureId};
 pub use inbox::SceneInbox;
 pub use shared::SceneStats;

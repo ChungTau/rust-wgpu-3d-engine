@@ -87,7 +87,7 @@ pub use error::{GpuError, RenderError, SceneError, ShaderError};
 pub use handle::{
     BufferHandle, MaterialHandle, MeshHandle, NodeHandle, ShaderHandle, TextureHandle,
 };
-pub use hooks::{FrameContext, FrameHooks, NoHooks};
+pub use hooks::{FrameContext, FrameHooks, FrameStage, FrameStages, NoHooks};
 pub use material::{
     BlendMode, CullMode, DepthCompare, FrontFace, Material, RawBindGroup, RenderState,
 };
@@ -97,7 +97,8 @@ pub use postfx::{
     ComputeTask, FullscreenPass, FullscreenPassDesc, FULLSCREEN_OUTPUT_WGSL, FULLSCREEN_VERTEX_WGSL,
 };
 pub use renderer::{
-    needs_manual_srgb, EncodedFrame, RenderSettings, RenderStats, Renderer, ResourceCounts,
+    needs_manual_srgb, EncodedFrame, EncodedFrames, RenderSettings, RenderStats, Renderer,
+    ResourceCounts,
 };
 pub use scene::{
     ImmediateData, InstanceTransform, MeshInfo, MeshUsage, Node, ResourceRetention, Scene,

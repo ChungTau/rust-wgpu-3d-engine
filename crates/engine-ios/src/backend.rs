@@ -45,7 +45,8 @@ pub(crate) struct Wgpu {
     format: Option<wgpu::TextureFormat>,
     stamp: u64,
     texture: Option<wgpu::SurfaceTexture>,
-    commands: Option<wgpu::CommandBuffer>,
+    /// The frame's command buffers, in submission order.
+    commands: Vec<wgpu::CommandBuffer>,
     /// Bytes of immediate data every device is opened with.
     immediate_size: u32,
 }
@@ -209,12 +210,13 @@ impl Gpu for Wgpu {
             scale,
             time,
         };
-        match painter.encode(device.device(), &target) {
-            Ok(commands) => {
-                self.commands = Some(commands);
-                true
+        self.commands.clear();
+        match painter.encode_all(device.device(), &target, &mut self.commands) {
+            Ok(()) => !self.commands.is_empty(),
+            Err(_) => {
+                self.commands.clear();
+                false
             }
-            Err(_) => false,
         }
     }
 
@@ -225,7 +227,8 @@ impl Gpu for Wgpu {
     }
 
     fn submit_frame(&mut self, section: &Section<'_>) {
-        if let (Some(device), Some(commands)) = (&self.device, self.commands.take()) {
+        let commands = std::mem::take(&mut self.commands);
+        if let (Some(device), false) = (&self.device, commands.is_empty()) {
             device.submit_frame(section, commands);
         }
     }
@@ -237,7 +240,7 @@ impl Gpu for Wgpu {
     }
 
     fn drop_commands(&mut self) {
-        self.commands = None;
+        self.commands.clear();
     }
 
     fn drop_texture(&mut self) {

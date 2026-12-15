@@ -12,7 +12,7 @@ use super::shared::create_buffer;
 use super::{RenderStats, Renderer};
 use crate::draw_list;
 use crate::error::RenderError;
-use crate::hooks::{FrameContext, FrameHooks};
+use crate::hooks::{FrameContext, FrameHooks, FrameStage};
 use crate::pipeline::TargetKey;
 use crate::scene::Scene;
 use crate::target::{AttachmentKey, FrameTarget};
@@ -29,6 +29,16 @@ pub struct EncodedFrame {
     /// The recorded commands. Flush the frame's [`UploadQueue`] first, then
     /// submit these.
     pub commands: wgpu::CommandBuffer,
+    /// What was recorded.
+    pub stats: RenderStats,
+}
+
+/// The result of [`Renderer::encode_frame`]: unsubmitted command buffers.
+#[derive(Debug)]
+pub struct EncodedFrames {
+    /// The recorded commands, in order. Flush the frame's [`UploadQueue`]
+    /// first, then submit all of them in one submit, in this order.
+    pub commands: Vec<wgpu::CommandBuffer>,
     /// What was recorded.
     pub stats: RenderStats,
 }
@@ -82,6 +92,10 @@ impl Renderer {
     /// Nodes whose mesh, material, shader or pipeline is unavailable are
     /// skipped (counted in [`RenderStats::nodes_skipped`], details via
     /// [`Renderer::take_errors`]); the frame is still produced.
+    ///
+    /// `hooks` must record no [`FrameStage`]s ([`FrameHooks::stages`]):
+    /// a frame with stages is several command buffers, which only
+    /// [`Renderer::encode_frame`] returns ([`RenderError::Hook`] otherwise).
     pub fn encode(
         &mut self,
         device: &wgpu::Device,
@@ -90,6 +104,44 @@ impl Renderer {
         hooks: &mut dyn FrameHooks,
         uploads: &mut UploadQueue,
     ) -> Result<EncodedFrame, RenderError> {
+        let frames = self.encode_frames(device, scene, target, hooks, uploads, false)?;
+        let mut commands = frames.commands;
+        match (commands.pop(), commands.is_empty()) {
+            (Some(commands), true) => Ok(EncodedFrame {
+                commands,
+                stats: frames.stats,
+            }),
+            _ => Err(RenderError::Hook(
+                "a frame of several command buffers".into(),
+            )),
+        }
+    }
+
+    /// Encodes one frame like [`Renderer::encode`], as an ordered list of
+    /// command buffers: one, plus two for each stage that `hooks` record
+    /// ([`FrameHooks::stages`]; the stage's own buffer and the frame's work
+    /// after it, none after [`FrameStage::AfterFrame`]). Flush `uploads`,
+    /// then submit every buffer, in order, in one submit.
+    pub fn encode_frame(
+        &mut self,
+        device: &wgpu::Device,
+        scene: &mut Scene,
+        target: &FrameTarget<'_>,
+        hooks: &mut dyn FrameHooks,
+        uploads: &mut UploadQueue,
+    ) -> Result<EncodedFrames, RenderError> {
+        self.encode_frames(device, scene, target, hooks, uploads, true)
+    }
+
+    fn encode_frames(
+        &mut self,
+        device: &wgpu::Device,
+        scene: &mut Scene,
+        target: &FrameTarget<'_>,
+        hooks: &mut dyn FrameHooks,
+        uploads: &mut UploadQueue,
+        allow_stages: bool,
+    ) -> Result<EncodedFrames, RenderError> {
         let max = device.limits().max_texture_dimension_2d;
         if target.width == 0 || target.height == 0 || target.width > max || target.height > max {
             return Err(RenderError::InvalidTarget(format!(
@@ -224,33 +276,66 @@ impl Renderer {
         });
         uploads.stage_buffer(&core.frame_buffer, 0, bytemuck::bytes_of(&globals))?;
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("engine frame"),
-        });
+        let stages = hooks.stages();
+        if !allow_stages && !stages.is_empty() {
+            return Err(RenderError::Hook(
+                "hooks record stages: use Renderer::encode_frame".into(),
+            ));
+        }
+        let new_encoder = |label| {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
+        };
+        let mut commands = Vec::with_capacity(1 + 2 * stages.bits().count_ones() as usize);
+        let mut encoder = new_encoder("engine frame");
         let scene_color = self
             .attachments
             .intermediate
             .as_ref()
             .unwrap_or(target.color_view);
         let core = &*core;
-        hooks.before_main_pass(&mut FrameContext {
-            device,
-            encoder: &mut encoder,
-            uploads,
-            output_view: target.color_view,
-            output_format: target.format,
-            width: target.width,
-            height: target.height,
-            scene_color,
-            scene_color_format: main_format,
-            scene_color_generation,
-            frame_globals: &core.frame_group,
-            frame_globals_layout: &core.frame_layout,
-            scene,
-            time_seconds: self.time_seconds,
-            frame_index: self.frame_index,
-            mirrors: &self.mirrors,
-        });
+        let time_seconds = self.time_seconds;
+        let frame_index = self.frame_index;
+        let mirrors = &self.mirrors;
+        macro_rules! context {
+            ($encoder:expr) => {
+                FrameContext {
+                    device,
+                    encoder: $encoder,
+                    uploads,
+                    output_view: target.color_view,
+                    output_format: target.format,
+                    width: target.width,
+                    height: target.height,
+                    scene_color,
+                    scene_color_format: main_format,
+                    scene_color_generation,
+                    frame_globals: &core.frame_group,
+                    frame_globals_layout: &core.frame_layout,
+                    scene,
+                    time_seconds,
+                    frame_index,
+                    mirrors,
+                }
+            };
+        }
+        // Ends the frame's buffer so far and records the stage into a buffer
+        // of its own. The frame's encoder is created lazily by wgpu: one
+        // that records nothing more is dropped without a command buffer.
+        macro_rules! stage {
+            ($stage:expr) => {
+                if stages.contains($stage) {
+                    let before = std::mem::replace(&mut encoder, new_encoder("engine frame"));
+                    commands.push(before.finish());
+                    let mut own = new_encoder("engine frame stage");
+                    hooks
+                        .encode_stage($stage, &mut context!(&mut own))
+                        .map_err(RenderError::Hook)?;
+                    commands.push(own.finish());
+                }
+            };
+        }
+        hooks.before_main_pass(&mut context!(&mut encoder));
+        stage!(FrameStage::BeforeMainPass);
 
         {
             let (view, resolve_target, store) = match &self.attachments.msaa {
@@ -368,24 +453,12 @@ impl Renderer {
             }
         }
 
-        hooks.after_main_pass(&mut FrameContext {
-            device,
-            encoder: &mut encoder,
-            uploads,
-            output_view: target.color_view,
-            output_format: target.format,
-            width: target.width,
-            height: target.height,
-            scene_color,
-            scene_color_format: main_format,
-            scene_color_generation,
-            frame_globals: &core.frame_group,
-            frame_globals_layout: &core.frame_layout,
-            scene,
-            time_seconds: self.time_seconds,
-            frame_index: self.frame_index,
-            mirrors: &self.mirrors,
-        });
+        stage!(FrameStage::AfterMainPass);
+        hooks.after_main_pass(&mut context!(&mut encoder));
+        stage!(FrameStage::AfterFrame);
+        if !stages.contains(FrameStage::AfterFrame) {
+            commands.push(encoder.finish());
+        }
 
         stats.upload_bytes = uploads.pending_bytes().saturating_sub(staged_before);
         if (self.draws.capacity(), uploads.capacities()) != capacities_before {
@@ -393,9 +466,8 @@ impl Renderer {
         }
         self.frame_index += 1;
         self.last_upload_mark = Some((uploads.id(), uploads.flush_count()));
-        let commands = encoder.finish();
         stats.encode_time = started.elapsed();
-        Ok(EncodedFrame { commands, stats })
+        Ok(EncodedFrames { commands, stats })
     }
 }
 

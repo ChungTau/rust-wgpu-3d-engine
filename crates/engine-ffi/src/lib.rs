@@ -46,6 +46,7 @@ mod engine;
 mod guard;
 mod host;
 mod library;
+mod native;
 mod read;
 mod registry;
 mod scene;
@@ -55,6 +56,7 @@ pub use camera::*;
 pub use engine::*;
 pub use host::*;
 pub use library::*;
+pub use native::*;
 pub use scene::*;
 pub use types::*;
 

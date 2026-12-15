@@ -389,6 +389,11 @@ pub trait FrameHooks: Any {
     fn intermediate_format(&self) -> Option<wgpu::TextureFormat> { None }
     fn before_main_pass(&mut self, ctx: &mut FrameContext<'_>) {}
     fn after_main_pass(&mut self, ctx: &mut FrameContext<'_>) {}
+    // Stages: see "Frame stages" below.
+    fn stages(&mut self) -> FrameStages { FrameStages::NONE }
+    fn encode_stage(&mut self, stage: FrameStage, ctx: &mut FrameContext<'_>) -> Result<(), String> { Ok(()) }
+    fn frame_dropped(&mut self) {}
+    fn device_lost(&mut self) {}
 }
 ```
 
@@ -417,6 +422,97 @@ Rules:
   ```
 
 - **Device loss** drops the renderer's GPU objects but not yours; objects owned by hooks must be recreated by the application.
+
+### Frame stages
+
+`before_main_pass` and `after_main_pass` record into the frame's one command encoder. Some work cannot share an encoder with wgpu's own commands: wgpu forbids raw (`as_hal_mut`) encoding on an encoder that wgpu calls have recorded into. For that, hooks name *stages* (`FrameStage::BeforeMainPass`, `AfterMainPass`, `AfterFrame`) in `stages()`, and `encode_stage` records each into an encoder of its own:
+
+| Stage | Runs | Scene colour |
+|---|---|---|
+| `BeforeMainPass` | after `before_main_pass`, before the main pass | undefined (the main pass clears it) |
+| `AfterMainPass` | after the main pass and its MSAA resolve, before `after_main_pass` | the scene |
+| `AfterFrame` | after everything else | the scene; the output holds the frame |
+
+A frame with stages is several command buffers: the work before a stage, the stage, and the work after it, in that order (`AfterFrame` has nothing after it). `Renderer::encode_frame` returns them as `EncodedFrames`, to be submitted in one `queue.submit`; `Engine` and the iOS host do so. `Renderer::encode` still returns one buffer and refuses hooks with stages (`RenderError::Hook`).
+
+If `encode_stage` returns an error the whole frame is dropped (nothing it recorded is submitted) and `encode_frame` returns `RenderError::Hook`. The iOS host then removes the hooks and queues the error. `frame_dropped` tells hooks that the frame they last encoded will never run (the iOS host drops frames it cannot admit), and `device_lost` that their GPU objects are gone.
+
+On iOS, Rust hooks of any kind are installed with `SceneClient::set_frame_hooks(Some(Box::new(hooks)))` and run on the render thread; they must be `Send`.
+
+## Experimental: native Metal passes
+
+On Apple platforms a frame stage can be encoded with Metal directly, for work wgpu does not expose: tile shaders and imageblocks, Metal-only formats or encoder state, or an existing Metal renderer. The engine creates the stage's command buffer and every encoder, hands the encoders to the application, ends them and submits the buffer with the rest of the frame. The application never sees the command buffer, the command queue or the drawable.
+
+**This is experimental and unsafe.** The API may change.
+
+In Rust (`engine-ios`), implement the `unsafe` trait `NativeMetal` and install it wrapped in `NativeMetalHooks`:
+
+```rust
+use engine_ios::{NativeDevice, NativeMetal, NativeMetalHooks, NativePass};
+use engine_render::{FrameStage, FrameStages};
+
+struct Overlay { /* pipeline states built in device_ready */ }
+
+// SAFETY: encodes only into the encoders `NativePass` returns, keeps nothing beyond the call,
+// never reaches a command buffer, queue or drawable, and never blocks.
+unsafe impl NativeMetal for Overlay {
+    fn stages(&mut self) -> FrameStages { FrameStages::NONE.with(FrameStage::AfterMainPass) }
+    fn device_ready(&mut self, device: &NativeDevice<'_>) { /* build pipelines on device.device */ }
+    fn device_lost(&mut self) { /* drop them */ }
+    fn encode(&mut self, stage: FrameStage, pass: &mut NativePass<'_>) -> Result<(), String> {
+        // pass.info() has the size, time and matrices; pass.scene_color() and pass.output()
+        // the textures. let encoder = pass.render(&descriptor).ok_or("no encoder")?; ...
+        Ok(())
+    }
+}
+
+client.set_frame_hooks(Some(Box::new(NativeMetalHooks::new(Overlay { /* ... */ }))));
+```
+
+In Swift, conform to `NativeMetalHooks` and call `Engine.setNativeHooks(_:)` (`nil` removes them). In C, fill a `W3DNativeHooks` table and call `w3d_engine_set_native_hooks`; encoders come from `w3d_native_pass_render_encoder`, `w3d_native_pass_compute_encoder` and `w3d_native_pass_blit_encoder`.
+
+```swift
+final class Overlay: NativeMetalHooks, @unchecked Sendable {
+    private var pipeline: MTLRenderPipelineState?   // render thread only
+
+    func stages() -> NativeStages { .afterFrame }
+
+    func deviceReady(_ info: NativeDeviceInfo) {
+        // Compile the MSL and build `pipeline` for info.outputFormat here, never in encode.
+    }
+
+    func encode(_ frame: NativeFrameInfo, pass: NativePass) -> Bool {
+        guard let pipeline else { return true }
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = frame.output
+        descriptor.colorAttachments[0].loadAction = .load
+        descriptor.colorAttachments[0].storeAction = .store
+        guard let encoder = pass.renderEncoder(descriptor: descriptor) else { return false }
+        encoder.setRenderPipelineState(pipeline)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        return true   // the engine ends the encoder
+    }
+}
+
+try engine.setNativeHooks(Overlay())
+```
+
+The calls:
+
+- `stages`, `encode` and `frame_dropped` (`frameDropped`) run on the render thread, never on the main thread, while a frame is encoded.
+- `device_ready` (`deviceReady`) gives the `MTLDevice`, the pixel formats of the scene colour and output textures, and the device's capabilities: the highest Apple GPU family, and whether tile shaders and imageblocks are available (Apple GPU family 4 or later, not the simulator). It is called again when the device or a format changes, after `device_lost` (`deviceLost`) if the device changed. Build pipeline states here.
+- `encode` gets the stage, the size, the time and frame index, the camera's view and projection matrices, the scene colour and output textures (valid for that call), and a `NativePass` that hands out render, compute and blit encoders on the stage's command buffer. Asking for an encoder ends the previous one; the engine ends the last. Returning an error (`false`) drops the frame, removes the hooks and queues the error.
+
+The contract, which nothing but the last point can check:
+
+- Encode only into the encoders the pass returns; never end them, and keep no encoder, texture or pass beyond the call.
+- Never commit, enqueue, present or wait, never add completion or scheduled handlers, and make no command queue of your own. The host proves that every command buffer it committed has finished before it frees a surface, and holds GPU work back while the app is in the background ([resource-lifecycle.md](resource-lifecycle.md#apple-surface-lifecycle)); work outside its command buffers escapes both.
+- Do not block: no waiting for the GPU or the main thread.
+- After each stage the engine checks that its command buffer was neither enqueued nor committed, and drops the frame and removes the hooks if it was.
+
+Each stage adds command buffers to the frame, which count against the host's in-flight records: on an iPhone 18 Pro the demo's scene commits 8 Metal command buffers per frame, and 10 with one `AfterFrame` stage. The iOS demo draws a ring this way in `AfterFrame` (`examples/ios-demo/Sources/NativeOverlay.swift`).
+
+Tile shaders and imageblocks need a render pass of the application's own (`tileWidth`, `tileHeight`, `imageblockSampleLength` on the descriptor, then `dispatchThreadsPerTile`), which this hook already allows; the engine's main pass does not use them.
 
 ## Post-processing with a fullscreen pass
 

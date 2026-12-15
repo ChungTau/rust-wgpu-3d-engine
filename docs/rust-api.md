@@ -272,6 +272,8 @@ uploads.flush(context.queue());
 context.queue().submit([encoded.commands]);
 ```
 
+`Renderer::encode` returns one command buffer and refuses hooks that record [frame stages](custom-rendering.md#frame-stages). `Renderer::encode_frame` takes any hooks and returns `EncodedFrames`, whose `commands` (one buffer, or more with stages) must be submitted in order by one `queue.submit(encoded.commands)` after the flush.
+
 `FrameTarget` describes the colour view. `Renderer::set_time` sets the time that shaders see. `Renderer::take_errors` returns per-frame problems that did not stop the frame (pipeline creation failures, unavailable resources, invalid materials); a failing node is skipped and counted in `RenderStats::nodes_skipped`.
 
 `Renderer::sample_count()` returns the MSAA count of the last encoded frame, or the one found by `resolve_sample_count`, and `None` if neither is known yet. `Renderer::resolve_sample_count(&mut self, &Device, TextureFormat) -> u32` finds the count for a target format without rendering (the requested count stepped down while the device rejects the format). `Engine` calls it for you when it is created.
@@ -283,7 +285,7 @@ context.queue().submit([encoded.commands]);
 | `GpuError` | Adapter, device and surface creation (`NoAdapter`, `RequestDevice`, `CreateSurface`, `SurfaceUnsupported`). |
 | `SceneError` | Scene mutations: `StaleHandle`, `InvalidMesh`, `InvalidImage`, `ReservedLocation`, `NotDynamic`, `OutOfRange`, `Unaligned`, `InvalidMaterial`, `BuiltinShader`. |
 | `ShaderError` | WGSL validation: `Parse`, `Validation`, `MissingEntryPoint`, `Interface`, `Device`. |
-| `RenderError` | Encoding, submission and readback; wraps the three above (`Gpu`, `Scene`, `Shader`) and adds `InvalidTarget`, `PendingUploads`, `Unaligned`, `DeviceLost`, `SurfaceLost`, `SurfaceFatal`, `Validation`, `ResourceUnavailable`, `Readback`. |
+| `RenderError` | Encoding, submission and readback; wraps the three above (`Gpu`, `Scene`, `Shader`) and adds `InvalidTarget`, `PendingUploads`, `Unaligned`, `DeviceLost`, `SurfaceLost`, `SurfaceFatal`, `Validation`, `ResourceUnavailable`, `Readback`, `Hook` (a frame stage failed, or `encode` was given hooks with stages). |
 | `MeshError`, `ImageError`, `AssetError` | `engine-core`: invalid geometry, images and model data. |
 
 All implement `std::error::Error`. `?` converts `GpuError`, `SceneError` and `ShaderError` into `RenderError`, and `MeshError` and `ImageError` into `SceneError`, but there is no direct conversion from `MeshError` or `ImageError` to `RenderError`. A function that calls `MeshBuilder::build` or `ImageData::checkerboard` and also returns `RenderError` needs a `map_err`; returning `Box<dyn std::error::Error>` is simpler.

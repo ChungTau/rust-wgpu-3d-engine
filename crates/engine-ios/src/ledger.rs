@@ -22,7 +22,7 @@ pub struct SectionId(pub u64);
 /// What an admitted section does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SectionKind {
-    /// One submit of exactly one command buffer and its paired present.
+    /// One submit of the frame's command buffers (usually one) and its paired present.
     Frame,
     /// Staged writes and one command buffer.
     Upload,

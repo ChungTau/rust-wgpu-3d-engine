@@ -9,15 +9,86 @@ use crate::renderer::Mirrors;
 use crate::scene::Scene;
 use crate::upload::UploadQueue;
 
+/// A point in a frame where [`FrameHooks::encode_stage`] records into a
+/// command buffer of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum FrameStage {
+    /// After [`FrameHooks::before_main_pass`], before the main pass.
+    BeforeMainPass = 1,
+    /// After the main pass (and its MSAA resolve), before
+    /// [`FrameHooks::after_main_pass`].
+    AfterMainPass = 2,
+    /// After [`FrameHooks::after_main_pass`]: the frame's last work.
+    AfterFrame = 4,
+}
+
+impl FrameStage {
+    /// Every stage, in frame order.
+    pub const ALL: [FrameStage; 3] = [
+        FrameStage::BeforeMainPass,
+        FrameStage::AfterMainPass,
+        FrameStage::AfterFrame,
+    ];
+
+    /// The stage with this numeric value, if any.
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::BeforeMainPass),
+            2 => Some(Self::AfterMainPass),
+            4 => Some(Self::AfterFrame),
+            _ => None,
+        }
+    }
+}
+
+/// A set of [`FrameStage`]s.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FrameStages(u32);
+
+impl FrameStages {
+    /// No stage: the frame is one command buffer.
+    pub const NONE: Self = Self(0);
+    /// Every stage.
+    pub const ALL: Self = Self(7);
+
+    /// The stages whose values are set in `bits`; other bits are ignored.
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    /// The stages as a mask of [`FrameStage`] values.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// This set and `stage`.
+    pub const fn with(self, stage: FrameStage) -> Self {
+        Self(self.0 | stage as u32)
+    }
+
+    /// Whether `stage` is in the set.
+    pub const fn contains(self, stage: FrameStage) -> bool {
+        self.0 & stage as u32 != 0
+    }
+
+    /// Whether the set is empty.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// Everything a hook needs to record GPU work for the current frame.
 ///
 /// Buffer and texture writes must go through [`FrameContext::uploads`]
 /// (never the queue directly); they are performed before the frame's
-/// command buffer executes.
+/// command buffers execute.
 pub struct FrameContext<'a> {
     /// The device.
     pub device: &'a wgpu::Device,
-    /// The frame's command encoder.
+    /// The command encoder to record into: the frame's, or in
+    /// [`FrameHooks::encode_stage`] a new encoder of the stage alone, whose
+    /// command buffer is submitted between the frame's others.
     pub encoder: &'a mut wgpu::CommandEncoder,
     /// Staging for buffer/texture writes.
     pub uploads: &'a mut UploadQueue,
@@ -105,6 +176,39 @@ pub trait FrameHooks: Any {
 
     /// Called after the main pass (post-processing, overlays, …).
     fn after_main_pass(&mut self, _ctx: &mut FrameContext<'_>) {}
+
+    /// The stages that [`FrameHooks::encode_stage`] records this frame.
+    /// Asked once per frame, before `before_main_pass` is called. Each stage
+    /// splits the frame: the work before it, the stage and the work after it
+    /// are separate command buffers, submitted in that order by one submit
+    /// (so only [`Renderer::encode_frame`](crate::Renderer::encode_frame)
+    /// accepts hooks with stages).
+    fn stages(&mut self) -> FrameStages {
+        FrameStages::NONE
+    }
+
+    /// Records `stage` into `ctx.encoder`, a command encoder used for this
+    /// stage alone. This is where work recorded outside wgpu's encoding API
+    /// goes (for example native Metal through
+    /// [`wgpu::CommandEncoder::as_hal_mut`], which wgpu does not allow on an
+    /// encoder that wgpu calls recorded into). An error drops the whole
+    /// frame: nothing it recorded is submitted.
+    fn encode_stage(
+        &mut self,
+        _stage: FrameStage,
+        _ctx: &mut FrameContext<'_>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The frame last encoded was dropped: none of its command buffers will
+    /// run. Called by owners that drop frames (the iOS host's painter);
+    /// [`Renderer`](crate::Renderer) itself never drops one.
+    fn frame_dropped(&mut self) {}
+
+    /// The device was lost: forget the GPU objects created on it. Called by
+    /// owners that rebuild devices (the iOS host's painter).
+    fn device_lost(&mut self) {}
 }
 
 /// Hooks that do nothing.

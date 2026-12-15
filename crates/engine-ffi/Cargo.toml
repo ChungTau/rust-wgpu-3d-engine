@@ -18,6 +18,10 @@ engine-core = { workspace = true }
 engine-render = { workspace = true }
 engine-ios = { workspace = true }
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = "0.6.5"
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLRenderPass"] }
+
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]
 objc2 = "0.6.5"
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer"] }

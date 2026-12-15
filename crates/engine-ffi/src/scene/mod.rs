@@ -38,7 +38,7 @@ pub const MAX_PARAMS: usize = 256;
 /// The most instances of one node.
 pub const MAX_INSTANCES: u32 = 1 << 20;
 
-fn engine_handle(engine: W3DEngine) -> Outcome {
+pub(crate) fn engine_handle(engine: W3DEngine) -> Outcome {
     if engine == 0 {
         Err(bad_handle("engine"))
     } else {

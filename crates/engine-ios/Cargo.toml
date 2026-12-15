@@ -35,10 +35,17 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "std",
     "block2",
     "MTLAllocation",
+    "MTLBlitCommandEncoder",
     "MTLCommandBuffer",
+    "MTLCommandEncoder",
     "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
     "MTLDevice",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
     "MTLResource",
+    "MTLTexture",
 ] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "CATransaction"] }
 block2 = "0.6.2"

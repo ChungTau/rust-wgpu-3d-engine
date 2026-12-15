@@ -95,6 +95,32 @@ struct SelfTest {
                 return ["presented": EngineHost.status.presented]
             }
 
+            // Native Metal work runs in every frame from here on, through the re-attachments,
+            // the resize and the memory warning; the invariants step checks the host after.
+            try await step("native-pass") {
+                guard let overlay = model.nativeOverlay else {
+                    throw Failure(step: "native-pass", reason: "no native overlay installed")
+                }
+                let before = overlay.snapshot.encoded
+                let presented = EngineHost.status.presented
+                try await waitUntil("native-pass", timeout: 5) {
+                    overlay.snapshot.encoded >= before + 60
+                        && EngineHost.status.presented >= presented + 60
+                }
+                let seen = overlay.snapshot
+                let details: [String: Any] = [
+                    "ready": seen.ready, "encoded": seen.encoded, "dropped": seen.dropped,
+                    "appleGPUFamily": seen.appleGPUFamily, "tileShaders": seen.tileShaders,
+                ]
+                guard seen.ready >= 1, seen.error == nil,
+                      (model.engine?.stats.errorsQueued ?? 0) == 0
+                else {
+                    throw Failure(step: "native-pass",
+                                  reason: "\(seen.error ?? "render errors"): \(DiagnosticsLog.json(details))")
+                }
+                return details
+            }
+
             for cycle in 1...5 {
                 try await step("reattach-\(cycle)") {
                     let retired = model.retiredSurfaces
@@ -172,7 +198,17 @@ struct SelfTest {
                 if let queued = model.engine?.stats.errorsQueued, queued != 0 {
                     throw Failure(step: "invariants", reason: "\(queued) render errors queued")
                 }
-                return [:]
+                // The native overlay was never removed (a failing stage would have removed it),
+                // and still draws after the re-attachments.
+                let native = model.nativeOverlay?.snapshot
+                let encoded = native?.encoded ?? 0
+                try await sleep(0.5)
+                guard native?.error == nil, (model.nativeOverlay?.snapshot.encoded ?? 0) > encoded
+                else {
+                    throw Failure(step: "invariants", reason: "the native overlay stopped")
+                }
+                return ["nativeReady": native?.ready ?? 0, "nativeEncoded": encoded,
+                        "nativeDropped": native?.dropped ?? 0]
             }
 
             finish(pass: true, [

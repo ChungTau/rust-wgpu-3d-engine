@@ -75,7 +75,7 @@ pub(crate) trait Gpu {
 
     fn acquire(&mut self) -> Acquired<()>;
     fn wants_frame(&mut self, painter: &mut Self::Painter) -> bool;
-    /// One command buffer of the frame; false if the painter made none.
+    /// The frame's command buffers; false if the painter made none.
     fn encode(&mut self, painter: &mut Self::Painter, scale: f32, time: Nanos) -> bool;
     /// Staged writes, inside the frame's section.
     fn upload(&mut self, painter: &mut Self::Painter, section: &Section<'_>);

@@ -6,8 +6,8 @@
 //! painter continues across surface losses, re-attachments of a view and device rebuilds; it is
 //! told when a device becomes ready and when one is lost, and creates its GPU resources again.
 //!
-//! A painter never sees the queue's commit-capable calls. It encodes one command buffer per frame,
-//! which the render thread submits inside an admitted section, and stages writes through an
+//! A painter never sees the queue's commit-capable calls. It encodes the command buffers of a frame
+//! (usually one), which the render thread submits with one submit inside an admitted section, and stages writes through an
 //! [`UploadSink`](crate::UploadSink) that only exists inside that section.
 //!
 //! The registry here is generic over the painter type, so that the render loop's tests use plain
@@ -180,6 +180,20 @@ mod apple {
             device: &wgpu::Device,
             target: &PaintTarget<'_>,
         ) -> Result<wgpu::CommandBuffer, PaintError>;
+
+        /// Encodes one frame into `commands`, an empty list: the command buffers that one submit
+        /// commits, in order, inside the frame's admitted section, or all dropped unsubmitted.
+        /// The render thread calls this one; by default it pushes what [`Painter::encode`]
+        /// returns. On an error, whatever the list holds is dropped with the frame.
+        fn encode_all(
+            &mut self,
+            device: &wgpu::Device,
+            target: &PaintTarget<'_>,
+            commands: &mut Vec<wgpu::CommandBuffer>,
+        ) -> Result<(), PaintError> {
+            commands.push(self.encode(device, target)?);
+            Ok(())
+        }
 
         /// Stages this frame's writes. Called inside the frame's admitted section, after
         /// [`Painter::encode`] and before the submit, which commits them first.

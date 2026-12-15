@@ -85,7 +85,8 @@
 //!
 //! What it draws comes from painters (`Painter`), registered from any thread with
 //! `register_painter`. Every call to a painter is made on the render thread. A painter's encode
-//! returns one command buffer, which the render thread submits; the painter's writes go through
+//! returns the frame's command buffers (usually one), which the render thread submits with one
+//! submit; the painter's writes go through
 //! the `UploadSink` that it is given inside the frame's admitted section. It never sees the
 //! queue's submit, present or poll.
 //!
@@ -141,6 +142,8 @@ mod api;
 #[cfg(target_vendor = "apple")]
 mod backend;
 #[cfg(target_vendor = "apple")]
+mod native;
+#[cfg(target_vendor = "apple")]
 mod observer;
 #[cfg(target_vendor = "apple")]
 pub mod painters;
@@ -166,8 +169,8 @@ pub use painter::{PaintError, PainterId, RenderMode};
 pub use records::{Buffer, Counters, Outcome, Records};
 pub use scene_client::{
     scene_channel, BufferId, ClientError, MaterialId, MaterialSpec, MeshId, NodeId, SceneClient,
-    SceneCommand, SceneInbox, ScenePainterConfig, SceneStats, ShaderId, TextureId, MAX_BUFFER_SIZE,
-    MAX_QUEUED_ERRORS, MAX_TEXTURE_SIZE,
+    SceneCommand, SceneHooks, SceneInbox, ScenePainterConfig, SceneStats, ShaderId, TextureId,
+    MAX_BUFFER_SIZE, MAX_QUEUED_ERRORS, MAX_TEXTURE_SIZE,
 };
 pub use time::{AtomicNanos, Clock, ManualClock, MonotonicClock, Nanos};
 
@@ -176,6 +179,10 @@ pub use api::{
     app_phase, close, configure, contained, destroy, detach, diagnostics, is_ui_thread,
     memory_warning, now, register_painter, request_frame, set_render_mode, simulate_device_loss,
     status, tick, unregister_painter,
+};
+#[cfg(target_vendor = "apple")]
+pub use native::{
+    NativeDevice, NativeFrameInfo, NativeMetal, NativeMetalCaps, NativeMetalHooks, NativePass,
 };
 #[cfg(target_vendor = "apple")]
 pub use painter::{PaintTarget, Painter};

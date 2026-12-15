@@ -289,6 +289,16 @@ typedef enum W3DCullMode {
     W3D_CULL_MODE_FRONT = 2
 } W3DCullMode;
 
+/** Experimental. Where native Metal work runs within a frame (a bit each, for masks). */
+typedef enum W3DNativeStage {
+    /** Before the main pass. The scene colour texture's contents are undefined. */
+    W3D_NATIVE_STAGE_BEFORE_MAIN_PASS = 1,
+    /** After the main pass and its MSAA resolve: the scene colour texture holds the scene. */
+    W3D_NATIVE_STAGE_AFTER_MAIN_PASS = 2,
+    /** At the end of the frame, after everything else. */
+    W3D_NATIVE_STAGE_AFTER_FRAME = 4
+} W3DNativeStage;
+
 /* ------------------------------------------------------------------------------------------
  * Structures
  * ---------------------------------------------------------------------------------------- */
@@ -547,6 +557,91 @@ typedef struct W3DInstance {
     /** Linear RGBA multiplier. */
     float tint[4];
 } W3DInstance;
+
+/** Experimental. The Metal device, as native hooks are told of it. Filled in by the library. */
+typedef struct W3DNativeDeviceInfo {
+    /** id<MTLDevice>, borrowed for the call. Keep only objects created on it. */
+    void *device;
+    /** MTLPixelFormat of the scene colour texture. */
+    uint64_t scene_color_format;
+    /** MTLPixelFormat of the output texture. */
+    uint64_t output_format;
+    /** The highest MTLGPUFamilyAppleN supported; 0 if none. */
+    uint32_t apple_gpu_family;
+    /** Tile shaders and imageblocks are available (Apple GPU family 4 or later, not the
+     *  simulator). */
+    bool tile_shaders;
+    /** The process runs in the iOS simulator. */
+    bool simulator;
+    uint8_t reserved[2];
+} W3DNativeDeviceInfo;
+
+/** Experimental. One stage of one frame, as native hooks see it. Filled in by the library;
+ *  valid for the call it is passed to. */
+typedef struct W3DNativeFrameInfo {
+    /** A W3DNativeStage. */
+    uint32_t stage;
+    uint32_t width;
+    uint32_t height;
+    /** Scene time in seconds. */
+    float time_seconds;
+    /** Frames encoded before this one. */
+    uint64_t frame_index;
+    /** The camera's view matrix, column-major. */
+    float view[16];
+    /** The camera's projection matrix for the output's aspect, column-major, depth 0..1. */
+    float projection[16];
+    /** id<MTLTexture> the main pass renders into (single-sampled), borrowed for the call. */
+    void *scene_color;
+    /** id<MTLTexture> of the frame's output (the drawable's texture), borrowed for the call. */
+    void *output;
+} W3DNativeFrameInfo;
+
+/** The stages to encode this frame: a mask of W3DNativeStage values. */
+typedef uint32_t (*W3DNativeStagesFn)(void *context);
+/** A device is ready, or the frame's pixel formats changed: create pipeline states here. */
+typedef void (*W3DNativeDeviceReadyFn)(void *context, const W3DNativeDeviceInfo *info);
+/** Encodes one stage through `pass` (see w3d_native_pass_*). Returning false drops the frame,
+ *  removes the hooks and queues an error for w3d_engine_poll_error. */
+typedef bool (*W3DNativeEncodeFn)(void *context, const W3DNativeFrameInfo *frame, void *pass);
+/** A notification that carries only the context. */
+typedef void (*W3DNativeContextFn)(void *context);
+
+/**
+ * Experimental. Native Metal work encoded into stages of every frame. Filled in by the caller
+ * and copied by w3d_engine_set_native_hooks.
+ *
+ * Every function is called on the render thread, never on the UI thread, while a frame is
+ * encoded and before it is admitted for submission. Each stage the mask names is a Metal command
+ * buffer of its own, made through the engine's observed command queue and committed with the
+ * rest of the frame by one submit, or dropped with it. The functions must:
+ *  - encode only into encoders that w3d_native_pass_* return, and never end them;
+ *  - keep no encoder, texture or pass beyond the call;
+ *  - never reach a command buffer, command queue or drawable (no commit, enqueue, present,
+ *    wait or handlers), and make no command queue of their own;
+ *  - not block (no waiting for the GPU, the main thread or a lock it holds); compile shaders and
+ *    make pipeline states in device_ready.
+ * Breaking these defeats what keeps GPU work from running in the background and surfaces from
+ * being freed while in use. The engine checks after every stage that its command buffer was not
+ * enqueued; if it was, the stage fails.
+ */
+typedef struct W3DNativeHooks {
+    /** Passed to every function. Must stay valid until release. */
+    void *context;
+    /** Required. */
+    W3DNativeStagesFn stages;
+    /** May be null. */
+    W3DNativeDeviceReadyFn device_ready;
+    /** May be null. The device is gone: forget every object created on it. */
+    W3DNativeContextFn device_lost;
+    /** Required. */
+    W3DNativeEncodeFn encode;
+    /** May be null. The frame last encoded was dropped: none of its stages will run. */
+    W3DNativeContextFn frame_dropped;
+    /** May be null. Called exactly once, after every other call, when the engine lets go of the
+     *  hooks: on the render thread, or on the calling thread if the engine's scene is gone. */
+    W3DNativeContextFn release;
+} W3DNativeHooks;
 
 /* ------------------------------------------------------------------------------------------
  * Library
@@ -854,6 +949,33 @@ W3DStatus w3d_light_set_directional(W3DEngine engine, const float direction[3],
 W3DStatus w3d_light_set_ambient(W3DEngine engine, const float color[3], float intensity);
 /** Linear RGBA. */
 W3DStatus w3d_scene_set_clear_color(W3DEngine engine, const float rgba[4]);
+
+/* ------------------------------------------------------------------------------------------
+ * Native Metal (experimental)
+ * ---------------------------------------------------------------------------------------- */
+
+/**
+ * Installs native Metal hooks (see W3DNativeHooks); null removes them. The structure is copied.
+ * Hooks replaced or removed receive release. A failing stage removes its hooks. A call that
+ * fails installs nothing and never calls the new hooks' release.
+ * W3D_STATUS_INVALID_ARGUMENT if stages or encode is null; W3D_STATUS_UNSUPPORTED off Apple
+ * platforms.
+ */
+W3DStatus w3d_engine_set_native_hooks(W3DEngine engine, const W3DNativeHooks *hooks);
+
+/*
+ * The encoders of a pass. Render thread only, inside the encode callback that received `pass`;
+ * any other pass, thread or time gets null. Each returns an encoder borrowed until the next one
+ * is asked for or encode returns, and ends the encoder returned before; the engine ends the last.
+ */
+
+/** id<MTLRenderCommandEncoder> for `descriptor` (an MTLRenderPassDescriptor *); null if it is
+ *  not one or Metal refused. */
+void *w3d_native_pass_render_encoder(void *pass, void *descriptor);
+/** id<MTLComputeCommandEncoder>. */
+void *w3d_native_pass_compute_encoder(void *pass);
+/** id<MTLBlitCommandEncoder>. */
+void *w3d_native_pass_blit_encoder(void *pass);
 
 #ifdef __cplusplus
 } /* extern "C" */

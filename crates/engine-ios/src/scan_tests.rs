@@ -51,6 +51,28 @@ pub(super) const IN_THE_QUEUE_MODULE: [&str; 20] = [
     "queue.on_",
 ];
 
+/// The raw Metal access of native stages: allowed in `native.rs` only, each exactly once. Every
+/// other `as_hal` outside the observer is a fault.
+pub(super) const NATIVE_HAL: [&str; 3] = [
+    "texture.as_hal::<Metal>()",
+    "device.as_hal::<Metal>()",
+    "ctx.encoder.as_hal_mut::<Metal, _, _>(",
+];
+
+/// Metal's own ways to make, commit, wait for or watch a command buffer: only the observer, which
+/// records every buffer, may name them.
+pub(super) const ONLY_THE_OBSERVER: [&str; 9] = [
+    "commandBuffer",
+    "commandQueue",
+    "CommandQueue(",
+    "addCompletedHandler",
+    "addScheduledHandler",
+    "waitUntil",
+    "presentDrawable",
+    ".commit()",
+    ".enqueue()",
+];
+
 const BEGIN: &str = "// queue module: begin";
 const END: &str = "// queue module: end";
 
@@ -155,6 +177,7 @@ fn faults(name: &str, text: &str) -> Vec<String> {
     }
     let mut inside = false;
     let mut marks = 0;
+    let mut native_hal = [0; NATIVE_HAL.len()];
     for (index, line) in lines[..end].iter().enumerate() {
         if *line == BEGIN || *line == END {
             inside = *line == BEGIN;
@@ -164,6 +187,12 @@ fn faults(name: &str, text: &str) -> Vec<String> {
         let mut code = line.split("//").next().unwrap_or_default().to_owned();
         for allowed in THROUGH_THE_SINK {
             code = code.replace(allowed, "");
+        }
+        if name == "native.rs" {
+            for (seen, allowed) in native_hal.iter_mut().zip(NATIVE_HAL) {
+                *seen += code.matches(allowed).count();
+                code = code.replace(allowed, "");
+            }
         }
         let mut forbid = |words: &[&str]| {
             for word in words.iter().filter(|word| code.contains(**word)) {
@@ -190,7 +219,11 @@ fn faults(name: &str, text: &str) -> Vec<String> {
         }
         if name != "observer.rs" {
             forbid(&["as_hal"]);
+            forbid(&ONLY_THE_OBSERVER);
         }
+    }
+    if name == "native.rs" && native_hal != [1; NATIVE_HAL.len()] {
+        faults.push(format!("{name}: raw Metal access {native_hal:?}"));
     }
     let expected = if name == "queue.rs" { 2 } else { 0 };
     if marks != expected || inside {
@@ -273,6 +306,31 @@ fn the_scan_finds_each_of_them() {
             "in the module too: {word}"
         );
     }
+    // The raw Metal access of native stages: each exactly once, in `native.rs` only.
+    let native = include_str!("native.rs");
+    assert_eq!(faults("native.rs", native), [""; 0]);
+    for allowed in NATIVE_HAL {
+        assert_eq!(
+            faults("backend.rs", &format!("x.{allowed}")).len(),
+            1,
+            "{allowed}"
+        );
+        let twice = format!("{native}\nfn f() {{ {allowed} }}");
+        assert!(!faults("native.rs", &twice).is_empty(), "twice: {allowed}");
+        let missing = native.replace(allowed, "x");
+        assert!(
+            !faults("native.rs", &missing).is_empty(),
+            "missing: {allowed}"
+        );
+    }
+    for word in ONLY_THE_OBSERVER {
+        assert!(!faults("native.rs", &format!("{native}\nfn f() {{ x{word} }}")).is_empty());
+        assert_eq!(
+            faults("observer.rs", &format!("x{word}")),
+            [""; 0],
+            "{word}"
+        );
+    }
     for word in THROUGH_THE_SINK {
         assert_eq!(faults("painters.rs", &format!("x{word}")), [""; 0]);
     }
@@ -287,6 +345,13 @@ fn the_scan_finds_each_of_them() {
         ("host.rs", "    Queue,", true),
         ("host.rs", "x: ObservedQueue", false),
         ("observer.rs", "x: wgpu::Queue", false),
+        ("native.rs", "x.as_hal()", true),
+        ("native.rs", "buffer.commit()", true),
+        ("native.rs", "buffer.waitUntilCompleted()", true),
+        ("native.rs", "device.newCommandQueue()", true),
+        ("scene_painter.rs", "queue.commandBuffer()", true),
+        ("observer.rs", "buffer.addCompletedHandler(x)", false),
+        ("backend.rs", "CATransaction::commit();", false),
     ] {
         let faults = faults(name, word);
         assert_eq!(
