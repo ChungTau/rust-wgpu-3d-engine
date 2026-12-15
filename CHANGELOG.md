@@ -87,6 +87,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Half-float (`Rgba16Float`) mip levels of odd sizes average every texel of the level above with the box filter the 8-bit formats use; they dropped the last row or column.
+- A renderer given another scene bakes that scene's environment again; it kept the old scene's bake when both had an equirectangular environment in the same texture slot, generation and revision.
+- The second directional shadow cascade covers the whole band in which the first blends into it. With the camera's near plane away from 0, the part of the band nearest the camera fell outside the second cascade and was lit.
+- `w3d_node_set_lod` answers a wrong thread or engine before reading `levels`, like the other entry points that take a payload.
+- iOS demo: `--bench` reports a failure instead of trapping when the surface is replaced during a measurement, and gains the `local-lights` and `tiled-local-lights` phases (the `tiled-lighting` phase has no local light to cull).
 - Breaking (Swift): `Engine.updateVertices(of:startingAt:…)` throws `.invalidArgument` for a negative `startingAt` or one past `UInt32.max` instead of clamping it (a negative index used to overwrite the start of the mesh), and `EngineHost.configure(_:)` throws `.invalidArgument` for a NaN or infinite `settleInterval` instead of trapping; intervals of 2^64 ns or more mean the longest interval. `makeTexture` reports an overflowing width × height as `.invalidData` instead of trapping while building the error message. Counts that do not fit in 32 bits throw instead of trapping. The native-pass matrices are read without assuming 16-byte alignment.
 - `GltfLoader` checks that every buffer view lies inside its buffer and every accessor (and sparse range) inside its view before reading any of them: a malformed document is `AssetError::Parse` instead of a panic in the image decoder. An accessor that does not fit its view, which used to drop the primitive silently, is now also a parse error.
 - Strips loaded from glTF keep 32-bit indices when an index is 65 535, which a 16-bit strip reads as a primitive restart. New: `Indices::compact(indices, topology)`.

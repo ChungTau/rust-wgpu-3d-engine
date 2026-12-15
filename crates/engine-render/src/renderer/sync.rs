@@ -32,6 +32,9 @@ impl Renderer {
             // belong to the device objects `core` (kept) was built with.
             self.mirrors = Mirrors::default();
             self.pipelines.clear_pipelines();
+            // The baked environment's key is a texture slot of the old
+            // scene: bake again from this one.
+            self.environment = None;
             self.synced_revision = 0;
             self.synced_removal_epoch = 0;
             self.synced_scene = Some(scene.id());

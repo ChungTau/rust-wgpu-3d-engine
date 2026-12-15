@@ -220,6 +220,9 @@ pub unsafe extern "C" fn w3d_node_set_lod(
                 "{level_count} levels of detail (at most {MAX_LOD_LEVELS})"
             )));
         }
+        // Answer a wrong thread or engine before copying the payload.
+        ui_thread()?;
+        with_engine(engine, |_| Ok(()))?;
         let levels = if level_count == 0 {
             Vec::new()
         } else {

@@ -166,8 +166,11 @@ pub(crate) fn fit(
     let count = (settings.cascades as usize).clamp(1, MAX_SHADOW_CASCADES);
     let ends = split_depths(near, far, count, settings.split_lambda);
     let mut fits = [CascadeFit::default(); MAX_SHADOW_CASCADES];
-    let mut start = near;
-    let mut previous_start = near;
+    // Where each slice starts for the blend band: the shader measures the
+    // first cascade's band over `[0, end]`, not from the near plane, so the
+    // second cascade is fitted to that band.
+    let mut start = 0.0;
+    let mut previous_start = 0.0;
     for i in 0..count {
         let end = ends[i];
         // The previous cascade blends into this one over its last
@@ -986,6 +989,29 @@ mod tests {
                 let p = Vec3::new(0.0, 0.0, -depth);
                 assert!(inside(&cascades, i, p), "cascade {i}, depth {depth}");
             }
+        }
+    }
+
+    #[test]
+    fn the_first_blend_band_is_measured_from_depth_zero() {
+        // With the near plane away from 0, the shader still blends the first
+        // cascade over `cascade_blend` of `[0, end]`: the second cascade
+        // must cover that band.
+        let camera =
+            Camera::orthographic(0.1, 1.0, 100.0).looking_at(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
+        let settings = ShadowSettings {
+            distance: 40.0,
+            cascades: 4,
+            split_lambda: 0.0,
+            cascade_blend: 0.5,
+            ..ShadowSettings::default()
+        };
+        let cascades = fit(&camera, 1.0, Vec3::X, &settings, 1024).unwrap();
+        let end = cascades.fits[0].end;
+        let band_start = end * (1.0 - settings.cascade_blend);
+        for depth in [band_start + 0.01, end] {
+            let p = Vec3::new(0.0, 0.0, -depth);
+            assert!(inside(&cascades, 1, p), "depth {depth}");
         }
     }
 

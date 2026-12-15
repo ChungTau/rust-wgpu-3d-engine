@@ -32,6 +32,8 @@ struct Bench {
         var ambientOcclusion = false
         var detail: DemoScene.Detail = .full
         var glass = false
+        /// Adds the scene's local lights (``DemoScene/setLocalLights(_:)``).
+        var lights = false
         /// Needs an Apple GPU's framebuffer fetch; skipped on the simulator.
         var appleGPUOnly = false
     }
@@ -43,6 +45,8 @@ struct Bench {
         Phase(name: "lod-coarse", detail: .coarse),
         Phase(name: "occlusion-culling", features: .occlusionCulling),
         Phase(name: "tiled-lighting", features: .tiledLighting),
+        Phase(name: "local-lights", lights: true),
+        Phase(name: "tiled-local-lights", features: .tiledLighting, lights: true),
         Phase(name: "glass-sorted", glass: true),
         Phase(name: "glass-oit", features: .orderIndependentTransparency, glass: true,
               appleGPUOnly: true),
@@ -87,7 +91,13 @@ struct Bench {
                 try await Task.sleep(nanoseconds: UInt64(Self.measure * 1e9))
                 signposter.endInterval("bench-phase", state)
                 let end = EngineHost.now
-                let frames = EngineHost.status.presented - presented
+                let now = EngineHost.status.presented
+                guard now >= presented else {
+                    // The count is per surface: a replaced surface restarts it.
+                    throw BenchFailure(phase: phase.name,
+                                       reason: "the surface was replaced while measuring")
+                }
+                let frames = now - presented
                 let seconds = Double(end &- start) / 1e9
                 let stats = engine.stats
                 var record: [String: Any] = [
@@ -126,6 +136,7 @@ struct Bench {
         try engine.setAmbientOcclusion(phase.ambientOcclusion ? AmbientOcclusion() : nil)
         try scene.setBobberDetail(phase.detail)
         try scene.setGlassVisible(phase.glass)
+        try scene.setLocalLights(phase.lights)
     }
 
     private func waitFor(timeout: Double, _ condition: () -> Bool) async throws {

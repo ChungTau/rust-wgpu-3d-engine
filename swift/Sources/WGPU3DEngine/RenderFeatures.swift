@@ -41,7 +41,8 @@ public struct RenderFeatures: OptionSet, Hashable, Sendable {
 public struct AmbientOcclusion: Equatable, Sendable {
     /// World-space distance within which surfaces occlude each other. Positive.
     public var radius: Float
-    /// Strength, above 0 and up to 4; 1 is the reference strength.
+    /// Strength, up to 4; 1 is the reference strength. An intensity of 0 turns ambient
+    /// occlusion off, as `nil` does in ``Engine/setAmbientOcclusion(_:)``.
     public var intensity: Float
     /// How far, in world units, a surface must rise above the tangent plane before it occludes.
     /// Not negative.

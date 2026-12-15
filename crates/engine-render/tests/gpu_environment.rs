@@ -635,3 +635,33 @@ fn renderer_encode_bakes_into_its_single_buffer_and_rebakes_after_a_drop() {
     let frame = encode(&mut renderer, &mut uploads);
     assert_eq!(frame.stats.environment_bakes, 0);
 }
+
+/// A scene whose only content is an equirectangular environment of one colour.
+fn uniform_equirect_scene(colour: Vec3) -> Scene {
+    let mut scene = Scene::new();
+    scene.set_directional(DirectionalLight::new(Vec3::NEG_Y, Color::WHITE, 0.0));
+    scene.set_ambient(AmbientLight::new(Color::WHITE, 0.0));
+    scene.set_clear_color(Color::rgb(1.0, 0.0, 1.0));
+    scene.set_camera(looking(Vec3::X));
+    let texels = vec![[colour.x, colour.y, colour.z, 1.0]; 32 * 16];
+    let image = ImageData::from_rgba_f32(32, 16, &texels).expect("image");
+    let texture = scene
+        .add_texture(image, TextureOptions::default())
+        .expect("texture");
+    assert!(scene.set_environment(Some(Environment::new(EnvironmentSource::Equirect(texture)))));
+    scene
+}
+
+#[test]
+fn another_scene_with_an_equal_texture_key_is_baked_again() {
+    let Some(mut engine) = env_engine(single_sample()) else {
+        return;
+    };
+    let red = Vec3::new(0.6, 0.0, 0.0);
+    let green = Vec3::new(0.0, 0.6, 0.0);
+    *engine.scene_mut() = uniform_equirect_scene(red);
+    assert_close(centre(&mut engine), red, 2);
+    // Built the same way: the same texture slot, generation and revision.
+    *engine.scene_mut() = uniform_equirect_scene(green);
+    assert_close(centre(&mut engine), green, 2);
+}

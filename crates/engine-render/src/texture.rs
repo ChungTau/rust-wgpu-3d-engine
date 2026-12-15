@@ -191,32 +191,28 @@ pub(crate) fn downsample(image: &ImageData) -> Option<ImageData> {
     }
     let (w, h) = (image.width, image.height);
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    let (columns, rows) = (box_weights(w, nw), box_weights(h, nh));
     if image.format == PixelFormat::Rgba16Float {
         // Average in f32 and round once to half precision.
-        let texel = |x: u32, y: u32| {
-            image
-                .linear_rgba(x.min(w - 1), y.min(h - 1))
-                .unwrap_or([0.0; 4])
-        };
         let mut texels = Vec::with_capacity(nw as usize * nh as usize);
-        for y in 0..nh {
-            for x in 0..nw {
-                let quad = [
-                    texel(2 * x, 2 * y),
-                    texel(2 * x + 1, 2 * y),
-                    texel(2 * x, 2 * y + 1),
-                    texel(2 * x + 1, 2 * y + 1),
-                ];
-                texels.push(std::array::from_fn(|c| {
-                    quad.iter().map(|t| t[c]).sum::<f32>() * 0.25
-                }));
+        for row in &rows {
+            for column in &columns {
+                let mut v = [0.0f32; 4];
+                for &(y, wy) in row {
+                    for &(x, wx) in column {
+                        let t = image.linear_rgba(x, y).unwrap_or([0.0; 4]);
+                        for (v, t) in v.iter_mut().zip(t) {
+                            *v += wy * wx * t;
+                        }
+                    }
+                }
+                texels.push(v);
             }
         }
         return ImageData::from_rgba_f32(nw, nh, &texels).ok();
     }
     let bpp = image.format.bytes_per_pixel() as usize;
     let srgb = image.format.is_srgb();
-    let (columns, rows) = (box_weights(w, nw), box_weights(h, nh));
     let mut pixels = Vec::with_capacity(nw as usize * nh as usize * bpp);
     let texel = |x: u32, y: u32, c: usize| -> f32 {
         let v = f32::from(image.pixels[(y as usize * w as usize + x as usize) * bpp + c]) / 255.0;
@@ -358,6 +354,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(downsample(&img).unwrap().pixels, vec![50]);
+    }
+
+    #[test]
+    fn half_float_levels_of_odd_sizes_cover_every_texel() {
+        // 3×1: the single texel of the next level is the mean of all three.
+        let img = ImageData::from_rgba_f32(3, 1, &[[0.0; 4], [3.0; 4], [6.0; 4]]).unwrap();
+        let next = downsample(&img).unwrap();
+        assert_eq!((next.width, next.height), (1, 1));
+        assert_eq!(next.linear_rgba(0, 0), Some([3.0; 4]));
+        // 1×5: weights 1, 1, ½ and ½, 1, 1, as for 8-bit formats.
+        let column: Vec<[f32; 4]> = [10.0, 20.0, 30.0, 40.0, 50.0].map(|v| [v; 4]).to_vec();
+        let img = ImageData::from_rgba_f32(1, 5, &column).unwrap();
+        let next = downsample(&img).unwrap();
+        assert_eq!(next.linear_rgba(0, 0), Some([18.0; 4]));
+        assert_eq!(next.linear_rgba(0, 1), Some([42.0; 4]));
     }
 
     #[test]
