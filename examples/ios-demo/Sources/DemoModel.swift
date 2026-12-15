@@ -57,7 +57,8 @@ final class DemoModel: ObservableObject {
         engine = created
         log?.write("launch", [
             "library": EngineHost.version, "abi": EngineHost.abiVersion,
-            "options": ["logDiagnostics": options.logDiagnostics, "selfTest": options.selfTest],
+            "options": ["logDiagnostics": options.logDiagnostics, "selfTest": options.selfTest,
+                        "bench": options.bench],
             "setupError": setupError ?? NSNull(),
             "programmableBlending": DemoScene.programmableBlending,
             "documents": log?.url.lastPathComponent ?? "",
@@ -73,6 +74,11 @@ final class DemoModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await SelfTest(model: self).run()
+            }
+        } else if options.bench {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await Bench(model: self, only: options.benchPhase).run()
             }
         }
     }

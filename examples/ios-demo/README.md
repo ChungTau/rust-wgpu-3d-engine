@@ -73,6 +73,8 @@ xcrun devicectl device process launch --console --device <device id> <your.bundl
 | `--log-diagnostics` | Append one JSON record per line to `Documents/w3d-diagnostics.jsonl` and print it to stdout prefixed with `W3D-DIAG `. On by default in Debug builds. |
 | `--no-log-diagnostics` | Turn the log off. |
 | `--self-test` | Run the automated self-test (below) after launch. |
+| `--bench` | Run every benchmark phase (the scene rendered continuously with one optional pass configuration at a time, each marked with an `os_signpost` interval named `bench-phase`) and print `W3D-BENCH DONE {...}`. Ignored with `--self-test`. |
+| `--bench-phase NAME` | Run one benchmark phase: `baseline`, `depth-prepass`, `ambient-occlusion`, `lod-coarse`, `occlusion-culling`, `tiled-lighting`, `glass-sorted`, `glass-oit`, `all`. For a Metal System Trace per phase; see [GPU time of the optional passes](../../docs/performance.md#gpu-time-of-the-optional-passes-iphone-18-pro). |
 
 The log records every lifecycle notification (with diagnostics and host status before and after
 the handler's host calls), every state or halt change, every surface opened, detached and

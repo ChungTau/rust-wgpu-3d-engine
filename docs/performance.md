@@ -150,10 +150,36 @@ The simulator was used for functional verification only. No timings were taken.
 
 ### iOS device
 
-These are observations from the demo app's diagnostics log on one iPhone 18 Pro (iOS 27.2.1, Debug build), not benchmarks. No benchmark was run on a device.
+These are observations from the demo app's diagnostics log on one iPhone 18 Pro (iOS 27.2.1, Debug build), not benchmarks. The only GPU timing on a device is that of [the optional passes](#gpu-time-of-the-optional-passes-iphone-18-pro), below.
 
 - In continuous mode, the demo scene (8 draw calls, 79 instances, 9 786 triangles, MSAA 4) was presented at 120 frames per second (ProMotion), which is the display's refresh rate.
 - In on-demand mode an idle scene committed no command buffers.
 - In a session of about 4.3 minutes (recorded on `wgpu` 30.0.2, 7 command buffers per frame) that included app switches, a lock and unlock and a rotation, 26 018 frames were presented and 182 126 command buffers were committed, with none ending in an error.
 
 > **8 command buffers per presented frame.** The Apple host commits 8 Metal command buffers for every presented frame on `wgpu` 31.0.1 (measured on the physical device; `wgpu` 30.0.2 committed 7). All eight are created by wgpu 31.0.1 for one render pass, one set of uploads, one submit and one present: the render pass itself, wgpu-core's barrier buffer inserted before a pass, one buffer for all of the frame's queue writes (however many there are), wgpu-core's hoisted-barrier buffer (`(wgpu internal) PendingWrites Transit`) placed ahead of pending writes, a transition buffer per submitted command buffer, a signal buffer that ends the submit, a second empty submit made at present time for the surface texture's transition, and the buffer that presents the drawable. None is created by this engine beyond the single render pass and the single upload step, so the count cannot be reduced without changing wgpu. Its cost was not measured.
+
+#### GPU time of the optional passes (iPhone 18 Pro)
+
+Measured on one iPhone 18 Pro (A20 Pro GPU, iOS 27.2.1) with a Release build of the demo (`feat/ios-render-features`, after the level-of-detail bias commit), each configuration in a separate launch with `--bench-phase NAME`. The demo renders continuously at the display's 120 Hz with its own scene (14 draw calls per frame in the device self-test's final snapshot, one more with the translucent pane; MSAA 4; the native-Metal ring and tile kernel included in every row). Instruments recorded a Metal System Trace of each launch from the command line (`xcrun xctrace record --template 'Metal System Trace' --instrument os_signpost --time-limit 16s --launch -- <bundle id> --bench-phase NAME`). The demo marks a 5 s window, starting 3 s after the host runs and 2 s after the configuration is applied, with an `os_signpost` interval named `bench-phase`; the figures are the demo's GPU intervals (all channels, nesting level 0) inside that window: their union divided by the number of GPU frames in it, and the part on the compute channel. Each configuration ran twice (run 1 / run 2), in the order of the table, with the baseline also run at the end of each run.
+
+| Configuration | GPU busy per frame | Compute per frame | Frames per second |
+|---|---:|---:|---:|
+| Baseline (no optional pass) | 1.228 / 1.228 ms | 0.007 / 0.005 ms | 120 / 120 |
+| Depth prepass | 1.746 / 1.752 ms | 0.005 / 0.005 ms | 120 / 120 |
+| Ambient occlusion (runs the prepass) | 1.483 / 1.354 ms | 0.003 / 0.002 ms | 120 / 120 |
+| Coarser level of detail for one sphere | 1.213 / 1.212 ms | 0.007 / 0.005 ms | 120 / 120 |
+| Occlusion culling | 4.988 / 5.105 ms | 3.465 / 3.544 ms | 120 / 120 |
+| Tiled lighting (no local lights) | 4.330 / 4.992 ms | 2.549 / 2.516 ms | 120 / 120 |
+| Translucent pane, sorted | 1.250 ms / no data | 0.005 ms / no data | 120 / no data |
+| Translucent pane, order-independent | 1.556 / 1.604 ms | 0.005 / 0.009 ms | 120 / 120 |
+| All of them | 8.033 / 7.883 ms | 6.691 / 6.563 ms | 120 / 120 |
+| Baseline, at the end of the run | 1.230 / 1.267 ms | 0.007 / 0.008 ms | 120 / 120 |
+
+How to read it:
+
+- **This is one device, one scene and two runs.** The baseline repeated within 0.04 ms, but no other variance was measured. Nothing here predicts another device or a larger scene.
+- **GPU busy time is not the frame time.** It is the time the GPU spent on the demo's work in a frame. Every configuration still presented 120 frames per second. With everything on, the GPU was busy for 96.5% (run 1) of the 8.33 ms a frame lasts at 120 Hz, so a heavier scene would miss frames.
+- **The clock was not fixed.** The GPU's frequency follows its load, and other processes used the GPU at the same time: about 1% of the window in most rows, but 7.8% in run 1 of ambient occlusion and 15% in run 2 of tiled lighting, the row whose two runs differ most. Ambient occlusion measured less than the depth prepass alone in both runs; why was not investigated.
+- **Occlusion culling and tiled lighting cost most, on the compute channel.** For this scene of about 14 draw calls they added about 3.5 ms and 2.5 ms of compute per frame, more than the whole baseline frame. They only pay with many more draws or local lights; tiled lighting had no local light to cull here.
+- **The second `glass-sorted` launch produced no data**: the analysis found no `bench-phase` interval in its trace, which was much smaller than the others. That row has one run.
+- **The trace itself has a cost**, which was not measured. Instruments keeps only the last few tens of seconds of signposts in such a trace, which is why each configuration runs in its own launch.
