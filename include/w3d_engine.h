@@ -66,6 +66,8 @@ typedef uint64_t W3DBuffer;
 typedef uint64_t W3DShader;
 typedef uint64_t W3DMaterial;
 typedef uint64_t W3DNode;
+/** A local (point or spot) light of an engine's scene. */
+typedef uint64_t W3DLight;
 
 /** The built-in unlit shader (colour x texture x vertex colour x tint). */
 #define W3D_SHADER_UNLIT ((W3DShader)UINT64_C(0xFFFFFFFF00000001))
@@ -333,6 +335,14 @@ typedef enum W3DRenderFeature {
     W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY = 8
 } W3DRenderFeature;
 
+/** The kind of a local light (W3DLightDesc.kind). */
+typedef enum W3DLightKind {
+    /** A point light, shining in every direction. */
+    W3D_LIGHT_KIND_POINT = 0,
+    /** A spot light, shining in a cone. */
+    W3D_LIGHT_KIND_SPOT = 1
+} W3DLightKind;
+
 /* ------------------------------------------------------------------------------------------
  * Structures
  * ---------------------------------------------------------------------------------------- */
@@ -512,7 +522,7 @@ typedef struct W3DRenderStats {
     uint32_t occlusion_culled_draws;
     /** Instances of those draws, all tested (how many were drawn is known on the GPU only). */
     uint32_t occlusion_tested_instances;
-    /** Local lights shaded with (the C ABI adds none yet, so 0). */
+    /** Local lights shaded with (see w3d_light_create). */
     uint32_t local_lights;
     /** Light tiles built by tiled light culling. */
     uint32_t light_tiles;
@@ -616,6 +626,35 @@ typedef struct W3DLodLevel {
     float distance;
     uint32_t reserved;
 } W3DLodLevel;
+
+/**
+ * A local light, for w3d_light_create and w3d_light_update. It falls off with the inverse square
+ * of the distance and fades smoothly to zero at `range`.
+ */
+typedef struct W3DLightDesc {
+    /** A W3DLightKind. */
+    uint32_t kind;
+    /** World-space position. Finite. */
+    float position[3];
+    /** Linear RGB. Finite, not negative. */
+    float color[3];
+    /** Strength at distance 1, in the units of the directional light's intensity. Finite, not
+     * negative. */
+    float intensity;
+    /** Distance at which the light has faded to zero, in world units. Positive and finite. */
+    float range;
+    /** Spot lights: the direction the cone points in (into the scene). Finite and non-zero; the
+     * library normalises it. Ignored for point lights. */
+    float direction[3];
+    /** Spot lights: the half-angle in radians inside which the light is at full strength.
+     * 0 <= inner_angle <= outer_angle. Ignored for point lights. */
+    float inner_angle;
+    /** Spot lights: the half-angle in radians outside which the light is dark, up to pi/2. The
+     * light fades between the two angles. Ignored for point lights. */
+    float outer_angle;
+    /** Ignored. Set to 0. */
+    uint32_t reserved[4];
+} W3DLightDesc;
 
 /** One instance of an instanced node. */
 typedef struct W3DInstance {
@@ -1040,6 +1079,22 @@ W3DStatus w3d_camera_screen_ray(W3DEngine engine, float x_px, float y_px, float 
 W3DStatus w3d_light_set_directional(W3DEngine engine, const float direction[3],
                                     const float color[3], float intensity);
 W3DStatus w3d_light_set_ambient(W3DEngine engine, const float color[3], float intensity);
+/**
+ * Adds a local (point or spot) light to the scene and writes its handle. The description is
+ * checked before anything is queued: W3D_STATUS_INVALID_ARGUMENT for an unknown kind, a
+ * non-finite position, a negative or non-finite colour or intensity, a range that is not
+ * positive and finite, or (spot lights) a zero or non-finite direction or angles outside
+ * 0 <= inner_angle <= outer_angle <= pi/2. Any number of lights may be added; each frame shades
+ * with the 16 nearest of those whose range reaches the view, or up to 256 with
+ * W3D_RENDER_FEATURE_TILED_LIGHTING (W3DRenderStats.local_lights counts them). Local lights cast
+ * no shadows through the C ABI. The built-in lit shader and custom shaders that use the
+ * prelude's light functions are lit by them.
+ */
+W3DStatus w3d_light_create(W3DEngine engine, const W3DLightDesc *desc, W3DLight *out_light);
+/** Replaces a local light, with the checks of w3d_light_create (it may change kind). */
+W3DStatus w3d_light_update(W3DEngine engine, W3DLight light, const W3DLightDesc *desc);
+/** Removes a local light. */
+W3DStatus w3d_light_destroy(W3DEngine engine, W3DLight light);
 /** Linear RGBA. */
 W3DStatus w3d_scene_set_clear_color(W3DEngine engine, const float rgba[4]);
 /**

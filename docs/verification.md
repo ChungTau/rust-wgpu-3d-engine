@@ -762,6 +762,32 @@ The depth prepass, occlusion culling, tiled lighting and order-independent trans
   - performance of any of these passes on iOS;
   - GitHub Actions.
 
+### Local lights through the Apple host, the C ABI and Swift (branch `feat/ios-local-lights`, on top of `feat/ios-render-features` at the level-of-detail bias commit, not released)
+
+Point and spot lights (`engine_core::LocalLight`, `Scene::add_light`) are added, replaced and removed by id from the iOS host (`SceneClient::create_light`, `set_light`, `destroy_light`), the C ABI (`w3d_light_create`, `w3d_light_update`, `w3d_light_destroy` with `W3DLightDesc`) and Swift (`Engine.makeLight(_:)`, `setLight(_:of:)`, `destroy(_:)` with `LocalLight`), so tiled lighting has local lights to shade with on iOS.
+
+- **Tests:**
+  - `engine-ios`: 1 new unit test (lights refused on the UI thread before anything is sent: non-finite position, zero or infinite range, negative or NaN intensity, negative colour, zero or infinite spot direction, inner angle negative or above the outer one, outer angle above pi/2, NaN angle; unknown and another client's ids; then created, mapped to scene handles, the spot direction normalised, updated and removed). `metal_lifecycle` adds two point lights and a spot light with range 6 while the passes are on: `local_lights` 3 with 260 light tiles; one moved behind the camera (culled by its range) and one removed: 1; all removed with the passes off: every counter 0. Run with and without `experimental-metal`.
+  - `engine-ffi`: the C entry points refuse an unknown kind, each invalid field, a null description or output (nothing written), the handle 0, a node handle, another engine's light and a destroyed light. `metal_e2e` adds three lights before switching the passes on: `local_lights` 3 with 300 light tiles (7 prepass draws, 2 ambient occlusion passes, 1 node reduced, 3 draws and 6 instances tested, 1 summed transparency draw); a point light turned into a spot light and one removed: 2; all 0 afterwards.
+  - Swift: a unit test of `LocalLight`'s C description, the calls and their errors; the windowless host test adds three lights with the passes on and requires `localLights` 3, then 2 after removing one, then every counter 0.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace; `engine-ffi` without default features; `engine-ios` with `experimental-metal`);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 659 tests, 0 failures;
+  - `cargo check --workspace --all-targets` for Linux, and on Rust 1.87.0, passed.
+
+  Header conformance passed with 70 functions. The existing C structures are unchanged; `W3DLightDesc` (72 bytes, with `reserved[4]`), the `W3DLight` handle and the `W3DLightKind` enumeration are new, and `W3D_ABI_VERSION` stays 1. `Cargo.lock` is unchanged.
+- **C ABI and Swift:** the XCFramework built and exports 70 `_w3d_` symbols in each of its three slices. `swift test` (macOS) and `xcodebuild test` on the iPhone 18 Pro simulator (iOS 27.2) passed 22 tests, 0 failures each (the simulator run printed the known Thread Performance Checker warning).
+- **iOS simulator** (iPhone 18 Pro, iOS 27.2): the demo built and passed its self-test, 22 steps in 13.5 s. The tiled-lighting step now adds five local lights (four point, one spot): with tiled lighting on, 5 local lights and 12 464 tiles (7 prepass draw calls), the same after 30 more frames, then 0 lights and 0 tiles with it off, with no render error. Order-independent transparency was skipped (the simulator has no framebuffer fetch). `errorsQueued` and `framesDropped` were 0, and every safety counter was 0.
+- **Physical iPhone 18 Pro** (iOS 27.2.1, Release build of the demo at this commit): the self-test passed, 22 steps in 13.5 s, none skipped. The tiled-lighting step saw 5 local lights and 12 464 tiles (7 prepass draw calls) with tiled lighting on and after 30 more frames, then 0 lights and 0 tiles with it off, with `errorsQueued` 0. Order-independent transparency ran (1 summed transparency draw). The renderer's `framesDropped` and `errorsQueued` were 0. The host diagnostics counted 14 389 command buffers committed, 0 errored, 5 surfaces released (none with an error), 5 epochs closed out and 2 frames dropped by the host; `commitsAfterClose`, `commitsOutsideSections`, `createdAfterClose`, `unseen`, `missingReason`, `forwarded`, `handlerFailures`, `handlersAfterLetGo`, `admissionsRefused` and `deviceLosses` were all 0, and the host did not halt.
+- **Not run:**
+  - the iPhone 13 (it was not connected);
+  - a visual check of how the lights look, on the simulator or a device;
+  - local light shadows through the host (the C ABI and Swift never request them; the Rust host passes `LocalLight::shadows` through but no test turns them on);
+  - performance with many local lights on iOS;
+  - GitHub Actions.
+
 ## Continuous integration
 
 The workflow runs on `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) pass. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.

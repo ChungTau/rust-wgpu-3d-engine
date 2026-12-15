@@ -21,6 +21,7 @@ pub(super) enum Kind {
     Shader = 4,
     Material = 5,
     Node = 6,
+    Light = 7,
 }
 
 pub(super) fn allocate(kind: Kind) -> u64 {
@@ -74,6 +75,10 @@ define_id!(
 define_id!(
     /// Names a node of a scene.
     NodeId
+);
+define_id!(
+    /// Names a local (point or spot) light of a scene.
+    LightId
 );
 
 impl ShaderId {

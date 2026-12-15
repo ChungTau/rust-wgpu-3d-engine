@@ -3,13 +3,14 @@ use super::ids::KIND_SHIFT;
 use super::*;
 use engine_core::glam::{Mat4, Vec2, Vec3};
 use engine_core::{
-    primitives, Camera, Color, ImageData, MeshData, PixelFormat, Projection, VertexFormat,
-    VertexLayout, VertexSemantic,
+    primitives, Camera, Color, ImageData, LocalLight, MeshData, PixelFormat, Projection, SpotCone,
+    VertexFormat, VertexLayout, VertexSemantic,
 };
 use engine_render::{
     AmbientOcclusion, ImmediateData, InstanceTransform, MeshUsage, RenderSettings,
     ResourceRetention, TextureOptions,
 };
+use std::f32::consts::FRAC_PI_2;
 use std::sync::atomic::Ordering;
 
 fn pair() -> (SceneInbox, SceneClient) {
@@ -551,4 +552,138 @@ fn ambient_occlusion_lod_bias_and_render_settings_reach_the_render_thread() {
     assert!(inbox.scene().ambient_occlusion().is_none());
     assert_eq!(inbox.scene().lod_bias(), 2.5);
     assert!(client.poll_error().is_none());
+}
+
+#[test]
+fn local_lights_are_validated_first_and_mapped_to_scene_handles() {
+    let (mut inbox, mut client) = pair();
+    let sent = client.stats().requested;
+    let point = LocalLight::point(Vec3::new(1.0, 2.0, 3.0), Color::rgb(1.0, 0.5, 0.25), 4.0)
+        .with_range(6.0);
+    let spot = LocalLight::spot(
+        Vec3::ZERO,
+        Vec3::new(0.0, -2.0, 0.0),
+        Color::WHITE,
+        2.0,
+        0.2,
+        0.5,
+    )
+    .with_range(10.0);
+
+    // Refused on the UI thread, nothing sent.
+    let cone = |direction, inner, outer| {
+        let mut light = spot;
+        light.spot = Some(SpotCone {
+            direction,
+            inner_angle: inner,
+            outer_angle: outer,
+        });
+        light
+    };
+    let refused = [
+        LocalLight {
+            position: Vec3::new(f32::NAN, 0.0, 0.0),
+            ..point
+        },
+        LocalLight {
+            range: 0.0,
+            ..point
+        },
+        LocalLight {
+            range: f32::INFINITY,
+            ..point
+        },
+        LocalLight {
+            intensity: -1.0,
+            ..point
+        },
+        LocalLight {
+            intensity: f32::NAN,
+            ..point
+        },
+        LocalLight {
+            color: Color::rgb(-0.1, 0.0, 0.0),
+            ..point
+        },
+        cone(Vec3::ZERO, 0.1, 0.2),
+        cone(Vec3::new(0.0, f32::INFINITY, 0.0), 0.1, 0.2),
+        cone(Vec3::NEG_Y, -0.1, 0.2),
+        cone(Vec3::NEG_Y, 0.3, 0.2),
+        cone(Vec3::NEG_Y, 0.1, 1.6),
+        cone(Vec3::NEG_Y, f32::NAN, 0.2),
+    ];
+    for light in refused {
+        assert!(
+            matches!(
+                client.create_light(light),
+                Err(ClientError::InvalidArgument(_))
+            ),
+            "{light:?}"
+        );
+    }
+    let unknown = LightId::from_raw(42);
+    assert_eq!(
+        client.set_light(unknown, point),
+        Err(ClientError::InvalidHandle("light"))
+    );
+    assert_eq!(
+        client.destroy_light(unknown),
+        Err(ClientError::InvalidHandle("light"))
+    );
+    assert_eq!(client.stats().requested, sent);
+
+    // Applied in order; the spot direction arrives normalised.
+    let a = client.create_light(point).unwrap();
+    let b = client
+        .create_light(cone(Vec3::new(0.0, -2.0, 0.0), 0.0, FRAC_PI_2))
+        .unwrap();
+    assert!(client.has_light(a) && client.has_light(b));
+    assert_eq!(a.get() >> KIND_SHIFT, super::ids::Kind::Light as u64);
+    assert!(
+        matches!(
+            client.set_light(
+                a,
+                LocalLight {
+                    range: -1.0,
+                    ..point
+                }
+            ),
+            Err(ClientError::InvalidArgument(_))
+        ),
+        "an update is checked too"
+    );
+    inbox.apply(usize::MAX);
+    assert!(client.poll_error().is_none());
+    assert_eq!(inbox.scene().light_count(), 2);
+    let handle_a = inbox.light_handle(a).unwrap();
+    let handle_b = inbox.light_handle(b).unwrap();
+    assert_eq!(inbox.scene().light(handle_a), Some(&point));
+    let applied = inbox.scene().light(handle_b).unwrap().spot.unwrap();
+    assert_eq!(applied.direction, Vec3::NEG_Y);
+    assert_eq!((applied.inner_angle, applied.outer_angle), (0.0, FRAC_PI_2));
+
+    // Updated, then removed.
+    let moved = LocalLight {
+        position: Vec3::new(-1.0, 0.0, 0.0),
+        ..point
+    };
+    client.set_light(a, moved).unwrap();
+    client.destroy_light(b).unwrap();
+    assert!(!client.has_light(b));
+    assert_eq!(
+        client.destroy_light(b),
+        Err(ClientError::InvalidHandle("light")),
+        "stale"
+    );
+    inbox.apply(usize::MAX);
+    assert!(client.poll_error().is_none());
+    assert_eq!(inbox.scene().light(handle_a), Some(&moved));
+    assert_eq!(inbox.scene().light_count(), 1);
+    assert!(inbox.light_handle(b).is_none());
+    let (_, mut other) = pair();
+    assert_eq!(
+        other.destroy_light(a),
+        Err(ClientError::InvalidHandle("light")),
+        "another client's light"
+    );
 }

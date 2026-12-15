@@ -123,6 +123,12 @@ final class HostLifecycleTests: XCTestCase {
                                                [0.3, 0.2, 1, 1])))
         try engine.setLevelsOfDetail([LevelOfDetail(mesh: coarse, distance: 0.01)], of: node)
         try engine.setAmbientOcclusion(AmbientOcclusion())
+        let lights = try [
+            LocalLight.point(at: [1.5, 1, 1.5], color: [1, 0.4, 0.2], intensity: 3, range: 20),
+            LocalLight.point(at: [-1.5, 1, 1.5], color: [0.2, 0.5, 1], intensity: 3, range: 20),
+            LocalLight.spot(at: [0, 2.5, 0.5], direction: [0, -1, 0], innerAngle: 0.3,
+                            outerAngle: 0.7, intensity: 5, range: 20),
+        ].map { try engine.makeLight($0) }
         let all: RenderFeatures = [.depthPrepass, .occlusionCulling, .tiledLighting,
                                    .orderIndependentTransparency]
         try engine.setRenderFeatures(all)
@@ -132,11 +138,12 @@ final class HostLifecycleTests: XCTestCase {
             let r = engine.renderStats
             return r.prepassDrawCalls > 0 && r.ambientOcclusionPasses == 2
                 && r.nodesLODReduced == 1 && r.occlusionCulledDraws > 0 && r.lightTiles > 0
+                && r.localLights == 3
         }
         let on = engine.renderStats
         XCTAssertTrue(passesOn, "optional passes: \(on)")
         XCTAssertGreaterThanOrEqual(on.occlusionTestedInstances, on.occlusionCulledDraws)
-        XCTAssertEqual(on.localLights, 0)
+        XCTAssertEqual(on.localLights, 3)
         #if targetEnvironment(simulator)
         // The simulator's GPU has no framebuffer fetch: the feature is ignored.
         XCTAssertEqual(on.transparencyDrawCalls, 0)
@@ -157,6 +164,14 @@ final class HostLifecycleTests: XCTestCase {
             return engine.renderStats.nodesLODCulled == 1
         }
         XCTAssertTrue(culled, "\(engine.renderStats)")
+        try engine.destroy(lights[1])
+        let fewer = try pump(timeout: 5) {
+            _ = try engine.tick(layer: layer, view: shown)
+            return engine.renderStats.localLights == 2
+        }
+        XCTAssertTrue(fewer, "\(engine.renderStats)")
+        try engine.destroy(lights[0])
+        try engine.destroy(lights[2])
         try engine.clearLevelsOfDetail(of: node)
         try engine.setAmbientOcclusion(nil)
         try engine.setRenderFeatures([])

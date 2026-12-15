@@ -2,7 +2,7 @@
 use std::fmt;
 
 use engine_core::glam::Mat4;
-use engine_core::{Camera, Color, Projection};
+use engine_core::{Camera, Color, LocalLight, Projection};
 use engine_render::ShaderError;
 
 /// Why the client refused a change. Nothing was sent.
@@ -74,4 +74,52 @@ pub(super) fn check_camera(camera: &Camera) -> Result<(), ClientError> {
                 .ok_or_else(|| argument("orthographic: height > 0 and near < far"))
         }
     }
+}
+
+/// Checks a local light and returns it with its spot direction normalised: a finite position, a
+/// finite, non-negative colour and intensity, a finite positive range, and for a spot light a
+/// finite non-zero direction and finite angles with `0 <= inner <= outer <= pi/2`.
+pub(super) fn check_light(light: &LocalLight) -> Result<LocalLight, ClientError> {
+    let rgb = [light.color.r, light.color.g, light.color.b];
+    if !light.position.is_finite() {
+        return Err(argument("the light's position is not finite"));
+    }
+    if !finite(&rgb) || rgb.iter().any(|c| *c < 0.0) {
+        return Err(argument(
+            "the light's colour must be finite and not negative",
+        ));
+    }
+    if !light.intensity.is_finite() || light.intensity < 0.0 {
+        return Err(argument(
+            "the light's intensity must be finite and not negative",
+        ));
+    }
+    if !light.range.is_finite() || light.range <= 0.0 {
+        return Err(argument("the light's range must be positive and finite"));
+    }
+    let mut checked = *light;
+    if let Some(cone) = &mut checked.spot {
+        let Some(direction) = cone
+            .direction
+            .is_finite()
+            .then(|| cone.direction.try_normalize())
+            .flatten()
+        else {
+            return Err(argument(
+                "the spot light's direction must be finite and not zero",
+            ));
+        };
+        let (inner, outer) = (cone.inner_angle, cone.outer_angle);
+        let angles = finite(&[inner, outer])
+            && inner >= 0.0
+            && inner <= outer
+            && outer <= std::f32::consts::FRAC_PI_2;
+        if !angles {
+            return Err(argument(
+                "the spot light's angles must satisfy 0 <= inner <= outer <= pi/2",
+            ));
+        }
+        cone.direction = direction;
+    }
+    Ok(checked)
 }

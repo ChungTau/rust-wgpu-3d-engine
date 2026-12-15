@@ -1,14 +1,16 @@
 //! [`SceneCommand`]: one change to a scene, as it crosses the channel from the client to the
 //! inbox.
 use engine_core::glam::Mat4;
-use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, MeshData};
+use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, LocalLight, MeshData};
 use engine_render::shader::ValidatedShader;
 use engine_render::{
     AmbientOcclusion, FrameHooks, ImmediateData, InstanceTransform, MeshUsage, RenderSettings,
     TextureOptions,
 };
 
-use super::{BufferId, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId, ShaderId, TextureId};
+use super::{
+    BufferId, LightId, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId, ShaderId, TextureId,
+};
 #[cfg(doc)]
 use super::{SceneClient, SceneInbox};
 
@@ -165,6 +167,22 @@ pub enum SceneCommand {
     SetDirectionalLight(DirectionalLight),
     /// Replaces the ambient light.
     SetAmbientLight(AmbientLight),
+    /// Adds a local light.
+    CreateLight {
+        /// The id the client allocated.
+        id: LightId,
+        /// The light, validated.
+        light: LocalLight,
+    },
+    /// Replaces a local light.
+    SetLight {
+        /// The light's id.
+        id: LightId,
+        /// The light, validated.
+        light: LocalLight,
+    },
+    /// Removes a local light.
+    DestroyLight(LightId),
     /// Replaces the clear colour (linear).
     SetClearColor(Color),
     /// Replaces the screen-space ambient occlusion; `None` turns it off.

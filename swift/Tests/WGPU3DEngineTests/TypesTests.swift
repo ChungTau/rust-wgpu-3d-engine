@@ -55,6 +55,7 @@ final class TypesTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<W3DVertexAttribute>.size, 20)
         XCTAssertEqual(MemoryLayout<W3DLodLevel>.size, 16)
         XCTAssertEqual(MemoryLayout<W3DRenderStats>.size, 64)
+        XCTAssertEqual(MemoryLayout<W3DLightDesc>.size, 72)
         let instance = Instance(transform: simd_float4x4(diagonal: [1, 2, 3, 4]), tint: [5, 6, 7, 8])
             .cValue
         XCTAssertEqual(instance.transform.0, 1)

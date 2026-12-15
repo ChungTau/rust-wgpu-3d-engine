@@ -108,7 +108,8 @@ nothing may run before the close, so their `before` snapshot is the latest one t
    (`nodesLODReduced`), a cull distance that hides it (`nodesLODCulled`), a level-of-detail bias
    of 10^6 that keeps the coarse level away (`nodesLODReduced` 0, then non-zero again at bias
    1), occlusion culling
-   (`occlusionCulledDraws` and `occlusionTestedInstances`), tiled lighting (`lightTiles`) and
+   (`occlusionCulledDraws` and `occlusionTestedInstances`), tiled lighting with five coloured
+   local lights added for the step (`lightTiles`, and `localLights` must be 5) and
    order-independent transparency with the translucent pane shown (`transparencyDrawCalls`).
    The last needs an Apple GPU's framebuffer fetch and is skipped on the simulator
    (`"skipped": "simulator"`);

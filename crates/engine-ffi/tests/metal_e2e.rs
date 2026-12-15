@@ -416,8 +416,9 @@ fn native_step(_: &mut App, engine: W3DEngine) {
     assert_eq!(shader, 0);
 }
 
-/// The optional passes through the C ABI: render features, ambient occlusion and a level of
-/// detail switched on while frames run, their counters read back, then all switched off again.
+/// The optional passes through the C ABI: render features, ambient occlusion, a level of detail
+/// and local lights (tiled lighting has them to shade with) switched on while frames run, their
+/// counters read back, then all switched off again.
 fn passes_step(app: &mut App, engine: W3DEngine, target: W3DNode, coarse: W3DMesh) {
     let mut glass_desc = base_material(W3D_MATERIAL_KIND_LIT, [0.2, 0.6, 1.0, 0.5]);
     glass_desc.blend = W3D_BLEND_MODE_ALPHA;
@@ -431,6 +432,31 @@ fn passes_step(app: &mut App, engine: W3DEngine, target: W3DNode, coarse: W3DMes
     // SAFETY: one level.
     ok(unsafe { w3d_node_set_lod(engine, target, levels.as_ptr(), 1, 0.0, 0.05) });
     ok(w3d_scene_set_ambient_occlusion(engine, 0.5, 1.0, 0.02));
+    let point = |position, color| W3DLightDesc {
+        kind: W3D_LIGHT_KIND_POINT,
+        position,
+        color,
+        intensity: 3.0,
+        range: 8.0,
+        ..W3DLightDesc::default()
+    };
+    let descs = [
+        point([1.5, 1.0, 1.5], [1.0, 0.4, 0.2]),
+        point([-1.5, 1.0, 1.5], [0.2, 0.5, 1.0]),
+        W3DLightDesc {
+            kind: W3D_LIGHT_KIND_SPOT,
+            direction: [0.0, -1.0, 0.0],
+            inner_angle: 0.3,
+            outer_angle: 0.7,
+            ..point([0.0, 2.5, 0.5], [1.0, 1.0, 1.0])
+        },
+    ];
+    let lights = descs.map(|desc| {
+        let mut light = 0;
+        // SAFETY: valid pointers.
+        ok(unsafe { w3d_light_create(engine, &desc, &mut light) });
+        light
+    });
     ok(w3d_engine_set_render_features(
         engine,
         W3D_RENDER_FEATURE_DEPTH_PREPASS
@@ -451,7 +477,7 @@ fn passes_step(app: &mut App, engine: W3DEngine, target: W3DNode, coarse: W3DMes
         "{on:?}"
     );
     assert!(on.light_tiles > 0, "{on:?}");
-    assert_eq!(on.local_lights, 0, "{on:?}");
+    assert_eq!(on.local_lights, 3, "{on:?}");
     // Order-independent transparency needs an Apple GPU, which every Apple-silicon Mac has.
     if cfg!(all(feature = "experimental-metal", target_arch = "aarch64")) {
         assert!(on.transparency_draw_calls >= 1, "{on:?}");
@@ -470,10 +496,29 @@ fn passes_step(app: &mut App, engine: W3DEngine, target: W3DNode, coarse: W3DMes
     app.until("the unbiased level", |_, s| s.presented >= before + 5);
     assert_eq!(app.render_stats().nodes_lod_reduced, 1);
 
+    // One light updated into a spot light, one removed: two left.
+    let turned = W3DLightDesc {
+        kind: W3D_LIGHT_KIND_SPOT,
+        direction: [0.0, 0.0, -1.0],
+        inner_angle: 0.0,
+        outer_angle: 0.5,
+        ..descs[0]
+    };
+    // SAFETY: a valid description.
+    ok(unsafe { w3d_light_update(engine, lights[0], &turned) });
+    ok(w3d_light_destroy(engine, lights[1]));
+    let before = status().presented;
+    app.until("lights changed", |_, s| s.presented >= before + 3);
+    let changed = app.render_stats();
+    assert_eq!(changed.local_lights, 2, "{changed:?}");
+    assert_eq!(app.poll_error(), None);
+
     // SAFETY: no levels.
     ok(unsafe { w3d_node_set_lod(engine, target, std::ptr::null(), 0, 0.0, 0.05) });
     ok(w3d_scene_set_ambient_occlusion(engine, 0.0, 0.0, 0.0));
     ok(w3d_engine_set_render_features(engine, 0));
+    ok(w3d_light_destroy(engine, lights[0]));
+    ok(w3d_light_destroy(engine, lights[2]));
     ok(w3d_node_destroy(engine, pane));
     ok(w3d_material_destroy(engine, glass));
     let before = status().presented;

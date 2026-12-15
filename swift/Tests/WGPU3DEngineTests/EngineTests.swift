@@ -127,6 +127,55 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(engine.drainErrors(), [])
     }
 
+    func testLocalLightsAreCheckedUpdatedAndDestroyed() throws {
+        let spot = LocalLight.spot(at: [0, 3, 0], direction: [0, -2, 0], innerAngle: 0.2,
+                                   outerAngle: .pi / 2, color: [1, 0.9, 0.8], intensity: 4,
+                                   range: 10)
+        let desc = spot.cValue
+        XCTAssertEqual(desc.kind, W3D_LIGHT_KIND_SPOT.rawValue)
+        XCTAssertEqual(desc.direction.1, -2, "normalised by the engine, not here")
+        XCTAssertEqual(desc.outer_angle, .pi / 2)
+        XCTAssertEqual(LocalLight.point(at: .zero, range: 1).cValue.kind,
+                       W3D_LIGHT_KIND_POINT.rawValue)
+
+        let engine = try Engine()
+        let point = LocalLight.point(at: [1, 2, 3], color: [1, 0.5, 0.25], intensity: 2,
+                                     range: 6)
+        let a = try engine.makeLight(point)
+        let b = try engine.makeLight(spot)
+        XCTAssertNotEqual(a, b)
+        XCTAssertNotEqual(a.rawValue, 0)
+        try engine.setLight(spot, of: a)
+        try engine.setLight(point, of: b)
+
+        let refused = [
+            LocalLight.point(at: [.nan, 0, 0], range: 1),
+            LocalLight.point(at: .zero, color: [-1, 0, 0], range: 1),
+            LocalLight.point(at: .zero, intensity: -1, range: 1),
+            LocalLight.point(at: .zero, range: 0),
+            LocalLight.point(at: .zero, range: .infinity),
+            LocalLight.spot(at: .zero, direction: .zero, innerAngle: 0, outerAngle: 0.5,
+                            range: 1),
+            LocalLight.spot(at: .zero, direction: [0, -1, 0], innerAngle: 0.6, outerAngle: 0.5,
+                            range: 1),
+            LocalLight.spot(at: .zero, direction: [0, -1, 0], innerAngle: 0, outerAngle: 1.6,
+                            range: 1),
+        ]
+        for light in refused {
+            assertEngineError(.invalidArgument) { _ = try engine.makeLight(light) }
+            assertEngineError(.invalidArgument) { try engine.setLight(light, of: a) }
+        }
+
+        let other = try Engine()
+        assertEngineError(.invalidHandle) { try other.setLight(point, of: a) }
+        assertEngineError(.invalidHandle) { try other.destroy(a) }
+        try engine.destroy(b)
+        assertEngineError(.invalidHandle) { try engine.destroy(b) }
+        assertEngineError(.invalidHandle) { try engine.setLight(point, of: b) }
+        try engine.destroy(a)
+        XCTAssertEqual(engine.drainErrors(), [])
+    }
+
     func testEveryResourceKindCanBeCreatedAndDestroyed() throws {
         let engine = try Engine()
         let primitives: [Primitive] = [

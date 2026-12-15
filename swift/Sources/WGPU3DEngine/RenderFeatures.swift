@@ -91,7 +91,7 @@ public struct RenderStats: Equatable, Sendable, Codable {
     public var occlusionCulledDraws: UInt32
     /// Instances of those draws, all tested.
     public var occlusionTestedInstances: UInt32
-    /// Local lights shaded with (0: the Swift API adds none yet).
+    /// Local lights shaded with (see ``Engine/makeLight(_:)``).
     public var localLights: UInt32
     /// Light tiles built by tiled light culling.
     public var lightTiles: UInt32

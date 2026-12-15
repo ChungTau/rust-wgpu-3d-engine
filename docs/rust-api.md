@@ -422,6 +422,7 @@ The node's own mesh is level 0. Each frame the renderer measures the distance fr
 On iOS the scene lives on the host's render thread and the UI thread edits it through an `engine_ios::SceneClient`. The passes above are reached from there:
 
 ```rust
+use engine_core::{glam::Vec3, Color, LocalLight};
 use engine_ios::{LodLevelSpec, LodSpec, ScenePainter, ScenePainterConfig};
 use engine_render::{AmbientOcclusion, RenderSettings};
 
@@ -444,9 +445,16 @@ let lod = LodSpec::new(vec![LodLevelSpec::new(low_mesh, 30.0)])
     .with_hysteresis(0.1);
 client.set_node_lod(node, Some(lod))?;
 client.set_lod_bias(0.5)?; // coarser levels at half the distance, for a slower device
+// Local lights, by id: ranged, so tiled lighting and frustum culling can skip them.
+let lamp = client.create_light(
+    LocalLight::point(Vec3::new(0.0, 2.0, 1.0), Color::rgb(1.0, 0.8, 0.6), 3.0).with_range(6.0),
+)?;
+let moved = LocalLight::point(Vec3::new(1.0, 2.0, 0.0), Color::WHITE, 3.0).with_range(6.0);
+client.set_light(lamp, moved)?;
+client.destroy_light(lamp)?;
 ```
 
-`set_render_settings` replaces the whole `RenderSettings` (the client does not keep them), so pass every field you want, sample count and depth format included. `LodSpec` describes a `Lod` with the client's `MeshId`s; the client checks the meshes and the distances before it sends anything and refuses them with `ClientError::InvalidArgument` or `InvalidHandle`, as `set_ambient_occlusion` does for an out-of-range value and `set_lod_bias` for a bias that is not positive and finite. `SceneStats` (from `client.stats()`) has the counters of the most recent frame: `prepass_draw_calls`, `ambient_occlusion_passes`, `nodes_lod_reduced`, `nodes_lod_culled`, `occlusion_culled_draws`, `occlusion_tested_instances`, `local_lights`, `light_tiles` and `transparency_draw_calls`. The host has no local lights yet, so `local_lights` is 0 and tiled lighting has only the directional and ambient light to shade with; `light_tiles` still counts its tiles. The C ABI and Swift wrap the same calls: see [Swift and C integration](swift-integration.md#scene-api-tour).
+`set_render_settings` replaces the whole `RenderSettings` (the client does not keep them), so pass every field you want, sample count and depth format included. `LodSpec` describes a `Lod` with the client's `MeshId`s; the client checks the meshes and the distances before it sends anything and refuses them with `ClientError::InvalidArgument` or `InvalidHandle`, as `set_ambient_occlusion` does for an out-of-range value and `set_lod_bias` for a bias that is not positive and finite. `create_light`, `set_light` and `destroy_light` add, replace and remove [local lights](#lights-and-clear-colour) by `LightId`; the inbox maps each id to the scene's `LightHandle` (`SceneInbox::light_handle`). The client refuses, before sending, a non-finite position, a negative or non-finite colour or intensity, a range that is not positive and finite (unlike `Scene::add_light`, the host takes only bounded lights) and a spot light whose direction is zero or not finite or whose angles are not `0 <= inner <= outer <= pi/2`; it normalises a spot light's direction. `LocalLight::shadows` is passed through, so a light casts shadows when the painter's `RenderSettings::local_shadow_map_size` is non-zero (the C ABI and Swift always send `false`). `SceneStats` (from `client.stats()`) has the counters of the most recent frame: `prepass_draw_calls`, `ambient_occlusion_passes`, `nodes_lod_reduced`, `nodes_lod_culled`, `occlusion_culled_draws`, `occlusion_tested_instances`, `local_lights` (the lights shaded with: at most 16, or 256 with tiled lighting, of those whose range reaches the view), `light_tiles` and `transparency_draw_calls`. The C ABI and Swift wrap the same calls: see [Swift and C integration](swift-integration.md#scene-api-tour).
 
 ## Render modes and frame scheduling
 

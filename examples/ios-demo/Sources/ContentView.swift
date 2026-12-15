@@ -91,7 +91,7 @@ private struct Overlay: View {
     /// The optional passes of the last frame (render features, ambient occlusion, LOD).
     private var passesLine: String {
         let r = model.renderStats
-        return "prepass \(r.prepassDrawCalls)  ao \(r.ambientOcclusionPasses)  lod \(r.nodesLODReduced)/\(r.nodesLODCulled)  occl \(r.occlusionCulledDraws)  tiles \(r.lightTiles)  oit \(r.transparencyDrawCalls)"
+        return "prepass \(r.prepassDrawCalls)  ao \(r.ambientOcclusionPasses)  lod \(r.nodesLODReduced)/\(r.nodesLODCulled)  occl \(r.occlusionCulledDraws)  lights \(r.localLights)  tiles \(r.lightTiles)  oit \(r.transparencyDrawCalls)"
     }
 
     private var invariantLine: String {
