@@ -38,6 +38,13 @@ const MAX_ERRORS: usize = 64;
 
 /// Realises a [`Scene`] on a device and encodes frames.
 ///
+/// A renderer mirrors one scene at a time. Encoding another scene drops the
+/// mirrors and pipelines and re-creates them from that scene's CPU copies;
+/// a scene whose copies were released
+/// ([`ResourceRetention::ReleaseAfterUpload`](crate::ResourceRetention::ReleaseAfterUpload))
+/// cannot be re-created that way, so its resources are then reported as
+/// [`RenderError::ResourceUnavailable`] and skipped.
+///
 /// A `Renderer` never names a `wgpu::Queue`. [`Renderer::encode`] records
 /// one frame into a command buffer and stages every buffer/texture write in
 /// an [`UploadQueue`]; the caller flushes the queue and submits (see
@@ -68,6 +75,8 @@ pub struct Renderer {
     dropped_errors: u64,
     synced_revision: u64,
     synced_removal_epoch: u64,
+    /// [`Scene::id`] of the scene the mirrors belong to.
+    synced_scene: Option<u64>,
     next_epoch: u64,
     frame_index: u64,
     time_seconds: f32,
@@ -109,6 +118,7 @@ impl Renderer {
             dropped_errors: 0,
             synced_revision: 0,
             synced_removal_epoch: 0,
+            synced_scene: None,
             next_epoch: 1,
             frame_index: 0,
             time_seconds: 0.0,

@@ -8,6 +8,7 @@ use super::engine_handle;
 use super::mesh::create_mesh;
 use crate::guard::{guard, invalid, ui_thread, Outcome};
 use crate::read::{out_ptr, values};
+use crate::registry::with_engine;
 use crate::types::*;
 
 /// One parameter of a primitive: `params[index]`, or `default` if it was not given.
@@ -119,10 +120,12 @@ pub unsafe extern "C" fn w3d_mesh_create_primitive(
         if param_count > 4 {
             return Err(invalid(format!("{param_count} parameters (at most 4)")));
         }
+        // Answer a wrong thread or engine before copying the payload.
+        ui_thread()?;
+        with_engine(engine, |_| Ok(()))?;
         // SAFETY: null or `param_count` floats by the caller's contract.
         let params = unsafe { values(params, param_count as usize, "params") }?;
         let mesh = primitive(kind, &params)?;
-        ui_thread()?;
         // SAFETY: checked non-null; writable by the caller's contract.
         unsafe { create_mesh(engine, mesh, MeshUsage::Static, out_mesh) }
     })

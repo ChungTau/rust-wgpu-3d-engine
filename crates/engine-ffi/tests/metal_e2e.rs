@@ -1001,6 +1001,29 @@ fn an_application_drives_the_engine_through_the_c_abi_on_metal() {
     assert_eq!(w3d_engine_destroy(engine), W3D_STATUS_INVALID_HANDLE);
     assert_eq!(w3d_engine_request_frame(engine), W3D_STATUS_INVALID_HANDLE);
 
+    // An engine destroyed while the render thread sleeps, with no tick after: the render thread
+    // is woken to drop its painter, which releases the hooks.
+    #[cfg(feature = "experimental-metal")]
+    {
+        let released = NATIVE.released.load(Ordering::Relaxed);
+        let mut late = 0;
+        // SAFETY: null configuration (defaults) and a valid output.
+        ok(unsafe { w3d_engine_create(null(), &mut late) });
+        // SAFETY: valid hooks with static functions and no context.
+        ok(unsafe { w3d_engine_set_native_hooks(late, &native_hooks()) });
+        // Setting hooks wakes the render thread, which takes the painter in and sleeps again.
+        std::thread::sleep(Duration::from_millis(200));
+        ok(w3d_engine_destroy(late));
+        let start = Instant::now();
+        while NATIVE.released.load(Ordering::Relaxed) == released {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "the hooks of an engine destroyed while the render thread slept were not released"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     summary("end", &end);
     assert_eq!(end.commits_after_close, 0);
     assert_eq!(end.commits_outside_sections, 0);

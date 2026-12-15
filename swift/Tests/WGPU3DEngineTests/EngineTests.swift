@@ -175,6 +175,47 @@ final class EngineTests: XCTestCase {
         }
     }
 
+    func testMakeTextureWithHugeSizeThrows() throws {
+        let engine = try Engine()
+        let huge = Int(UInt32.max)
+        // The byte count overflows `Int`: reported, not trapped (also not in the message).
+        assertEngineError(.invalidData) {
+            try engine.makeTexture(rgba8: Data(), width: huge, height: huge)
+        }
+    }
+
+    func testNegativeFirstVertexThrows() throws {
+        let engine = try Engine()
+        let mesh = try engine.makeMesh(
+            vertices: [
+                StandardVertex(position: [0, 0, 0]), StandardVertex(position: [1, 0, 0]),
+                StandardVertex(position: [0, 1, 0]),
+            ],
+            indices: [0, 1, 2], usage: .dynamic)
+        let replacement = [StandardVertex(position: [0, 0, 1])]
+        // Neither is clamped onto the first or the last vertex.
+        assertEngineError(.invalidArgument) {
+            try engine.updateVertices(of: mesh, startingAt: -1, with: replacement)
+        }
+        assertEngineError(.invalidArgument) {
+            try engine.updateVertices(of: mesh, startingAt: Int(UInt32.max) + 1, with: replacement)
+        }
+        try engine.updateVertices(of: mesh, startingAt: 2, with: replacement)
+        try engine.destroy(mesh)
+    }
+
+    func testSettleIntervalConversionNeverTraps() throws {
+        for interval in [Double.nan, .infinity, -.infinity] {
+            assertEngineError(.invalidArgument) { try EngineHost.settleNanoseconds(interval) }
+        }
+        XCTAssertEqual(try EngineHost.settleNanoseconds(1e300), UInt64.max)
+        XCTAssertEqual(try EngineHost.settleNanoseconds(2e10), UInt64.max)
+        XCTAssertEqual(try EngineHost.settleNanoseconds(1.8e10), 18_000_000_000_000_000_000)
+        XCTAssertEqual(try EngineHost.settleNanoseconds(-1), 0)
+        XCTAssertEqual(try EngineHost.settleNanoseconds(0), 0)
+        XCTAssertEqual(try EngineHost.settleNanoseconds(0.05), 50_000_000)
+    }
+
     func testInvalidWGSLThrowsShaderError() throws {
         let engine = try Engine()
         assertEngineError(.shaderError) {

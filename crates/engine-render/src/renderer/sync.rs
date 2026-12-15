@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::mirrors::{lookup, slot, BufferMirror, MeshMirror, ShaderMirror, TextureMirror};
 use super::shared::create_buffer;
+use super::Mirrors;
 use super::Renderer;
 use crate::error::{RenderError, ShaderError};
 use crate::pipeline::MeshLayoutKey;
@@ -23,6 +24,18 @@ impl Renderer {
         scene: &mut Scene,
         uploads: &mut UploadQueue,
     ) {
+        if self.synced_scene != Some(scene.id()) {
+            // Revisions, slots and generations are per scene: nothing
+            // mirrored from another scene can be compared with this one.
+            // Pipelines are keyed by shader handle, also per scene; the
+            // layouts they share are not, and the storage-buffer layouts
+            // belong to the device objects `core` (kept) was built with.
+            self.mirrors = Mirrors::default();
+            self.pipelines.clear_pipelines();
+            self.synced_revision = 0;
+            self.synced_removal_epoch = 0;
+            self.synced_scene = Some(scene.id());
+        }
         if scene.removal_epoch != self.synced_removal_epoch {
             self.mirrors.retain_live(scene);
             self.synced_removal_epoch = scene.removal_epoch;
@@ -52,7 +65,7 @@ impl Renderer {
                 continue;
             }
             let Some(levels) = entry.levels.clone() else {
-                self.errors.push(RenderError::ResourceUnavailable(format!(
+                self.record(RenderError::ResourceUnavailable(format!(
                     "texture {index} was released after upload and cannot be re-created"
                 )));
                 continue;
@@ -241,7 +254,7 @@ impl Renderer {
                 continue;
             }
             let Some(data) = entry.data.clone() else {
-                self.errors.push(RenderError::ResourceUnavailable(format!(
+                self.record(RenderError::ResourceUnavailable(format!(
                     "mesh {index} was released after upload and cannot be re-created"
                 )));
                 continue;

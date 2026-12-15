@@ -500,7 +500,7 @@ try engine.setNativeHooks(Overlay())
 The calls:
 
 - `stages`, `encode` and `frame_dropped` (`frameDropped`) run on the render thread, never on the main thread, while a frame is encoded.
-- `device_ready` (`deviceReady`) gives the `MTLDevice`, the pixel formats of the scene colour and output textures, and the device's capabilities: the highest Apple GPU family, and whether tile shaders and imageblocks are available (Apple GPU family 4 or later, not the simulator). It is called again when the device or a format changes, after `device_lost` (`deviceLost`) if the device changed. Build pipeline states here.
+- `device_ready` (`deviceReady`) gives the `MTLDevice`, the pixel formats of the scene colour and output textures (on the iOS host the output is `BGRA8Unorm_sRGB`: write linear colour and the hardware encodes), and the device's capabilities: the highest Apple GPU family, and whether tile shaders and imageblocks are available (Apple GPU family 4 or later, not the simulator). It is called again when the device or a format changes, after `device_lost` (`deviceLost`) if the device changed. Build pipeline states here.
 - `encode` gets the stage, the size, the time and frame index, the camera's view and projection matrices, the scene colour and output textures (valid for that call), and a `NativePass` that hands out render, compute and blit encoders on the stage's command buffer. Asking for an encoder ends the previous one; the engine ends the last. Returning an error (`false`) drops the frame, removes the hooks and queues the error.
 
 The contract, which nothing but the last point can check:

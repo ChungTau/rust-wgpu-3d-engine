@@ -30,9 +30,11 @@ pub unsafe extern "C" fn w3d_buffer_create(
                 "a buffer of {len} bytes: a non-zero multiple of 4, at most {MAX_BUFFER_SIZE}"
             )));
         }
+        // Answer a wrong thread or engine before copying the payload.
+        ui_thread()?;
+        with_engine(engine, |_| Ok(()))?;
         // SAFETY: non-null, `len` bytes by the caller's contract.
         let data = unsafe { self::bytes(bytes, len, "bytes") }?;
-        ui_thread()?;
         let id = with_engine(engine, |engine| {
             let id = engine.client.create_buffer(data)?;
             engine.changed();
@@ -63,9 +65,11 @@ pub unsafe extern "C" fn w3d_buffer_update(
         if len > MAX_BUFFER_SIZE {
             return Err(invalid(format!("{len} bytes (at most {MAX_BUFFER_SIZE})")));
         }
+        // Answer a wrong thread or engine before copying the payload.
+        ui_thread()?;
+        with_engine(engine, |_| Ok(()))?;
         // SAFETY: null or `len` bytes by the caller's contract.
         let data = unsafe { self::bytes(bytes, len, "bytes") }?;
-        ui_thread()?;
         with_engine(engine, |engine| {
             engine
                 .client

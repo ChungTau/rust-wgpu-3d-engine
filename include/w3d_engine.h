@@ -377,7 +377,13 @@ typedef struct W3DHostStatus {
     uint32_t halt;
     /** GPU submission is currently admitted. */
     bool live;
-    uint8_t reserved[7];
+    /**
+     * The layer gave no drawable several times in a row (for example while the view is
+     * covered); the host retries once a second while submission is admitted. Cleared when a
+     * drawable is acquired, the size changes or submission opens again.
+     */
+    bool drawable_unavailable;
+    uint8_t reserved[6];
 } W3DHostStatus;
 
 /**
@@ -393,7 +399,12 @@ typedef struct W3DDiagnostics {
     uint64_t buffers_scheduled;
     uint64_t buffers_completed;
     uint64_t buffers_errored;
-    /** Command buffers committed after submission was closed. Must stay 0. */
+    /**
+     * Command buffers first seen committed after the render thread acknowledged a close (its
+     * closing snapshot). Must stay 0. A frame section admitted before the close may still
+     * commit after last_closed_at_ns: see last_commit_ns. last_scheduled_after_background is
+     * the fact Apple's background rule is about.
+     */
     uint64_t commits_after_close;
     /** Command buffers committed outside an admitted section. Must stay 0. */
     uint64_t commits_outside_sections;
@@ -601,8 +612,9 @@ typedef struct W3DNativeFrameInfo {
 typedef uint32_t (*W3DNativeStagesFn)(void *context);
 /** A device is ready, or the frame's pixel formats changed: create pipeline states here. */
 typedef void (*W3DNativeDeviceReadyFn)(void *context, const W3DNativeDeviceInfo *info);
-/** Encodes one stage through `pass` (see w3d_native_pass_*). Returning false drops the frame,
- *  removes the hooks and queues an error for w3d_engine_poll_error. */
+/** Encodes one stage through `pass` (see w3d_native_pass_*), an opaque token valid for this call
+ *  only, never to be dereferenced. Returning false drops the frame, removes the hooks and queues
+ *  an error for w3d_engine_poll_error. */
 typedef bool (*W3DNativeEncodeFn)(void *context, const W3DNativeFrameInfo *frame, void *pass);
 /** A notification that carries only the context. */
 typedef void (*W3DNativeContextFn)(void *context);
@@ -639,7 +651,9 @@ typedef struct W3DNativeHooks {
     /** May be null. The frame last encoded was dropped: none of its stages will run. */
     W3DNativeContextFn frame_dropped;
     /** May be null. Called exactly once, after every other call, when the engine lets go of the
-     *  hooks: on the render thread, or on the calling thread if the engine's scene is gone. */
+     *  hooks: on the render thread; on the calling thread if the engine's scene is gone; or, if
+     *  the render thread has not started when the engine is destroyed, on the thread that calls
+     *  w3d_engine_destroy, before it returns. */
     W3DNativeContextFn release;
 } W3DNativeHooks;
 
@@ -967,6 +981,8 @@ W3DStatus w3d_engine_set_native_hooks(W3DEngine engine, const W3DNativeHooks *ho
  * The encoders of a pass. Render thread only, inside the encode callback that received `pass`;
  * any other pass, thread or time gets null. Each returns an encoder borrowed until the next one
  * is asked for or encode returns, and ends the encoder returned before; the engine ends the last.
+ * `pass` is an opaque token that names one encode call (a pass from an earlier call is refused,
+ * whatever its value); never dereference it.
  */
 
 /** id<MTLRenderCommandEncoder> for `descriptor` (an MTLRenderPassDescriptor *); null if it is

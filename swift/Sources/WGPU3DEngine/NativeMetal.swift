@@ -75,8 +75,10 @@ public struct NativePass {
 
     /// A render command encoder for `descriptor`, or nil if Metal refused one.
     public func renderEncoder(descriptor: MTLRenderPassDescriptor) -> MTLRenderCommandEncoder? {
-        let object = Unmanaged.passUnretained(descriptor).toOpaque()
-        return borrowed(w3d_native_pass_render_encoder(raw, object))
+        withExtendedLifetime(descriptor) {
+            let object = Unmanaged.passUnretained(descriptor).toOpaque()
+            return borrowed(w3d_native_pass_render_encoder(raw, object))
+        }
     }
 
     /// A compute command encoder, or nil if Metal refused one.
@@ -96,11 +98,15 @@ private func borrowed<T>(_ pointer: UnsafeMutableRawPointer?) -> T? {
     return Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue() as? T
 }
 
-private func matrix(_ tuple: (Float, Float, Float, Float, Float, Float, Float, Float,
-                              Float, Float, Float, Float, Float, Float, Float, Float))
+/// A column-major matrix of the C ABI as `simd_float4x4`. Built element by element: the tuple
+/// is only 4-byte aligned, and a typed load of `simd_float4x4` needs 16.
+func matrix(_ tuple: (Float, Float, Float, Float, Float, Float, Float, Float,
+                      Float, Float, Float, Float, Float, Float, Float, Float))
     -> simd_float4x4
 {
-    withUnsafeBytes(of: tuple) { $0.load(as: simd_float4x4.self) }
+    let t = tuple
+    return simd_float4x4(SIMD4(t.0, t.1, t.2, t.3), SIMD4(t.4, t.5, t.6, t.7),
+                         SIMD4(t.8, t.9, t.10, t.11), SIMD4(t.12, t.13, t.14, t.15))
 }
 
 /// Experimental: native Metal work encoded into stages of every frame of an engine
@@ -154,8 +160,9 @@ private final class NativeBox {
 
 extension Engine {
     /// Experimental: installs native Metal work into every frame; nil removes it. The hooks
-    /// replaced or removed are released on the render thread after their last call. A stage that
-    /// fails removes its hooks.
+    /// replaced or removed are released on the render thread after their last call (or on the
+    /// main thread, when the engine is released before any view of it opened a surface). A stage
+    /// that fails removes its hooks.
     public func setNativeHooks(_ hooks: (any NativeMetalHooks)?) throws {
         guard let hooks else {
             try check(w3d_engine_set_native_hooks(rawHandle, nil))

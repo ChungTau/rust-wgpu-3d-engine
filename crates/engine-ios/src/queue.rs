@@ -174,9 +174,18 @@ impl UploadSink<'_> {
         self.queue.write_texture(texture, data, layout, size);
     }
 
-    /// The queue, for staging writes that the two methods above do not cover (for example
+    /// Performs every write staged in `uploads`, as [`UploadQueue::flush`], and returns what it
+    /// wrote. Writes only: the frame's submit commits them.
+    ///
+    /// [`UploadQueue::flush`]: engine_render::UploadQueue::flush
+    pub fn flush(&self, uploads: &mut engine_render::UploadQueue) -> engine_render::UploadStats {
+        uploads.flush(self.queue)
+    }
+
+    /// The queue, for staging writes that the methods above do not cover (for example
     /// `write_buffer_with`). **Writes only**: a painter must not submit, present, poll, wait or
     /// register callbacks on it. The render thread submits once the painter returns.
+    #[deprecated(note = "use write_buffer, write_texture or flush")]
     pub fn queue(&self) -> &wgpu::Queue {
         self.queue
     }

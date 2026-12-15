@@ -103,6 +103,9 @@ public final class EngineUIView: UIView {
 
     private var surface: SurfaceHandle?
     private var torn = false
+    /// Counts ``setNeedsTick()`` calls, so that a tick pauses the display link only if nothing
+    /// asked for a tick while it ran (a callback inside it may have).
+    private var wakes: UInt64 = 0
     private var frameIndex: UInt64 = 0
     private var lastTimestamp: CFTimeInterval?
     private lazy var driver = DisplayLinkDriver { [weak self] link in self?.step(link) }
@@ -176,6 +179,7 @@ public final class EngineUIView: UIView {
     /// Resumes ticking (if the view is in a window). The package calls this on every scene
     /// change, lifecycle event and layout change.
     public func setNeedsTick() {
+        wakes &+= 1
         guard window != nil, !torn else { return }
         driver.start()
     }
@@ -222,8 +226,19 @@ public final class EngineUIView: UIView {
             // The callback may have removed the view from its window.
             guard window != nil, !torn else { return }
         }
+        let wakesBefore = wakes
         do {
             let result = try engine.tick(layer: metalLayer, view: currentViewState())
+            // A callback inside the tick (`EngineHost.onSurfaceEvent`) may have torn the view
+            // down or taken it out of its window: a surface the tick opened is not claimed for
+            // it, but detached and retired at once.
+            if window == nil || torn {
+                if let opened = result.opened, opened != surface {
+                    EngineHost.detach(opened)  // First: closes GPU submission.
+                    SurfaceArbiter.shared.retire(opened, engine: engine, keepAlive: self)
+                }
+                return
+            }
             if let opened = result.opened, opened != surface {
                 surface = opened
                 SurfaceArbiter.shared.claim(self, surface: opened)
@@ -240,19 +255,27 @@ public final class EngineUIView: UIView {
             next.refusal = result.refusal
             next.isRetiringSurface = state.isRetiringSurface
             publish(next)
+            // `onStateChange` may have torn the view down or taken it out of its window.
+            guard window != nil, !torn else { return }
             if !result.wantsTick {
-                driver.pause()
-                lastTimestamp = nil
+                pause(unlessWokenSince: wakesBefore)
             }
         } catch let error as EngineError {
             var failed = state
             failed.lastError = error
             publish(failed)
-            driver.pause()
-            lastTimestamp = nil
+            guard window != nil, !torn else { return }
+            pause(unlessWokenSince: wakesBefore)
         } catch {
-            driver.pause()
+            pause(unlessWokenSince: wakesBefore)
         }
+    }
+
+    /// Pauses the display link, unless ``setNeedsTick()`` was called since `wakes` was read.
+    private func pause(unlessWokenSince before: UInt64) {
+        guard wakes == before else { return }
+        driver.pause()
+        lastTimestamp = nil
     }
 
     /// The view as the host must see it: pixel size from the bounds and the content scale.

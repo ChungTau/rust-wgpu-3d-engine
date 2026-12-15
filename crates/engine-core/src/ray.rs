@@ -40,11 +40,18 @@ impl Ray {
     }
 
     /// Intersects the ray with the infinite plane through `point` with
-    /// normal `normal` (any length). Both sides of the plane are hit.
+    /// normal `normal` (any length; the result does not depend on it). Both
+    /// sides of the plane are hit.
     ///
     /// Returns the distance `t >= 0` of the hit, or `None` if the ray is
-    /// parallel to the plane or the plane lies behind the origin.
+    /// parallel to the plane, the plane lies behind the origin, or the normal
+    /// is zero or not finite.
     pub fn intersect_plane(&self, point: Vec3, normal: Vec3) -> Option<f32> {
+        let length = normal.length();
+        if !(length > 0.0 && length.is_finite()) {
+            return None;
+        }
+        let normal = normal / length;
         let denom = normal.dot(self.direction);
         if denom.abs() <= PARALLEL_EPSILON {
             return None;
@@ -262,5 +269,38 @@ mod tests {
         assert!(Ray::new(Vec3::new(0.0, 0.0, 3.0), Vec3::NEG_Z)
             .intersect_triangle(a, a, c)
             .is_none());
+    }
+
+    #[test]
+    fn the_plane_test_does_not_depend_on_the_normals_length() {
+        let point = Vec3::ZERO;
+        // Slanted towards the plane y = 0 from y = 1: a hit at sqrt(2).
+        let slanted = Ray::new(Vec3::Y, Vec3::new(1.0, -1.0, 0.0));
+        // Almost parallel: a dot product far below the tolerance with a unit normal.
+        let grazing = Ray {
+            origin: Vec3::Y,
+            direction: Vec3::new(1.0, -1e-10, 0.0),
+        };
+        // Shallow, but well above the tolerance with a unit normal.
+        let shallow = Ray::new(Vec3::Y, Vec3::new(1.0, -1e-4, 0.0));
+        let shallow_unit = shallow.intersect_plane(point, Vec3::Y).unwrap();
+        for scale in [1e-9, 1e-6, 1e-3, 1.0, 1e3, 1e6, 1e9] {
+            let normal = Vec3::Y * scale;
+            let t = slanted.intersect_plane(point, normal).unwrap();
+            assert_f32(t, 2f32.sqrt(), 1e-4);
+            assert_eq!(
+                grazing.intersect_plane(point, normal),
+                None,
+                "scale {scale}"
+            );
+            let t = shallow.intersect_plane(point, normal);
+            assert_f32(t.expect("shallow hit"), shallow_unit, shallow_unit * 1e-4);
+        }
+        assert_eq!(slanted.intersect_plane(point, Vec3::ZERO), None);
+        assert_eq!(slanted.intersect_plane(point, Vec3::splat(f32::NAN)), None);
+        assert_eq!(
+            slanted.intersect_plane(point, Vec3::splat(f32::INFINITY)),
+            None
+        );
     }
 }

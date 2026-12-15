@@ -108,9 +108,11 @@ pub unsafe extern "C" fn w3d_material_create(
         out_ptr(out_material, "out_material")?;
         // SAFETY: null or a W3DMaterialDesc by the caller's contract.
         let desc = unsafe { value(desc, "desc") }?;
+        // Answer a wrong thread or engine before copying the payload.
+        ui_thread()?;
+        with_engine(engine, |_| Ok(()))?;
         // SAFETY: its `params` is valid by the caller's contract.
         let spec = unsafe { material_from_desc(&desc) }?;
-        ui_thread()?;
         let id = with_engine(engine, |engine| {
             let id = engine.client.create_material(spec)?;
             engine.changed();
@@ -164,9 +166,11 @@ pub unsafe extern "C" fn w3d_material_set_params(
     guard(|| {
         engine_handle(engine)?;
         nonzero(material, "material")?;
+        // Answer a wrong thread or engine before copying the payload.
+        ui_thread()?;
+        with_engine(engine, |_| Ok(()))?;
         // SAFETY: null or `params_len` bytes by the caller's contract.
         let block = unsafe { self::params(params, params_len) }?;
-        ui_thread()?;
         with_engine(engine, |engine| {
             engine
                 .client

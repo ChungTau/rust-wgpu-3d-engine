@@ -180,8 +180,10 @@ impl TextureLevels {
     }
 }
 
-/// Halves an image with a 2×2 box filter (odd edges clamp). Returns `None`
-/// for a 1×1 image.
+/// Halves an image with a box filter. Each destination texel averages the
+/// source area it covers, with fractional weights at the edges of odd
+/// sizes, so no source row or column is dropped (for even sizes this is the
+/// plain 2×2 average). Returns `None` for a 1×1 image.
 pub(crate) fn downsample(image: &ImageData) -> Option<ImageData> {
     if image.width <= 1 && image.height <= 1 {
         return None;
@@ -190,11 +192,10 @@ pub(crate) fn downsample(image: &ImageData) -> Option<ImageData> {
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
     let bpp = image.format.bytes_per_pixel() as usize;
     let srgb = image.format.is_srgb();
+    let (columns, rows) = (box_weights(w, nw), box_weights(h, nh));
     let mut pixels = Vec::with_capacity(nw as usize * nh as usize * bpp);
     let texel = |x: u32, y: u32, c: usize| -> f32 {
-        let x = x.min(w - 1) as usize;
-        let y = y.min(h - 1) as usize;
-        let v = f32::from(image.pixels[(y * w as usize + x) * bpp + c]) / 255.0;
+        let v = f32::from(image.pixels[(y as usize * w as usize + x as usize) * bpp + c]) / 255.0;
         // Colour channels of sRGB images are averaged in linear space.
         if srgb && c < 3 {
             srgb_to_linear(v)
@@ -202,14 +203,15 @@ pub(crate) fn downsample(image: &ImageData) -> Option<ImageData> {
             v
         }
     };
-    for y in 0..nh {
-        for x in 0..nw {
+    for row in &rows {
+        for column in &columns {
             for c in 0..bpp {
-                let sum = texel(2 * x, 2 * y, c)
-                    + texel(2 * x + 1, 2 * y, c)
-                    + texel(2 * x, 2 * y + 1, c)
-                    + texel(2 * x + 1, 2 * y + 1, c);
-                let mut v = sum * 0.25;
+                let mut v = 0.0;
+                for &(y, wy) in row {
+                    for &(x, wx) in column {
+                        v += wy * wx * texel(x, y, c);
+                    }
+                }
                 if srgb && c < 3 {
                     v = linear_to_srgb(v);
                 }
@@ -218,6 +220,26 @@ pub(crate) fn downsample(image: &ImageData) -> Option<ImageData> {
         }
     }
     ImageData::new(nw, nh, image.format, pixels).ok()
+}
+
+/// For each of the `dst` texels along an axis of `src` texels: the source
+/// texels it covers and their weights (summing to 1). Destination texel `i`
+/// covers the source span `[i·src/dst, (i+1)·src/dst)`; in units of
+/// `1/dst` that is `[i·src, (i+1)·src)` and source texel `j` is
+/// `[j·dst, (j+1)·dst)`, so the overlaps are exact integers.
+fn box_weights(src: u32, dst: u32) -> Vec<Vec<(u32, f32)>> {
+    let (src, dst) = (u64::from(src), u64::from(dst));
+    (0..dst)
+        .map(|i| {
+            let (start, end) = (i * src, (i + 1) * src);
+            (start / dst..end.div_ceil(dst))
+                .filter_map(|j| {
+                    let overlap = end.min((j + 1) * dst) - start.max(j * dst);
+                    (overlap > 0).then(|| (j as u32, overlap as f32 / src as f32))
+                })
+                .collect()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -270,5 +292,58 @@ mod tests {
             SamplerDesc::LINEAR_CLAMP.to_wgpu().address_mode_u,
             wgpu::AddressMode::ClampToEdge
         );
+    }
+
+    #[test]
+    fn three_by_one_averages_all_three() {
+        let img = ImageData::new(3, 1, PixelFormat::R8Unorm, vec![0, 90, 210]).unwrap();
+        let next = downsample(&img).unwrap();
+        assert_eq!((next.width, next.height), (1, 1));
+        assert_eq!(next.pixels, vec![100]);
+        // Both axes: a 3×3 level becomes the mean of all nine texels.
+        let img = ImageData::new(
+            3,
+            3,
+            PixelFormat::R8Unorm,
+            (1..=9).map(|v| v * 10).collect(),
+        )
+        .unwrap();
+        assert_eq!(downsample(&img).unwrap().pixels, vec![50]);
+    }
+
+    #[test]
+    fn five_wide_weights_are_one_one_half() {
+        // Each of the two destination texels covers 2.5 source texels.
+        let img = ImageData::new(5, 1, PixelFormat::R8Unorm, vec![10, 20, 30, 40, 50]).unwrap();
+        let next = downsample(&img).unwrap();
+        assert_eq!((next.width, next.height), (2, 1));
+        assert_eq!(next.pixels, vec![18, 42]);
+        // The same weights vertically.
+        let img = ImageData::new(1, 5, PixelFormat::R8Unorm, vec![10, 20, 30, 40, 50]).unwrap();
+        assert_eq!(downsample(&img).unwrap().pixels, vec![18, 42]);
+    }
+
+    #[test]
+    fn even_sizes_are_unchanged() {
+        // Computed with the former fixed 2×2 filter.
+        let pixels: Vec<u8> = (0..64u32).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+        let golden: [(PixelFormat, [u8; 16]); 2] = [
+            (
+                PixelFormat::Rgba8UnormSrgb,
+                [
+                    155, 124, 156, 108, 126, 158, 133, 148, 174, 151, 184, 140, 153, 187, 108, 116,
+                ],
+            ),
+            (
+                PixelFormat::Rgba8Unorm,
+                [
+                    125, 98, 135, 108, 101, 138, 111, 148, 157, 130, 167, 140, 133, 170, 79, 116,
+                ],
+            ),
+        ];
+        for (format, expected) in golden {
+            let img = ImageData::new(4, 4, format, pixels.clone()).unwrap();
+            assert_eq!(downsample(&img).unwrap().pixels, expected, "{format:?}");
+        }
     }
 }

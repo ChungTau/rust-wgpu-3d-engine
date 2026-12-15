@@ -364,8 +364,10 @@ pub struct W3DHostStatus {
     pub halt: u32,
     /// GPU submission is currently admitted.
     pub live: bool,
+    /// The layer gave no drawable several times in a row; the host retries once a second.
+    pub drawable_unavailable: bool,
     /// Zero.
-    pub reserved: [u8; 7],
+    pub reserved: [u8; 6],
 }
 
 /// Lifecycle counters. See the header for each field.
@@ -716,7 +718,7 @@ layouts! {
     W3DEngineConfig { sample_count, no_depth, release_cpu_copies, reserved }
     W3DViewState { width_px, height_px, scale, in_window, hidden, reserved }
     W3DTick { opened, surface, state, halt, refusal, wants_tick, reserved }
-    W3DHostStatus { surface, presented, last_present_ns, state, halt, live, reserved }
+    W3DHostStatus { surface, presented, last_present_ns, state, halt, live, drawable_unavailable, reserved }
     W3DDiagnostics {
         devices, buffers_created, buffers_committed, buffers_scheduled, buffers_completed,
         buffers_errored, commits_after_close, commits_outside_sections, created_after_close,

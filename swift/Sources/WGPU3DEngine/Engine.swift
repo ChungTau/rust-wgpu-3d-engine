@@ -95,8 +95,10 @@ public final class Engine {
         EngineHost.ensureConfigured()
         var state = view.cValue
         var out = W3DTick()
-        let pointer = layer.map { Unmanaged.passUnretained($0).toOpaque() }
-        try check(w3d_engine_tick(rawHandle, pointer, &state, &out))
+        try withExtendedLifetime(layer) {
+            let pointer = layer.map { Unmanaged.passUnretained($0).toOpaque() }
+            try check(w3d_engine_tick(rawHandle, pointer, &state, &out))
+        }
         let result = TickResult(out)
         if let opened = result.opened {
             EngineHost.report(.opened, opened)

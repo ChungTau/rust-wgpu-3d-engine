@@ -228,6 +228,9 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         self.epoch = word.epoch();
         self.due = true;
         self.blocked_until = Nanos::UNSET;
+        // A new epoch (the app is active again) starts the drawable count afresh.
+        self.no_drawable = NoDrawablePolicy::default();
+        self.mail.set_drawable_unavailable(false);
         let id = self.mail.generation();
         if self.id != id {
             self.id = id;
@@ -321,7 +324,9 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
             return Pause::UntilWoken;
         }
         let now = self.gpu.now();
-        if now < self.blocked_until {
+        // A new size is configured and tried at once, whatever the drawables before it did.
+        let resized = self.generation.as_ref().map(|g| g.size) != Some(size);
+        if now < self.blocked_until && !resized {
             return match self.blocked_until {
                 Nanos(u64::MAX) => Pause::UntilWoken,
                 until => Pause::For(Duration::from_nanos(until.since(now))),
@@ -332,6 +337,10 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         }
         if !self.is_configured(size) {
             return Pause::For(LOOK_AGAIN);
+        }
+        if resized {
+            self.no_drawable = NoDrawablePolicy::default();
+            self.blocked_until = Nanos::UNSET;
         }
         // The request stays while frames are in flight; finishing ones are looked at soon.
         if !self.barrier.has_room_for_frame() || !self.ready(painter) {
@@ -548,9 +557,15 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         } else if missing {
             self.blocked_until = match self.no_drawable.failed(open) {
                 NoDrawable::RetryAfter(pause) => self.gpu.now().saturating_add(pause),
-                NoDrawable::NextEpoch | NoDrawable::Report => Nanos(u64::MAX),
+                NoDrawable::Report => self
+                    .gpu
+                    .now()
+                    .saturating_add(NoDrawablePolicy::SLOW_BACKOFF_NS),
+                NoDrawable::NextEpoch => Nanos(u64::MAX),
             };
         }
+        self.mail
+            .set_drawable_unavailable(self.no_drawable.is_reported());
         texture.is_some()
     }
 

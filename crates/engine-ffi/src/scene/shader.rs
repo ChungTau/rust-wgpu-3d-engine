@@ -27,11 +27,13 @@ pub unsafe extern "C" fn w3d_shader_create(
     guard(|| {
         engine_handle(engine)?;
         out_ptr(out_shader, "out_shader")?;
+        // Answer a wrong thread or engine before copying the payload.
+        ui_thread()?;
+        with_engine(engine, |_| Ok(()))?;
         // SAFETY: as the caller's contract states.
         let source = unsafe { source(wgsl, wgsl_len, "wgsl") }?;
         // SAFETY: null or NUL-terminated by the caller's contract.
         let name = unsafe { label(name) };
-        ui_thread()?;
         let id = with_engine(engine, |engine| {
             let id = engine.client.create_shader(&name, &source)?;
             engine.changed();
@@ -66,13 +68,15 @@ pub unsafe extern "C" fn w3d_shader_create_with_msl_fragment(
     guard(|| {
         engine_handle(engine)?;
         out_ptr(out_shader, "out_shader")?;
+        // Answer a wrong thread or engine before copying the payload.
+        ui_thread()?;
+        with_engine(engine, |_| Ok(()))?;
         // SAFETY: as the caller's contract states.
         let source = unsafe { source(wgsl, wgsl_len, "wgsl") }?;
         // SAFETY: as the caller's contract states.
         let msl = unsafe { self::source(msl, msl_len, "msl") }?;
         // SAFETY: null or NUL-terminated by the caller's contract.
         let name = unsafe { label(name) };
-        ui_thread()?;
         #[cfg(not(feature = "experimental-metal"))]
         {
             let _ = (name, source, msl);

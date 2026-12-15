@@ -15,6 +15,9 @@ public struct HostStatus: Equatable, Sendable, Codable {
     public var halt: Halt
     /// GPU submission is currently admitted.
     public var live: Bool
+    /// The layer gave no drawable several times in a row (for example while the view is
+    /// covered); the host retries once a second while submission is admitted.
+    public var drawableUnavailable: Bool
 
     init(_ status: W3DHostStatus) {
         surface = SurfaceHandle(rawValue: status.surface)
@@ -23,13 +26,15 @@ public struct HostStatus: Equatable, Sendable, Codable {
         state = SurfaceState(cValue: status.state)
         halt = Halt(cValue: status.halt)
         live = status.live
+        drawableUnavailable = status.drawable_unavailable
     }
 
     /// The status reported when the library could not be asked (it never happens on the main
     /// thread; kept so that the property need not throw).
     static let unavailable = HostStatus(W3DHostStatus(
         surface: 0, presented: 0, last_present_ns: 0, state: 0,
-        halt: W3D_HALT_FAILED.rawValue, live: false, reserved: (0, 0, 0, 0, 0, 0, 0)))
+        halt: W3D_HALT_FAILED.rawValue, live: false, drawable_unavailable: false,
+        reserved: (0, 0, 0, 0, 0, 0)))
 }
 
 /// Counters that let an application, or a test on a real device, check the lifecycle
@@ -45,7 +50,10 @@ public struct Diagnostics: Equatable, Sendable, Codable {
     public var buffersScheduled: UInt64
     public var buffersCompleted: UInt64
     public var buffersErrored: UInt64
-    /// Command buffers committed after submission was closed. Must stay 0.
+    /// Command buffers first seen committed after the render thread acknowledged a close (its
+    /// closing snapshot). Must stay 0. A frame section admitted before the close may still
+    /// commit after ``lastClosedAtNanoseconds``: see ``lastCommitNanoseconds``.
+    /// ``lastScheduledAfterBackground`` is the fact Apple's background rule is about.
     public var commitsAfterClose: UInt64
     /// Command buffers committed outside an admitted section. Must stay 0.
     public var commitsOutsideSections: UInt64

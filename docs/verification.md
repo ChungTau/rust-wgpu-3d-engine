@@ -208,6 +208,46 @@ The MSL fragment stage and native Metal APIs moved behind a Cargo feature (off b
 - **C ABI and Swift:** the header is unchanged. The release XCFramework, built with default features, exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator (iOS 27.2) passed 20 tests, 0 failures each.
 - **Not run:** the demo and the physical device (the XCFramework is built with the same features as before); GitHub Actions.
 
+### Review fixes (branch `fix/review-ab998e6`, not released)
+
+Fixes from a technical review: integer and alignment traps in the Swift wrapper, glTF range validation, bounds and framing, removed shaders, scene identity, bounded error and instance growth, odd-size mipmaps, one-time pass cookies and thread checks in the C ABI, painter teardown, deferred writes with released CPU copies, `UploadSink::flush`, drawable retries, re-entrant Swift callbacks, and documentation of what a close guarantees.
+
+- **Tests:** each fix has a regression test; all but three were seen to fail before their fix and pass after (the cookie tests are new code, the UIKit re-entrancy tests could not run before, and the drawable test with a closed gate passes either way). One re-entrancy test (`testRequestFrameInsideStateChangeKeepsTicking`) drives the state through the app phase and still passes with its guard removed, so it does not protect that guard.
+- **Checks:** `cargo fmt --check`; clippy and rustdoc with `-D warnings` (workspace and feature-off builds); `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 508 tests, 0 failures, on Rust 1.98.1 and on 1.87.0; `engine-render` off 128, `engine-ios` off 188, `engine-ffi --no-default-features` 11, each 0 failures (the last two also on 1.87.0). Linux, wasm and `aarch64-apple-ios` (1.87.0) checks and `cargo deny check` passed. `Cargo.lock` is unchanged; the C header changed in comments only (62 functions).
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` passed; `xcodebuild test` on the iPhone 18 Pro simulator passed 26 tests, 0 failures. The demo passed its simulator self-test (safety counters 0).
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1): the self-test passed (14 steps, 10.5 s, `errorsQueued` 0; `commitsOutsideSections`, `unseen`, `missingReason`, `buffersErrored`, `commitsAfterClose`, `createdAfterClose`, `handlerFailures` and `handlersAfterLetGo` all 0). A continuous run of about 81 s presented a median of 120 frames per second, with two background/foreground cycles (another app in front for 10 s each): both closed and reopened the surface, one frame was dropped, and every safety counter stayed 0.
+- **Not run:** a drawable that stays unavailable on the device (the retry path, H5, is tested only on macOS); a system memory warning; lock/unlock and rotation; GitHub Actions.
+
+#### Follow-up: sRGB drawable, drawable status and large-upload device checks
+
+Three changes on the same branch:
+- The iOS host renders into the sRGB variant of the surface's default format (`Bgra8UnormSrgb`).
+- `W3DHostStatus::drawable_unavailable` reports a missing drawable that is being retried slowly.
+- The demo has launch arguments for large uploads (`--stress-textures N`, `--stress-reupload`, `--release-cpu-copies`).
+
+- **Tests:**
+  - Render tests check the new flag when the missing drawable is reported, when a drawable is acquired, after a new size and after a new epoch. A new epoch also restarts the drawable count. Removing either point where the flag is published fails them.
+  - A unit test checks the sRGB format choice.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy and rustdoc with `-D warnings` (workspace and feature-off builds);
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 510 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - feature-off builds: `engine-render` 128 tests, `engine-ios` 190, `engine-ffi --no-default-features` 11, each 0 failures (the last two also on 1.87.0);
+  - Linux, wasm and `aarch64-apple-ios` (1.87.0) checks and `cargo deny check` passed.
+
+  `Cargo.lock` is unchanged; the C header gains one field in a reserved byte (62 functions).
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` passed 24 tests and `xcodebuild test` on the iPhone 18 Pro simulator 26, with 0 failures each. The demo passed its simulator self-test (safety counters 0). On the simulator, 6 large textures plus a re-upload every second ran at about 63 frames per second with 0 errors.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - **Self-test:** passed (14 steps, 10.6 s, `errorsQueued` 0, every safety counter 0, `drawableUnavailable` false).
+  - **Continuous run:** about 65 s, median 120 frames per second, one background/foreground cycle, one frame dropped, every counter 0.
+  - **Large re-uploads while backgrounding (C1):** a 64 MiB texture was replaced every second for 75 s while the app was sent to the background five times. Every safety counter stayed 0, including `lastScheduledAfterBackground`, `lastFinishedAfterBackground` and `buffersErrored`, with no render error. Whether a close landed inside an upload's frame section was not measured.
+  - **Released CPU copies, backgrounded during startup (H12):** 6 textures of 64 MiB (384 MiB) with released CPU copies. In three runs the app was sent to the background 1, 2 and 3 s after launch. In two runs more than 256 MiB of writes were deferred: the host reported the documented warning and kept them. After returning, no resource was reported unavailable, frames continued at 120 per second and every safety counter stayed 0.
+- **Not run:**
+  - a look at blended colours on the device with the sRGB drawable;
+  - a drawable that stays unavailable on the device (`drawable_unavailable` true);
+  - lock/unlock with the power button;
+  - GitHub Actions.
+
 ## Continuous integration
 
 The workflow runs on `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) pass. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.

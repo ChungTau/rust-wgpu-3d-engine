@@ -460,3 +460,197 @@ fn reports_adapter_capabilities() {
     eprintln!("max MSAA (<= 8) for Rgba8UnormSrgb + Depth32Float: {samples}");
     assert!(samples >= 4);
 }
+
+/// Renders `engine` into a new 64×64 target: the frame's stats and its pixels.
+fn draw_64(engine: &mut Engine) -> (RenderStats, ImageData) {
+    let target = OffscreenTarget::new(engine.device(), 64, 64, wgpu::TextureFormat::Rgba8UnormSrgb)
+        .expect("target");
+    let stats = engine.render_to(&target).expect("render");
+    let image = target
+        .read_pixels(engine.device(), engine.queue())
+        .expect("readback");
+    (stats, image)
+}
+
+/// A red quad drawn with a custom copy of the unlit shader.
+fn custom_shader_scene(engine: &mut Engine) -> ShaderHandle {
+    let scene = engine.scene_mut();
+    scene.set_camera(ortho_camera());
+    scene.set_clear_color(Color::BLACK);
+    let shader = scene
+        .add_shader("copy", engine_render::shader::UNLIT_WGSL)
+        .expect("shader");
+    let mut material = Material::unlit(Color::RED);
+    material.shader = shader;
+    let mesh = scene.add_mesh(primitives::quad(Vec2::ONE)).expect("mesh");
+    let material = scene.add_material(material).expect("material");
+    scene.add_node(Node::new(mesh, material));
+    shader
+}
+
+#[test]
+fn a_removed_shader_stops_drawing_before_any_trim() {
+    let Some(mut engine) = engine(64, 64) else {
+        return;
+    };
+    let shader = custom_shader_scene(&mut engine);
+    let (stats, image) = draw_64(&mut engine);
+    assert_px(&image, 32, 32, [255, 0, 0], 1);
+    assert_eq!(stats.nodes_skipped, 0);
+    assert!(engine.take_errors().is_empty());
+
+    engine.scene_mut().remove_shader(shader).expect("remove");
+    let (stats, image) = draw_64(&mut engine);
+    assert_px(&image, 32, 32, [0, 0, 0], 1);
+    assert_eq!(stats.nodes_skipped, 1);
+    let errors = engine.take_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].to_string().contains("shader"), "{errors:?}");
+
+    // Reported once, not every frame.
+    let (stats, _) = draw_64(&mut engine);
+    assert_eq!(stats.nodes_skipped, 1);
+    assert!(engine.take_errors().is_empty());
+}
+
+#[test]
+fn a_shader_in_a_reused_slot_does_not_revive_the_old_material() {
+    let Some(mut engine) = engine(64, 64) else {
+        return;
+    };
+    let shader = custom_shader_scene(&mut engine);
+    let (_, image) = draw_64(&mut engine);
+    assert_px(&image, 32, 32, [255, 0, 0], 1);
+    engine.scene_mut().remove_shader(shader).expect("remove");
+    let replacement = engine
+        .scene_mut()
+        .add_shader("other", engine_render::shader::UNLIT_WGSL)
+        .expect("shader");
+    assert_eq!(replacement.index(), shader.index(), "the slot is reused");
+    assert_ne!(replacement, shader);
+    let (stats, image) = draw_64(&mut engine);
+    assert_px(&image, 32, 32, [0, 0, 0], 1);
+    assert_eq!(stats.nodes_skipped, 1);
+}
+
+/// A scene with one unlit quad of `color` in front of an orthographic camera.
+fn quad_scene(color: Color) -> Scene {
+    let mut scene = Scene::new();
+    scene.set_camera(ortho_camera());
+    scene.set_clear_color(Color::BLACK);
+    let mesh = scene.add_mesh(primitives::quad(Vec2::ONE)).expect("mesh");
+    let material = scene
+        .add_material(Material::unlit(color))
+        .expect("material");
+    scene.add_node(Node::new(mesh, material));
+    scene
+}
+
+#[test]
+fn replacing_the_scene_draws_the_new_one() {
+    let Some(mut engine) = engine(64, 64) else {
+        return;
+    };
+    *engine.scene_mut() = quad_scene(Color::RED);
+    assert!(matches!(
+        engine.render_frame(ms(0)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    assert_px(
+        &engine.read_headless_pixels().expect("readback"),
+        32,
+        32,
+        [255, 0, 0],
+        1,
+    );
+    assert!(!engine.needs_frame());
+
+    // The same construction: equal revisions, slots and generations.
+    let green = quad_scene(Color::GREEN);
+    assert_eq!(green.revision(), engine.scene().revision());
+    *engine.scene_mut() = green;
+    assert!(engine.needs_frame(), "another scene needs a frame");
+    assert!(matches!(
+        engine.render_frame(ms(16)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    assert_px(
+        &engine.read_headless_pixels().expect("readback"),
+        32,
+        32,
+        [0, 255, 0],
+        1,
+    );
+    // Also through `render_to_image`, which always renders.
+    *engine.scene_mut() = quad_scene(Color::BLUE);
+    assert_px(&render(&mut engine), 32, 32, [0, 0, 255], 1);
+    assert!(engine.take_errors().is_empty());
+}
+
+#[test]
+fn two_scenes_through_one_renderer_in_turn() {
+    let Some(context) = context() else { return };
+    let device = context.device();
+    let mut renderer = Renderer::new(device, RenderSettings::default());
+    let target =
+        OffscreenTarget::new(device, 64, 64, wgpu::TextureFormat::Rgba8UnormSrgb).expect("target");
+    let mut uploads = UploadQueue::new();
+    let mut scenes = [quad_scene(Color::RED), quad_scene(Color::GREEN)];
+    for (which, rgb) in [(0, [255, 0, 0]), (1, [0, 255, 0]), (0, [255, 0, 0])] {
+        let scene = &mut scenes[which];
+        let frame = renderer
+            .encode_frame(
+                device,
+                scene,
+                &target.frame_target(),
+                &mut NoHooks,
+                &mut uploads,
+            )
+            .expect("encode");
+        uploads.flush(context.queue());
+        context.queue().submit(frame.commands);
+        let image = target
+            .read_pixels(device, context.queue())
+            .expect("readback");
+        assert_px(&image, 32, 32, rgb, 1);
+    }
+    assert!(renderer.take_errors().is_empty());
+    assert!(context.errors().take().is_empty());
+}
+
+#[test]
+fn missing_resources_do_not_grow_the_error_list_without_bound() {
+    let Some(mut engine) = engine(16, 16) else {
+        return;
+    };
+    let scene = engine.scene_mut();
+    scene.set_retention(ResourceRetention::ReleaseAfterUpload);
+    scene.set_camera(ortho_camera());
+    let texture = scene
+        .add_texture(
+            ImageData::solid(Color::RED, 4, 4).expect("image"),
+            TextureOptions::NEAREST,
+        )
+        .expect("texture");
+    let material = scene
+        .add_material(Material::unlit_textured(Color::WHITE, texture))
+        .expect("material");
+    let mesh = scene.add_mesh(primitives::quad(Vec2::ONE)).expect("mesh");
+    scene.add_node(Node::new(mesh, material));
+    render(&mut engine);
+    assert!(engine.take_errors().is_empty());
+
+    // The CPU copies are gone: every resource sync reports both again.
+    engine.renderer_mut().invalidate_device();
+    for i in 0..200 {
+        let color = Color::rgb(i as f32 / 200.0, 1.0, 1.0);
+        engine
+            .scene_mut()
+            .set_material_color(material, color)
+            .expect("material");
+        render(&mut engine);
+    }
+    let errors = engine.renderer_mut().take_errors();
+    assert!(errors.len() <= 64, "{} errors kept", errors.len());
+    assert!(engine.renderer().dropped_errors() > 0);
+}

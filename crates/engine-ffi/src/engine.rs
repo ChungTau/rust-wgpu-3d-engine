@@ -95,7 +95,7 @@ pub extern "C" fn w3d_engine_destroy(engine: W3DEngine) -> W3DStatus {
             return Err(bad_handle("engine"));
         }
         ui_thread()?;
-        with_registry(|registry| {
+        let removed = with_registry(|registry| {
             if !registry.engines.contains_key(&engine) {
                 return Err(bad_handle("engine"));
             }
@@ -115,14 +115,18 @@ pub extern "C" fn w3d_engine_destroy(engine: W3DEngine) -> W3DStatus {
             }
             // Surfaces the host retired by itself go with the engine.
             registry.surfaces.retain(|_, owner| *owner != engine);
-            let Some(removed) = registry.engines.remove(&engine) else {
-                return Err(bad_handle("engine"));
-            };
-            #[cfg(target_vendor = "apple")]
-            engine_ios::unregister_painter(removed.painter);
-            drop(removed);
-            Ok(())
-        })
+            registry
+                .engines
+                .remove(&engine)
+                .ok_or_else(|| bad_handle("engine"))
+        })?;
+        // Outside the registry's borrow: before the render thread has started, unregistering
+        // drops the painter here, and with it any native hooks, whose `release` may call back
+        // into the library.
+        #[cfg(target_vendor = "apple")]
+        engine_ios::unregister_painter(removed.painter);
+        drop(removed);
+        Ok(())
     })
 }
 

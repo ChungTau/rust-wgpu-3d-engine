@@ -230,9 +230,11 @@ pub unsafe extern "C" fn w3d_mesh_create(
         out_ptr(out_mesh, "out_mesh")?;
         // SAFETY: null or a W3DMeshDesc by the caller's contract.
         let desc = unsafe { value(desc, "desc") }?;
+        // Answer a wrong thread or engine before copying the payload.
+        ui_thread()?;
+        with_engine(engine, |_| Ok(()))?;
         // SAFETY: its pointers are valid by the caller's contract.
         let (mesh, usage) = unsafe { mesh_from_desc(&desc) }?;
-        ui_thread()?;
         // SAFETY: checked non-null; writable by the caller's contract.
         unsafe { create_mesh(engine, mesh, usage, out_mesh) }
     })
@@ -267,6 +269,9 @@ pub unsafe extern "C" fn w3d_mesh_create_standard(
         if vertex_count == 0 {
             return Err(fail(W3D_STATUS_INVALID_DATA, "a mesh needs vertices"));
         }
+        // Answer a wrong thread or engine before copying the payload.
+        ui_thread()?;
+        with_engine(engine, |_| Ok(()))?;
         // SAFETY: null or `vertex_count` vertices by the caller's contract.
         let vertex_data = unsafe { bytes(vertices.cast(), vertex_bytes, "vertices") }?;
         let indices = if indices.is_null() {
@@ -283,7 +288,6 @@ pub unsafe extern "C" fn w3d_mesh_create_standard(
             PrimitiveTopology::TriangleList,
         )
         .map_err(|error| fail(W3D_STATUS_INVALID_DATA, error.to_string()))?;
-        ui_thread()?;
         // SAFETY: checked non-null; writable by the caller's contract.
         unsafe { create_mesh(engine, mesh, usage, out_mesh) }
     })
@@ -308,9 +312,11 @@ pub unsafe extern "C" fn w3d_mesh_update_vertices(
         if len > MAX_MESH_BYTES {
             return Err(invalid(format!("{len} bytes (at most {MAX_MESH_BYTES})")));
         }
+        // Answer a wrong thread or engine before copying the payload.
+        ui_thread()?;
+        with_engine(engine, |_| Ok(()))?;
         // SAFETY: null or `len` bytes by the caller's contract.
         let data = unsafe { self::bytes(bytes, len, "bytes") }?;
-        ui_thread()?;
         with_engine(engine, |engine| {
             engine
                 .client

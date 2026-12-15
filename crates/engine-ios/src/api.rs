@@ -8,18 +8,24 @@
 //!
 //! # Locks
 //!
-//! The UI thread and the render thread share atomics only, with one exception: the diagnostics
+//! The UI thread and the render thread share atomics only, with two exceptions. The diagnostics
 //! snapshot sits behind a mutex. The render thread only ever holds it to copy a plain value in,
 //! never across a wgpu call, and uses `try_lock`, skipping one publication rather than waiting;
 //! the UI thread holds it to copy the value out. So neither thread can wait on the other for
 //! longer than a copy, and the render thread never waits at all. Atomics alone would need the
 //! snapshot split into many words, torn between passes; a copy under a brief lock is consistent.
+//!
+//! The render thread's end of the painter channel sits behind a mutex too, the "desk". The render
+//! thread takes it once, as its first act, to swap its own handle in for the receiver. An
+//! unregistration holds it to wake the render thread, or, before that thread exists, to move the
+//! queued mail out and back in. It is never held across a drop, a wgpu call or a wait, so the UI
+//! thread still never waits for the GPU, a drawable or the render thread beyond a bounded move.
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 
 use objc2::rc::Retained;
@@ -32,7 +38,7 @@ use crate::barrier::{BarrierConfig, Diagnostics, Halt, View};
 use crate::gate::{CloseReason, Phase};
 use crate::host::{self, contain, Destroyed, HostConfig, Layer, Mailbox, Status, Ticked, Ui};
 use crate::observer::Observer;
-use crate::painter::{PainterId, PainterMail, Painters, RenderMode};
+use crate::painter::{settle, PainterId, PainterMail, Painters, RenderMode};
 use crate::render::{Owner, Pause};
 use crate::sys;
 use crate::time::Nanos;
@@ -47,8 +53,16 @@ impl Layer for Retained<CAMetalLayer> {
 type Mail = PainterMail<Box<dyn Painter>>;
 
 static MAIL: OnceLock<Mailbox> = OnceLock::new();
-/// Where painters are sent, and the render thread's end until it takes it.
-type Channel = (Sender<Mail>, Mutex<Option<Receiver<Mail>>>);
+/// Where painters are sent, and the render thread's end of it.
+type Channel = (Sender<Mail>, Mutex<Desk>);
+
+/// The render thread's end of the painter channel.
+enum Desk {
+    /// No render thread has taken it yet: an unregistration settles the queued mail itself.
+    Waiting(Receiver<Mail>),
+    /// The render thread took it: an unregistration wakes that thread to receive it.
+    Running(Thread),
+}
 
 static PAINTERS: OnceLock<Channel> = OnceLock::new();
 static NEXT_PAINTER: AtomicU64 = AtomicU64::new(1);
@@ -63,8 +77,13 @@ fn mail() -> &'static Mailbox {
 fn painters() -> &'static Channel {
     PAINTERS.get_or_init(|| {
         let (sender, receiver) = channel();
-        (sender, Mutex::new(Some(receiver)))
+        (sender, Mutex::new(Desk::Waiting(receiver)))
     })
+}
+
+/// The desk, locked. Only ever held to move mail or a thread handle (see the module's docs).
+fn desk() -> MutexGuard<'static, Desk> {
+    painters().1.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 thread_local! {
@@ -118,19 +137,36 @@ fn with_ui<R>(failure: R, body: impl FnOnce(&mut Ui<Retained<CAMetalLayer>>) -> 
 }
 
 fn spawn(mail: &'static Mailbox, config: HostConfig) -> Option<Thread> {
-    let receiver = painters()
-        .1
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()?;
+    // One render thread per process. The thread takes the receiver itself, so a failed spawn
+    // leaves it (and the mail in it) where unregistrations still find it.
+    if !matches!(*desk(), Desk::Waiting(_)) {
+        return None;
+    }
     let spawned = thread::Builder::new()
         .name("w3d-render".to_owned())
-        .spawn(move || run(mail, config, receiver));
+        .spawn(move || run(mail, config));
     // Detached: the thread never ends.
     spawned.ok().map(|handle| handle.thread().clone())
 }
 
-fn run(mail: &'static Mailbox, config: HostConfig, receiver: Receiver<Mail>) -> ! {
+fn run(mail: &'static Mailbox, config: HostConfig) -> ! {
+    // First: take the painters' receiver, leaving this thread for unregistrations to wake.
+    let receiver = {
+        let mut desk = desk();
+        match std::mem::replace(&mut *desk, Desk::Running(thread::current())) {
+            Desk::Waiting(receiver) => Some(receiver),
+            running @ Desk::Running(_) => {
+                *desk = running;
+                None
+            }
+        }
+    };
+    let Some(receiver) = receiver else {
+        // Another render thread has the painters; never the case, as only one is started.
+        loop {
+            thread::park();
+        }
+    };
     sys::raise_qos();
     let barrier = BarrierConfig {
         finish_timeout_ns: config.finish_timeout_ns,
@@ -246,6 +282,7 @@ pub fn status() -> Status {
         last_present: None,
         live: false,
         admitted: false,
+        drawable_unavailable: false,
     };
     with_ui(failed, |ui| ui.status())
 }
@@ -315,10 +352,36 @@ pub fn register_painter(painter: Box<dyn Painter>) -> PainterId {
     id
 }
 
-/// Unregisters a painter, from any thread, without blocking. It is dropped on the render thread.
-/// A generation attached with it draws nothing more.
+/// Unregisters a painter, from any thread. A generation attached with it draws nothing more.
+///
+/// The painter is dropped on the render thread, which is woken for it if it sleeps. If the render
+/// thread has not started yet, it is dropped on the calling thread, before this returns; its
+/// destructor may then call back into the host. Takes the painter desk's lock for a bounded move
+/// of mail (see the module's docs), never while a painter is dropped, a wgpu call is made or the
+/// GPU is waited for.
 pub fn unregister_painter(id: PainterId) {
-    let _ = painters().0.send(PainterMail::Unregister(id));
+    let (sender, _) = painters();
+    // Fails only if the render thread's receiver is gone, which it never is.
+    let _ = sender.send(PainterMail::Unregister(id));
+    let removed = {
+        let desk = desk();
+        match &*desk {
+            Desk::Running(thread) => {
+                thread.unpark();
+                Vec::new()
+            }
+            Desk::Waiting(receiver) => {
+                let (kept, removed) = settle(receiver.try_iter().collect());
+                for mail in kept {
+                    // Cannot fail: the receiver is right here.
+                    let _ = sender.send(mail);
+                }
+                removed
+            }
+        }
+    };
+    // Outside the lock: a painter's destructor may call back into the host or the library.
+    drop(removed);
 }
 
 #[cfg(test)]
