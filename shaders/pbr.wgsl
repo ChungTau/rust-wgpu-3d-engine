@@ -1,5 +1,6 @@
 // Built-in "pbr" shader: metallic-roughness physically based shading from
-// one directional light plus ambient light.
+// one directional light, up to MAX_LOCAL_LIGHTS point and spot lights, and
+// ambient light.
 //
 //   base      = base_color x texture 0 (sRGB) x vertex colour x instance tint
 //   roughness = roughness x texture 1 green, metalness = metallic x texture 1 blue
@@ -7,8 +8,8 @@
 //               in texture 2 when the material has one
 //   occlusion = mix(1, texture 3 red, occlusion_strength), ambient light only
 //
-// Direct light: Lambert diffuse plus a GGX microfacet specular term with a
-// height-correlated Smith visibility term and Schlick's Fresnel, scaled so
+// Direct light (the directional light and each local light): Lambert
+// diffuse plus a GGX microfacet specular term with a height-correlated Smith visibility term and Schlick's Fresnel, scaled so
 // that a light of intensity 1 straight on a white, fully rough dielectric
 // gives about the same colour as the Lambert "standard" shader. Ambient
 // light lights the diffuse colour and, through an analytic fit of the
@@ -24,6 +25,19 @@
 // `standard.wgsl`.
 
 // ---- begin engine interface (keep identical in every built-in shader) ----
+
+// Most local lights a frame shades with.
+const MAX_LOCAL_LIGHTS: u32 = 16u;
+
+// A point or spot light (all in world space, colours linear).
+struct LocalLight {
+    // xyz = position, w = range (0 = unbounded).
+    position_range: vec4<f32>,
+    // rgb = colour x intensity, w = spot cone scale (0 for point lights).
+    color_cone_scale: vec4<f32>,
+    // xyz = spot direction, w = spot cone offset (1 for point lights).
+    direction_cone_offset: vec4<f32>,
+};
 
 struct FrameGlobals {
     // Clip-from-world.
@@ -45,6 +59,10 @@ struct FrameGlobals {
     // x = time in seconds (wraps every hour), y = 1 when the shader must
     // encode sRGB itself (non-sRGB target), z = frame counter, w = 0.
     params: vec4<f32>,
+    // x = number of valid entries in `local_lights`.
+    local_light_count: vec4<u32>,
+    // The frame's point and spot lights, nearest to the camera first.
+    local_lights: array<LocalLight, MAX_LOCAL_LIGHTS>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameGlobals;
@@ -76,6 +94,48 @@ fn normal_matrix(model: mat4x4<f32>) -> mat3x3<f32> {
 fn safe_normalize(n: vec3<f32>) -> vec3<f32> {
     let len = length(n);
     return select(vec3<f32>(0.0, 0.0, 1.0), n / len, len > 1e-8);
+}
+
+// The light from one local light reaching a surface point.
+struct LightSample {
+    // Unit vector from the surface towards the light.
+    direction: vec3<f32>,
+    // Colour x intensity x distance falloff x cone factor (multiply by
+    // N.L for Lambert shading).
+    radiance: vec3<f32>,
+};
+
+// Number of local lights to loop over.
+fn local_light_count() -> u32 {
+    return min(frame.local_light_count.x, MAX_LOCAL_LIGHTS);
+}
+
+// Local light `i` as seen from `world_position`: inverse-square falloff
+// (clamped at 1 cm), the range window clamp(1 - (d / range)^4, 0, 1)^2 and
+// the spot cone clamp(cos * scale + offset, 0, 1)^2.
+fn local_light_sample(i: u32, world_position: vec3<f32>) -> LightSample {
+    let light = frame.local_lights[i];
+    let to_light = light.position_range.xyz - world_position;
+    let distance = length(to_light);
+    let direction = select(vec3<f32>(0.0, 0.0, 1.0), to_light / distance, distance > 1e-8);
+    let range = light.position_range.w;
+    var window = 1.0;
+    if range > 0.0 {
+        let x = distance / range;
+        let w = clamp(1.0 - x * x * x * x, 0.0, 1.0);
+        window = w * w;
+    }
+    let d = max(distance, 0.01);
+    let cone = clamp(
+        dot(light.direction_cone_offset.xyz, -direction) * light.color_cone_scale.w
+            + light.direction_cone_offset.w,
+        0.0,
+        1.0,
+    );
+    var out: LightSample;
+    out.direction = direction;
+    out.radiance = light.color_cone_scale.rgb * (window / (d * d)) * (cone * cone);
+    return out;
 }
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
@@ -199,6 +259,32 @@ fn environment_brdf(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
     return f0 * ab.x + vec3<f32>(ab.y);
 }
 
+// Light from one direction `l` of colour x intensity `radiance`: Lambert
+// diffuse plus GGX specular. Lambert diffuse is diffuse_color / PI; the
+// light's intensity is in the engine's Lambert units, so both terms are
+// multiplied by PI.
+fn direct_light(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    radiance: vec3<f32>,
+    diffuse_color: vec3<f32>,
+    f0: vec3<f32>,
+    a: f32,
+    n_dot_v: f32,
+) -> vec3<f32> {
+    let n_dot_l = max(dot(n, l), 0.0);
+    if n_dot_l <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let h = safe_normalize(v + l);
+    let n_dot_h = max(dot(n, h), 0.0);
+    let v_dot_h = max(dot(v, h), 0.0);
+    let f = fresnel_schlick(f0, v_dot_h);
+    let specular = f * (distribution_ggx(n_dot_h, a) * visibility_smith(n_dot_v, n_dot_l, a));
+    return (diffuse_color * (vec3<f32>(1.0) - f) + PI * specular) * radiance * n_dot_l;
+}
+
 // The shading normal: the vertex normal, perturbed by the normal map.
 fn shading_normal(in: VertexOutput, geometric: vec3<f32>, flip: f32) -> vec3<f32> {
     if (material.flags & FLAG_NORMAL_MAP) == 0u {
@@ -251,22 +337,17 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let geometric = safe_normalize(in.world_normal) * flip;
     let n = shading_normal(in, geometric, flip);
     let v = safe_normalize(frame.camera_position.xyz - in.world_position);
-    let l = frame.light_direction.xyz;
-    let h = safe_normalize(v + l);
     let n_dot_v = max(dot(n, v), 1e-4);
-    let n_dot_l = max(dot(n, l), 0.0);
-    let n_dot_h = max(dot(n, h), 0.0);
-    let v_dot_h = max(dot(v, h), 0.0);
-
     let a = roughness * roughness;
     let f0 = mix(vec3<f32>(0.04), base.rgb, metallic);
     let diffuse_color = base.rgb * (1.0 - metallic);
-    let f = fresnel_schlick(f0, v_dot_h);
-    let specular = f * (distribution_ggx(n_dot_h, a) * visibility_smith(n_dot_v, n_dot_l, a));
-    // Lambert diffuse is diffuse_color / PI; the light's intensity is in
-    // the engine's Lambert units, so both terms are multiplied by PI.
-    let direct = (diffuse_color * (vec3<f32>(1.0) - f) + PI * specular)
-        * frame.light_color.rgb * n_dot_l;
+    var direct = direct_light(
+        n, v, frame.light_direction.xyz, frame.light_color.rgb, diffuse_color, f0, a, n_dot_v,
+    );
+    for (var i = 0u; i < local_light_count(); i++) {
+        let sample = local_light_sample(i, in.world_position);
+        direct += direct_light(n, v, sample.direction, sample.radiance, diffuse_color, f0, a, n_dot_v);
+    }
     let ambient = frame.ambient.rgb * occlusion
         * (diffuse_color + environment_brdf(f0, roughness, n_dot_v));
     let color = direct + ambient + material.emissive.rgb;

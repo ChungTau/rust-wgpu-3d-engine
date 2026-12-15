@@ -33,6 +33,8 @@ struct FrameGlobals {
     light_color: vec4<f32>,        // rgb = directional light colour x intensity (linear)
     params: vec4<f32>,             // x = time (s, wraps every hour), y = 1 if the shader must
                                    // sRGB-encode its output, z = frame counter, w = 0
+    local_light_count: vec4<u32>,  // x = number of valid local lights
+    local_lights: array<LocalLight, MAX_LOCAL_LIGHTS>, // point and spot lights, nearest first
 };
 @group(0) @binding(0) var<uniform> frame: FrameGlobals;
 
@@ -54,8 +56,20 @@ and these helper functions:
 | `safe_normalize(n) -> vec3<f32>` | Normalises, falling back to +Z for degenerate vectors. |
 | `linear_to_srgb(c) -> vec3<f32>` | sRGB transfer function. |
 | `encode_output(color) -> vec4<f32>` | Leaves the colour unchanged for sRGB targets (the hardware encodes) and sRGB-encodes it otherwise. Call it on the final colour. |
+| `local_light_count() -> u32` | Number of local lights to loop over (at most `MAX_LOCAL_LIGHTS`, 16). |
+| `local_light_sample(i, world_position) -> LightSample` | Local light `i` seen from a surface point: `direction` (unit, towards the light) and `radiance` (colour × intensity × distance falloff × range window × spot cone). Multiply `radiance` by `max(dot(N, direction), 0)` for Lambert shading. |
 
-Because the prelude declares `frame` and `InstanceInput`, your shader must not declare them again.
+`LocalLight` holds `position_range` (xyz, range), `color_cone_scale` (rgb × intensity, spot scale) and `direction_cone_offset` (spot direction, spot offset); `local_light_sample` turns them into light, so a shader rarely reads them directly. A Lambert loop over every light:
+
+```wgsl
+var light = frame.ambient.rgb + frame.light_color.rgb * max(dot(n, frame.light_direction.xyz), 0.0);
+for (var i = 0u; i < local_light_count(); i++) {
+    let s = local_light_sample(i, world_position);
+    light += s.radiance * max(dot(n, s.direction), 0.0);
+}
+```
+
+Because the prelude declares `frame` and `InstanceInput`, your shader must not declare them again. A shader that declares its own, shorter copy of `FrameGlobals` (for example the 288-byte block of earlier versions, without the local lights) still validates and runs.
 
 ### A minimal material
 

@@ -2,6 +2,7 @@
 
 mod draws;
 mod encode;
+mod lights;
 mod materials;
 mod mirrors;
 mod pipeline_cache;

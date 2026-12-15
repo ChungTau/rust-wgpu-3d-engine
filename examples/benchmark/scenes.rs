@@ -1,7 +1,7 @@
 //! Procedural benchmark scenes.
 
 use engine_core::glam::{Mat4, Quat, Vec3};
-use engine_core::{primitives, Camera, Color, ImageData, MeshData};
+use engine_core::{primitives, Camera, Color, ImageData, LocalLight, MeshData};
 use engine_render::{
     InstanceTransform, Material, MaterialHandle, MeshHandle, Node, NodeHandle, PbrMaterial, Scene,
     TextureHandle,
@@ -50,6 +50,18 @@ pub fn pbr_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
         }
         .into_material()
     })
+}
+
+/// The scene of [`pbr_nodes`] lit by 16 point lights of range 6 spread
+/// through the grid, the most a frame shades with.
+pub fn pbr_lit_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
+    pbr_nodes(scene)?;
+    for i in 0..16 {
+        let a = i as f32 * 0.7;
+        let position = Vec3::new(a.cos() * 6.0, (i as f32 - 7.5) * 0.9, a.sin() * 6.0);
+        scene.add_light(LocalLight::point(position, style::palette(i), 4.0).with_range(6.0));
+    }
+    Ok(())
 }
 
 fn nodes_with(

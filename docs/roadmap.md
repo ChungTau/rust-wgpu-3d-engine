@@ -8,7 +8,7 @@ The engine renders. It has no entity-component system, scripting, physics or ani
 
 Not implemented today:
 
-- shadows, image-based lighting, skinning and morph targets. Built-in lighting is one directional and one ambient light, shaded by the Lambert or the metallic-roughness PBR shader. These are not planned as built-in features; custom shaders ([custom-rendering.md](custom-rendering.md)) can implement them in application code. Whether any of them belongs in the engine in the future is open.
+- shadows, image-based lighting, skinning and morph targets. Built-in lighting is one directional light, up to 16 point and spot lights per frame (a fixed-size forward loop, not clustered) and one ambient light, shaded by the Lambert or the metallic-roughness PBR shader. These are not planned as built-in features; custom shaders ([custom-rendering.md](custom-rendering.md)) can implement them in application code. Whether any of them belongs in the engine in the future is open.
 - occlusion culling, and frustum culling of nodes drawn with custom shaders, of instanced nodes and of dynamic meshes. The renderer culls only nodes with a built-in shader and a static mesh against the camera's frustum; for the rest use `Node::visible`, `engine_core::Frustum` and the bounds helpers in your own code.
 - hierarchy of nodes. Nodes are flat.
 - glTF animation, skins and external buffers. The loader reads static geometry and embedded (data URI) buffers only; external references are rejected with `AssetError::ExternalReference`.

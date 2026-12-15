@@ -4,8 +4,9 @@
 use std::time::Instant;
 
 use engine_core::color::linear_to_srgb;
-use engine_core::Color;
+use engine_core::{Color, Frustum};
 
+use super::lights;
 use super::mirrors::{Group2Bind, Mirrors};
 use super::samples::SampleKey;
 use super::shared::create_buffer;
@@ -280,6 +281,18 @@ impl Renderer {
         })?;
 
         let encode_srgb = needs_manual_srgb(main_format);
+        let camera = scene.camera();
+        let frustum = self
+            .settings
+            .frustum_culling
+            .then(|| Frustum::from_view_projection(&camera.view_projection(aspect)));
+        let lights = lights::select(
+            scene.lights.iter().map(|(_, _, light)| light),
+            frustum.as_ref(),
+            camera.position(),
+        );
+        stats.local_lights = lights.records.len() as u32;
+        stats.local_lights_dropped = lights.dropped;
         let globals = FrameGlobals::new(&FrameGlobalsInput {
             camera: scene.camera(),
             ambient: scene.ambient(),
@@ -289,6 +302,7 @@ impl Renderer {
             time_seconds: self.time_seconds,
             encode_srgb,
             frame_index: self.frame_index,
+            local_lights: &lights.records,
         });
         uploads.stage_buffer(&core.frame_buffer, 0, bytemuck::bytes_of(&globals))?;
 

@@ -75,6 +75,10 @@ define_handle!(
     BufferHandle
 );
 define_handle!(
+    /// Refers to a local (point or spot) light in a [`Scene`](crate::Scene).
+    LightHandle
+);
+define_handle!(
     /// Refers to a shader in a [`Scene`](crate::Scene). The built-in shaders
     /// [`ShaderHandle::UNLIT`], [`ShaderHandle::STANDARD`] and
     /// [`ShaderHandle::PBR`] exist in every scene.

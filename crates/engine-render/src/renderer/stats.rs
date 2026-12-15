@@ -30,6 +30,15 @@ pub struct RenderStats {
     /// pipeline was unavailable, or their immediate data is larger than
     /// their shader's immediate block.
     pub nodes_skipped: u32,
+    /// Local lights the frame shades with (at most
+    /// [`MAX_LOCAL_LIGHTS`](crate::MAX_LOCAL_LIGHTS)).
+    pub local_lights: u32,
+    /// Local lights left out because more than
+    /// [`MAX_LOCAL_LIGHTS`](crate::MAX_LOCAL_LIGHTS) could reach the view;
+    /// the nearest are kept. Lights whose range ends outside the view
+    /// (with [`RenderSettings::frustum_culling`](super::RenderSettings::frustum_culling))
+    /// are not counted.
+    pub local_lights_dropped: u32,
     /// Pipeline changes in the main pass.
     pub pipeline_switches: u32,
     /// Immediate data writes (`set_immediates` calls). A draw that needs

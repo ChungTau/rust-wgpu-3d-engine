@@ -97,7 +97,7 @@ pub use engine::{Engine, EngineConfig, FrameOutcome, SkipReason};
 pub use engine_core::{FramePacing, FrameScheduler, RenderMode};
 pub use error::{GpuError, RenderError, SceneError, ShaderError};
 pub use handle::{
-    BufferHandle, MaterialHandle, MeshHandle, NodeHandle, ShaderHandle, TextureHandle,
+    BufferHandle, LightHandle, MaterialHandle, MeshHandle, NodeHandle, ShaderHandle, TextureHandle,
 };
 pub use hooks::{FrameContext, FrameHooks, FrameStage, FrameStages, NoHooks};
 pub use material::{
@@ -125,8 +125,8 @@ pub use texture::{
     mip_level_count, texture_format, AddressMode, FilterMode, SamplerDesc, TextureOptions,
 };
 pub use uniforms::{
-    FrameGlobals, InstanceRecord, PbrParams, StandardParams, FRAME_GLOBALS_SIZE, INSTANCE_STRIDE,
-    PBR_FLAG_NORMAL_MAP,
+    FrameGlobals, InstanceRecord, LocalLightRecord, PbrParams, StandardParams, FRAME_GLOBALS_SIZE,
+    INSTANCE_STRIDE, MAX_LOCAL_LIGHTS, PBR_FLAG_NORMAL_MAP,
 };
 pub use upload::{TextureRegion, UploadQueue, UploadStats};
 
@@ -135,9 +135,9 @@ pub mod prelude {
     pub use crate::{
         BlendMode, BufferHandle, CullMode, Engine, EngineConfig, FrameContext, FrameHooks,
         FrameOutcome, FrameTarget, GpuConfig, GpuContext, ImmediateData, InstanceTransform,
-        Material, MaterialHandle, MeshHandle, MeshUsage, Node, NodeHandle, OffscreenTarget,
-        PbrMaterial, RenderError, RenderSettings, RenderStats, Renderer, Scene, ShaderHandle,
-        SkipReason, TextureHandle, TextureOptions, ToneMapping, UploadQueue,
+        LightHandle, Material, MaterialHandle, MeshHandle, MeshUsage, Node, NodeHandle,
+        OffscreenTarget, PbrMaterial, RenderError, RenderSettings, RenderStats, Renderer, Scene,
+        ShaderHandle, SkipReason, TextureHandle, TextureOptions, ToneMapping, UploadQueue,
     };
     pub use engine_core::prelude::*;
 }

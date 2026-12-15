@@ -11,13 +11,14 @@
 mod buffers;
 mod environment;
 mod immediates;
+mod lights;
 mod materials;
 mod meshes;
 mod nodes;
 mod shaders;
 mod textures;
 
-use engine_core::{AmbientLight, Camera, Color, DirectionalLight};
+use engine_core::{AmbientLight, Camera, Color, DirectionalLight, LocalLight};
 
 #[cfg(doc)]
 use crate::error::SceneError;
@@ -82,6 +83,7 @@ pub struct Scene {
     camera: Camera,
     ambient: AmbientLight,
     directional: DirectionalLight,
+    pub(crate) lights: Slots<LocalLight>,
     clear_color: Color,
     exposure: f32,
     retention: ResourceRetention,
@@ -144,6 +146,7 @@ impl Scene {
             camera: Camera::default(),
             ambient: AmbientLight::default(),
             directional: DirectionalLight::default(),
+            lights: Slots::default(),
             clear_color: Color::rgb(0.02, 0.02, 0.025),
             exposure: 1.0,
             retention: ResourceRetention::default(),

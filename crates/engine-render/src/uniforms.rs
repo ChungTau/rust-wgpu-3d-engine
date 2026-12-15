@@ -19,6 +19,37 @@ pub const INSTANCE_STRIDE: u64 = std::mem::size_of::<InstanceRecord>() as u64;
 pub const INSTANCE_FIRST_LOCATION: u32 = 11;
 /// Highest shader location available to mesh attributes.
 pub const MAX_MESH_LOCATION: u32 = 10;
+/// Most local lights a frame shades with (`FrameGlobals::local_lights`).
+pub const MAX_LOCAL_LIGHTS: usize = 16;
+
+/// One local light as the shaders read it (`LocalLight` in WGSL).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct LocalLightRecord {
+    /// xyz = world position, w = range (0 = unbounded).
+    pub position_range: [f32; 4],
+    /// rgb = colour × intensity, w = spot cone scale (0 for point lights).
+    pub color_cone_scale: [f32; 4],
+    /// xyz = spot direction, w = spot cone offset (1 for point lights).
+    pub direction_cone_offset: [f32; 4],
+}
+
+impl LocalLightRecord {
+    /// The record of `light`.
+    pub fn new(light: &engine_core::LocalLight) -> Self {
+        let p = light.position;
+        let c = light.scaled_color();
+        let d = light
+            .spot
+            .map_or(engine_core::glam::Vec3::ZERO, |s| s.direction);
+        let (scale, offset) = light.cone_scale_offset();
+        Self {
+            position_range: [p.x, p.y, p.z, light.range],
+            color_cone_scale: [c.x, c.y, c.z, scale],
+            direction_cone_offset: [d.x, d.y, d.z, offset],
+        }
+    }
+}
 
 /// The engine-owned per-frame uniform block at `@group(0) @binding(0)`
 /// (`FrameGlobals` in WGSL). All colours are linear.
@@ -44,6 +75,10 @@ pub struct FrameGlobals {
     /// x = time in seconds (wraps hourly), y = 1 when shaders must encode
     /// sRGB themselves, z = frame counter (wraps at 2^24), w = 0.
     pub params: [f32; 4],
+    /// x = number of valid entries in `local_lights`; y, z, w = 0.
+    pub local_light_count: [u32; 4],
+    /// The frame's local lights; entries past the count are zero.
+    pub local_lights: [LocalLightRecord; MAX_LOCAL_LIGHTS],
 }
 
 /// Inputs of [`FrameGlobals::new`].
@@ -57,6 +92,8 @@ pub(crate) struct FrameGlobalsInput<'a> {
     pub time_seconds: f32,
     pub encode_srgb: bool,
     pub frame_index: u64,
+    /// At most [`MAX_LOCAL_LIGHTS`] records; the rest are ignored.
+    pub local_lights: &'a [LocalLightRecord],
 }
 
 impl FrameGlobals {
@@ -73,6 +110,9 @@ impl FrameGlobals {
         let ambient = input.ambient.scaled_color();
         let light_dir = input.directional.direction_to_light();
         let light = input.directional.scaled_color();
+        let count = input.local_lights.len().min(MAX_LOCAL_LIGHTS);
+        let mut local_lights = [LocalLightRecord::default(); MAX_LOCAL_LIGHTS];
+        local_lights[..count].copy_from_slice(&input.local_lights[..count]);
         Self {
             view_proj: view_proj.to_cols_array_2d(),
             view: view.to_cols_array_2d(),
@@ -88,6 +128,8 @@ impl FrameGlobals {
                 (input.frame_index % (1 << 24)) as f32,
                 0.0,
             ],
+            local_light_count: [count as u32, 0, 0, 0],
+            local_lights,
         }
     }
 }
@@ -187,7 +229,8 @@ mod tests {
 
     #[test]
     fn sizes_are_fixed() {
-        assert_eq!(size_of::<FrameGlobals>(), 288);
+        assert_eq!(size_of::<FrameGlobals>(), 288 + 16 + 48 * MAX_LOCAL_LIGHTS);
+        assert_eq!(size_of::<LocalLightRecord>(), 48);
         assert_eq!(size_of::<InstanceRecord>(), 80);
         assert_eq!(size_of::<StandardParams>(), 32);
         assert_eq!(size_of::<PbrParams>(), 64);
@@ -225,8 +268,21 @@ mod tests {
             time_seconds: 1.5,
             encode_srgb: true,
             frame_index: 7,
+            local_lights: &[LocalLightRecord::new(&engine_core::LocalLight::point(
+                glam_types::Vec3::new(1.0, 2.0, 3.0),
+                Color::WHITE,
+                2.0,
+            ))],
         });
         assert_eq!(g.viewport, [200.0, 100.0, 0.005, 0.01]);
+        assert_eq!(g.local_light_count, [1, 0, 0, 0]);
+        assert_eq!(g.local_lights[0].position_range, [1.0, 2.0, 3.0, 0.0]);
+        assert_eq!(g.local_lights[0].color_cone_scale, [2.0, 2.0, 2.0, 0.0]);
+        assert_eq!(
+            g.local_lights[0].direction_cone_offset,
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(g.local_lights[1], LocalLightRecord::default());
         assert_eq!(g.ambient[..3], [0.25, 0.25, 0.25]);
         assert_eq!(g.light_direction[..3], [0.0, 1.0, 0.0]);
         assert_eq!(g.light_color[..3], [2.0, 0.0, 0.0]);

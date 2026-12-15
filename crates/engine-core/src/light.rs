@@ -86,6 +86,158 @@ impl AmbientLight {
     }
 }
 
+/// The cone of a spot light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpotCone {
+    /// The direction the cone points in (from the light into the scene), in
+    /// world space. Should be unit length; see [`LocalLight::spot`].
+    pub direction: Vec3,
+    /// Half-angle in radians inside which the light is at full strength.
+    pub inner_angle: f32,
+    /// Half-angle in radians outside which the light is dark. The light
+    /// fades between the two angles.
+    pub outer_angle: f32,
+}
+
+/// A light at a point in the scene: a point light, shining in every
+/// direction, or a spot light, shining in a cone.
+///
+/// The light falls off with the inverse square of the distance, so
+/// `intensity` is its strength at distance 1, in the units of
+/// [`DirectionalLight::intensity`]. A positive `range` also fades it
+/// smoothly to zero at that distance (the window
+/// `clamp(1 - (d / range)^4, 0, 1)^2` recommended for glTF's
+/// `KHR_lights_punctual`), which bounds the space the light can reach; a
+/// `range` of 0 means unbounded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalLight {
+    /// World-space position.
+    pub position: Vec3,
+    /// Linear colour of the light.
+    pub color: Color,
+    /// Intensity multiplier applied to `color`, at distance 1.
+    pub intensity: f32,
+    /// Distance at which the light has faded to zero; 0 for unbounded.
+    pub range: f32,
+    /// The cone of a spot light; `None` for a point light.
+    pub spot: Option<SpotCone>,
+}
+
+/// The distance below which [`LocalLight::attenuation`] stops growing
+/// (1 cm at one unit per metre), so surfaces at the light do not blow up.
+pub const LOCAL_LIGHT_MIN_DISTANCE: f32 = 0.01;
+
+impl LocalLight {
+    /// A point light of unbounded range.
+    pub fn point(position: Vec3, color: Color, intensity: f32) -> Self {
+        Self {
+            position,
+            color,
+            intensity,
+            range: 0.0,
+            spot: None,
+        }
+    }
+
+    /// A spot light of unbounded range pointing in `direction` (normalised;
+    /// a zero direction is replaced by straight down). The angles are
+    /// half-angles in radians, clamped to `0 <= inner <= outer <= π/2`.
+    pub fn spot(
+        position: Vec3,
+        direction: Vec3,
+        color: Color,
+        intensity: f32,
+        inner_angle: f32,
+        outer_angle: f32,
+    ) -> Self {
+        let outer = outer_angle.clamp(0.0, std::f32::consts::FRAC_PI_2);
+        Self {
+            position,
+            color,
+            intensity,
+            range: 0.0,
+            spot: Some(SpotCone {
+                direction: direction.try_normalize().unwrap_or(Vec3::NEG_Y),
+                inner_angle: inner_angle.clamp(0.0, outer),
+                outer_angle: outer,
+            }),
+        }
+    }
+
+    /// Returns the light with `range` set (negative values mean 0).
+    #[must_use]
+    pub fn with_range(mut self, range: f32) -> Self {
+        self.range = range.max(0.0);
+        self
+    }
+
+    /// `color.rgb * intensity`.
+    #[inline]
+    pub fn scaled_color(&self) -> Vec3 {
+        self.color.rgb_vec3() * self.intensity
+    }
+
+    /// Whether every field is finite (lights that are not are ignored by
+    /// the renderer).
+    pub fn is_finite(&self) -> bool {
+        let spot = self.spot.is_none_or(|c| {
+            c.direction.is_finite() && c.inner_angle.is_finite() && c.outer_angle.is_finite()
+        });
+        self.position.is_finite()
+            && self.color.rgb_vec3().is_finite()
+            && self.intensity.is_finite()
+            && self.range.is_finite()
+            && spot
+    }
+
+    /// Distance falloff at `distance`: the inverse square, clamped at
+    /// [`LOCAL_LIGHT_MIN_DISTANCE`], times the range window.
+    pub fn attenuation(&self, distance: f32) -> f32 {
+        let d = distance.max(LOCAL_LIGHT_MIN_DISTANCE);
+        let window = if self.range > 0.0 {
+            let x = (distance / self.range).powi(4);
+            (1.0 - x).clamp(0.0, 1.0).powi(2)
+        } else {
+            1.0
+        };
+        window / (d * d)
+    }
+
+    /// The spot cone's `(scale, offset)`: the cone factor is
+    /// `clamp(cos θ × scale + offset, 0, 1)²`, where θ is the angle from
+    /// the cone's axis. `(0, 1)` for point lights.
+    pub fn cone_scale_offset(&self) -> (f32, f32) {
+        match self.spot {
+            None => (0.0, 1.0),
+            Some(cone) => {
+                let cos_outer = cone.outer_angle.cos();
+                let cos_inner = cone.inner_angle.cos();
+                let scale = 1.0 / (cos_inner - cos_outer).max(1e-3);
+                (scale, -cos_outer * scale)
+            }
+        }
+    }
+
+    /// The spot cone's factor for a surface at `point` (1 for point lights).
+    pub fn cone_factor(&self, point: Vec3) -> f32 {
+        let Some(cone) = self.spot else {
+            return 1.0;
+        };
+        let (scale, offset) = self.cone_scale_offset();
+        let to_point = (point - self.position).normalize_or_zero();
+        let cos = cone.direction.dot(to_point);
+        (cos * scale + offset).clamp(0.0, 1.0).powi(2)
+    }
+
+    /// `scaled_color × attenuation × cone_factor` at `point`: the light
+    /// reaching a surface there, before the `N·L` term.
+    pub fn radiance_at(&self, point: Vec3) -> Vec3 {
+        self.scaled_color()
+            * self.attenuation(point.distance(self.position))
+            * self.cone_factor(point)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +269,54 @@ mod tests {
         );
         let a = AmbientLight::new(Color::GRAY, 0.5);
         assert_vec3(a.scaled_color(), Vec3::splat(0.25), EPS);
+    }
+
+    #[test]
+    fn local_lights_fall_off_and_fade() {
+        let p = LocalLight::point(Vec3::ZERO, Color::WHITE, 4.0);
+        assert_f32(p.attenuation(1.0), 1.0, EPS);
+        assert_f32(p.attenuation(2.0), 0.25, EPS);
+        assert_f32(p.attenuation(0.0), 1.0 / (0.01 * 0.01), 1.0);
+        assert_vec3(p.radiance_at(Vec3::new(0.0, 2.0, 0.0)), Vec3::ONE, EPS);
+        assert_eq!(p.cone_scale_offset(), (0.0, 1.0));
+        let r = p.with_range(2.0);
+        assert_f32(r.attenuation(2.0), 0.0, EPS);
+        assert_f32(r.attenuation(3.0), 0.0, EPS);
+        // Close to the light the window is ~1.
+        assert_f32(
+            r.attenuation(0.5),
+            (1.0 - 0.0625_f32 * 0.0625).powi(2) / 0.25,
+            EPS,
+        );
+        assert_eq!(p.with_range(-1.0).range, 0.0);
+    }
+
+    #[test]
+    fn spot_cones_fade_between_their_angles() {
+        let s = LocalLight::spot(
+            Vec3::ZERO,
+            Vec3::new(0.0, -2.0, 0.0),
+            Color::WHITE,
+            1.0,
+            0.2,
+            0.4,
+        );
+        let cone = s.spot.unwrap();
+        assert_vec3(cone.direction, Vec3::NEG_Y, EPS);
+        let at = |angle: f32| s.cone_factor(Vec3::new(angle.sin(), -angle.cos(), 0.0));
+        assert_f32(at(0.0), 1.0, EPS);
+        assert_f32(at(0.2), 1.0, 1e-4);
+        assert_f32(at(0.4), 0.0, 1e-4);
+        assert_f32(at(1.0), 0.0, EPS);
+        let mid = at(0.3);
+        assert!(mid > 0.0 && mid < 1.0, "{mid}");
+        // Angles are clamped into order.
+        let c = LocalLight::spot(Vec3::ZERO, Vec3::ZERO, Color::WHITE, 1.0, 1.0, 0.5)
+            .spot
+            .unwrap();
+        assert_eq!((c.inner_angle, c.outer_angle), (0.5, 0.5));
+        assert_vec3(c.direction, Vec3::NEG_Y, EPS);
+        assert!(s.is_finite());
+        assert!(!LocalLight::point(Vec3::NAN, Color::WHITE, 1.0).is_finite());
     }
 }

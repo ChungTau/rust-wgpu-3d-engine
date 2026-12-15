@@ -80,7 +80,7 @@ pub use frustum::Frustum;
 #[cfg(feature = "gltf")]
 pub use gltf_loader::GltfLoader;
 pub use image::{GradientDirection, ImageData, ImageError, PixelFormat};
-pub use light::{AmbientLight, DirectionalLight};
+pub use light::{AmbientLight, DirectionalLight, LocalLight, SpotCone, LOCAL_LIGHT_MIN_DISTANCE};
 pub use mesh::{
     IndexFormat, Indices, MeshBuilder, MeshData, MeshError, PrimitiveTopology, StandardVertex,
     VertexAttribute, VertexFormat, VertexLayout, VertexLayoutBuilder, VertexSemantic,
@@ -111,7 +111,7 @@ pub mod prelude {
     #[cfg(feature = "gltf")]
     pub use crate::gltf_loader::GltfLoader;
     pub use crate::image::{GradientDirection, ImageData, ImageError, PixelFormat};
-    pub use crate::light::{AmbientLight, DirectionalLight};
+    pub use crate::light::{AmbientLight, DirectionalLight, LocalLight};
     pub use crate::math::*;
     pub use crate::mesh::{
         IndexFormat, Indices, MeshBuilder, MeshData, MeshError, PrimitiveTopology, StandardVertex,

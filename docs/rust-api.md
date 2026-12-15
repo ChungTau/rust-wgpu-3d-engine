@@ -234,7 +234,7 @@ orbit.apply(scene.camera_mut());
 
 ## Lights and clear colour
 
-The shading model has one directional light and one ambient light, both stored in the scene:
+The shading model has one directional light, one ambient light and any number of local lights, all stored in the scene:
 
 ```rust
 use engine_core::{AmbientLight, DirectionalLight};
@@ -245,7 +245,25 @@ scene.set_ambient(AmbientLight::new(Color::WHITE, 0.15));
 scene.set_clear_color(Color::from_srgb(0.05, 0.05, 0.07, 1.0));
 ```
 
-Custom shaders read the same values from the frame globals (`frame.ambient`, `frame.light_direction`, `frame.light_color`).
+Local lights are point lights and spot lights (`engine_core::LocalLight`), added like other scene objects:
+
+```rust
+use engine_core::LocalLight;
+
+let lamp = scene.add_light(LocalLight::point(Vec3::new(0.0, 2.0, 1.0), Color::rgb(1.0, 0.8, 0.6), 3.0));
+let torch = scene.add_light(
+    LocalLight::spot(Vec3::new(0.0, 3.0, 0.0), Vec3::NEG_Y, Color::WHITE, 8.0, 0.3, 0.5)
+        .with_range(10.0),
+);
+scene.set_light(lamp, LocalLight::point(Vec3::new(0.0, 2.5, 1.0), Color::WHITE, 3.0))?;
+scene.remove_light(torch)?;
+```
+
+A local light falls off with the inverse square of the distance (clamped at 1 cm), so its `intensity` is its strength at distance 1 in the units of the directional light's. A positive `range` fades it smoothly to zero at that distance; `range` 0 means unbounded. A spot light is at full strength inside `inner_angle` and dark outside `outer_angle` (half-angles in radians). `LocalLight::radiance_at` computes the same light on the CPU.
+
+The standard and PBR shaders shade each frame with up to `MAX_LOCAL_LIGHTS` (16) local lights, in a loop in the fragment shader. With frustum culling on, lights whose range ends outside the view are left out; of the rest the 16 nearest to the camera are kept (for ranged lights, the nearest point of their range). `RenderStats::local_lights` and `local_lights_dropped` count the lights used and those left out over the limit. Lights with a non-finite field are ignored. Every light costs every lit pixel, so prefer few, ranged lights.
+
+Custom shaders read the same values from the frame globals (`frame.ambient`, `frame.light_direction`, `frame.light_color`, and the local lights through `local_light_sample`; see [custom-rendering.md](custom-rendering.md#the-prelude)).
 
 ## Render modes and frame scheduling
 

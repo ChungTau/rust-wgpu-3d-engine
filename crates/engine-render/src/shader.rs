@@ -647,6 +647,11 @@ mod tests {
             ("light_direction", offset_of!(FrameGlobals, light_direction)),
             ("light_color", offset_of!(FrameGlobals, light_color)),
             ("params", offset_of!(FrameGlobals, params)),
+            (
+                "local_light_count",
+                offset_of!(FrameGlobals, local_light_count),
+            ),
+            ("local_lights", offset_of!(FrameGlobals, local_lights)),
         ];
         for (name, src) in SHIPPED {
             let module = validate_wgsl(name, src).unwrap();

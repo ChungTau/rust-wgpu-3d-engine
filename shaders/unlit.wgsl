@@ -38,6 +38,19 @@
 
 // ---- begin engine interface (keep identical in every built-in shader) ----
 
+// Most local lights a frame shades with.
+const MAX_LOCAL_LIGHTS: u32 = 16u;
+
+// A point or spot light (all in world space, colours linear).
+struct LocalLight {
+    // xyz = position, w = range (0 = unbounded).
+    position_range: vec4<f32>,
+    // rgb = colour x intensity, w = spot cone scale (0 for point lights).
+    color_cone_scale: vec4<f32>,
+    // xyz = spot direction, w = spot cone offset (1 for point lights).
+    direction_cone_offset: vec4<f32>,
+};
+
 struct FrameGlobals {
     // Clip-from-world.
     view_proj: mat4x4<f32>,
@@ -58,6 +71,10 @@ struct FrameGlobals {
     // x = time in seconds (wraps every hour), y = 1 when the shader must
     // encode sRGB itself (non-sRGB target), z = frame counter, w = 0.
     params: vec4<f32>,
+    // x = number of valid entries in `local_lights`.
+    local_light_count: vec4<u32>,
+    // The frame's point and spot lights, nearest to the camera first.
+    local_lights: array<LocalLight, MAX_LOCAL_LIGHTS>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameGlobals;
@@ -89,6 +106,48 @@ fn normal_matrix(model: mat4x4<f32>) -> mat3x3<f32> {
 fn safe_normalize(n: vec3<f32>) -> vec3<f32> {
     let len = length(n);
     return select(vec3<f32>(0.0, 0.0, 1.0), n / len, len > 1e-8);
+}
+
+// The light from one local light reaching a surface point.
+struct LightSample {
+    // Unit vector from the surface towards the light.
+    direction: vec3<f32>,
+    // Colour x intensity x distance falloff x cone factor (multiply by
+    // N.L for Lambert shading).
+    radiance: vec3<f32>,
+};
+
+// Number of local lights to loop over.
+fn local_light_count() -> u32 {
+    return min(frame.local_light_count.x, MAX_LOCAL_LIGHTS);
+}
+
+// Local light `i` as seen from `world_position`: inverse-square falloff
+// (clamped at 1 cm), the range window clamp(1 - (d / range)^4, 0, 1)^2 and
+// the spot cone clamp(cos * scale + offset, 0, 1)^2.
+fn local_light_sample(i: u32, world_position: vec3<f32>) -> LightSample {
+    let light = frame.local_lights[i];
+    let to_light = light.position_range.xyz - world_position;
+    let distance = length(to_light);
+    let direction = select(vec3<f32>(0.0, 0.0, 1.0), to_light / distance, distance > 1e-8);
+    let range = light.position_range.w;
+    var window = 1.0;
+    if range > 0.0 {
+        let x = distance / range;
+        let w = clamp(1.0 - x * x * x * x, 0.0, 1.0);
+        window = w * w;
+    }
+    let d = max(distance, 0.01);
+    let cone = clamp(
+        dot(light.direction_cone_offset.xyz, -direction) * light.color_cone_scale.w
+            + light.direction_cone_offset.w,
+        0.0,
+        1.0,
+    );
+    var out: LightSample;
+    out.direction = direction;
+    out.radiance = light.color_cone_scale.rgb * (window / (d * d)) * (cone * cone);
+    return out;
 }
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
