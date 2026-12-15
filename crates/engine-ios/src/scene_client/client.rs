@@ -658,6 +658,20 @@ impl SceneClient {
         Ok(())
     }
 
+    /// Replaces the scene's level-of-detail bias: the camera's distance to each node is divided
+    /// by it before levels are chosen, so 2 keeps finer levels twice as far away and 0.5 switches
+    /// to coarser ones at half the distance. It must be positive and finite; 1 is the default.
+    /// See [`Scene::set_lod_bias`].
+    pub fn set_lod_bias(&mut self, bias: f32) -> Result<(), ClientError> {
+        if !bias.is_finite() || bias <= 0.0 {
+            return Err(argument(
+                "the level-of-detail bias must be positive and finite",
+            ));
+        }
+        self.send(SceneCommand::SetLodBias(bias));
+        Ok(())
+    }
+
     /// Replaces the settings of the renderer that draws the scene, from the next frame it
     /// encodes on (the painter's [`ScenePainterConfig::render`](super::ScenePainterConfig) gave
     /// the first ones). Attachments and pipelines are re-created as needed; the scene is kept.

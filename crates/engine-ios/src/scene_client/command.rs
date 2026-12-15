@@ -169,6 +169,8 @@ pub enum SceneCommand {
     SetClearColor(Color),
     /// Replaces the screen-space ambient occlusion; `None` turns it off.
     SetAmbientOcclusion(Option<AmbientOcclusion>),
+    /// Replaces the scene's level-of-detail bias (see `Scene::set_lod_bias`).
+    SetLodBias(f32),
     /// Replaces the settings of the renderer that draws the scene, from the next frame on.
     SetRenderSettings(RenderSettings),
     /// Changes nothing; asks for one more frame.

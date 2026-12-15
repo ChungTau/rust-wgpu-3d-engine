@@ -472,7 +472,7 @@ fn levels_of_detail_map_mesh_ids_and_are_validated_first() {
 }
 
 #[test]
-fn ambient_occlusion_and_render_settings_reach_the_render_thread() {
+fn ambient_occlusion_lod_bias_and_render_settings_reach_the_render_thread() {
     let (mut inbox, mut client) = pair();
     let sent = client.stats().requested;
     let bad = [
@@ -508,6 +508,9 @@ fn ambient_occlusion_and_render_settings_reach_the_render_thread() {
         ..RenderSettings::default()
     };
     assert!(client.set_render_settings(zero).is_err());
+    for bias in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert!(client.set_lod_bias(bias).is_err(), "{bias}");
+    }
     assert_eq!(client.stats().requested, sent);
 
     let occlusion = AmbientOcclusion {
@@ -542,7 +545,10 @@ fn ambient_occlusion_and_render_settings_reach_the_render_thread() {
     );
     assert!(inbox.take_render_settings().is_none(), "taken once");
     client.set_ambient_occlusion(None).unwrap();
+    assert_eq!(inbox.scene().lod_bias(), 1.0);
+    client.set_lod_bias(2.5).unwrap();
     inbox.apply(usize::MAX);
     assert!(inbox.scene().ambient_occlusion().is_none());
+    assert_eq!(inbox.scene().lod_bias(), 2.5);
     assert!(client.poll_error().is_none());
 }

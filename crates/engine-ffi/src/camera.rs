@@ -382,6 +382,21 @@ pub extern "C" fn w3d_scene_set_ambient_occlusion(
     })
 }
 
+/// The scene's level-of-detail bias: the camera's distance to each node is divided by it before
+/// its level is chosen (above 1 keeps finer levels farther away). Positive and finite; 1 by
+/// default.
+#[no_mangle]
+pub extern "C" fn w3d_scene_set_lod_bias(engine: W3DEngine, bias: f32) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        change(engine, |engine| {
+            engine.client.set_lod_bias(bias)?;
+            engine.changed();
+            Ok(())
+        })
+    })
+}
+
 /// The clear colour (linear RGBA).
 ///
 /// # Safety

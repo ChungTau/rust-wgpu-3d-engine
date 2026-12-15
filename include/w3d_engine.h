@@ -975,12 +975,15 @@ W3DStatus w3d_node_set_immediates(W3DEngine engine, W3DNode node, const void *by
  * that camera distance on, and a distance from which the node is hidden (`cull_distance`, beyond
  * the last level's; 0 never hides it). `level_count` 0 with `cull_distance` 0 removes them. The
  * distance is measured from the camera to the centre of the node's bounds (its origin for
- * instanced nodes and dynamic meshes); a node returns to a finer level only once it is 5% closer
- * than the boundary. The material, transform, tint and instances stay the node's. A level whose
- * mesh is destroyed later leaves the node undrawn while that level is chosen.
+ * instanced nodes and dynamic meshes) and divided by the scene's level-of-detail bias
+ * (w3d_scene_set_lod_bias). A node returns to a finer level only once it is closer than the
+ * boundary by the `hysteresis` fraction, 0 to 0.5 (0.05 is the renderer's default), so a camera
+ * moving around a boundary does not make the mesh flicker. The material, transform, tint and
+ * instances stay the node's. A level whose mesh is destroyed later leaves the node undrawn while
+ * that level is chosen.
  */
 W3DStatus w3d_node_set_lod(W3DEngine engine, W3DNode node, const W3DLodLevel *levels,
-                           uint32_t level_count, float cull_distance);
+                           uint32_t level_count, float cull_distance, float hysteresis);
 W3DStatus w3d_node_destroy(W3DEngine engine, W3DNode node);
 
 /* ------------------------------------------------------------------------------------------
@@ -1049,6 +1052,12 @@ W3DStatus w3d_scene_set_clear_color(W3DEngine engine, const float rgba[4]);
  */
 W3DStatus w3d_scene_set_ambient_occlusion(W3DEngine engine, float radius, float intensity,
                                           float bias);
+/**
+ * The scene's level-of-detail bias: the camera's distance to each node is divided by it before
+ * the node's level of detail is chosen, so 2 keeps finer levels twice as far away and 0.5
+ * switches to coarser ones at half the distance. Positive and finite; 1 by default.
+ */
+W3DStatus w3d_scene_set_lod_bias(W3DEngine engine, float bias);
 
 /* ------------------------------------------------------------------------------------------
  * Native Metal (experimental)

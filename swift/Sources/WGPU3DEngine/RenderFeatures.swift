@@ -55,8 +55,13 @@ public struct AmbientOcclusion: Equatable, Sendable {
 }
 
 /// One coarser level of detail of a node: `mesh` is drawn instead of the node's own from
-/// `distance` (world units from the camera) on. See ``Engine/setLevelsOfDetail(_:cullDistance:of:)``.
+/// `distance` (world units from the camera) on. See
+/// ``Engine/setLevelsOfDetail(_:cullDistance:hysteresis:of:)``.
 public struct LevelOfDetail: Equatable, Sendable {
+    /// The renderer's default hysteresis fraction: a node returns to a finer level only once it
+    /// is 5% closer than the boundary.
+    public static let defaultHysteresis: Float = 0.05
+
     /// Any mesh of the same engine, in any vertex layout.
     public var mesh: Mesh
     /// Camera distance from which the level is used. Positive.
@@ -138,10 +143,12 @@ extension Engine {
 
     /// Gives a node coarser levels of detail, by strictly increasing distance (at most 64), and
     /// a camera distance beyond the last level's from which it is hidden (`nil`: never). The
-    /// distance is measured to the centre of the node's bounds; a node returns to a finer level
-    /// only once it is 5% closer than the boundary. The node's material, transform, tint and
-    /// instances apply at every level.
+    /// distance is measured to the centre of the node's bounds and divided by the scene's
+    /// level-of-detail bias (``setLODBias(_:)``). A node returns to a finer level only once it is
+    /// closer than the boundary by the `hysteresis` fraction, 0 to 0.5. The node's material,
+    /// transform, tint and instances apply at every level.
     public func setLevelsOfDetail(_ levels: [LevelOfDetail], cullDistance: Float? = nil,
+                                  hysteresis: Float = LevelOfDetail.defaultHysteresis,
                                   of node: Node) throws {
         if let cullDistance, cullDistance == 0 {
             // 0 means "never" to the C ABI; as a distance it is out of range.
@@ -151,9 +158,16 @@ extension Engine {
         try mutate {
             raw.withUnsafeBufferPointer {
                 w3d_node_set_lod(rawHandle, node.rawValue, $0.baseAddress, UInt32(clamping: $0.count),
-                                 cullDistance ?? 0)
+                                 cullDistance ?? 0, hysteresis)
             }
         }
+    }
+
+    /// Sets the scene's level-of-detail bias: the camera's distance to each node is divided by it
+    /// before its level is chosen, so 2 keeps finer levels twice as far away and 0.5 switches to
+    /// coarser ones at half the distance. Positive and finite; 1 by default.
+    public func setLODBias(_ bias: Float) throws {
+        try mutate { w3d_scene_set_lod_bias(rawHandle, bias) }
     }
 
     /// Removes a node's levels of detail: it draws its own mesh at every distance.

@@ -190,8 +190,9 @@ pub unsafe extern "C" fn w3d_node_set_instances(
     })
 }
 
-/// Sets the node's coarser levels of detail, by strictly increasing distance, and the distance
-/// from which it is hidden (0: never). `level_count` 0 with `cull_distance` 0 clears them.
+/// Sets the node's coarser levels of detail, by strictly increasing distance, the distance from
+/// which it is hidden (0: never) and the hysteresis fraction, 0 to 0.5 (0.05 is the renderer's
+/// default). `level_count` 0 with `cull_distance` 0 clears them.
 ///
 /// # Safety
 ///
@@ -203,10 +204,14 @@ pub unsafe extern "C" fn w3d_node_set_lod(
     levels: *const W3DLodLevel,
     level_count: u32,
     cull_distance: f32,
+    hysteresis: f32,
 ) -> W3DStatus {
     guard(|| {
         engine_handle(engine)?;
         nonzero(node, "node")?;
+        if !(0.0..=0.5).contains(&hysteresis) {
+            return Err(invalid(format!("a hysteresis of {hysteresis} (0 to 0.5)")));
+        }
         if level_count > MAX_LOD_LEVELS {
             return Err(invalid(format!(
                 "{level_count} levels of detail (at most {MAX_LOD_LEVELS})"
@@ -225,7 +230,7 @@ pub unsafe extern "C" fn w3d_node_set_lod(
                 .iter()
                 .map(|level| LodLevelSpec::new(MeshId::from_raw(level.mesh), level.distance))
                 .collect();
-            let lod = LodSpec::new(levels);
+            let lod = LodSpec::new(levels).with_hysteresis(hysteresis);
             Some(if cull_distance == 0.0 {
                 lod
             } else {

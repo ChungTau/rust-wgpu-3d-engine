@@ -210,6 +210,18 @@ struct SelfTest {
                                        off: { try scene.setBobberDetail(.full) },
                                        inactive: { $0.nodesLODCulled == 0 })
             }
+            try await step("lod-bias") {
+                // With the coarse level set, a huge bias divides the camera's distance below the
+                // level's, so the sphere stays at full detail; bias 1 brings the coarse level back.
+                try scene.setBobberDetail(.coarse)
+                let details = try await checkFeature("lod-bias", engine,
+                                                     on: { try engine.setLODBias(1e6) },
+                                                     active: { $0.nodesLODReduced == 0 },
+                                                     off: { try engine.setLODBias(1) },
+                                                     inactive: { $0.nodesLODReduced > 0 })
+                try scene.setBobberDetail(.full)
+                return details
+            }
             try await step("occlusion-culling") {
                 try await checkFeature("occlusion-culling", engine,
                                        on: { try engine.setRenderFeatures(.occlusionCulling) },

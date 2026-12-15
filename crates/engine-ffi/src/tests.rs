@@ -479,40 +479,66 @@ fn every_entry_point_checks_ownership_input_and_thread() {
         };
         let levels = [level(mesh, 5.0), level(mesh, 10.0)];
         expect(
-            w3d_node_set_lod(a, node, levels.as_ptr(), 2, 20.0),
+            w3d_node_set_lod(a, node, levels.as_ptr(), 2, 20.0, 0.05),
             W3D_STATUS_OK,
         );
-        expect(w3d_node_set_lod(a, node, null(), 0, 3.0), W3D_STATUS_OK);
-        expect(w3d_node_set_lod(a, node, null(), 0, 0.0), W3D_STATUS_OK);
+        expect(
+            w3d_node_set_lod(a, node, null(), 0, 3.0, 0.05),
+            W3D_STATUS_OK,
+        );
+        expect(
+            w3d_node_set_lod(a, node, null(), 0, 0.0, 0.05),
+            W3D_STATUS_OK,
+        );
         let unordered = [level(mesh, 10.0), level(mesh, 5.0)];
         expect(
-            w3d_node_set_lod(a, node, unordered.as_ptr(), 2, 0.0),
+            w3d_node_set_lod(a, node, unordered.as_ptr(), 2, 0.0, 0.05),
             W3D_STATUS_INVALID_ARGUMENT,
         );
         for cull in [10.0, -1.0, f32::NAN] {
             expect(
-                w3d_node_set_lod(a, node, levels.as_ptr(), 2, cull),
+                w3d_node_set_lod(a, node, levels.as_ptr(), 2, cull, 0.05),
                 W3D_STATUS_INVALID_ARGUMENT,
             );
         }
         expect(
-            w3d_node_set_lod(a, node, null(), 1, 0.0),
+            w3d_node_set_lod(a, node, null(), 1, 0.0, 0.05),
             W3D_STATUS_INVALID_ARGUMENT,
         );
         let many = [level(mesh, 1.0); 65];
         expect(
-            w3d_node_set_lod(a, node, many.as_ptr(), 65, 0.0),
+            w3d_node_set_lod(a, node, many.as_ptr(), 65, 0.0, 0.05),
             W3D_STATUS_INVALID_ARGUMENT,
         );
         let foreign = [level(other_mesh, 5.0)];
         expect(
-            w3d_node_set_lod(a, node, foreign.as_ptr(), 1, 0.0),
+            w3d_node_set_lod(a, node, foreign.as_ptr(), 1, 0.0, 0.05),
             W3D_STATUS_INVALID_HANDLE,
         );
         expect(
-            w3d_node_set_lod(a, 0, levels.as_ptr(), 2, 0.0),
+            w3d_node_set_lod(a, 0, levels.as_ptr(), 2, 0.0, 0.05),
             W3D_STATUS_INVALID_HANDLE,
         );
+        // Hysteresis: 0 to 0.5, refused rather than clamped.
+        for hysteresis in [0.0, 0.5] {
+            expect(
+                w3d_node_set_lod(a, node, levels.as_ptr(), 2, 0.0, hysteresis),
+                W3D_STATUS_OK,
+            );
+        }
+        for hysteresis in [-0.01, 0.51, f32::NAN] {
+            expect(
+                w3d_node_set_lod(a, node, levels.as_ptr(), 2, 0.0, hysteresis),
+                W3D_STATUS_INVALID_ARGUMENT,
+            );
+        }
+        // Level-of-detail bias: positive and finite.
+        expect(w3d_scene_set_lod_bias(a, 2.0), W3D_STATUS_OK);
+        expect(w3d_scene_set_lod_bias(a, 1.0), W3D_STATUS_OK);
+        for bias in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            expect(w3d_scene_set_lod_bias(a, bias), W3D_STATUS_INVALID_ARGUMENT);
+        }
+        expect(w3d_scene_set_lod_bias(0, 1.0), W3D_STATUS_INVALID_HANDLE);
 
         // Camera: projections are checked; screen-space calls need a tick's view size.
         expect(

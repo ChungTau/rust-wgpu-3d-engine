@@ -143,6 +143,14 @@ final class HostLifecycleTests: XCTestCase {
         #elseif os(macOS) && arch(arm64)
         XCTAssertGreaterThan(on.transparencyDrawCalls, 0, "\(on)")
         #endif
+        // A huge bias divides the camera's distance below the level's: full detail again.
+        try engine.setLODBias(1e6)
+        let unbiased = try pump(timeout: 5) {
+            _ = try engine.tick(layer: layer, view: shown)
+            return engine.renderStats.nodesLODReduced == 0
+        }
+        XCTAssertTrue(unbiased, "\(engine.renderStats)")
+        try engine.setLODBias(1)
         try engine.setLevelsOfDetail([], cullDistance: 0.01, of: node)
         let culled = try pump(timeout: 5) {
             _ = try engine.tick(layer: layer, view: shown)

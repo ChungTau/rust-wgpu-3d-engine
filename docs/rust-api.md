@@ -439,11 +439,14 @@ client.set_render_settings(RenderSettings {
     ..RenderSettings::default()
 })?;
 client.set_ambient_occlusion(Some(AmbientOcclusion::default()))?;
-let lod = LodSpec::new(vec![LodLevelSpec::new(low_mesh, 30.0)]).with_cull_distance(120.0);
+let lod = LodSpec::new(vec![LodLevelSpec::new(low_mesh, 30.0)])
+    .with_cull_distance(120.0)
+    .with_hysteresis(0.1);
 client.set_node_lod(node, Some(lod))?;
+client.set_lod_bias(0.5)?; // coarser levels at half the distance, for a slower device
 ```
 
-`set_render_settings` replaces the whole `RenderSettings` (the client does not keep them), so pass every field you want, sample count and depth format included. `LodSpec` describes a `Lod` with the client's `MeshId`s; the client checks the meshes and the distances before it sends anything and refuses them with `ClientError::InvalidArgument` or `InvalidHandle`, as `set_ambient_occlusion` does for an out-of-range value. `SceneStats` (from `client.stats()`) has the counters of the most recent frame: `prepass_draw_calls`, `ambient_occlusion_passes`, `nodes_lod_reduced`, `nodes_lod_culled`, `occlusion_culled_draws`, `occlusion_tested_instances`, `local_lights`, `light_tiles` and `transparency_draw_calls`. The host has no local lights yet, so `local_lights` is 0 and tiled lighting has only the directional and ambient light to shade with; `light_tiles` still counts its tiles. The C ABI and Swift wrap the same calls: see [Swift and C integration](swift-integration.md#scene-api-tour).
+`set_render_settings` replaces the whole `RenderSettings` (the client does not keep them), so pass every field you want, sample count and depth format included. `LodSpec` describes a `Lod` with the client's `MeshId`s; the client checks the meshes and the distances before it sends anything and refuses them with `ClientError::InvalidArgument` or `InvalidHandle`, as `set_ambient_occlusion` does for an out-of-range value and `set_lod_bias` for a bias that is not positive and finite. `SceneStats` (from `client.stats()`) has the counters of the most recent frame: `prepass_draw_calls`, `ambient_occlusion_passes`, `nodes_lod_reduced`, `nodes_lod_culled`, `occlusion_culled_draws`, `occlusion_tested_instances`, `local_lights`, `light_tiles` and `transparency_draw_calls`. The host has no local lights yet, so `local_lights` is 0 and tiled lighting has only the directional and ambient light to shade with; `light_tiles` still counts its tiles. The C ABI and Swift wrap the same calls: see [Swift and C integration](swift-integration.md#scene-api-tour).
 
 ## Render modes and frame scheduling
 

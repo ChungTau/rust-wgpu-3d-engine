@@ -429,7 +429,7 @@ fn passes_step(app: &mut App, engine: W3DEngine, target: W3DNode, coarse: W3DMes
         reserved: 0,
     }];
     // SAFETY: one level.
-    ok(unsafe { w3d_node_set_lod(engine, target, levels.as_ptr(), 1, 0.0) });
+    ok(unsafe { w3d_node_set_lod(engine, target, levels.as_ptr(), 1, 0.0, 0.05) });
     ok(w3d_scene_set_ambient_occlusion(engine, 0.5, 1.0, 0.02));
     ok(w3d_engine_set_render_features(
         engine,
@@ -458,8 +458,20 @@ fn passes_step(app: &mut App, engine: W3DEngine, target: W3DNode, coarse: W3DMes
     }
     assert_eq!(app.poll_error(), None);
 
+    // A large level-of-detail bias divides the camera's distance below the level's 0.01, so the
+    // node draws its own mesh again; bias 1 brings the coarser level back.
+    ok(w3d_scene_set_lod_bias(engine, 1.0e6));
+    let before = status().presented;
+    app.until("the biased level", |_, s| s.presented >= before + 5);
+    let biased = app.render_stats();
+    assert_eq!(biased.nodes_lod_reduced, 0, "{biased:?}");
+    ok(w3d_scene_set_lod_bias(engine, 1.0));
+    let before = status().presented;
+    app.until("the unbiased level", |_, s| s.presented >= before + 5);
+    assert_eq!(app.render_stats().nodes_lod_reduced, 1);
+
     // SAFETY: no levels.
-    ok(unsafe { w3d_node_set_lod(engine, target, std::ptr::null(), 0, 0.0) });
+    ok(unsafe { w3d_node_set_lod(engine, target, std::ptr::null(), 0, 0.0, 0.05) });
     ok(w3d_scene_set_ambient_occlusion(engine, 0.0, 0.0, 0.0));
     ok(w3d_engine_set_render_features(engine, 0));
     ok(w3d_node_destroy(engine, pane));

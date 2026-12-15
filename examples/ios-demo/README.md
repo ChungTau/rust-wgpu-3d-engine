@@ -105,7 +105,9 @@ nothing may run before the close, so their `before` snapshot is the latest one t
    non-zero and 30 more frames are presented, turn it off and wait until the counter is 0 again,
    with no render error queued meanwhile: the depth prepass (`prepassDrawCalls`), ambient
    occlusion (`ambientOcclusionPasses` = 2), a coarser level of detail for the blue sphere
-   (`nodesLODReduced`), a cull distance that hides it (`nodesLODCulled`), occlusion culling
+   (`nodesLODReduced`), a cull distance that hides it (`nodesLODCulled`), a level-of-detail bias
+   of 10^6 that keeps the coarse level away (`nodesLODReduced` 0, then non-zero again at bias
+   1), occlusion culling
    (`occlusionCulledDraws` and `occlusionTestedInstances`), tiled lighting (`lightTiles`) and
    order-independent transparency with the translucent pane shown (`transparencyDrawCalls`).
    The last needs an Apple GPU's framebuffer fetch and is skipped on the simulator

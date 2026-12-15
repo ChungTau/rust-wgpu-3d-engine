@@ -92,7 +92,22 @@ final class EngineTests: XCTestCase {
         try engine.setLevelsOfDetail([LevelOfDetail(mesh: coarse, distance: 10)],
                                      cullDistance: 50, of: node)
         try engine.setLevelsOfDetail([], cullDistance: 5, of: node)
+        try engine.setLevelsOfDetail([LevelOfDetail(mesh: coarse, distance: 10)], hysteresis: 0,
+                                     of: node)
+        try engine.setLevelsOfDetail([LevelOfDetail(mesh: coarse, distance: 10)], hysteresis: 0.5,
+                                     of: node)
         try engine.clearLevelsOfDetail(of: node)
+        for hysteresis: Float in [-0.01, 0.51, .nan] {
+            assertEngineError(.invalidArgument) {
+                try engine.setLevelsOfDetail([LevelOfDetail(mesh: coarse, distance: 10)],
+                                             hysteresis: hysteresis, of: node)
+            }
+        }
+        try engine.setLODBias(2)
+        try engine.setLODBias(1)
+        for bias: Float in [0, -1, .nan, .infinity] {
+            assertEngineError(.invalidArgument) { try engine.setLODBias(bias) }
+        }
         assertEngineError(.invalidArgument) {
             try engine.setLevelsOfDetail([LevelOfDetail(mesh: coarse, distance: 10),
                                           LevelOfDetail(mesh: coarse, distance: 5)], of: node)

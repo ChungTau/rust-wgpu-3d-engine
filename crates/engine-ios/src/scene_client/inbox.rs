@@ -399,6 +399,10 @@ impl SceneInbox {
                 self.scene.set_ambient_occlusion(occlusion);
                 Ok(())
             }
+            SceneCommand::SetLodBias(bias) => {
+                self.scene.set_lod_bias(bias);
+                Ok(())
+            }
             SceneCommand::SetRenderSettings(settings) => {
                 self.settings = Some(settings);
                 Ok(())
