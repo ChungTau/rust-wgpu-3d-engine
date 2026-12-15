@@ -532,3 +532,88 @@ fn a_shader_in_a_reused_slot_does_not_revive_the_old_material() {
     assert_px(&image, 32, 32, [0, 0, 0], 1);
     assert_eq!(stats.nodes_skipped, 1);
 }
+
+/// A scene with one unlit quad of `color` in front of an orthographic camera.
+fn quad_scene(color: Color) -> Scene {
+    let mut scene = Scene::new();
+    scene.set_camera(ortho_camera());
+    scene.set_clear_color(Color::BLACK);
+    let mesh = scene.add_mesh(primitives::quad(Vec2::ONE)).expect("mesh");
+    let material = scene
+        .add_material(Material::unlit(color))
+        .expect("material");
+    scene.add_node(Node::new(mesh, material));
+    scene
+}
+
+#[test]
+fn replacing_the_scene_draws_the_new_one() {
+    let Some(mut engine) = engine(64, 64) else {
+        return;
+    };
+    *engine.scene_mut() = quad_scene(Color::RED);
+    assert!(matches!(
+        engine.render_frame(ms(0)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    assert_px(
+        &engine.read_headless_pixels().expect("readback"),
+        32,
+        32,
+        [255, 0, 0],
+        1,
+    );
+    assert!(!engine.needs_frame());
+
+    // The same construction: equal revisions, slots and generations.
+    let green = quad_scene(Color::GREEN);
+    assert_eq!(green.revision(), engine.scene().revision());
+    *engine.scene_mut() = green;
+    assert!(engine.needs_frame(), "another scene needs a frame");
+    assert!(matches!(
+        engine.render_frame(ms(16)),
+        Ok(FrameOutcome::Rendered(_))
+    ));
+    assert_px(
+        &engine.read_headless_pixels().expect("readback"),
+        32,
+        32,
+        [0, 255, 0],
+        1,
+    );
+    // Also through `render_to_image`, which always renders.
+    *engine.scene_mut() = quad_scene(Color::BLUE);
+    assert_px(&render(&mut engine), 32, 32, [0, 0, 255], 1);
+    assert!(engine.take_errors().is_empty());
+}
+
+#[test]
+fn two_scenes_through_one_renderer_in_turn() {
+    let Some(context) = context() else { return };
+    let device = context.device();
+    let mut renderer = Renderer::new(device, RenderSettings::default());
+    let target =
+        OffscreenTarget::new(device, 64, 64, wgpu::TextureFormat::Rgba8UnormSrgb).expect("target");
+    let mut uploads = UploadQueue::new();
+    let mut scenes = [quad_scene(Color::RED), quad_scene(Color::GREEN)];
+    for (which, rgb) in [(0, [255, 0, 0]), (1, [0, 255, 0]), (0, [255, 0, 0])] {
+        let scene = &mut scenes[which];
+        let frame = renderer
+            .encode_frame(
+                device,
+                scene,
+                &target.frame_target(),
+                &mut NoHooks,
+                &mut uploads,
+            )
+            .expect("encode");
+        uploads.flush(context.queue());
+        context.queue().submit(frame.commands);
+        let image = target
+            .read_pixels(device, context.queue())
+            .expect("readback");
+        assert_px(&image, 32, 32, rgb, 1);
+    }
+    assert!(renderer.take_errors().is_empty());
+    assert!(context.errors().take().is_empty());
+}

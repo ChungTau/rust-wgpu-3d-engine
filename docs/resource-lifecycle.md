@@ -39,6 +39,8 @@ The scene keeps the CPU copy of every mesh, texture and storage buffer. The rend
 
 Mirrors of removed resources are dropped when the scene reports a removal. The mirror tables are bounded by the scene's slot high-water marks and do not grow under create/destroy churn (`Renderer::resource_counts().mirror_slots`).
 
+A renderer mirrors one scene at a time. Revisions, slots and generations are per scene, so encoding a different `Scene` (for example after `*engine.scene_mut() = other`) drops every mirror and cached pipeline and re-creates them from the new scene's CPU copies; switching back does the same. A scene whose CPU copies were released (`ResourceRetention::ReleaseAfterUpload`) cannot be re-created this way: its resources are reported as `RenderError::ResourceUnavailable` and skipped.
+
 Textures generate their mip chain on the CPU inside `Scene::add_texture`, on the calling thread. Shaders are validated and reflected inside `Scene::add_shader`, also on the calling thread, so errors surface at the call and the validated result can be moved to another thread (`ValidatedShader`, `Scene::add_validated_shader`).
 
 ### Retention

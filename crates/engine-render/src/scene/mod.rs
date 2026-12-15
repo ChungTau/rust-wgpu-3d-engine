@@ -17,6 +17,8 @@ mod nodes;
 mod shaders;
 mod textures;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use engine_core::{AmbientLight, Camera, Color, DirectionalLight};
 
 #[cfg(doc)]
@@ -89,7 +91,13 @@ pub struct Scene {
     pub(crate) resource_revision: u64,
     /// Bumped whenever any resource is removed.
     pub(crate) removal_epoch: u64,
+    /// Process-wide identity of this scene, so that a renderer can tell it
+    /// from another scene with equal revisions and handles.
+    id: u64,
 }
+
+/// The id of the next [`Scene`]; 0 is never used.
+static NEXT_SCENE_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Default for Scene {
     fn default() -> Self {
@@ -153,7 +161,15 @@ impl Scene {
             revision: 1,
             resource_revision: 1,
             removal_epoch: 0,
+            id: NEXT_SCENE_ID.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    /// The scene's process-wide identity: revisions, slots and generations
+    /// are per scene, so a renderer compares this before them.
+    #[inline]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// A monotonically increasing counter bumped by every change (see

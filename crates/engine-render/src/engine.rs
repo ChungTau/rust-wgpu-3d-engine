@@ -113,7 +113,7 @@ pub struct Engine {
     hooks: Box<dyn FrameHooks>,
     config: EngineConfig,
     submissions: u64,
-    rendered_revision: Option<u64>,
+    rendered_revision: Option<(u64, u64)>,
     /// Scene time in seconds.
     time: f64,
     /// The target [`Engine::render_to_image`] renders into, kept for reuse.
@@ -305,8 +305,14 @@ impl Engine {
     /// a scene changed since the last rendered frame. Event-driven hosts
     /// use this to decide whether to schedule a redraw at all.
     pub fn needs_frame(&self) -> bool {
-        let scene_changed = self.rendered_revision != Some(self.scene.revision());
+        let scene_changed = self.rendered_revision != Some(self.scene_stamp());
         !self.scheduler.is_paused() && (self.scheduler.needs_frame() || scene_changed)
+    }
+
+    /// `(scene id, revision)`: what [`Engine::render_frame`] compares to
+    /// know whether the scene changed, also when it was replaced by another.
+    fn scene_stamp(&self) -> (u64, u64) {
+        (self.scene.id(), self.scene.revision())
     }
 
     /// The surface, if presenting to a window.
@@ -428,7 +434,7 @@ impl Engine {
         if self.context.is_device_lost() {
             return Err(RenderError::DeviceLost);
         }
-        if self.rendered_revision != Some(self.scene.revision()) {
+        if self.rendered_revision != Some(self.scene_stamp()) {
             self.scheduler.request_frame();
         }
         match self.scheduler.should_render(now) {
@@ -446,7 +452,7 @@ impl Engine {
         match result {
             Ok(FrameOutcome::Rendered(_)) => {
                 self.scheduler.frame_rendered(now);
-                self.rendered_revision = Some(self.scene.revision());
+                self.rendered_revision = Some(self.scene_stamp());
             }
             _ => self.scheduler.frame_skipped(),
         }
