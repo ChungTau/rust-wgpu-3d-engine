@@ -28,7 +28,7 @@ pub(super) const NOWHERE: [&str; 10] = [
 ];
 
 /// Allowed only in the queue module.
-pub(super) const IN_THE_QUEUE_MODULE: [&str; 20] = [
+pub(super) const IN_THE_QUEUE_MODULE: [&str; 21] = [
     ".submit(",
     ".present(",
     ".poll(",
@@ -49,6 +49,8 @@ pub(super) const IN_THE_QUEUE_MODULE: [&str; 20] = [
     "get_mapped_range",
     ".unmap(",
     "queue.on_",
+    // The upload sink's raw queue (deprecated): its writes go through the sink's own methods.
+    "sink.queue(",
 ];
 
 /// The raw Metal access of native stages: allowed in `native.rs` only, each exactly once. Every
@@ -298,6 +300,15 @@ fn the_scan_finds_each_of_them() {
         assert!(found.iter().any(|f| f.ends_with(word)), "{word}: {found:?}");
         assert_eq!(faults("render.rs", &with(&format!("// {word}"))), [""; 0]);
     }
+    // No host source takes the upload sink's raw queue, the standard painter included.
+    let painter = include_str!("scene_painter.rs");
+    assert_eq!(faults("scene_painter.rs", painter), [""; 0]);
+    let raw = painter.replacen("fn upload(", "fn f() { sink.queue(); }\n    fn upload(", 1);
+    assert_eq!(
+        faults("scene_painter.rs", &raw).len(),
+        1,
+        "the raw queue of the sink"
+    );
     for word in NOWHERE {
         let text = queue.replacen(END, &format!("    x{word};\n{END}"), 1);
         assert_eq!(

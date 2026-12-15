@@ -271,8 +271,8 @@ impl Painter for ScenePainter {
 
     fn upload(&mut self, sink: &UploadSink<'_>) {
         // Older writes first: a newer write to the same bytes wins.
-        let deferred = self.deferred.flush(sink.queue());
-        let staged = self.uploads.flush(sink.queue());
+        let deferred = sink.flush(&mut self.deferred);
+        let staged = sink.flush(&mut self.uploads);
         let shared = self.inbox.shared();
         shared
             .upload_bytes

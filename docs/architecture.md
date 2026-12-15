@@ -118,7 +118,7 @@ The guarantees and what an application must do in return are in [resource-lifecy
 
 ### Painters and the scene painter
 
-What the host draws comes from a `Painter` registered from any thread. It encodes each frame's command buffers (usually one; one more per side of each frame stage); the render thread submits them with one submit inside an admitted section, or drops them all. The painter's writes go through an `UploadSink` that exists only inside that section, and it never sees submit, present or poll. `ScenePainter` is the standard painter: it owns a `Scene` and a `Renderer` and draws them.
+What the host draws comes from a `Painter` registered from any thread. It encodes each frame's command buffers (usually one; one more per side of each frame stage); the render thread submits them with one submit inside an admitted section, or drops them all. The painter's writes go through an `UploadSink` that exists only inside that section (`write_buffer`, `write_texture`, and `flush` for a whole `UploadQueue`), and it never sees submit, present or poll. The sink's raw `queue()` accessor is deprecated, and the host's own sources may not call it (a source-scan test checks this). `ScenePainter` is the standard painter: it owns a `Scene` and a `Renderer` and draws them.
 
 Scenes are edited from the UI thread through a `SceneClient`. The client allocates the id of every resource itself (so a creation returns at once), validates meshes, images, materials and WGSL on the calling thread (so those errors are synchronous), and sends one command per change over an unbounded channel. The render thread applies the commands in order, a bounded number per call. Errors that can only be found there are queued for the UI thread.
 
