@@ -12,11 +12,12 @@ extension Engine {
     /// Creates a procedural mesh in the standard vertex layout.
     public func makeMesh(_ primitive: Primitive) throws -> Mesh {
         let parameters = primitive.parameters
+        let count = try uint32(parameters.count, "primitive parameters")
         var handle: W3DMesh = 0
         try mutate {
             parameters.withUnsafeBufferPointer {
-                w3d_mesh_create_primitive(rawHandle, primitive.cKind, $0.baseAddress,
-                                          UInt32($0.count), &handle)
+                w3d_mesh_create_primitive(rawHandle, primitive.cKind, $0.baseAddress, count,
+                                          &handle)
             }
         }
         return Mesh(rawValue: handle)
@@ -103,12 +104,18 @@ extension Engine {
     }
 
     /// Overwrites vertices of a `.dynamic` mesh, starting at vertex `firstVertex`. `bytes` must
-    /// be a whole number of vertices and stay inside the mesh.
+    /// be a whole number of vertices and stay inside the mesh. Throws
+    /// ``EngineError/Code-swift.enum/invalidArgument`` if `firstVertex` is negative or does not
+    /// fit in 32 bits.
     public func updateVertices(of mesh: Mesh, startingAt firstVertex: Int = 0,
                                bytes: UnsafeRawBufferPointer) throws {
+        guard let first = UInt32(exactly: firstVertex) else {
+            throw EngineError(.invalidArgument,
+                              "the first vertex \(firstVertex) is not in 0...\(UInt32.max)")
+        }
         try mutate {
-            w3d_mesh_update_vertices(rawHandle, mesh.rawValue, UInt32(clamping: firstVertex),
-                                     bytes.baseAddress, bytes.count)
+            w3d_mesh_update_vertices(rawHandle, mesh.rawValue, first, bytes.baseAddress,
+                                     bytes.count)
         }
     }
 
@@ -148,10 +155,14 @@ extension Engine {
         guard width > 0, height > 0, width <= Int(UInt32.max), height <= Int(UInt32.max) else {
             throw EngineError(.invalidData, "a texture needs a positive width and height")
         }
-        let (expected, overflow) = width.multipliedReportingOverflow(by: height * 4)
-        guard !overflow, pixels.count == expected, let base = pixels.baseAddress else {
+        // No arithmetic in the message: it is also reported when the size overflows.
+        let (texels, texelsOverflow) = width.multipliedReportingOverflow(by: height)
+        let (expected, bytesOverflow) = texels.multipliedReportingOverflow(by: 4)
+        guard !texelsOverflow, !bytesOverflow, pixels.count == expected,
+              let base = pixels.baseAddress
+        else {
             throw EngineError(.invalidData,
-                              "\(width)x\(height) RGBA8 needs \(width * height * 4) bytes, got \(pixels.count)")
+                              "\(width)x\(height) RGBA8 pixels need 4 bytes each, got \(pixels.count) bytes")
         }
         var desc = W3DTextureDesc()
         desc.pixels = base.assumingMemoryBound(to: UInt8.self)
@@ -322,7 +333,7 @@ extension Engine {
         var desc = W3DMaterialDesc()
         desc.blend = descriptor.blend.rawValue
         desc.cull = descriptor.cull.rawValue
-        desc.buffer_count = UInt32(descriptor.buffers.count)
+        desc.buffer_count = try uint32(descriptor.buffers.count, "storage buffers")
         let color = descriptor.baseColor
         desc.base_color = (color.x, color.y, color.z, color.w)
         let textures = descriptor.textures.map(\.rawValue) + [UInt64](repeating: 0, count: 4)
@@ -480,4 +491,12 @@ private func withIndices<R>(
             body(UnsafeRawPointer($0.baseAddress), $0.count, W3D_INDEX_FORMAT_UINT32)
         }
     }
+}
+
+/// `value` as a `UInt32`, or ``EngineError/Code-swift.enum/invalidArgument`` naming `what`.
+func uint32(_ value: Int, _ what: String) throws -> UInt32 {
+    guard let converted = UInt32(exactly: value) else {
+        throw EngineError(.invalidArgument, "\(value) \(what) do not fit in 32 bits")
+    }
+    return converted
 }

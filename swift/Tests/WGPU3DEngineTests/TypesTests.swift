@@ -97,6 +97,19 @@ final class TypesTests: XCTestCase {
         }
     }
 
+    func testMatrixFromTupleKeepsColumns() {
+        let tuple: (Float, Float, Float, Float, Float, Float, Float, Float,
+                    Float, Float, Float, Float, Float, Float, Float, Float) =
+            (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+        let converted = matrix(tuple)
+        for column in 0..<4 {
+            for row in 0..<4 {
+                XCTAssertEqual(converted[column][row], Float(column * 4 + row),
+                               "column \(column), row \(row)")
+            }
+        }
+    }
+
     func testPreludeComesFromTheLibrary() {
         let prelude = ShaderSource.prelude
         XCTAssertFalse(prelude.isEmpty)

@@ -123,17 +123,30 @@ public enum EngineHost {
     /// Sets the host's configuration, once per process. Optional; call it before the package
     /// reports the first phase or ticks the first engine, which configure the defaults
     /// otherwise. Throws ``EngineError/Code-swift.enum/refused`` if the host is
-    /// already configured.
+    /// already configured, and ``EngineError/Code-swift.enum/invalidArgument`` if the settle
+    /// interval is NaN or infinite.
     public static func configure(_ configuration: HostConfiguration) throws {
         var config = W3DHostConfig()
         if let interval = configuration.settleInterval {
-            config.settle_ns = UInt64(max(interval, 0) * 1e9)
+            config.settle_ns = try settleNanoseconds(interval)
         }
         config.render_mode = configuration.renderMode.cValue.rawValue
         config.immediate_size = UInt32(clamping: configuration.immediateSize)
         try check(w3d_host_configure(&config))
         configured = true
         currentRenderMode = configuration.renderMode
+    }
+
+    /// The settle interval in nanoseconds: negative is 0, 2^64 ns or more is `UInt64.max`, and
+    /// NaN or an infinity throws ``EngineError/Code-swift.enum/invalidArgument``.
+    nonisolated static func settleNanoseconds(_ interval: TimeInterval) throws -> UInt64 {
+        guard interval.isFinite else {
+            throw EngineError(.invalidArgument, "the settle interval must be finite, got \(interval)")
+        }
+        let nanoseconds = max(interval, 0) * 1e9
+        // 2^64: the first double that `UInt64(_:)` cannot represent.
+        guard nanoseconds < 18_446_744_073_709_551_616.0 else { return UInt64.max }
+        return UInt64(nanoseconds)
     }
 
     /// Configures the defaults unless the application configured the host already.
