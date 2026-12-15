@@ -196,7 +196,8 @@ impl OrbitController {
     /// keeping yaw and pitch.
     ///
     /// * Perspective: the distance is chosen so the sphere touches the
-    ///   narrower of the vertical and horizontal fields of view.
+    ///   narrower of the vertical and horizontal fields of view, and is never
+    ///   less than `near + radius`, so the sphere lies behind the near plane.
     /// * Orthographic: the projection `height` is set so the sphere fits
     ///   both vertically and horizontally, and the distance is set so the
     ///   sphere lies in front of the near plane.
@@ -218,11 +219,11 @@ impl OrbitController {
         };
         self.target = sphere.center;
         match projection {
-            Projection::Perspective { fov_y, .. } => {
+            Projection::Perspective { fov_y, near, .. } => {
                 let tan_half_v = (*fov_y * 0.5).tan();
                 let half_h = (tan_half_v * aspect).atan();
                 let half = (*fov_y * 0.5).min(half_h).clamp(1e-4, PI * 0.5 - 1e-4);
-                self.distance = radius / half.sin();
+                self.distance = (radius / half.sin()).max(near.max(0.0) + radius);
             }
             Projection::Orthographic { height, near, .. } => {
                 *height = 2.0 * radius * (1.0 / aspect).max(1.0);
@@ -511,5 +512,37 @@ mod tests {
         assert!(c.distance.is_finite() && c.distance > 0.0);
         assert_eq!(c.pitch, 0.0);
         assert_eq!(c.yaw, 0.0);
+    }
+
+    #[test]
+    fn framing_keeps_the_sphere_behind_the_near_plane() {
+        let sphere = BoundingSphere::new(Vec3::new(0.5, 0.0, -2.0), 0.1);
+        let near = 1.0;
+        let mut projection = Projection::Perspective {
+            fov_y: 45f32.to_radians(),
+            near,
+            far: 100.0,
+        };
+        let mut c = OrbitController::default();
+        c.frame_sphere(&sphere, &mut projection, 1.0);
+        assert!(
+            c.distance >= near + sphere.radius,
+            "distance {} puts the sphere in front of the near plane",
+            c.distance
+        );
+        let cam = camera_for(&c, projection);
+        for direction in [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+        ] {
+            let ndc = cam
+                .world_to_ndc(sphere.center + direction * sphere.radius, 1.0)
+                .expect("in front of the camera");
+            assert!(ndc.z >= 0.0 && ndc.z <= 1.0, "{ndc:?}");
+        }
     }
 }

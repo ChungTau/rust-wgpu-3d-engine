@@ -263,19 +263,21 @@ impl BoundingSphere {
 
     /// The sphere enclosing this sphere after an affine transform.
     ///
-    /// The radius is scaled by the largest axis scale of `matrix`, so the
-    /// result is conservative under non-uniform scale.
+    /// The radius is scaled by an upper bound of the largest stretch of
+    /// `matrix` (exact for rotations with axis scales), so the result also
+    /// contains the transformed sphere under non-uniform scale and shear.
     #[must_use]
     pub fn transformed(&self, matrix: &Mat4) -> Self {
-        let max_scale_sq = matrix
-            .x_axis
-            .truncate()
-            .length_squared()
-            .max(matrix.y_axis.truncate().length_squared())
-            .max(matrix.z_axis.truncate().length_squared());
+        // The largest stretch of the upper 3x3 `A` is the square root of the
+        // largest eigenvalue of `AᵀA`, which is at most its largest absolute
+        // row sum. For rotations with any axis scales `AᵀA` is diagonal and
+        // this is the longest column; under shear it stays an upper bound.
+        let a = Mat3::from_mat4(*matrix);
+        let gram = (a.transpose() * a).abs();
+        let max_row_sum = (gram.x_axis + gram.y_axis + gram.z_axis).max_element();
         Self {
             center: matrix.transform_point3(self.center),
-            radius: self.radius * max_scale_sq.sqrt(),
+            radius: self.radius * max_row_sum.sqrt(),
         }
     }
 
@@ -435,5 +437,60 @@ mod tests {
         let t = s.transformed(&m);
         assert_f32(t.radius, 6.0, 1e-5);
         assert_vec3(t.center, m.transform_point3(s.center), EPS);
+    }
+
+    /// A fixed-seed generator of floats in -1..1.
+    fn lcg(seed: u64) -> impl FnMut() -> f32 {
+        let mut state = seed;
+        move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        }
+    }
+
+    #[test]
+    fn a_sheared_sphere_still_contains_its_points() {
+        let mut next = lcg(0x0B0E_5EED);
+        let sphere = BoundingSphere::new(Vec3::new(0.5, -1.0, 2.0), 1.5);
+        for case in 0..50 {
+            // An arbitrary affine matrix: shear, non-uniform scale and translation.
+            let m = Mat4::from_cols(
+                Vec3::new(next(), next(), next()).extend(0.0) * 3.0,
+                Vec3::new(next(), next(), next()).extend(0.0) * 3.0,
+                Vec3::new(next(), next(), next()).extend(0.0) * 3.0,
+                Vec3::new(next(), next(), next()).extend(1.0) * 10.0,
+            );
+            let t = sphere.transformed(&m);
+            for _ in 0..1000 {
+                let direction = Vec3::new(next(), next(), next()).normalize_or(Vec3::X);
+                let p = m.transform_point3(sphere.center + direction * sphere.radius);
+                let distance = p.distance(t.center);
+                assert!(
+                    distance <= t.radius * (1.0 + 1e-5) + 1e-5,
+                    "case {case}: {distance} > {}",
+                    t.radius
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_and_scale_keep_the_tight_radius() {
+        let s = BoundingSphere::new(Vec3::new(1.0, 2.0, 3.0), 2.0);
+        for (scale, angles) in [
+            (Vec3::splat(1.0), (0.0, 0.0, 0.0)),
+            (Vec3::new(2.0, 0.5, 1.0), (0.3, 0.9, -0.4)),
+            (Vec3::new(0.25, 4.0, 3.0), (-1.2, 0.1, 2.5)),
+        ] {
+            let m = Mat4::from_scale_rotation_translation(
+                scale,
+                Quat::from_euler(glam::EulerRot::XYZ, angles.0, angles.1, angles.2),
+                Vec3::new(5.0, -1.0, 0.0),
+            );
+            let t = s.transformed(&m);
+            assert_f32(t.radius, 2.0 * scale.max_element(), 1e-4);
+        }
     }
 }

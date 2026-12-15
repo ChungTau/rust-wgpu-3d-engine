@@ -212,9 +212,12 @@ impl Camera {
     /// Projects a world-space point to normalised device coordinates
     /// (x right, y up in −1..1, z depth in 0..1 between near and far).
     ///
-    /// Returns `None` if the point is on or behind the camera plane
-    /// (clip-space `w <= 0`). Points outside the frustum but in front of the
-    /// camera still return `Some` with coordinates outside the NDC range.
+    /// Returns `None` if clip-space `w <= 0`: with a perspective projection,
+    /// a point on or behind the camera plane. Points outside the frustum but
+    /// in front of the camera still return `Some` with coordinates outside
+    /// the NDC range. With an orthographic projection `w` is always 1, so
+    /// every point projects, also one behind the camera: test `z` against
+    /// 0..1 to know whether it lies between the near and far planes.
     pub fn world_to_ndc(&self, point: Vec3, aspect: f32) -> Option<Vec3> {
         let clip = self.view_projection(aspect) * point.extend(1.0);
         if clip.w > 0.0 {
@@ -227,7 +230,9 @@ impl Camera {
     /// Projects a world-space point to screen space: `x`, `y` in pixels
     /// (origin top-left, y down) and `z` the depth in 0..1.
     ///
-    /// Returns `None` if the point is on or behind the camera plane.
+    /// Returns `None` when [`Camera::world_to_ndc`] does: with a perspective
+    /// projection, for a point on or behind the camera plane. With an
+    /// orthographic projection every point projects; test `z` against 0..1.
     pub fn world_to_screen(&self, point: Vec3, viewport: &Viewport) -> Option<Vec3> {
         self.world_to_ndc(point, viewport.aspect())
             .map(|ndc| viewport.ndc_to_screen3(ndc))
@@ -495,5 +500,22 @@ mod tests {
         assert_vec3(cam.position(), Vec3::new(0.0, 0.0, 5.0), EPS);
         let t = Transform::from_translation(Vec3::ONE);
         assert_eq!(Camera::default().with_transform(t).transform, t);
+    }
+
+    #[test]
+    fn orthographic_points_behind_the_camera_still_project() {
+        // With an orthographic projection w is always 1: a point behind the camera projects,
+        // with a depth below 0. The documented contract: test `z` against 0..1.
+        let cam = ortho();
+        let behind = cam.position() - cam.forward() * 5.0;
+        let ndc = cam
+            .world_to_ndc(behind, 1.5)
+            .expect("orthographic points always project");
+        assert!(ndc.z < 0.0, "{ndc:?}");
+        assert!(cam.world_to_screen(behind, &viewport()).is_some());
+        // A perspective camera still refuses it.
+        let cam = persp();
+        let behind = cam.position() - cam.forward() * 5.0;
+        assert_eq!(cam.world_to_ndc(behind, 1.5), None);
     }
 }
