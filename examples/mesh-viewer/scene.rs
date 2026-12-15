@@ -175,10 +175,16 @@ impl MeshViewer {
                     .and_then(|i| model.materials.get(i))
                     .cloned()
                     .unwrap_or_default();
-                let texture = desc
-                    .base_color_texture
-                    .and_then(|i| textures.get(i).copied());
-                let material = Material::from_desc(&desc, texture);
+                let texture = |index: Option<usize>| index.and_then(|i| textures.get(i).copied());
+                let material = Material::from_desc_with_textures(
+                    &desc,
+                    [
+                        texture(desc.base_color_texture),
+                        texture(desc.metallic_roughness_texture),
+                        texture(desc.normal_texture),
+                        texture(desc.occlusion_texture),
+                    ],
+                );
                 (primitive.mesh, primitive.transform, material)
             })
             .collect();

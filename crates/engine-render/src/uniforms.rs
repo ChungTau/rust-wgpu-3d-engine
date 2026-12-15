@@ -124,7 +124,8 @@ pub(crate) const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_
     15 => Float32x4,
 ];
 
-/// The parameter block of the built-in shaders (`StandardParams` in WGSL),
+/// The parameter block of the built-in unlit and standard shaders
+/// (`StandardParams` in WGSL),
 /// stored in [`Material::params`](crate::Material::params).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -149,6 +150,36 @@ impl StandardParams {
     }
 }
 
+/// [`PbrParams::flags`] bit: the material has a normal map in texture
+/// slot 2.
+pub const PBR_FLAG_NORMAL_MAP: u32 = 1;
+
+/// The parameter block of the built-in PBR shader (`PbrParams` in
+/// `shaders/pbr.wgsl`). Usually made by
+/// [`PbrMaterial`](crate::PbrMaterial).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct PbrParams {
+    /// Linear RGBA base colour.
+    pub base_color: [f32; 4],
+    /// Linear emitted colour (rgb); the fourth component is unused.
+    pub emissive: [f32; 4],
+    /// Metalness, multiplied with texture slot 1's blue channel.
+    pub metallic: f32,
+    /// Perceptual roughness, multiplied with texture slot 1's green channel.
+    pub roughness: f32,
+    /// Scale of the normal map's x and y.
+    pub normal_scale: f32,
+    /// How much texture slot 3's red channel darkens ambient light.
+    pub occlusion_strength: f32,
+    /// Alpha-test threshold; 0 disables the test.
+    pub alpha_cutoff: f32,
+    /// [`PBR_FLAG_NORMAL_MAP`] when texture slot 2 holds a normal map.
+    pub flags: u32,
+    /// Padding to the WGSL struct size.
+    pub _pad: [f32; 2],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +190,7 @@ mod tests {
         assert_eq!(size_of::<FrameGlobals>(), 288);
         assert_eq!(size_of::<InstanceRecord>(), 80);
         assert_eq!(size_of::<StandardParams>(), 32);
+        assert_eq!(size_of::<PbrParams>(), 64);
         assert_eq!(FRAME_GLOBALS_SIZE % 16, 0);
         assert_eq!(offset_of!(InstanceRecord, tint), 64);
     }

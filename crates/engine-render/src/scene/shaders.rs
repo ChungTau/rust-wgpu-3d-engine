@@ -15,15 +15,11 @@ pub(crate) struct ShaderEntry {
     pub msl_fragment: Option<Arc<str>>,
 }
 
-pub(super) fn builtin_entry(unlit: bool) -> ShaderEntry {
-    let (name, source) = if unlit {
-        ("unlit", shader::UNLIT_WGSL)
-    } else {
-        ("standard", shader::STANDARD_WGSL)
-    };
+pub(super) fn builtin_entry(builtin: shader::Builtin) -> ShaderEntry {
+    let (name, source) = (builtin.name(), builtin.source());
     // The built-in shaders are validated by unit tests; should reflection
     // ever fail, the entry still exists and the device reports the error.
-    let info = shader::builtin_info(unlit)
+    let info = shader::builtin_info(builtin)
         .cloned()
         .unwrap_or_else(|_| ShaderInfo {
             name: name.to_owned(),
@@ -112,6 +108,11 @@ mod tests {
     fn builtins_exist_and_cannot_be_removed() {
         let mut scene = Scene::new();
         assert!(scene.shader_info(ShaderHandle::UNLIT).is_some());
+        assert_eq!(scene.shader_info(ShaderHandle::PBR).unwrap().name, "pbr");
+        assert_eq!(
+            scene.remove_shader(ShaderHandle::PBR),
+            Err(SceneError::BuiltinShader)
+        );
         assert_eq!(
             scene.shader_info(ShaderHandle::STANDARD).unwrap().name,
             "standard"

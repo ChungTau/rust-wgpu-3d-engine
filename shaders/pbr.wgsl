@@ -1,0 +1,274 @@
+// Built-in "pbr" shader: metallic-roughness physically based shading from
+// one directional light plus ambient light.
+//
+//   base      = base_color x texture 0 (sRGB) x vertex colour x instance tint
+//   roughness = roughness x texture 1 green, metalness = metallic x texture 1 blue
+//   normal    = the vertex normal, perturbed by the tangent-space normal map
+//               in texture 2 when the material has one
+//   occlusion = mix(1, texture 3 red, occlusion_strength), ambient light only
+//
+// Direct light: Lambert diffuse plus a GGX microfacet specular term with a
+// height-correlated Smith visibility term and Schlick's Fresnel, scaled so
+// that a light of intensity 1 straight on a white, fully rough dielectric
+// gives about the same colour as the Lambert "standard" shader. Ambient
+// light lights the diffuse colour and, through an analytic fit of the
+// split-sum environment BRDF, the specular colour. Emission is added last.
+//
+// Tangents come from the mesh (location 4, xyz and handedness in w). A mesh
+// without them reads (0, 0, 0, 0); the tangent frame is then derived from
+// screen-space derivatives of the position and texture coordinate.
+//
+// Back faces of double-sided materials are lit with the flipped normal.
+// Fragments with alpha below `alpha_cutoff` are discarded when the cutoff
+// is greater than zero. The engine shader interface is documented in
+// `standard.wgsl`.
+
+// ---- begin engine interface (keep identical in every built-in shader) ----
+
+struct FrameGlobals {
+    // Clip-from-world.
+    view_proj: mat4x4<f32>,
+    // View-from-world.
+    view: mat4x4<f32>,
+    // World-from-clip.
+    inv_view_proj: mat4x4<f32>,
+    // xyz = camera position in world space, w = 1.
+    camera_position: vec4<f32>,
+    // x = width, y = height (pixels), z = 1 / width, w = 1 / height.
+    viewport: vec4<f32>,
+    // rgb = ambient colour x intensity (linear).
+    ambient: vec4<f32>,
+    // xyz = unit vector from surfaces towards the directional light.
+    light_direction: vec4<f32>,
+    // rgb = directional light colour x intensity (linear).
+    light_color: vec4<f32>,
+    // x = time in seconds (wraps every hour), y = 1 when the shader must
+    // encode sRGB itself (non-sRGB target), z = frame counter, w = 0.
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> frame: FrameGlobals;
+
+struct InstanceInput {
+    @location(11) model_0: vec4<f32>,
+    @location(12) model_1: vec4<f32>,
+    @location(13) model_2: vec4<f32>,
+    @location(14) model_3: vec4<f32>,
+    @location(15) tint: vec4<f32>,
+};
+
+// The instance's world-from-object matrix.
+fn instance_model(instance: InstanceInput) -> mat4x4<f32> {
+    return mat4x4<f32>(instance.model_0, instance.model_1, instance.model_2, instance.model_3);
+}
+
+// Normal matrix (cofactor of the upper 3x3), correct for non-uniform scale
+// and mirroring. Normalise the transformed normal afterwards.
+fn normal_matrix(model: mat4x4<f32>) -> mat3x3<f32> {
+    let a = model[0].xyz;
+    let b = model[1].xyz;
+    let c = model[2].xyz;
+    let det_sign = select(1.0, -1.0, dot(a, cross(b, c)) < 0.0);
+    return mat3x3<f32>(cross(b, c), cross(c, a), cross(a, b)) * det_sign;
+}
+
+// Normalises `n`, falling back to +Z for degenerate vectors.
+fn safe_normalize(n: vec3<f32>) -> vec3<f32> {
+    let len = length(n);
+    return select(vec3<f32>(0.0, 0.0, 1.0), n / len, len > 1e-8);
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let low = x * 12.92;
+    let high = 1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(high, low, x <= vec3<f32>(0.0031308));
+}
+
+// Converts a linear colour to what the render target expects: unchanged for
+// sRGB targets (the hardware encodes), sRGB-encoded otherwise.
+fn encode_output(color: vec4<f32>) -> vec4<f32> {
+    if frame.params.y > 0.5 {
+        return vec4<f32>(linear_to_srgb(color.rgb), color.a);
+    }
+    return color;
+}
+
+// ---- end engine interface ----
+
+// ---- material ----
+
+const PI: f32 = 3.14159265358979;
+
+// `PbrParams::flags`: the material has a normal map in texture 2.
+const FLAG_NORMAL_MAP: u32 = 1u;
+
+struct PbrParams {
+    // Linear RGBA base colour.
+    base_color: vec4<f32>,
+    // Linear emitted colour (rgb), w unused.
+    emissive: vec4<f32>,
+    metallic: f32,
+    // Perceptual roughness, 0..1.
+    roughness: f32,
+    // Scale of the normal map's x and y.
+    normal_scale: f32,
+    occlusion_strength: f32,
+    // Alpha-test threshold; 0 disables the test.
+    alpha_cutoff: f32,
+    flags: u32,
+    _pad0: f32,
+    _pad1: f32,
+};
+
+@group(1) @binding(0) var<uniform> material: PbrParams;
+@group(1) @binding(1) var base_texture: texture_2d<f32>;
+@group(1) @binding(2) var base_sampler: sampler;
+@group(1) @binding(3) var metallic_roughness_texture: texture_2d<f32>;
+@group(1) @binding(4) var metallic_roughness_sampler: sampler;
+@group(1) @binding(5) var normal_texture: texture_2d<f32>;
+@group(1) @binding(6) var normal_sampler: sampler;
+@group(1) @binding(7) var occlusion_texture: texture_2d<f32>;
+@group(1) @binding(8) var occlusion_sampler: sampler;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+    @location(4) tangent: vec4<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_position: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+    // xyz = world tangent, w = bitangent sign (0 without mesh tangents).
+    @location(4) world_tangent: vec4<f32>,
+};
+
+@vertex
+fn vs_main(vertex: VertexInput, instance: InstanceInput) -> VertexOutput {
+    let model = instance_model(instance);
+    let world = model * vec4<f32>(vertex.position, 1.0);
+    var out: VertexOutput;
+    out.clip_position = frame.view_proj * world;
+    out.world_position = world.xyz;
+    out.world_normal = normal_matrix(model) * vertex.normal;
+    // Tangents transform with the model matrix; a mirroring transform flips
+    // the bitangent.
+    let mirrored = dot(model[0].xyz, cross(model[1].xyz, model[2].xyz)) < 0.0;
+    let sign = select(vertex.tangent.w, -vertex.tangent.w, mirrored);
+    out.world_tangent = vec4<f32>((model * vec4<f32>(vertex.tangent.xyz, 0.0)).xyz, sign);
+    out.uv = vertex.uv;
+    out.color = vertex.color * instance.tint;
+    return out;
+}
+
+// GGX / Trowbridge-Reitz normal distribution; `a` = roughness squared.
+fn distribution_ggx(n_dot_h: f32, a: f32) -> f32 {
+    let a2 = a * a;
+    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+
+// Height-correlated Smith visibility term (includes the 1 / (4 NdotL NdotV)
+// of the microfacet BRDF).
+fn visibility_smith(n_dot_v: f32, n_dot_l: f32, a: f32) -> f32 {
+    let a2 = a * a;
+    let gv = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
+    let gl = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
+    return 0.5 / max(gv + gl, 1e-5);
+}
+
+fn fresnel_schlick(f0: vec3<f32>, v_dot_h: f32) -> vec3<f32> {
+    let f = pow(1.0 - v_dot_h, 5.0);
+    return f0 + (vec3<f32>(1.0) - f0) * f;
+}
+
+// Analytic fit of the split-sum environment BRDF for ambient specular light
+// (Brian Karis, "Physically Based Shading on Mobile", 2014).
+fn environment_brdf(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = roughness * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + vec3<f32>(ab.y);
+}
+
+// The shading normal: the vertex normal, perturbed by the normal map.
+fn shading_normal(in: VertexOutput, geometric: vec3<f32>, flip: f32) -> vec3<f32> {
+    if (material.flags & FLAG_NORMAL_MAP) == 0u {
+        return geometric;
+    }
+    var t = in.world_tangent.xyz * flip;
+    var bitangent_sign = in.world_tangent.w;
+    if dot(t, t) < 1e-12 || bitangent_sign == 0.0 {
+        // No mesh tangents: derive the frame from screen-space derivatives.
+        let dp1 = dpdx(in.world_position);
+        let dp2 = dpdy(in.world_position);
+        let duv1 = dpdx(in.uv);
+        let duv2 = dpdy(in.uv);
+        let dp2_perp = cross(dp2, geometric);
+        let dp1_perp = cross(geometric, dp1);
+        // The formula assumes the screen-space derivatives span a frame
+        // with the same orientation as the surface normal; WGSL's `dpdy`
+        // points down the screen, so the sign of their determinant fixes up
+        // both vectors.
+        let orientation = select(1.0, -1.0, dot(cross(dp1, dp2), geometric) < 0.0);
+        t = (dp2_perp * duv1.x + dp1_perp * duv2.x) * orientation;
+        let b = (dp2_perp * duv1.y + dp1_perp * duv2.y) * orientation;
+        bitangent_sign = select(1.0, -1.0, dot(cross(geometric, t), b) < 0.0);
+    }
+    t = t - geometric * dot(geometric, t);
+    if dot(t, t) < 1e-12 {
+        return geometric;
+    }
+    t = normalize(t);
+    let b = cross(geometric, t) * bitangent_sign;
+    var m = textureSample(normal_texture, normal_sampler, in.uv).xyz * 2.0 - vec3<f32>(1.0);
+    m = vec3<f32>(m.xy * material.normal_scale, m.z);
+    return safe_normalize(t * m.x + b * m.y + geometric * m.z);
+}
+
+@fragment
+fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    let texel = textureSample(base_texture, base_sampler, in.uv);
+    let base = material.base_color * texel * in.color;
+    if material.alpha_cutoff > 0.0 && base.a < material.alpha_cutoff {
+        discard;
+    }
+    let mr = textureSample(metallic_roughness_texture, metallic_roughness_sampler, in.uv);
+    let occlusion_texel = textureSample(occlusion_texture, occlusion_sampler, in.uv).r;
+    let metallic = clamp(material.metallic * mr.b, 0.0, 1.0);
+    let roughness = clamp(material.roughness * mr.g, 0.045, 1.0);
+    let occlusion = mix(1.0, occlusion_texel, clamp(material.occlusion_strength, 0.0, 1.0));
+
+    let flip = select(-1.0, 1.0, front_facing);
+    let geometric = safe_normalize(in.world_normal) * flip;
+    let n = shading_normal(in, geometric, flip);
+    let v = safe_normalize(frame.camera_position.xyz - in.world_position);
+    let l = frame.light_direction.xyz;
+    let h = safe_normalize(v + l);
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let n_dot_l = max(dot(n, l), 0.0);
+    let n_dot_h = max(dot(n, h), 0.0);
+    let v_dot_h = max(dot(v, h), 0.0);
+
+    let a = roughness * roughness;
+    let f0 = mix(vec3<f32>(0.04), base.rgb, metallic);
+    let diffuse_color = base.rgb * (1.0 - metallic);
+    let f = fresnel_schlick(f0, v_dot_h);
+    let specular = f * (distribution_ggx(n_dot_h, a) * visibility_smith(n_dot_v, n_dot_l, a));
+    // Lambert diffuse is diffuse_color / PI; the light's intensity is in
+    // the engine's Lambert units, so both terms are multiplied by PI.
+    let direct = (diffuse_color * (vec3<f32>(1.0) - f) + PI * specular)
+        * frame.light_color.rgb * n_dot_l;
+    let ambient = frame.ambient.rgb * occlusion
+        * (diffuse_color + environment_brdf(f0, roughness, n_dot_v));
+    let color = direct + ambient + material.emissive.rgb;
+    return encode_output(vec4<f32>(color, base.a));
+}

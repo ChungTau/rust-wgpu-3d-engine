@@ -212,9 +212,9 @@ fn resource_churn_does_not_grow_mirror_tables() {
         (counts.meshes, counts.textures, counts.materials),
         (0, 0, 0)
     );
-    // 10 meshes + 10 textures + 10 materials + 2 built-in shaders.
-    assert!(peak_slots <= 32, "mirror tables grew to {peak_slots} slots");
-    assert!(counts.mirror_slots <= 2, "{counts:?}");
+    // 10 meshes + 10 textures + 10 materials + 3 built-in shaders.
+    assert!(peak_slots <= 33, "mirror tables grew to {peak_slots} slots");
+    assert!(counts.mirror_slots <= 3, "{counts:?}");
     assert_eq!(engine.scene().mesh_count(), 0);
     assert!(engine.take_errors().is_empty());
 }

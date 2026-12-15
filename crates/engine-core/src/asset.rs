@@ -71,10 +71,32 @@ pub struct MaterialDesc {
     pub double_sided: bool,
     /// Alpha interpretation.
     pub alpha_mode: AlphaMode,
+    /// Metalness factor, 0 (dielectric) to 1 (metal), multiplied with the
+    /// blue channel of `metallic_roughness_texture`.
+    pub metallic: f32,
+    /// Perceptual roughness factor, 0 (mirror) to 1 (fully rough),
+    /// multiplied with the green channel of `metallic_roughness_texture`.
+    pub roughness: f32,
+    /// Index into [`ModelData::images`] of the metallic-roughness texture
+    /// (linear data: green = roughness, blue = metalness).
+    pub metallic_roughness_texture: Option<usize>,
+    /// Index into [`ModelData::images`] of the tangent-space normal map
+    /// (linear data).
+    pub normal_texture: Option<usize>,
+    /// Scale of the normal map's X and Y.
+    pub normal_scale: f32,
+    /// Index into [`ModelData::images`] of the ambient occlusion texture
+    /// (linear data, red channel).
+    pub occlusion_texture: Option<usize>,
+    /// How much the occlusion texture darkens ambient light, 0 to 1.
+    pub occlusion_strength: f32,
+    /// Linear emitted colour (alpha ignored).
+    pub emissive: Color,
 }
 
 impl Default for MaterialDesc {
-    /// Opaque, single-sided, untextured white.
+    /// Opaque, single-sided, untextured white; a fully rough dielectric
+    /// without emission.
     fn default() -> Self {
         Self {
             name: None,
@@ -82,6 +104,14 @@ impl Default for MaterialDesc {
             base_color_texture: None,
             double_sided: false,
             alpha_mode: AlphaMode::Opaque,
+            metallic: 0.0,
+            roughness: 1.0,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
+            occlusion_texture: None,
+            occlusion_strength: 1.0,
+            emissive: Color::BLACK,
         }
     }
 }
@@ -127,7 +157,8 @@ pub struct ModelData {
     pub primitives: Vec<ModelPrimitive>,
     /// Materials referenced by [`ModelPrimitive::material`].
     pub materials: Vec<MaterialDesc>,
-    /// Images referenced by [`MaterialDesc::base_color_texture`].
+    /// Images referenced by the materials' texture indices
+    /// ([`MaterialDesc::base_color_texture`] and the others).
     pub images: Vec<ImageData>,
 }
 
@@ -156,7 +187,13 @@ impl ModelData {
             }
         }
         for (index, material) in self.materials.iter().enumerate() {
-            if let Some(image) = material.base_color_texture {
+            let textures = [
+                material.base_color_texture,
+                material.metallic_roughness_texture,
+                material.normal_texture,
+                material.occlusion_texture,
+            ];
+            for image in textures.into_iter().flatten() {
                 if image >= self.images.len() {
                     return Err(AssetError::InvalidImageIndex {
                         material: index,

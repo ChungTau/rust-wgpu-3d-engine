@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn standard_layout_feeds_standard_shader_without_defaults() {
-        let info = builtin_info(false).unwrap();
+        let info = builtin_info(crate::shader::Builtin::Standard).unwrap();
         let plan = plan_vertex_inputs(&VertexLayout::standard(), info).unwrap();
         let locs: Vec<u32> = plan.mesh.iter().map(|a| a.shader_location).collect();
         assert_eq!(locs, vec![0, 1, 2, 3]);
@@ -437,7 +437,7 @@ mod tests {
 
     #[test]
     fn missing_attributes_get_constant_defaults() {
-        let info = builtin_info(false).unwrap();
+        let info = builtin_info(crate::shader::Builtin::Standard).unwrap();
         let position_only = VertexLayout::builder()
             .attribute(VertexSemantic::Position, VertexFormat::Float32x3)
             .build()
@@ -465,7 +465,7 @@ mod tests {
 
     #[test]
     fn unused_mesh_attributes_are_dropped_and_kinds_checked() {
-        let info = builtin_info(true).unwrap();
+        let info = builtin_info(crate::shader::Builtin::Unlit).unwrap();
         let plan = plan_vertex_inputs(&VertexLayout::standard(), info).unwrap();
         let locs: Vec<u32> = plan.mesh.iter().map(|a| a.shader_location).collect();
         assert_eq!(locs, vec![0, 2, 3], "unlit does not read normals");

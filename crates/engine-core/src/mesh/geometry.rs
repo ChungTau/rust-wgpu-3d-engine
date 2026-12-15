@@ -139,6 +139,48 @@ impl MeshData {
         self.write_attribute(VertexSemantic::Tangent, 0, &out)
     }
 
+    /// A copy of this mesh whose layout also has a `Tangent: Float32x4`
+    /// attribute (at the standard tangent location, after the existing
+    /// attributes), filled with zeros. Returns an unchanged copy if the
+    /// layout has a tangent already. Fill it with
+    /// [`MeshData::compute_tangents`] or
+    /// [`write_attribute`](MeshData::write_attribute).
+    pub fn with_tangent_attribute(&self) -> Result<MeshData, MeshError> {
+        if self.layout.find(VertexSemantic::Tangent).is_some() {
+            return Ok(self.clone());
+        }
+        let mut builder = super::VertexLayout::builder();
+        for attribute in &self.layout.attributes {
+            builder = builder.attribute_at(
+                attribute.semantic,
+                attribute.format,
+                attribute.shader_location,
+            );
+        }
+        let layout = builder
+            .attribute(VertexSemantic::Tangent, VertexFormat::Float32x4)
+            .build()?;
+        let (old, new) = (self.layout.stride as usize, layout.stride as usize);
+        let count = self.vertex_count as usize;
+        let mut data = vec![
+            0u8;
+            new.checked_mul(count)
+                .ok_or(MeshError::TooManyVertices { count })?
+        ];
+        for (src, dst) in self
+            .vertex_data
+            .chunks_exact(old)
+            .zip(data.chunks_exact_mut(new))
+        {
+            for (from, to) in self.layout.attributes.iter().zip(&layout.attributes) {
+                let size = from.format.size() as usize;
+                let (a, b) = (from.offset as usize, to.offset as usize);
+                dst[b..b + size].copy_from_slice(&src[a..a + size]);
+            }
+        }
+        MeshData::new(layout, data, self.indices.clone(), self.topology)
+    }
+
     /// Reverses the winding of every triangle (front faces become back
     /// faces). Normals are not changed. No-op for points and lines;
     /// triangle strips are not supported.
@@ -374,6 +416,68 @@ mod tests {
                 semantic: VertexSemantic::Tangent
             })
         );
+    }
+
+    #[test]
+    fn a_tangent_attribute_is_added_without_touching_the_rest() {
+        let standard = MeshBuilder::new()
+            .positions(&quad_positions())
+            .uvs(&[[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]])
+            .indices_u16(&[0, 1, 2, 0, 2, 3])
+            .build_standard()
+            .unwrap();
+        let mut mesh = standard.with_tangent_attribute().unwrap();
+        assert_eq!(mesh.vertex_count, standard.vertex_count);
+        assert_eq!(mesh.indices, standard.indices);
+        assert_eq!(mesh.layout.stride, standard.layout.stride + 16);
+        let tangent = mesh.layout.find(VertexSemantic::Tangent).unwrap();
+        assert_eq!(tangent.shader_location, crate::mesh::LOCATION_TANGENT);
+        for semantic in [
+            VertexSemantic::Position,
+            VertexSemantic::Normal,
+            VertexSemantic::TexCoord(0),
+            VertexSemantic::Color(0),
+        ] {
+            let a: Vec<[f32; 4]> = standard
+                .layout
+                .find(semantic)
+                .map(|_| read4(&standard, semantic))
+                .unwrap();
+            assert_eq!(read4(&mesh, semantic), a, "{semantic}");
+        }
+        assert!(mesh
+            .read_attribute::<[f32; 4]>(VertexSemantic::Tangent)
+            .unwrap()
+            .all(|t| t == [0.0; 4]));
+        mesh.compute_tangents().unwrap();
+        // u grows along +X on this quad.
+        for [x, y, z, w] in mesh
+            .read_attribute::<[f32; 4]>(VertexSemantic::Tangent)
+            .unwrap()
+        {
+            assert_f32(x, 1.0, EPS);
+            assert_f32(y.abs() + z.abs(), 0.0, EPS);
+            assert_eq!(w.abs(), 1.0);
+        }
+        // A mesh that has tangents is returned unchanged.
+        assert_eq!(mesh.with_tangent_attribute().unwrap(), mesh);
+    }
+
+    /// The first (up to) four floats of `semantic` in every vertex.
+    fn read4(mesh: &MeshData, semantic: VertexSemantic) -> Vec<[f32; 4]> {
+        let attribute = mesh.layout.find(semantic).unwrap();
+        let floats = attribute.format.size() as usize / 4;
+        mesh.vertex_data
+            .chunks_exact(mesh.layout.stride as usize)
+            .map(|v| {
+                let mut out = [0.0; 4];
+                for (i, slot) in out.iter_mut().enumerate().take(floats) {
+                    let at = attribute.offset as usize + i * 4;
+                    *slot = f32::from_ne_bytes([v[at], v[at + 1], v[at + 2], v[at + 3]]);
+                }
+                out
+            })
+            .collect()
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Custom rendering
 
-The engine ships two materials (unlit and Lambert-lit). Anything else is application code built on generic plumbing, with no special support in the engine:
+The engine ships three materials (unlit, Lambert-lit and metallic-roughness PBR). Anything else is application code built on generic plumbing, with no special support in the engine:
 
 | Mechanism | What it gives you |
 |---|---|

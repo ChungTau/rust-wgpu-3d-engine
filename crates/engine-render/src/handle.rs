@@ -76,8 +76,8 @@ define_handle!(
 );
 define_handle!(
     /// Refers to a shader in a [`Scene`](crate::Scene). The built-in shaders
-    /// [`ShaderHandle::UNLIT`] and [`ShaderHandle::STANDARD`] exist in every
-    /// scene.
+    /// [`ShaderHandle::UNLIT`], [`ShaderHandle::STANDARD`] and
+    /// [`ShaderHandle::PBR`] exist in every scene.
     ShaderHandle
 );
 
@@ -86,11 +86,13 @@ impl ShaderHandle {
     pub const UNLIT: ShaderHandle = ShaderHandle::from_raw_parts(0, 1);
     /// The built-in Lambert-lit shader (`shaders/standard.wgsl`).
     pub const STANDARD: ShaderHandle = ShaderHandle::from_raw_parts(1, 1);
+    /// The built-in metallic-roughness PBR shader (`shaders/pbr.wgsl`).
+    pub const PBR: ShaderHandle = ShaderHandle::from_raw_parts(2, 1);
 
     /// Returns `true` for the built-in shaders.
     #[inline]
     pub const fn is_builtin(self) -> bool {
-        self.index <= 1 && self.generation == 1
+        self.index <= 2 && self.generation == 1
     }
 }
 
@@ -263,6 +265,8 @@ mod tests {
         assert_eq!(MeshHandle::from_bits(h.to_bits()), h);
         assert_ne!(ShaderHandle::UNLIT.to_bits(), 0);
         assert!(ShaderHandle::STANDARD.is_builtin());
+        assert!(ShaderHandle::PBR.is_builtin());
+        assert!(!ShaderHandle::from_raw_parts(3, 1).is_builtin());
         assert!(!ShaderHandle::from_raw_parts(1, 2).is_builtin());
     }
 }

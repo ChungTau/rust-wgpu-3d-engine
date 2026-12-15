@@ -3,7 +3,8 @@
 use engine_core::glam::{Mat4, Quat, Vec3};
 use engine_core::{primitives, Camera, Color, ImageData, MeshData};
 use engine_render::{
-    InstanceTransform, Material, MaterialHandle, MeshHandle, Node, NodeHandle, Scene, TextureHandle,
+    InstanceTransform, Material, MaterialHandle, MeshHandle, Node, NodeHandle, PbrMaterial, Scene,
+    TextureHandle,
 };
 use examples_common::{style, ExampleError};
 
@@ -33,6 +34,28 @@ pub fn node_transform(i: usize, t: f32) -> Mat4 {
 
 /// 1 000 nodes (a 10×10×10 grid) using 3 meshes and 8 materials.
 pub fn nodes(scene: &mut Scene) -> Result<(), ExampleError> {
+    nodes_with(scene, Material::lit)
+}
+
+/// The scene of [`nodes`] with metallic-roughness PBR materials (alternately
+/// dielectric and metal, roughness from 0.2 to 0.9).
+pub fn pbr_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
+    let mut i = 0;
+    nodes_with(scene, move |color| {
+        i += 1;
+        PbrMaterial {
+            metallic: (i % 2) as f32,
+            roughness: 0.2 + 0.1 * (i % 8) as f32,
+            ..PbrMaterial::new(color)
+        }
+        .into_material()
+    })
+}
+
+fn nodes_with(
+    scene: &mut Scene,
+    mut material: impl FnMut(Color) -> Material,
+) -> Result<(), ExampleError> {
     style::apply(scene);
     let meshes = [
         scene.add_mesh(primitives::cube(0.8))?,
@@ -40,7 +63,7 @@ pub fn nodes(scene: &mut Scene) -> Result<(), ExampleError> {
         scene.add_mesh(primitives::torus(0.4, 0.15, 32, 12))?,
     ];
     let materials = (0..8)
-        .map(|i| scene.add_material(Material::lit(style::palette(i))))
+        .map(|i| scene.add_material(material(style::palette(i))))
         .collect::<Result<Vec<_>, _>>()?;
     for i in 0..SIDE * SIDE * SIDE {
         scene.add_node(

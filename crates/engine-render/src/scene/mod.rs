@@ -124,20 +124,15 @@ impl Scene {
     /// origin, default lights and a dark grey clear colour.
     pub fn new() -> Self {
         let mut shaders = Slots::default();
-        let unlit = shaders.insert(builtin_entry(true));
-        let standard = shaders.insert(builtin_entry(false));
+        let builtins = crate::shader::Builtin::ALL.map(|b| shaders.insert(builtin_entry(b)));
         debug_assert_eq!(
-            (unlit, standard),
-            (
-                (
-                    ShaderHandle::UNLIT.index(),
-                    ShaderHandle::UNLIT.generation()
-                ),
-                (
-                    ShaderHandle::STANDARD.index(),
-                    ShaderHandle::STANDARD.generation()
-                )
-            )
+            builtins,
+            [
+                ShaderHandle::UNLIT,
+                ShaderHandle::STANDARD,
+                ShaderHandle::PBR
+            ]
+            .map(|h| (h.index(), h.generation()))
         );
         Self {
             meshes: Slots::default(),

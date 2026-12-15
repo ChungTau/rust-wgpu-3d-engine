@@ -93,7 +93,8 @@ A `Material` is a shader, `RenderState`, a parameter block, up to four texture s
 |---|---|
 | `Material::unlit(color)`, `unlit_textured(color, texture)` | colour x texture x vertex colour x tint |
 | `Material::lit(color)`, `lit_textured(color, texture)` | Lambert: one directional light plus ambient |
-| `Material::from_desc(&MaterialDesc, texture)` | lit, from a loader's description (alpha mode, double-sided) |
+| `Material::pbr(color)`, `PbrMaterial { .. }.into_material()` | metallic-roughness PBR: one directional light plus ambient, normal, occlusion and emission ([below](#pbr-materials)) |
+| `Material::from_desc(&MaterialDesc, texture)`, `from_desc_with_textures(&MaterialDesc, [textures; 4])` | PBR, from a loader's description (factors, textures, alpha mode, double-sided) |
 | `Material::custom(shader)` | your own shader ([custom-rendering.md](custom-rendering.md)) |
 
 A colour with alpha below 1 selects `BlendMode::AlphaBlend` automatically. Builder methods adjust the state:
@@ -116,6 +117,35 @@ assert!(changed);
 ```
 
 Opaque materials create pipelines without a blend state. Blended materials (`AlphaBlend`, `Premultiplied`, `Additive`, and the experimental `Programmable`, whose shader blends itself) are drawn after all opaque draws, sorted back to front, with depth writes off. `Programmable` goes with a shader whose fragment stage is MSL that reads the target's colour; see [MSL fragment stages and programmable blending](custom-rendering.md#experimental-msl-fragment-stages-and-programmable-blending). `with_alpha_cutoff(c)` enables alpha testing on the built-in shaders. Colours are linear; `Color::from_srgb` converts from sRGB ([coordinate-systems.md](coordinate-systems.md#colour)).
+
+### PBR materials
+
+`ShaderHandle::PBR` (`shaders/pbr.wgsl`) is a metallic-roughness shader in the glTF model: a GGX specular term with a height-correlated Smith visibility term and Schlick's Fresnel plus Lambert diffuse for the directional light, and an analytic fit of the split-sum environment BRDF (Brian Karis, "Physically Based Shading on Mobile") for ambient light. Its intensity scale matches the Lambert shader: a fully rough white dielectric lit head-on looks about the same in both. `PbrMaterial` fills its parameter block (`PbrParams`, 64 bytes) and texture slots:
+
+| Slot | Texture | Read as |
+|---|---|---|
+| 0 | base colour | sRGB colour, multiplies `base_color` |
+| 1 | metallic-roughness | linear data: green multiplies `roughness`, blue `metallic` |
+| 2 | normal map | linear data, tangent space, xy scaled by `normal_scale` |
+| 3 | occlusion | linear data: red, blended in by `occlusion_strength`; darkens ambient light only |
+
+`emissive` is added after lighting (there is no emissive texture). Data textures must be uploaded as `PixelFormat::Rgba8Unorm`; the glTF loader does that for them.
+
+```rust
+use engine_render::PbrMaterial;
+
+let gold = scene.add_material(
+    PbrMaterial {
+        metallic: 1.0,
+        roughness: 0.3,
+        normal_texture: Some(normal_map),
+        ..PbrMaterial::new(Color::rgb(1.0, 0.77, 0.34))
+    }
+    .into_material(),
+)?;
+```
+
+Normal maps use the mesh's tangents (`VertexSemantic::Tangent`, `Float32x4`, handedness in `w`): `MeshData::with_tangent_attribute` adds the attribute and `MeshData::compute_tangents` fills it. Without tangents the shader derives a frame from screen-space derivatives, which is less smooth across triangles. The glTF loader reads `TANGENT` and otherwise computes tangents for primitives whose material has a normal texture. `set_material_color` and `with_alpha_cutoff` work on PBR materials too. PBR nodes are frustum culled like the other built-in shaders.
 
 `Scene::add_material` validates the material (parameter block size, slot counts, buffers vs raw bind group). References to resources are resolved at render time: a node whose material, mesh or shader is gone is skipped, and a missing texture binds the default white texture.
 

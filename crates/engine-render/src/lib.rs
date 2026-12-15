@@ -101,7 +101,7 @@ pub use handle::{
 };
 pub use hooks::{FrameContext, FrameHooks, FrameStage, FrameStages, NoHooks};
 pub use material::{
-    BlendMode, CullMode, DepthCompare, FrontFace, Material, RawBindGroup, RenderState,
+    BlendMode, CullMode, DepthCompare, FrontFace, Material, PbrMaterial, RawBindGroup, RenderState,
 };
 pub use offscreen::{padded_bytes_per_row, OffscreenTarget};
 pub use pipeline::TargetKey;
@@ -125,7 +125,8 @@ pub use texture::{
     mip_level_count, texture_format, AddressMode, FilterMode, SamplerDesc, TextureOptions,
 };
 pub use uniforms::{
-    FrameGlobals, InstanceRecord, StandardParams, FRAME_GLOBALS_SIZE, INSTANCE_STRIDE,
+    FrameGlobals, InstanceRecord, PbrParams, StandardParams, FRAME_GLOBALS_SIZE, INSTANCE_STRIDE,
+    PBR_FLAG_NORMAL_MAP,
 };
 pub use upload::{TextureRegion, UploadQueue, UploadStats};
 
@@ -135,8 +136,8 @@ pub mod prelude {
         BlendMode, BufferHandle, CullMode, Engine, EngineConfig, FrameContext, FrameHooks,
         FrameOutcome, FrameTarget, GpuConfig, GpuContext, ImmediateData, InstanceTransform,
         Material, MaterialHandle, MeshHandle, MeshUsage, Node, NodeHandle, OffscreenTarget,
-        RenderError, RenderSettings, RenderStats, Renderer, Scene, ShaderHandle, SkipReason,
-        TextureHandle, TextureOptions, ToneMapping, UploadQueue,
+        PbrMaterial, RenderError, RenderSettings, RenderStats, Renderer, Scene, ShaderHandle,
+        SkipReason, TextureHandle, TextureOptions, ToneMapping, UploadQueue,
     };
     pub use engine_core::prelude::*;
 }

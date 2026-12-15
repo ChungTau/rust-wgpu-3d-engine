@@ -18,6 +18,8 @@ use crate::uniforms::{FRAME_GLOBALS_SIZE, INSTANCE_FIRST_LOCATION};
 pub const UNLIT_WGSL: &str = include_str!("../../../shaders/unlit.wgsl");
 /// Source of the built-in Lambert-lit shader (`shaders/standard.wgsl`).
 pub const STANDARD_WGSL: &str = include_str!("../../../shaders/standard.wgsl");
+/// Source of the built-in metallic-roughness PBR shader (`shaders/pbr.wgsl`).
+pub const PBR_WGSL: &str = include_str!("../../../shaders/pbr.wgsl");
 /// WGSL prelude for custom material shaders (`shaders/prelude.wgsl`):
 /// the `FrameGlobals` uniform at `@group(0) @binding(0)`, the
 /// `InstanceInput` struct (locations 11–15) and the helpers
@@ -456,19 +458,42 @@ impl ValidatedShader {
     }
 }
 
-/// Reflection of the built-in shaders, computed once per process.
-pub(crate) fn builtin_info(unlit: bool) -> Result<&'static ShaderInfo, &'static ShaderError> {
-    static UNLIT: OnceLock<Result<ShaderInfo, ShaderError>> = OnceLock::new();
-    static STANDARD: OnceLock<Result<ShaderInfo, ShaderError>> = OnceLock::new();
-    let cell = if unlit { &UNLIT } else { &STANDARD };
-    cell.get_or_init(|| {
-        if unlit {
-            reflect_material_shader("unlit", UNLIT_WGSL)
-        } else {
-            reflect_material_shader("standard", STANDARD_WGSL)
+/// The built-in material shaders, in the order of their scene slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Builtin {
+    Unlit,
+    Standard,
+    Pbr,
+}
+
+impl Builtin {
+    /// Every built-in shader, in slot order.
+    pub(crate) const ALL: [Builtin; 3] = [Builtin::Unlit, Builtin::Standard, Builtin::Pbr];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Builtin::Unlit => "unlit",
+            Builtin::Standard => "standard",
+            Builtin::Pbr => "pbr",
         }
-    })
-    .as_ref()
+    }
+
+    pub(crate) fn source(self) -> &'static str {
+        match self {
+            Builtin::Unlit => UNLIT_WGSL,
+            Builtin::Standard => STANDARD_WGSL,
+            Builtin::Pbr => PBR_WGSL,
+        }
+    }
+}
+
+/// Reflection of the built-in shaders, computed once per process.
+pub(crate) fn builtin_info(builtin: Builtin) -> Result<&'static ShaderInfo, &'static ShaderError> {
+    static CELLS: [OnceLock<Result<ShaderInfo, ShaderError>>; 3] =
+        [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    CELLS[builtin as usize]
+        .get_or_init(|| reflect_material_shader(builtin.name(), builtin.source()))
+        .as_ref()
 }
 
 /// Removes `//` line comments and (nested) `/* */` block comments.
@@ -525,9 +550,10 @@ mod tests {
     use crate::uniforms::{FrameGlobals, InstanceRecord, StandardParams};
     use std::mem::{offset_of, size_of};
 
-    const SHIPPED: [(&str, &str); 3] = [
+    const SHIPPED: [(&str, &str); 4] = [
         ("unlit", UNLIT_WGSL),
         ("standard", STANDARD_WGSL),
+        ("pbr", PBR_WGSL),
         ("prelude", SHADER_PRELUDE),
     ];
 
@@ -536,8 +562,8 @@ mod tests {
         for (name, src) in SHIPPED {
             validate_wgsl(name, src).unwrap_or_else(|e| panic!("{e}"));
         }
-        let unlit = builtin_info(true).unwrap();
-        let standard = builtin_info(false).unwrap();
+        let unlit = builtin_info(Builtin::Unlit).unwrap();
+        let standard = builtin_info(Builtin::Standard).unwrap();
         assert_eq!(unlit.vertex_entry, "vs_main");
         assert_eq!(standard.fragment_entry.as_deref(), Some("fs_main"));
         assert_eq!(standard.params_size, Some(32));
@@ -546,6 +572,11 @@ mod tests {
         let locs: Vec<u32> = unlit.vertex_inputs.iter().map(|i| i.location).collect();
         assert_eq!(locs, vec![0, 2, 3, 11, 12, 13, 14, 15]);
         assert!(!standard.uses_group2);
+        let pbr = builtin_info(Builtin::Pbr).unwrap();
+        assert_eq!(pbr.params_size, Some(64));
+        let locs: Vec<u32> = pbr.vertex_inputs.iter().map(|i| i.location).collect();
+        assert_eq!(locs, vec![0, 1, 2, 3, 4, 11, 12, 13, 14, 15]);
+        assert!(!pbr.uses_group2);
     }
 
     #[test]
@@ -585,6 +616,7 @@ mod tests {
         let prelude = interface_section(SHADER_PRELUDE);
         assert_eq!(interface_section(UNLIT_WGSL), prelude);
         assert_eq!(interface_section(STANDARD_WGSL), prelude);
+        assert_eq!(interface_section(PBR_WGSL), prelude);
     }
 
     /// Returns `(span, [(member name, offset)])` of the named WGSL struct.
@@ -651,8 +683,35 @@ mod tests {
     }
 
     #[test]
+    fn pbr_params_mirror_the_wgsl_block() {
+        use crate::uniforms::PbrParams;
+        let module = validate_wgsl("pbr", PBR_WGSL).unwrap();
+        let (span, members) = wgsl_struct(&module, "PbrParams");
+        assert_eq!(span as usize, size_of::<PbrParams>());
+        let expected = [
+            ("base_color", offset_of!(PbrParams, base_color)),
+            ("emissive", offset_of!(PbrParams, emissive)),
+            ("metallic", offset_of!(PbrParams, metallic)),
+            ("roughness", offset_of!(PbrParams, roughness)),
+            ("normal_scale", offset_of!(PbrParams, normal_scale)),
+            (
+                "occlusion_strength",
+                offset_of!(PbrParams, occlusion_strength),
+            ),
+            ("alpha_cutoff", offset_of!(PbrParams, alpha_cutoff)),
+            ("flags", offset_of!(PbrParams, flags)),
+        ];
+        for (name, offset) in expected {
+            assert!(
+                members.contains(&(name.to_string(), offset as u32)),
+                "{name} at {offset}: {members:?}"
+            );
+        }
+    }
+
+    #[test]
     fn instance_input_mirrors_instance_record() {
-        let info = builtin_info(false).unwrap();
+        let info = builtin_info(Builtin::Standard).unwrap();
         let instance: Vec<_> = info
             .vertex_inputs
             .iter()
