@@ -64,6 +64,23 @@ pub fn pbr_lit_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
     Ok(())
 }
 
+/// The scene of [`pbr_nodes`] with two point lights and four spot lights
+/// casting shadows (the 16 layers a frame can shadow).
+pub fn pbr_shadowed_lights_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
+    pbr_nodes(scene)?;
+    for i in 0..6 {
+        let a = i as f32 * 1.05;
+        let position = Vec3::new(a.cos() * 6.0, (i as f32 - 2.5) * 2.0, a.sin() * 6.0);
+        let light = if i < 2 {
+            LocalLight::point(position, style::palette(i), 6.0)
+        } else {
+            LocalLight::spot(position, -position, style::palette(i), 12.0, 0.4, 0.7)
+        };
+        scene.add_light(light.with_range(14.0).with_shadows(true));
+    }
+    Ok(())
+}
+
 /// The scene of [`nodes`] with the default bloom.
 pub fn bloom_nodes(scene: &mut Scene) -> Result<(), ExampleError> {
     nodes(scene)?;

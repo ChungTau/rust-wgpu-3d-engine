@@ -367,6 +367,14 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
                         )
                     }
                     4 => matches!(inner, naga::TypeInner::Sampler { comparison: false }),
+                    5 => matches!(
+                        inner,
+                        naga::TypeInner::Image {
+                            dim: naga::ImageDimension::D2,
+                            arrayed: true,
+                            class: naga::ImageClass::Depth { multi: false },
+                        }
+                    ),
                     _ => false,
                 };
                 if !ok {
@@ -376,7 +384,8 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
                             "{at}: group 3 only has the shadow map (texture_depth_2d_array) at binding 0, \
                              its sampler_comparison at 1, the environment's specular cube \
                              (texture_cube<f32>) at 2, its BRDF table (texture_2d<f32>) at 3 \
-                             and their sampler at 4"
+                             and their sampler at 4, and the local lights' shadow map \
+                             (texture_depth_2d_array) at 5"
                         ),
                     ));
                 }
@@ -712,6 +721,15 @@ mod tests {
             ),
             ("environment", offset_of!(FrameGlobals, environment)),
             ("environment_sh", offset_of!(FrameGlobals, environment_sh)),
+            ("local_shadow", offset_of!(FrameGlobals, local_shadow)),
+            (
+                "local_shadow_view_proj",
+                offset_of!(FrameGlobals, local_shadow_view_proj),
+            ),
+            (
+                "local_shadow_params",
+                offset_of!(FrameGlobals, local_shadow_params),
+            ),
         ];
         for (name, src) in SHIPPED {
             let module = validate_wgsl(name, src).unwrap();

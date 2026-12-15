@@ -45,6 +45,16 @@ pub struct RenderStats {
     /// Times the environment was baked into its cube maps this frame (1
     /// after it or its texture changed, or on a new device; otherwise 0).
     pub environment_bakes: u32,
+    /// Local lights whose shadows were drawn (see
+    /// [`RenderSettings::local_shadow_map_size`](crate::RenderSettings::local_shadow_map_size)).
+    pub local_shadow_lights: u32,
+    /// Layers of the local shadow map drawn: 1 per spot light, 6 per point
+    /// light.
+    pub local_shadow_layers: u32,
+    /// Nodes drawn into the local shadow map, each counted once.
+    pub local_shadow_casters: u32,
+    /// Draw calls of all local shadow layers.
+    pub local_shadow_draw_calls: u32,
     /// Levels of the bloom chain rendered this frame (0 without bloom, see
     /// [`Scene::set_bloom`](crate::Scene::set_bloom); at most
     /// [`MAX_BLOOM_LEVELS`](crate::MAX_BLOOM_LEVELS)).

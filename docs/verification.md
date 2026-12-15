@@ -412,6 +412,57 @@ The shadow map becomes a 2D array with one layer per cascade (`ShadowSettings::c
   - The demo does not tone-map, and bloom is not exposed through the C ABI, so this run does not exercise bloom on the device.
 - **Not run:** bloom on iOS; GitHub Actions.
 
+### Point and spot light shadows (branch `feat/local-shadows`, on top of `feat/bloom`, not released)
+
+Local lights with `LocalLight::shadows` cast when `RenderSettings::local_shadow_map_size` is not 0. Their layers come from one `Depth32Float` array of at most 16 layers: one per spot light up to 60°, and six cube faces per point light or wider spot. The standard and PBR shaders apply a 3×3 percentage-closer filter per light.
+
+- **Tests:** 12 GPU tests in `gpu_local_shadows.rs` and 5 unit tests of the layer planner:
+  - Four cubes around a point light shadow the ground behind them on every side (the ±X and ±Z faces), as a ray towards the light says. Beside and in front of them the ground keeps its analytic unshadowed colour, within 2 steps.
+  - A cube above a point light and one below it (the +Y and −Y faces, read through the prelude's lookup in a custom shader) shadow exactly the expected square.
+  - Ground without occluders, under a low point light, an offset point light and a tilted spot light, matches the same frame without shadows within 1 step on every pixel, including the seams between cube faces (no acne).
+  - A spot light's occluder shadows inside the cone, with one layer.
+  - A light and its occluder both outside the camera's view still shadow the visible ground.
+  - Shadows need both the renderer setting and the light's flag, and both are off by default.
+  - The layer budget keeps the nearest lights (6 + 1 + 6 = 13 layers, the next point light left out). The planner fills exactly 16 layers and skips lights that do not fit for later ones that do. Every direction lands inside its cube face with two texels to spare for the filter.
+  - The scene's depth bias moves the lookup (100 texels detach a contact shadow), and without biases the open ground shadows itself.
+  - PBR materials receive the shadows.
+  - Directional and local shadows work in the same frame, with different casters in each map.
+  - Device recovery gives identical pixels. Map size changes (256, 0, 1024, 64) take effect while the occluder moves, so a stale map would show.
+
+  Fifteen mutations each made tests fail:
+  - the lookup always lit;
+  - the ±X faces swapped;
+  - the ±Y and ±Z faces swapped;
+  - no normal bias;
+  - no depth bias;
+  - a wider filter step;
+  - the standard shader without shadows;
+  - the PBR shader without shadows;
+  - no field-of-view padding;
+  - the budget off by one;
+  - the budget stopping at the first light that does not fit;
+  - wide spot lights with one layer;
+  - the local casters' instances read from the directional casters' offset;
+  - the `@group(3)` cache not keyed on the local map;
+  - a short far plane.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 592 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 213 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test (safety counters 0).
+- **Measurements:** a new benchmark row is "1 000 static nodes, PBR, 6 shadowed local lights (16 layers of 1024)". It ran in the verification run on a machine shared with other work, so no numbers are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.9 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 63 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - Local lights are not exposed through the C ABI. This run covers the placeholder at `@group(3)` binding 5 and the 2 848-byte frame block on the device, not local shadows themselves.
+- **Not run:** local light shadows on iOS (not exposed through the C ABI); GitHub Actions.
+
 ## Continuous integration
 
 The workflow runs on `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) pass. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.

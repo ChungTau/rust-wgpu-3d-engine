@@ -249,6 +249,19 @@ impl Renderer {
         }
 
         let shadow = self.prepare_shadows(device, scene, aspect, &mut stats);
+        let camera = scene.camera();
+        let frustum = self
+            .settings
+            .frustum_culling
+            .then(|| Frustum::from_view_projection(&camera.view_projection(aspect)));
+        let lights = lights::select(
+            scene.lights.iter().map(|(_, _, light)| light),
+            frustum.as_ref(),
+            camera.position(),
+        );
+        stats.local_lights = lights.records.len() as u32;
+        stats.local_lights_dropped = lights.dropped;
+        let local_shadow = self.prepare_local_shadows(device, scene, &lights.lights, &mut stats);
         let bake = self.prepare_environment(device, scene, uploads, &mut stats);
         let environment = scene
             .environment()
@@ -274,12 +287,13 @@ impl Renderer {
         // shadow casters'.
         let total_instances: u64 = self.draws.iter().map(|d| u64::from(d.instances)).sum();
         let main_instance_bytes = total_instances * INSTANCE_STRIDE;
-        let shadow_instances: u64 = self
-            .shadow_draws
-            .iter()
-            .map(|d| u64::from(d.instances))
-            .sum();
-        let instance_bytes = main_instance_bytes + shadow_instances * INSTANCE_STRIDE;
+        let instances_of = |draws: &[shadows::ShadowDraw]| -> u64 {
+            draws.iter().map(|d| u64::from(d.instances)).sum()
+        };
+        let shadow_instance_bytes =
+            main_instance_bytes + instances_of(&self.shadow_draws) * INSTANCE_STRIDE;
+        let instance_bytes =
+            shadow_instance_bytes + instances_of(&self.local_shadow_draws) * INSTANCE_STRIDE;
         if instance_bytes > core.instance_capacity {
             let capacity = instance_bytes.max(core.instance_capacity * 2);
             core.instances = create_buffer(
@@ -294,7 +308,8 @@ impl Renderer {
             .draws
             .iter()
             .map(|d| d.node)
-            .chain(self.shadow_draws.iter().map(|d| d.node));
+            .chain(self.shadow_draws.iter().map(|d| d.node))
+            .chain(self.local_shadow_draws.iter().map(|d| d.node));
         let nodes = &scene.nodes;
         uploads.stage_buffer_with(&core.instances, 0, instance_bytes as usize, |dst| {
             let mut offset = 0;
@@ -322,18 +337,6 @@ impl Renderer {
         })?;
 
         let encode_srgb = needs_manual_srgb(main_format);
-        let camera = scene.camera();
-        let frustum = self
-            .settings
-            .frustum_culling
-            .then(|| Frustum::from_view_projection(&camera.view_projection(aspect)));
-        let lights = lights::select(
-            scene.lights.iter().map(|(_, _, light)| light),
-            frustum.as_ref(),
-            camera.position(),
-        );
-        stats.local_lights = lights.records.len() as u32;
-        stats.local_lights_dropped = lights.dropped;
         let globals = FrameGlobals::new(&FrameGlobalsInput {
             camera: scene.camera(),
             ambient: scene.ambient(),
@@ -348,6 +351,7 @@ impl Renderer {
                 .as_ref()
                 .map(|(cascades, size)| cascades.globals(scene.shadows(), *size)),
             environment: environment_globals,
+            local_shadow: local_shadow.as_ref().map(|p| &p.globals),
         });
         uploads.stage_buffer(&core.frame_buffer, 0, bytemuck::bytes_of(&globals))?;
 
@@ -415,14 +419,30 @@ impl Renderer {
 
         let shadow_map = match (&shadow, &self.shadow_map) {
             (Some((cascades, _)), Some(map)) => {
+                let view_proj = cascades.fits.map(|fit| fit.view_proj);
                 stats.shadow_draw_calls = map.encode(
                     &mut encoder,
                     uploads,
-                    cascades,
+                    &view_proj[..cascades.count],
                     &self.shadow_draws,
                     &self.mirrors,
                     &core.instances,
-                    main_instance_bytes..instance_bytes,
+                    main_instance_bytes..shadow_instance_bytes,
+                )?;
+                Some(map)
+            }
+            _ => None,
+        };
+        let local_shadow_map = match (&local_shadow, &self.local_shadow_map) {
+            (Some(plan), Some(map)) => {
+                stats.local_shadow_draw_calls = map.encode(
+                    &mut encoder,
+                    uploads,
+                    &plan.view_proj,
+                    &self.local_shadow_draws,
+                    &self.mirrors,
+                    &core.instances,
+                    shadow_instance_bytes..instance_bytes,
                 )?;
                 Some(map)
             }
@@ -434,8 +454,9 @@ impl Renderer {
                 .as_ref()
                 .filter(|_| environment.is_some())
                 .map_or(0, |e| e.id),
+            local_shadow_map.map_or(0, |m| m.id),
         );
-        if self.group3.as_ref().is_none_or(|(s, e, _)| (*s, *e) != ids) {
+        if self.group3.as_ref().is_none_or(|(k, _)| *k != ids) {
             let (cube, flat) = &core.environment_placeholders;
             let baked = self.environment.as_ref().filter(|_| ids.1 != 0);
             let group = shadows::group3(
@@ -443,6 +464,7 @@ impl Renderer {
                 &core.shadow_layout,
                 &shadows::Group3Views {
                     shadow: shadow_map.map_or(&core.shadow_placeholder, |m| &m.view),
+                    local_shadow: local_shadow_map.map_or(&core.shadow_placeholder, |m| &m.view),
                     shadow_sampler: &core.shadow_sampler,
                     specular: baked.map_or(cube, |b| &b.specular_view),
                     brdf: match (baked, self.ibl.as_ref()) {
@@ -452,9 +474,9 @@ impl Renderer {
                     sampler: &core.environment_sampler,
                 },
             );
-            self.group3 = Some((ids.0, ids.1, group));
+            self.group3 = Some((ids, group));
         }
-        let shadow_group = self.group3.as_ref().map(|(_, _, g)| g);
+        let shadow_group = self.group3.as_ref().map(|(_, g)| g);
 
         {
             let (view, resolve_target, store) = match &self.attachments.msaa {

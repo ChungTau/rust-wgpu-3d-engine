@@ -45,6 +45,12 @@ struct FrameGlobals {
                                    // z = the specular cube's roughness-1 mip level
     environment_sh: array<vec4<f32>, 9>, // diffuse light as spherical harmonics (rgb),
                                    // before the intensity
+    local_shadow: array<vec4<f32>, MAX_LOCAL_LIGHTS>, // per local light: x = first layer
+                                   // (-1 without shadows), y = 1 for six cube faces,
+                                   // z = texel size at distance 1
+    local_shadow_view_proj: array<mat4x4<f32>, MAX_LOCAL_SHADOW_LAYERS>, // per layer
+    local_shadow_params: vec4<f32>, // x = 1/layer size, y = depth bias, z = normal bias
+                                   // (texels), w = layers in use
 };
 @group(0) @binding(0) var<uniform> frame: FrameGlobals;
 
@@ -57,6 +63,9 @@ struct FrameGlobals {
 @group(3) @binding(2) var environment_specular: texture_cube<f32>;
 @group(3) @binding(3) var environment_brdf_lut: texture_2d<f32>;
 @group(3) @binding(4) var environment_sampler: sampler;
+// The local lights' shadow map, read with `shadow_sampler`; a 1x1
+// placeholder without local shadows.
+@group(3) @binding(5) var local_shadow_map: texture_depth_2d_array;
 
 struct InstanceInput {             // vertex buffer 1, step mode instance
     @location(11) model_0: vec4<f32>,
@@ -80,6 +89,7 @@ and these helper functions:
 | `local_light_sample(i, world_position) -> LightSample` | Local light `i` seen from a surface point: `direction` (unit, towards the light) and `radiance` (colour × intensity × distance falloff × range window × spot cone). Multiply `radiance` by `max(dot(N, direction), 0)` for Lambert shading. |
 | `directional_shadow(world_position, normal) -> f32` | How much of the directional light reaches a surface point, from 0 (in shadow) to 1 (lit): a 3×3 percentage-closer filter of the cascade covering the point's view depth (blended with the next cascade near its end), looked up from the point moved along `normal` (unit, the geometric normal facing the viewer) by that cascade's normal bias. Always 1 without shadows and beyond the last cascade. Multiply the directional light by it. |
 | `shadow_cascade(c, world_position, normal) -> f32` | The same lookup in cascade `c` only; 1 outside its layer. |
+| `local_light_shadow(i, world_position, normal) -> f32` | How much of local light `i` reaches a surface point, from 0 to 1: a 3×3 percentage-closer filter of the light's layer (the cube face facing the point, for point lights), looked up from the point moved along `normal` and towards the light by the biases. Always 1 for lights without shadows. Multiply `local_light_sample(i, ..).radiance` by it. |
 | `environment_enabled() -> bool` | Whether an [environment](rust-api.md#environment-lighting-and-skybox) lights the scene. |
 | `environment_irradiance(n) -> vec3<f32>` | The environment's light reflected by a white Lambert surface with unit normal `n` (from its spherical harmonics, times the intensity): add `diffuse colour × this` to the ambient term. 0 without an environment. |
 | `environment_radiance(r, roughness) -> vec3<f32>` | The environment's radiance around direction `r`, filtered by the GGX lobe of perceptual `roughness` (0..1), times the intensity. 0 without an environment. |
@@ -171,7 +181,7 @@ The shader is validated and reflected inside `add_shader`, on the calling thread
 - uses a vertex input that is not a scalar or vector, or a location above 15, or an instance input at locations 11..=15 that is not `vec4<f32>`;
 - declares anything in `@group(0)` other than the `FrameGlobals` uniform at binding 0, or a larger block than the engine provides;
 - declares `@group(1) @binding(0)` as anything but a uniform of at most 256 bytes; odd bindings 1, 3, 5, 7 must be `texture_2d<f32>` and even bindings 2, 4, 6, 8 filtering samplers;
-- declares anything in `@group(3)` other than the shadow map (`texture_depth_2d_array`) at binding 0, its `sampler_comparison` at binding 1, the environment's specular cube (`texture_cube<f32>`) at 2, its BRDF table (`texture_2d<f32>`) at 3 and their filtering sampler at 4, as the prelude does;
+- declares anything in `@group(3)` other than the shadow map (`texture_depth_2d_array`) at binding 0, its `sampler_comparison` at binding 1, the environment's specular cube (`texture_cube<f32>`) at 2, its BRDF table (`texture_2d<f32>`) at 3, their filtering sampler at 4 and the local lights' shadow map (`texture_depth_2d_array`) at 5, as the prelude does;
 - uses a bind group above 3. Group 2 is free-form from the engine's point of view.
 
 At render time, `Material::params` must be at least as large as the block the shader declares; otherwise the material's nodes are skipped and the reason is available from `Renderer::take_errors`. `Scene::add_material` checks the CPU-side invariants (a multiple of 16 bytes, at most 256; at most four storage buffers; storage buffers and a raw bind group are mutually exclusive).
@@ -352,7 +362,7 @@ The fragment function must be called `fs_main` (`shader::MSL_FRAGMENT_ENTRY`). I
 | Material texture *i* and its sampler (`@group(1)`, bindings `1 + 2i` and `2 + 2i`) | `texture(i)`, `sampler(i)` |
 | Storage buffer *i* (`@group(2) @binding(i)`) | the next buffer slots in order, followed by wgpu's buffer-sizes buffer |
 
-Raw bind groups (`@group(2)` built by the application) take the buffer, texture and sampler slots after group 1's in binding order, each kind counted separately, counting only the bindings visible to the fragment stage. The shadow map, the environment's two textures and the two samplers (`@group(3)`, bound for every material) take the next texture and sampler slots after those, in binding order.
+Raw bind groups (`@group(2)` built by the application) take the buffer, texture and sampler slots after group 1's in binding order, each kind counted separately, counting only the bindings visible to the fragment stage. The directional shadow map, the environment's two textures, the local lights' shadow map and the two samplers (`@group(3)`, bound for every material) take the next texture and sampler slots after those, in binding order (so the local shadow map's texture slot follows the BRDF table's).
 
 - `BlendMode::Programmable` turns fixed-function blending off. The material is drawn like the other blended modes: after opaque draws, back to front, without depth writes. With the default 4x MSAA the colour read is per sample.
 - `GpuCapabilities::msl_fragment_shaders` tells whether the device has passthrough shaders on Metal. Without them a shader with an MSL fragment stage is reported once as `ShaderError::Interface` naming `GpuConfig::passthrough_shaders`, and its materials are skipped. Other backends are not supported.

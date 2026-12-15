@@ -39,6 +39,13 @@ pub struct RenderSettings {
     /// [`ShadowSettings`](crate::ShadowSettings) control the distance and
     /// biases. Typical sizes are 1024 to 4096.
     pub shadow_map_size: u32,
+    /// Size in texels of each layer of the local lights' shadow map; 0, the
+    /// default, turns their shadows off. Only lights with
+    /// [`LocalLight::shadows`](engine_core::LocalLight::shadows) cast, at
+    /// most [`MAX_LOCAL_SHADOW_LAYERS`](crate::MAX_LOCAL_SHADOW_LAYERS)
+    /// layers per frame. Clamped like `shadow_map_size`; 512 to 1024 is
+    /// typical.
+    pub local_shadow_map_size: u32,
 }
 
 impl Default for RenderSettings {
@@ -51,6 +58,7 @@ impl Default for RenderSettings {
             frustum_culling: true,
             tone_mapping: ToneMapping::None,
             shadow_map_size: 0,
+            local_shadow_map_size: 0,
         }
     }
 }
@@ -67,5 +75,6 @@ mod tests {
         assert!(s.frustum_culling);
         assert_eq!(s.tone_mapping, ToneMapping::None);
         assert_eq!(s.shadow_map_size, 0);
+        assert_eq!(s.local_shadow_map_size, 0);
     }
 }

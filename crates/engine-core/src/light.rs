@@ -121,6 +121,10 @@ pub struct LocalLight {
     pub range: f32,
     /// The cone of a spot light; `None` for a point light.
     pub spot: Option<SpotCone>,
+    /// Whether the light casts shadows (false by default; see
+    /// [`LocalLight::with_shadows`]). The renderer needs a local shadow map
+    /// size for them.
+    pub shadows: bool,
 }
 
 /// The distance below which [`LocalLight::attenuation`] stops growing
@@ -136,6 +140,7 @@ impl LocalLight {
             intensity,
             range: 0.0,
             spot: None,
+            shadows: false,
         }
     }
 
@@ -161,7 +166,15 @@ impl LocalLight {
                 inner_angle: inner_angle.clamp(0.0, outer),
                 outer_angle: outer,
             }),
+            shadows: false,
         }
+    }
+
+    /// Returns the light with `shadows` set.
+    #[must_use]
+    pub fn with_shadows(mut self, shadows: bool) -> Self {
+        self.shadows = shadows;
+        self
     }
 
     /// Returns the light with `range` set (negative values mean 0).

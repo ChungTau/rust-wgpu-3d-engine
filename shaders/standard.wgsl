@@ -47,6 +47,7 @@
 // Most local lights a frame shades with.
 const MAX_LOCAL_LIGHTS: u32 = 16u;
 const MAX_SHADOW_CASCADES: u32 = 4u;
+const MAX_LOCAL_SHADOW_LAYERS: u32 = 16u;
 
 // A point or spot light (all in world space, colours linear).
 struct LocalLight {
@@ -99,6 +100,16 @@ struct FrameGlobals {
     // The environment's diffuse light as spherical harmonics (rgb), before
     // the intensity.
     environment_sh: array<vec4<f32>, 9>,
+    // Per local light (same order as `local_lights`): x = its first layer
+    // in `local_shadow_map`, or -1 without shadows; y = 1 for six cube faces
+    // (+X, -X, +Y, -Y, +Z, -Z), 0 for one layer along the spot direction;
+    // z = the size of a texel at distance 1 (world units); w = 0.
+    local_shadow: array<vec4<f32>, MAX_LOCAL_LIGHTS>,
+    // Clip-from-world of each layer of `local_shadow_map`.
+    local_shadow_view_proj: array<mat4x4<f32>, MAX_LOCAL_SHADOW_LAYERS>,
+    // x = 1 / layer size, y = depth bias, z = normal bias (both in texels),
+    // w = number of layers in use.
+    local_shadow_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameGlobals;
@@ -113,6 +124,9 @@ struct FrameGlobals {
 @group(3) @binding(2) var environment_specular: texture_cube<f32>;
 @group(3) @binding(3) var environment_brdf_lut: texture_2d<f32>;
 @group(3) @binding(4) var environment_sampler: sampler;
+// The local lights' shadow map (a 1x1 placeholder without local shadows),
+// read with `shadow_sampler`.
+@group(3) @binding(5) var local_shadow_map: texture_depth_2d_array;
 
 struct InstanceInput {
     @location(11) model_0: vec4<f32>,
@@ -275,6 +289,58 @@ fn local_light_sample(i: u32, world_position: vec3<f32>) -> LightSample {
     return out;
 }
 
+// How much of local light `i` reaches `world_position` (0 = fully
+// shadowed, 1 = lit): a 3x3 percentage-closer filter of the light's layer
+// (its cube face for point lights) at the point moved along `normal` (the
+// unit geometric normal facing the viewer) and towards the light by the
+// biases. 1 for lights without shadows and outside the layer.
+fn local_light_shadow(i: u32, world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
+    let info = frame.local_shadow[i];
+    if info.x < 0.0 {
+        return 1.0;
+    }
+    let from_light = world_position - frame.local_lights[i].position_range.xyz;
+    let distance = length(from_light);
+    if distance < 1e-6 {
+        return 1.0;
+    }
+    // World size of one texel at this distance.
+    let texel_world = distance * info.z;
+    let params = frame.local_shadow_params;
+    let offset = world_position + normal * (params.z * texel_world)
+        - from_light * (params.y * texel_world / distance);
+    var layer = u32(info.x);
+    if info.y > 0.5 {
+        let v = offset - frame.local_lights[i].position_range.xyz;
+        let a = abs(v);
+        if a.x >= a.y && a.x >= a.z {
+            layer += select(1u, 0u, v.x > 0.0);
+        } else if a.y >= a.z {
+            layer += select(3u, 2u, v.y > 0.0);
+        } else {
+            layer += select(5u, 4u, v.z > 0.0);
+        }
+    }
+    layer = min(layer, MAX_LOCAL_SHADOW_LAYERS - 1u);
+    let clip = frame.local_shadow_view_proj[layer] * vec4<f32>(offset, 1.0);
+    if clip.w <= 0.0 {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || ndc.z > 1.0 {
+        return 1.0;
+    }
+    var lit = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let at = uv + vec2<f32>(f32(x), f32(y)) * params.x;
+            lit += textureSampleCompareLevel(local_shadow_map, shadow_sampler, at, i32(layer), ndc.z);
+        }
+    }
+    return lit / 9.0;
+}
+
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
     let low = x * 12.92;
@@ -351,7 +417,8 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         + frame.light_color.rgb * (n_dot_l * shadow);
     for (var i = 0u; i < local_light_count(); i++) {
         let sample = local_light_sample(i, in.world_position);
-        light += sample.radiance * max(dot(n, sample.direction), 0.0);
+        light += sample.radiance
+            * (max(dot(n, sample.direction), 0.0) * local_light_shadow(i, in.world_position, n));
     }
     return encode_output(vec4<f32>(base.rgb * light, base.a));
 }

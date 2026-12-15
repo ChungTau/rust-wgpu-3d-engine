@@ -702,6 +702,14 @@ fn run() -> Result<(), ExampleError> {
         |s| s.shadow_map_size = 2048,
         &mut rows,
     )?;
+    steady_state_with(
+        &config,
+        "1 000 static nodes, PBR, 6 shadowed local lights (16 layers of 1024)",
+        scenes::pbr_shadowed_lights_nodes,
+        false,
+        |s| s.local_shadow_map_size = 1024,
+        &mut rows,
+    )?;
     steady_state(
         &config,
         "1 000 static nodes, PBR, image-based lighting and skybox",

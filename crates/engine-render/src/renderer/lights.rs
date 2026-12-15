@@ -10,6 +10,8 @@ use crate::uniforms::{LocalLightRecord, MAX_LOCAL_LIGHTS};
 pub(super) struct Selection {
     /// The records, nearest first; at most [`MAX_LOCAL_LIGHTS`].
     pub records: Vec<LocalLightRecord>,
+    /// The lights of `records`, in the same order.
+    pub lights: Vec<LocalLight>,
     /// Lights left out because more than [`MAX_LOCAL_LIGHTS`] could reach
     /// the view.
     pub dropped: u32,
@@ -44,11 +46,12 @@ pub(super) fn select<'a>(
     // Stable, so equally near lights keep the scene's order.
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
     selection.dropped = candidates.len().saturating_sub(MAX_LOCAL_LIGHTS) as u32;
+    candidates.truncate(MAX_LOCAL_LIGHTS);
     selection.records = candidates
         .iter()
-        .take(MAX_LOCAL_LIGHTS)
         .map(|(_, light)| LocalLightRecord::new(light))
         .collect();
+    selection.lights = candidates.iter().map(|(_, light)| **light).collect();
     selection
 }
 

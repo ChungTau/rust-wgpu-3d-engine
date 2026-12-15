@@ -5,6 +5,7 @@ mod draws;
 mod encode;
 mod ibl;
 mod lights;
+mod local_shadows;
 mod materials;
 mod mirrors;
 mod pipeline_cache;
@@ -95,12 +96,15 @@ pub struct Renderer {
     tone_mapper: Option<tone_map::ToneMapper>,
     bloomer: Option<bloom::Bloomer>,
     shadow_map: Option<shadows::ShadowMap>,
+    /// The local lights' shadow map and its draws.
+    local_shadow_map: Option<shadows::ShadowMap>,
+    local_shadow_draws: Vec<shadows::ShadowDraw>,
     /// Per-device image-based lighting objects and the baked environment.
     ibl: Option<ibl::IblResources>,
     environment: Option<ibl::BakedEnvironment>,
     /// The `@group(3)` bind group and the (shadow map, environment) ids it
     /// was built from (0 = placeholder).
-    group3: Option<(u64, u64, wgpu::BindGroup)>,
+    group3: Option<((u64, u64, u64), wgpu::BindGroup)>,
     /// Source of shadow map and environment ids.
     next_group3_id: u64,
     /// Shadow casters of the frame being encoded (reused allocation).
@@ -146,6 +150,8 @@ impl Renderer {
             tone_mapper: None,
             bloomer: None,
             shadow_map: None,
+            local_shadow_map: None,
+            local_shadow_draws: Vec::new(),
             ibl: None,
             environment: None,
             group3: None,
@@ -270,6 +276,7 @@ impl Renderer {
         self.timestamp_destination = None;
         self.tone_mapper = None;
         self.shadow_map = None;
+        self.local_shadow_map = None;
         self.ibl = None;
         self.environment = None;
         self.group3 = None;
@@ -303,6 +310,7 @@ impl Renderer {
         self.attachments.clear();
         self.tone_mapper = None;
         self.shadow_map = None;
+        self.local_shadow_map = None;
         self.ibl = None;
         self.environment = None;
         self.group3 = None;

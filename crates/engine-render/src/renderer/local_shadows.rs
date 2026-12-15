@@ -1,0 +1,333 @@
+//! Shadows of point and spot lights.
+//!
+//! Each shadowed light of the frame gets layers of one depth-texture array:
+//! a spot light up to 60° from its axis gets one perspective layer around
+//! its cone; a point light, or a wider spot, gets six layers facing +X, −X,
+//! +Y, −Y, +Z and −Z (a cube map without cube-array support). The faces
+//! are rendered slightly wider than 90°, so the 3×3 filter of the prelude's
+//! `local_light_shadow` never reads past an edge.
+
+use engine_core::glam::camera::rh::proj::directx as rh_zo;
+use engine_core::glam::camera::rh::view::look_to_mat4;
+use engine_core::glam::{Mat4, Vec3};
+use engine_core::{Frustum, LocalLight};
+
+use super::shadows::{collect_casters, ShadowMap, SHADOW_SIZE_RANGE};
+use crate::scene::Scene;
+use crate::uniforms::{LocalShadowGlobals, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_LAYERS};
+
+/// Spot lights up to this half-angle get one layer; wider ones six.
+const SINGLE_LAYER_MAX_ANGLE: f32 = std::f32::consts::FRAC_PI_3;
+
+/// Far plane of lights without a range.
+const UNBOUNDED_FAR: f32 = 1000.0;
+
+/// Near plane of every layer (clamped to a hundredth of the far plane).
+const NEAR: f32 = 0.05;
+
+/// Directions of the six cube faces, in layer order, with their up vectors.
+const FACES: [(Vec3, Vec3); 6] = [
+    (Vec3::X, Vec3::Y),
+    (Vec3::NEG_X, Vec3::Y),
+    (Vec3::Y, Vec3::Z),
+    (Vec3::NEG_Y, Vec3::Z),
+    (Vec3::Z, Vec3::Y),
+    (Vec3::NEG_Z, Vec3::Y),
+];
+
+/// The frame's local shadow layers.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct LocalShadowPlan {
+    pub globals: LocalShadowGlobals,
+    /// Clip-from-world of each layer in use.
+    pub view_proj: Vec<Mat4>,
+    /// Lights that got layers.
+    pub lights: u32,
+}
+
+/// The field of view that makes a 3×3 filter stay inside a layer of `size`
+/// texels whose useful part spans `half_angle` from its axis: the useful
+/// part is padded by two texels on each side.
+fn padded_fov(half_angle: f32, size: u32) -> f32 {
+    let size = size as f32;
+    let pad = size / (size - 4.0).max(1.0);
+    2.0 * (half_angle.tan() * pad).atan()
+}
+
+fn up_for(direction: Vec3) -> Vec3 {
+    if direction.y.abs() > 0.99 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    }
+}
+
+/// Assigns layers to the shadowed lights of `lights` (the frame's selection,
+/// nearest first) in order, while they fit in [`MAX_LOCAL_SHADOW_LAYERS`];
+/// a light whose layers no longer fit stays unshadowed. `None` when no
+/// light gets a layer.
+pub(super) fn plan(
+    lights: &[LocalLight],
+    size: u32,
+    depth_bias: f32,
+    normal_bias: f32,
+) -> Option<LocalShadowPlan> {
+    let mut globals = LocalShadowGlobals {
+        lights: [[-1.0, 0.0, 0.0, 0.0]; MAX_LOCAL_LIGHTS],
+        view_proj: [Mat4::IDENTITY; MAX_LOCAL_SHADOW_LAYERS],
+        params: [0.0; 4],
+    };
+    let mut view_proj = Vec::new();
+    let mut shadowed = 0;
+    for (i, light) in lights.iter().take(MAX_LOCAL_LIGHTS).enumerate() {
+        if !light.shadows || !light.is_finite() {
+            continue;
+        }
+        let far = if light.range > 0.0 {
+            light.range
+        } else {
+            UNBOUNDED_FAR
+        };
+        let near = NEAR.min(far * 0.01);
+        let single = light
+            .spot
+            .filter(|cone| cone.outer_angle <= SINGLE_LAYER_MAX_ANGLE);
+        let (layers, fov) = match single {
+            Some(cone) => (1, padded_fov(cone.outer_angle, size)),
+            None => (6, padded_fov(std::f32::consts::FRAC_PI_4, size)),
+        };
+        if view_proj.len() + layers > MAX_LOCAL_SHADOW_LAYERS {
+            continue;
+        }
+        let projection = rh_zo::perspective(fov, 1.0, near, far);
+        globals.lights[i] = [
+            view_proj.len() as f32,
+            if layers == 6 { 1.0 } else { 0.0 },
+            2.0 * (fov * 0.5).tan() / size as f32,
+            0.0,
+        ];
+        match single {
+            Some(cone) => {
+                let view = look_to_mat4(light.position, cone.direction, up_for(cone.direction));
+                view_proj.push(projection * view);
+            }
+            None => {
+                for (direction, up) in FACES {
+                    view_proj.push(projection * look_to_mat4(light.position, direction, up));
+                }
+            }
+        }
+        shadowed += 1;
+    }
+    if view_proj.is_empty() {
+        return None;
+    }
+    globals.view_proj[..view_proj.len()].copy_from_slice(&view_proj);
+    globals.params = [
+        1.0 / size as f32,
+        depth_bias,
+        normal_bias,
+        view_proj.len() as f32,
+    ];
+    Some(LocalShadowPlan {
+        globals,
+        view_proj,
+        lights: shadowed,
+    })
+}
+
+impl super::Renderer {
+    /// Prepares the local lights' shadow map for the frame's `lights`:
+    /// plans the layers, (re)creates the map and collects each layer's
+    /// casters into `local_shadow_draws`. `None` (and no local shadows)
+    /// when the map size is 0 or no light casts.
+    pub(super) fn prepare_local_shadows(
+        &mut self,
+        device: &wgpu::Device,
+        scene: &Scene,
+        lights: &[LocalLight],
+        stats: &mut super::RenderStats,
+    ) -> Option<LocalShadowPlan> {
+        self.local_shadow_draws.clear();
+        let requested = self.settings.local_shadow_map_size;
+        if requested == 0 {
+            self.local_shadow_map = None;
+            return None;
+        }
+        let limits = device.limits();
+        let size = requested
+            .clamp(*SHADOW_SIZE_RANGE.start(), *SHADOW_SIZE_RANGE.end())
+            .min(limits.max_texture_dimension_2d);
+        let settings = scene.shadows();
+        let plan = plan(lights, size, settings.depth_bias, settings.normal_bias)?;
+        self.core.as_ref()?;
+        // Whole powers of two, so the map is not re-created for every change
+        // in the number of layers.
+        let layers = plan
+            .view_proj
+            .len()
+            .next_power_of_two()
+            .min(MAX_LOCAL_SHADOW_LAYERS)
+            .min(limits.max_texture_array_layers as usize);
+        if plan.view_proj.len() > layers {
+            return None;
+        }
+        if self
+            .local_shadow_map
+            .as_ref()
+            .is_none_or(|m| !m.is(size, layers))
+        {
+            self.next_group3_id += 1;
+            self.local_shadow_map = Some(ShadowMap::new(
+                device,
+                size,
+                layers as u32,
+                self.next_group3_id,
+            ));
+        }
+        let map = self.local_shadow_map.as_mut()?;
+        let frusta: Vec<Frustum> = plan
+            .view_proj
+            .iter()
+            .map(Frustum::from_view_projection)
+            .collect();
+        stats.local_shadow_casters = collect_casters(
+            device,
+            scene,
+            &self.mirrors,
+            &self.pipelines,
+            map,
+            &frusta,
+            &mut self.local_shadow_draws,
+        );
+        stats.local_shadow_lights = plan.lights;
+        stats.local_shadow_layers = plan.view_proj.len() as u32;
+        Some(plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_core::Color;
+
+    fn point(x: f32) -> LocalLight {
+        LocalLight::point(Vec3::new(x, 0.0, 0.0), Color::WHITE, 1.0).with_shadows(true)
+    }
+
+    fn spot(outer: f32) -> LocalLight {
+        LocalLight::spot(Vec3::ZERO, Vec3::NEG_Y, Color::WHITE, 1.0, 0.0, outer).with_shadows(true)
+    }
+
+    #[test]
+    fn only_shadowed_lights_get_layers_in_order_while_they_fit() {
+        assert!(plan(&[point(0.0).with_shadows(false)], 512, 1.0, 1.0).is_none());
+        // 6 + 1 + 6 = 13; the third point no longer fits, the last spot does.
+        let lights = [
+            point(0.0),
+            spot(0.5),
+            point(1.0).with_shadows(false),
+            point(2.0),
+            point(3.0),
+            spot(0.3),
+        ];
+        let p = plan(&lights, 512, 1.0, 1.5).expect("plan");
+        let first: Vec<f32> = p.globals.lights[..6].iter().map(|l| l[0]).collect();
+        assert_eq!(first, [0.0, 6.0, -1.0, 7.0, -1.0, 13.0]);
+        let cube: Vec<f32> = p.globals.lights[..6].iter().map(|l| l[1]).collect();
+        assert_eq!(cube, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(p.view_proj.len(), 14);
+        assert_eq!(p.lights, 4);
+        assert_eq!(p.globals.params, [1.0 / 512.0, 1.0, 1.5, 14.0]);
+        assert!(p.globals.lights[6..].iter().all(|l| l[0] == -1.0));
+    }
+
+    #[test]
+    fn the_budget_can_be_filled_exactly() {
+        let lights = [
+            point(0.0),
+            point(1.0),
+            spot(0.5),
+            spot(0.5),
+            spot(0.5),
+            spot(0.5),
+        ];
+        let p = plan(&lights, 64, 1.0, 1.0).expect("plan");
+        assert_eq!(p.view_proj.len(), MAX_LOCAL_SHADOW_LAYERS);
+        assert_eq!(p.lights, 6);
+        assert_eq!(p.globals.lights[5][0], 15.0);
+    }
+
+    #[test]
+    fn wide_spots_use_six_faces() {
+        let p = plan(&[spot(1.2)], 256, 1.0, 1.0).expect("plan");
+        assert_eq!(p.view_proj.len(), 6);
+        assert_eq!(p.globals.lights[0][1], 1.0);
+    }
+
+    #[test]
+    fn every_direction_lands_inside_its_face_with_room_for_the_filter() {
+        let size = 64;
+        let light = point(0.0).with_range(10.0);
+        let p = plan(&[light], size, 1.0, 1.0).expect("plan");
+        // Two texels of margin in NDC.
+        let margin = 1.0 - 2.0 * 2.0 / size as f32;
+        for i in 0..2000 {
+            // A spread of directions, including the cube's edges and corners.
+            let t = i as f32 * 0.618_034;
+            let d = Vec3::new(t.sin() * 3.0, (t * 1.7).cos() * 2.0, (t * 2.3).sin()).normalize();
+            for d in [
+                d,
+                Vec3::new(1.0, 1.0, 1.0).normalize(),
+                Vec3::new(1.0, -1.0, 0.0).normalize(),
+            ] {
+                let a = d.abs();
+                let face = if a.x >= a.y && a.x >= a.z {
+                    if d.x > 0.0 {
+                        0
+                    } else {
+                        1
+                    }
+                } else if a.y >= a.z {
+                    if d.y > 0.0 {
+                        2
+                    } else {
+                        3
+                    }
+                } else if d.z > 0.0 {
+                    4
+                } else {
+                    5
+                };
+                let c = p.view_proj[face].project_point3(light.position + d * 5.0);
+                assert!(
+                    c.x.abs() <= margin + 1e-4 && c.y.abs() <= margin + 1e-4,
+                    "{d}: face {face}, {c}"
+                );
+                assert!((0.0..=1.0).contains(&c.z), "{d}: {c}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_spot_layer_covers_its_cone() {
+        let size = 128;
+        let outer = 0.6;
+        let light = spot(outer).with_range(20.0);
+        let p = plan(&[light], size, 1.0, 1.0).expect("plan");
+        let margin = 1.0 - 2.0 * 2.0 / size as f32;
+        // Points on the cone's edge, all around.
+        for k in 0..36 {
+            let a = k as f32 * std::f32::consts::TAU / 36.0;
+            let d = Vec3::new(outer.sin() * a.cos(), -outer.cos(), outer.sin() * a.sin());
+            let c = p.view_proj[0].project_point3(d * 3.0);
+            assert!(
+                c.x.abs() <= margin + 1e-4 && c.y.abs() <= margin + 1e-4,
+                "{c}"
+            );
+        }
+        // The texel size at distance 1 matches the padded field of view.
+        let fov = padded_fov(outer, size);
+        assert!((p.globals.lights[0][2] - 2.0 * (fov / 2.0).tan() / size as f32).abs() < 1e-6);
+    }
+}

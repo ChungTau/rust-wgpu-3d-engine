@@ -26,6 +26,11 @@ pub const MAX_LOCAL_LIGHTS: usize = 16;
 /// `FrameGlobals` cascade arrays).
 pub const MAX_SHADOW_CASCADES: usize = 4;
 
+/// Most shadow-map layers of local lights per frame (the length of
+/// `FrameGlobals::local_shadow_view_proj`): a spot light takes one, a point
+/// light (or a spot wider than 120°) six.
+pub const MAX_LOCAL_SHADOW_LAYERS: usize = 16;
+
 /// One local light as the shaders read it (`LocalLight` in WGSL).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
@@ -103,6 +108,24 @@ pub struct FrameGlobals {
     /// coefficients (rgb; w = 0), not yet multiplied by the intensity (see
     /// [`engine_core::ShIrradiance`]).
     pub environment_sh: [[f32; 4]; 9],
+    /// Per local light (same order as `local_lights`): x = its first layer
+    /// in the local shadow map, or -1 without shadows; y = 1 for six cube
+    /// faces, 0 for one layer; z = the size of a texel at distance 1 (world
+    /// units); w = 0.
+    pub local_shadow: [[f32; 4]; MAX_LOCAL_LIGHTS],
+    /// Clip-from-world of each local shadow-map layer.
+    pub local_shadow_view_proj: [[[f32; 4]; 4]; MAX_LOCAL_SHADOW_LAYERS],
+    /// x = 1 / local shadow map size, y = depth bias, z = normal bias (both
+    /// in texels), w = number of layers in use.
+    pub local_shadow_params: [f32; 4],
+}
+
+/// The local-shadow part of [`FrameGlobals`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LocalShadowGlobals {
+    pub lights: [[f32; 4]; MAX_LOCAL_LIGHTS],
+    pub view_proj: [Mat4; MAX_LOCAL_SHADOW_LAYERS],
+    pub params: [f32; 4],
 }
 
 /// The environment part of [`FrameGlobals`].
@@ -140,6 +163,8 @@ pub(crate) struct FrameGlobalsInput<'a> {
     pub shadow: Option<ShadowGlobals>,
     /// The environment, when the frame has one.
     pub environment: Option<EnvironmentGlobals>,
+    /// Local light shadows, when the frame has any.
+    pub local_shadow: Option<&'a LocalShadowGlobals>,
 }
 
 impl FrameGlobals {
@@ -190,6 +215,14 @@ impl FrameGlobals {
             environment_sh: input.environment.map_or([[0.0; 4]; 9], |e| {
                 e.sh.coefficients.map(|c| [c.x, c.y, c.z, 0.0])
             }),
+            local_shadow: input
+                .local_shadow
+                .map_or([[-1.0, 0.0, 0.0, 0.0]; MAX_LOCAL_LIGHTS], |s| s.lights),
+            local_shadow_view_proj: input
+                .local_shadow
+                .map_or([Mat4::IDENTITY; MAX_LOCAL_SHADOW_LAYERS], |s| s.view_proj)
+                .map(|m| m.to_cols_array_2d()),
+            local_shadow_params: input.local_shadow.map_or([0.0; 4], |s| s.params),
         }
     }
 }
@@ -291,7 +324,15 @@ mod tests {
     fn sizes_are_fixed() {
         assert_eq!(
             size_of::<FrameGlobals>(),
-            288 + 16 + 48 * MAX_LOCAL_LIGHTS + 64 * MAX_SHADOW_CASCADES + 16 * 4 + 16 + 16 * 9
+            288 + 16
+                + 48 * MAX_LOCAL_LIGHTS
+                + 64 * MAX_SHADOW_CASCADES
+                + 16 * 4
+                + 16
+                + 16 * 9
+                + 16 * MAX_LOCAL_LIGHTS
+                + 64 * MAX_LOCAL_SHADOW_LAYERS
+                + 16
         );
         assert_eq!(size_of::<LocalLightRecord>(), 48);
         assert_eq!(size_of::<InstanceRecord>(), 80);
@@ -338,6 +379,7 @@ mod tests {
             ))],
             shadow: None,
             environment: None,
+            local_shadow: None,
         });
         assert_eq!(g.viewport, [200.0, 100.0, 0.005, 0.01]);
         assert_eq!(g.local_light_count, [1, 0, 0, 0]);
@@ -356,6 +398,8 @@ mod tests {
         assert_eq!(g.shadow_splits, [0.0; 4]);
         assert_eq!(g.environment, [0.0; 4]);
         assert_eq!(g.environment_sh, [[0.0; 4]; 9]);
+        assert!(g.local_shadow.iter().all(|s| s[0] == -1.0));
+        assert_eq!(g.local_shadow_params, [0.0; 4]);
         assert_eq!(g.ambient[..3], [0.25, 0.25, 0.25]);
         assert_eq!(g.light_direction[..3], [0.0, 1.0, 0.0]);
         assert_eq!(g.light_color[..3], [2.0, 0.0, 0.0]);

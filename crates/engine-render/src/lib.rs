@@ -126,7 +126,8 @@ pub use texture::{
 };
 pub use uniforms::{
     FrameGlobals, InstanceRecord, LocalLightRecord, PbrParams, StandardParams, FRAME_GLOBALS_SIZE,
-    INSTANCE_STRIDE, MAX_LOCAL_LIGHTS, MAX_SHADOW_CASCADES, PBR_FLAG_NORMAL_MAP,
+    INSTANCE_STRIDE, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_LAYERS, MAX_SHADOW_CASCADES,
+    PBR_FLAG_NORMAL_MAP,
 };
 pub use upload::{TextureRegion, UploadQueue, UploadStats};
 

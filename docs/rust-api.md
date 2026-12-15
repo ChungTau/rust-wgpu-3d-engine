@@ -280,9 +280,27 @@ let glass = scene.add_node(Node::new(pane, window).with_cast_shadows(false));
 
 The part of the view nearer to the camera than `ShadowSettings::distance` (20 by default, measured along the view direction) is cut by depth into `cascades` slices (3 by default, at most `MAX_SHADOW_CASCADES`, 4). Near slices are shorter than far ones: `split_lambda` mixes geometric lengths (1) with even ones (0), 0.75 by default. Each frame the engine renders the scene's depth from the light into one layer of a square `Depth32Float` shadow map per cascade, of that size (clamped to 16..=8192 and to the device's texture limits). Each layer covers a square around its slice, and casters up to twice the radius of the whole distance further towards the light. Near surfaces thus get much finer texels than far ones. Layers are snapped to whole texels so that shadows do not shimmer as the camera moves. Beyond `distance` everything is lit. A larger map, more cascades or a shorter distance give sharper shadows. Memory is `size² × 4` bytes per cascade (48 MiB for three 2048 layers), and every cascade draws its casters again.
 
-The standard and PBR shaders pick the cascade by view depth and multiply the directional light by a 3×3 percentage-closer filter of its layer, so shadow edges are about two texels soft. Over the last `cascade_blend` (0.1) of each cascade the result is blended with the next one's, hiding the change of resolution. Ambient and local lights are not shadowed. Two biases keep lit surfaces free of self-shadowing ("acne"), both in texels of each cascade: `normal_bias` (1.5) moves the lookup off the surface along its normal, and `depth_bias` (1.0) moves the compared depth towards the light. Raise them if acne appears; lower them if shadows detach from their casters ("peter-panning").
+The standard and PBR shaders pick the cascade by view depth and multiply the directional light by a 3×3 percentage-closer filter of its layer, so shadow edges are about two texels soft. Over the last `cascade_blend` (0.1) of each cascade the result is blended with the next one's, hiding the change of resolution. Ambient light is not shadowed; point and spot lights have [their own shadows](#point-and-spot-light-shadows). Two biases keep lit surfaces free of self-shadowing ("acne"), both in texels of each cascade: `normal_bias` (1.5) moves the lookup off the surface along its normal, and `depth_bias` (1.0) moves the compared depth towards the light. Raise them if acne appears; lower them if shadows detach from their casters ("peter-panning").
 
 Nodes cast shadows when they are visible, `Node::cast_shadows` is true (the default; `Node::with_cast_shadows`), their material uses a built-in shader and is not blended, and their mesh is a triangle mesh. Alpha-tested materials cast as solid. Casters outside the camera's view still cast; static, non-instanced nodes are drawn only into the cascades whose box they reach. `RenderStats::shadow_casters` counts the nodes drawn into the map (once each) and `shadow_draw_calls` the draw calls of all cascades.
+
+### Point and spot light shadows
+
+Point and spot lights cast shadows when `RenderSettings::local_shadow_map_size` is not 0 (it is 0, off, by default) and the light opts in with `LocalLight::shadows` (false by default):
+
+```rust
+let settings = RenderSettings { local_shadow_map_size: 1024, ..RenderSettings::default() };
+let lamp = scene.add_light(LocalLight::point(Vec3::new(0.0, 2.0, 1.0), Color::WHITE, 3.0).with_shadows(true));
+let torch = scene.add_light(
+    LocalLight::spot(Vec3::new(0.0, 3.0, 0.0), Vec3::NEG_Y, Color::WHITE, 8.0, 0.3, 0.5)
+        .with_range(10.0)
+        .with_shadows(true),
+);
+```
+
+The shadowed lights among those the frame shades get layers of one square `Depth32Float` array of that size (clamped like `shadow_map_size`), at most `MAX_LOCAL_SHADOW_LAYERS` (16) per frame. A spot light whose `outer_angle` is at most 60° takes one perspective layer around its cone; a point light, or a wider spot, takes six, one per cube face. Layers go to the shadowed lights nearest to the camera first; a light whose layers no longer fit stays unshadowed (two point lights and four spot lights fill the budget). The layers reach to the light's `range`, or 1 000 units for unbounded lights, so a range also sharpens depth precision. Memory is `size² × 4` bytes per layer in use, rounded up to a power of two of layers (64 MiB for 16 layers of 1024), and every layer draws its casters again.
+
+The standard and PBR shaders multiply each local light by a 3×3 percentage-closer filter of its layer, picking the cube face by the direction from the light. Faces are rendered slightly wider than 90° so that the filter never reads across an edge. The scene's `ShadowSettings::depth_bias` and `normal_bias` apply here too, in texels of the layer at the receiver's distance: the lookup moves along the normal and towards the light. Casters are chosen as for the directional light (visible, `cast_shadows`, built-in unblended material, triangle mesh); static, non-instanced nodes are drawn only into the layers they reach, whether or not the camera sees them. `RenderStats::local_shadow_lights`, `local_shadow_layers`, `local_shadow_casters` and `local_shadow_draw_calls` count the pass.
 
 ### Environment lighting and skybox
 

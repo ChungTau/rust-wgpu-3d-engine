@@ -221,7 +221,8 @@ fn light_view(direction: Vec3) -> Mat4 {
     )
 }
 
-/// One shadow draw: a node's instances in one cascade.
+/// One shadow draw: a node's instances in one layer of a shadow map (a
+/// cascade of the directional light's, or a face of a local light's).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ShadowDraw {
     pub cascade: u32,
@@ -420,16 +421,16 @@ impl ShadowMap {
         Some(id)
     }
 
-    /// Records one shadow pass per cascade: clears its layer and draws its
-    /// `draws` (sorted by cascade, pipeline and mesh), whose instances follow
-    /// one another from the start of `instance_bytes` in `instances`.
-    /// Returns the number of draw calls.
+    /// Records one shadow pass per layer in use (one per matrix of
+    /// `view_proj`): clears the layer and draws its `draws` (sorted by layer,
+    /// pipeline and mesh), whose instances follow one another from the start
+    /// of `instance_bytes` in `instances`. Returns the number of draw calls.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         uploads: &mut UploadQueue,
-        cascades: &Cascades,
+        view_proj: &[Mat4],
         draws: &[ShadowDraw],
         mirrors: &Mirrors,
         instances: &wgpu::Buffer,
@@ -438,11 +439,11 @@ impl ShadowMap {
         let mut calls = 0;
         let mut first = 0u32;
         let mut i = 0;
-        for (cascade, (layer, fit)) in self.layers.iter().zip(&cascades.fits).enumerate() {
+        for (cascade, (layer, matrix)) in self.layers.iter().zip(view_proj).enumerate() {
             uploads.stage_buffer(
                 &layer.uniform,
                 0,
-                bytemuck::bytes_of(&fit.view_proj.to_cols_array()),
+                bytemuck::bytes_of(&matrix.to_cols_array()),
             )?;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("engine shadow pass"),
@@ -547,6 +548,16 @@ pub(super) fn receive_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     })
 }
@@ -571,6 +582,7 @@ pub(super) fn comparison_sampler(device: &wgpu::Device) -> wgpu::Sampler {
 pub(super) struct Group3Views<'a> {
     pub shadow: &'a wgpu::TextureView,
     pub shadow_sampler: &'a wgpu::Sampler,
+    pub local_shadow: &'a wgpu::TextureView,
     pub specular: &'a wgpu::TextureView,
     pub brdf: &'a wgpu::TextureView,
     pub sampler: &'a wgpu::Sampler,
@@ -599,6 +611,7 @@ pub(super) fn group3(
             view(2, views.specular),
             view(3, views.brdf),
             sampler(4, views.sampler),
+            view(5, views.local_shadow),
         ],
     })
 }
@@ -640,6 +653,78 @@ pub(super) fn node_bounds(scene: &Scene, node: &crate::Node) -> Option<Aabb> {
         .get(node.mesh.index(), node.mesh.generation())?;
     (node.instances.is_none() && entry.info.usage == MeshUsage::Static)
         .then(|| entry.info.bounds.transformed(&node.transform))
+}
+
+/// Appends a draw for every node that casts into each of `frusta` (layer i
+/// for frustum i) to `draws` and returns the number of distinct casters:
+/// visible nodes with `cast_shadows`, a built-in, unblended material and a
+/// triangle mesh, whose bounds (when known) reach the layer.
+pub(super) fn collect_casters(
+    device: &wgpu::Device,
+    scene: &Scene,
+    mirrors: &Mirrors,
+    pipelines: &super::pipeline_cache::Pipelines,
+    map: &mut ShadowMap,
+    frusta: &[Frustum],
+    draws: &mut Vec<ShadowDraw>,
+) -> u32 {
+    let mut casters = 0;
+    for (index, _generation, node) in scene.nodes.iter() {
+        let instances = node.instance_count() as u32;
+        if !node.visible || !node.cast_shadows || instances == 0 {
+            continue;
+        }
+        let Some(Some(material)) = mirrors
+            .materials
+            .get(node.material.index() as usize)
+            .map(|m| {
+                m.as_ref()
+                    .filter(|m| m.generation == node.material.generation())
+            })
+        else {
+            continue;
+        };
+        let Some(gpu) = material.gpu.as_ref() else {
+            continue;
+        };
+        if !gpu.shader.is_builtin() || gpu.state.blend.is_blended() {
+            continue;
+        }
+        let Some(mesh) = super::mirrors::lookup(
+            &mirrors.meshes,
+            node.mesh.index(),
+            node.mesh.generation(),
+            |m| m.generation,
+        ) else {
+            continue;
+        };
+        let Some(layout) = pipelines.mesh_layout(mesh.mesh_layout) else {
+            continue;
+        };
+        if !layout.topology.is_triangles() {
+            continue;
+        }
+        let Some(pipeline) = map.pipeline(device, mesh.mesh_layout, layout, &gpu.state) else {
+            continue;
+        };
+        let bounds = node_bounds(scene, node);
+        let mut cast = false;
+        for (layer, frustum) in frusta.iter().enumerate() {
+            if may_cast(frustum, bounds.as_ref()) {
+                cast = true;
+                draws.push(ShadowDraw {
+                    cascade: layer as u32,
+                    pipeline,
+                    mesh: node.mesh.index(),
+                    node: index,
+                    instances,
+                });
+            }
+        }
+        casters += u32::from(cast);
+    }
+    draws.sort_by_key(|d| (d.cascade, d.pipeline, d.mesh));
+    casters
 }
 
 impl super::Renderer {
@@ -693,69 +778,19 @@ impl super::Renderer {
             ));
         }
         let map = self.shadow_map.as_mut()?;
-        let mut frusta = [None; MAX_SHADOW_CASCADES];
-        for (frustum, fit) in frusta.iter_mut().zip(&cascades.fits[..cascades.count]) {
-            *frustum = Some(Frustum::from_view_projection(&fit.view_proj));
-        }
-        let mut casters = 0;
-        for (index, _generation, node) in scene.nodes.iter() {
-            let instances = node.instance_count() as u32;
-            if !node.visible || !node.cast_shadows || instances == 0 {
-                continue;
-            }
-            let Some(Some(material)) = self
-                .mirrors
-                .materials
-                .get(node.material.index() as usize)
-                .map(|m| {
-                    m.as_ref()
-                        .filter(|m| m.generation == node.material.generation())
-                })
-            else {
-                continue;
-            };
-            let Some(gpu) = material.gpu.as_ref() else {
-                continue;
-            };
-            if !gpu.shader.is_builtin() || gpu.state.blend.is_blended() {
-                continue;
-            }
-            let Some(mesh) = super::mirrors::lookup(
-                &self.mirrors.meshes,
-                node.mesh.index(),
-                node.mesh.generation(),
-                |m| m.generation,
-            ) else {
-                continue;
-            };
-            let Some(layout) = self.pipelines.mesh_layout(mesh.mesh_layout) else {
-                continue;
-            };
-            if !layout.topology.is_triangles() {
-                continue;
-            }
-            let Some(pipeline) = map.pipeline(device, mesh.mesh_layout, layout, &gpu.state) else {
-                continue;
-            };
-            let bounds = node_bounds(scene, node);
-            let mut cast = false;
-            for (cascade, frustum) in frusta.iter().enumerate() {
-                let Some(frustum) = frustum else { break };
-                if may_cast(frustum, bounds.as_ref()) {
-                    cast = true;
-                    self.shadow_draws.push(ShadowDraw {
-                        cascade: cascade as u32,
-                        pipeline,
-                        mesh: node.mesh.index(),
-                        node: index,
-                        instances,
-                    });
-                }
-            }
-            casters += u32::from(cast);
-        }
-        self.shadow_draws
-            .sort_by_key(|d| (d.cascade, d.pipeline, d.mesh));
+        let frusta: Vec<Frustum> = cascades.fits[..cascades.count]
+            .iter()
+            .map(|fit| Frustum::from_view_projection(&fit.view_proj))
+            .collect();
+        let casters = collect_casters(
+            device,
+            scene,
+            &self.mirrors,
+            &self.pipelines,
+            map,
+            &frusta,
+            &mut self.shadow_draws,
+        );
         stats.shadow_casters = casters;
         Some((cascades, size))
     }
