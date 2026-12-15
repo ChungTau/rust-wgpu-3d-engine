@@ -103,12 +103,12 @@ final class ViewReentrancyTests: XCTestCase {
             engine.requestFrame()
         }
         let before = frames
-        view.isHidden = true
+        EngineHost.setAppPhase(.inactive)
         pump(timeout: 1) { false }
-        XCTAssertGreaterThan(changes, 0, "hiding the view changed no state")
+        XCTAssertGreaterThan(changes, 0, "the app becoming inactive changed no state")
         XCTAssertGreaterThan(frames - before, 1, "the request inside onStateChange was lost")
         view.onStateChange = nil
-        view.isHidden = false
+        EngineHost.setAppPhase(.active)
     }
 }
 #endif
