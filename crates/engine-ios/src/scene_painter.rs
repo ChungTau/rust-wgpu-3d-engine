@@ -2,7 +2,8 @@
 use std::sync::atomic::Ordering;
 
 use engine_render::{
-    FrameHooks, FrameTarget, NoHooks, RenderError, RenderSettings, Renderer, UploadQueue,
+    FrameHooks, FrameTarget, NoHooks, RenderError, RenderSettings, Renderer, ResourceRetention,
+    UploadQueue,
 };
 
 use crate::painter::{PaintError, PaintTarget, Painter};
@@ -14,9 +15,17 @@ use crate::UploadSink;
 /// bounded amount of work. What is left waits for the next call, and the frame after.
 pub const COMMANDS_PER_CALL: usize = 4096;
 
-/// Bytes of dropped frames kept for later at most. Beyond this the painter gives them up and the
-/// renderer realises the scene again from its CPU copies (resources released after their upload
-/// are then reported missing).
+/// Bytes of dropped frames kept for later, by default, at most
+/// ([`ScenePainter::set_deferred_limit`] changes it). Beyond this a painter whose scene keeps its
+/// CPU copies gives the writes up and the renderer realises the scene again from them. A scene
+/// that releases its CPU copies after their upload
+/// ([`ResourceRetention::ReleaseAfterUpload`]) has nothing to realise them from, so its writes
+/// are kept whatever their size, until the next admitted frame performs them, and the excess is
+/// reported once.
+///
+/// This stays bounded: after a dropped frame the renderer's GPU objects exist, so later frames
+/// stage only changes and per-frame data, at most one encoded frame is dropped per close, and
+/// the next admitted frame writes everything kept.
 pub const MAX_DEFERRED_BYTES: u64 = 256 << 20;
 
 /// Draws an `engine-render` scene through the host: the standard painter.
@@ -65,6 +74,10 @@ pub struct ScenePainter {
     start: Option<Nanos>,
     /// The frame hooks, if any.
     hooks: Option<SceneHooks>,
+    /// Bytes of dropped frames kept for later at most (see [`over_cap`] for the exception).
+    deferred_limit: u64,
+    /// Kept over the limit was reported since the last admitted frame.
+    reported_over_limit: bool,
 }
 
 impl ScenePainter {
@@ -82,6 +95,8 @@ impl ScenePainter {
             redraw: true,
             start: None,
             hooks: None,
+            deferred_limit: MAX_DEFERRED_BYTES,
+            reported_over_limit: false,
         };
         (painter, client)
     }
@@ -94,6 +109,11 @@ impl ScenePainter {
     /// The renderer, once a frame was encoded.
     pub fn renderer(&self) -> Option<&Renderer> {
         self.renderer.as_ref()
+    }
+
+    /// Bytes of dropped frames kept for later at most, [`MAX_DEFERRED_BYTES`] unless set.
+    pub fn set_deferred_limit(&mut self, bytes: u64) {
+        self.deferred_limit = bytes;
     }
 
     /// Writes kept from dropped frames, waiting for the next admitted one.
@@ -260,6 +280,7 @@ impl Painter for ScenePainter {
         shared
             .deferred_bytes
             .fetch_add(deferred.bytes, Ordering::Relaxed);
+        self.reported_over_limit = false;
         if let Some(covered) = self.encoded.take() {
             self.satisfied = covered;
             self.redraw = false;
@@ -277,14 +298,28 @@ impl Painter for ScenePainter {
             .shared()
             .frames_dropped
             .fetch_add(1, Ordering::Relaxed);
-        if self.deferred.pending_bytes() > MAX_DEFERRED_BYTES {
-            self.deferred.discard();
-            if let Some(renderer) = &mut self.renderer {
-                renderer.invalidate_device();
+        let limit = self.deferred_limit;
+        let retention = self.inbox.scene().retention();
+        match over_cap(retention, self.deferred.pending_bytes(), limit) {
+            Deferred::Keep => {}
+            Deferred::KeepOverLimit => {
+                if !self.reported_over_limit {
+                    self.reported_over_limit = true;
+                    self.inbox.report(format!(
+                        "more than {limit} bytes of dropped frames are kept until GPU work is \
+                         admitted: their CPU copies were released"
+                    ));
+                }
             }
-            self.inbox.report(format!(
-                "more than {MAX_DEFERRED_BYTES} bytes of dropped frames: the scene is uploaded again"
-            ));
+            Deferred::Discard => {
+                self.deferred.discard();
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.invalidate_device();
+                }
+                self.inbox.report(format!(
+                    "more than {limit} bytes of dropped frames: the scene is uploaded again"
+                ));
+            }
         }
     }
 
@@ -292,5 +327,48 @@ impl Painter for ScenePainter {
         if let Some(renderer) = &mut self.renderer {
             renderer.trim();
         }
+    }
+}
+
+/// What a dropped frame does with the writes kept for later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Deferred {
+    /// Within the limit: kept.
+    Keep,
+    /// Over the limit, kept all the same: the scene released its CPU copies.
+    KeepOverLimit,
+    /// Over the limit: given up, and the scene uploaded again.
+    Discard,
+}
+
+/// Whether `pending` bytes of dropped frames are kept. A scene that releases its CPU copies after
+/// their upload keeps them whatever the limit: the renderer counts those resources as uploaded
+/// and has nothing to upload them from again, so giving the writes up would lose them.
+fn over_cap(retention: ResourceRetention, pending: u64, limit: u64) -> Deferred {
+    match retention {
+        _ if pending <= limit => Deferred::Keep,
+        ResourceRetention::ReleaseAfterUpload => Deferred::KeepOverLimit,
+        ResourceRetention::KeepCpuCopies => Deferred::Discard,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn over_cap_keeps_what_a_released_scene_cannot_upload_again() {
+        use ResourceRetention::{KeepCpuCopies, ReleaseAfterUpload};
+        assert_eq!(over_cap(KeepCpuCopies, 1024, 1024), Deferred::Keep);
+        assert_eq!(over_cap(ReleaseAfterUpload, 1024, 1024), Deferred::Keep);
+        assert_eq!(over_cap(KeepCpuCopies, 1025, 1024), Deferred::Discard);
+        assert_eq!(
+            over_cap(ReleaseAfterUpload, 1025, 1024),
+            Deferred::KeepOverLimit
+        );
+        assert_eq!(
+            over_cap(ReleaseAfterUpload, u64::MAX, 0),
+            Deferred::KeepOverLimit
+        );
     }
 }

@@ -21,11 +21,11 @@ use engine_ios::painters::TrianglePainter;
 use engine_ios::{
     app_phase, close, configure, destroy, detach, diagnostics, memory_warning, now,
     register_painter, request_frame, set_render_mode, simulate_device_loss, status, tick,
-    CloseReason, Destroyed, Diagnostics, HostConfig, MaterialSpec, Nanos, PaintError, PaintTarget,
-    Painter, PainterId, Phase, RenderMode, SceneClient, ScenePainter, ScenePainterConfig,
-    SceneStats, State, Status, Ticked, UploadSink, View,
+    unregister_painter, CloseReason, Destroyed, Diagnostics, HostConfig, MaterialSpec, Nanos,
+    PaintError, PaintTarget, Painter, PainterId, Phase, RenderMode, SceneClient, ScenePainter,
+    ScenePainterConfig, SceneStats, State, Status, Ticked, UploadSink, View,
 };
-use engine_render::{FrameHooks, MeshUsage, TextureOptions};
+use engine_render::{FrameHooks, MeshUsage, ResourceRetention, TextureOptions};
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2_quartz_core::CAMetalLayer;
@@ -409,6 +409,68 @@ impl App {
     fn diagnostics(&self) -> Diagnostics {
         diagnostics().expect("published")
     }
+}
+
+/// A new scene painter, holding `retention`, whose first frame (more than its 1 KiB deferred
+/// limit of writes) is dropped: the gate closes while it is encoded. Then submission opens again
+/// and the next frame is drawn. Returns that frame's status, the errors the scene queued and its
+/// statistics; the generation is left running.
+fn drop_the_first_frame(
+    app: &mut App,
+    retention: ResourceRetention,
+    previous: u64,
+) -> (Status, Vec<String>, SceneStats) {
+    let (mut painter, mut client) = ScenePainter::new(ScenePainterConfig {
+        retention,
+        ..ScenePainterConfig::default()
+    });
+    painter.set_deferred_limit(1024);
+    let sphere = client
+        .create_mesh(primitives::uv_sphere(0.5, 24, 16), MeshUsage::Static)
+        .unwrap();
+    let texture = client
+        .create_texture(
+            ImageData::solid(Color::rgb(0.3, 0.3, 0.9), 64, 64).unwrap(),
+            TextureOptions::default(),
+        )
+        .unwrap();
+    let mut spec = MaterialSpec::lit(Color::WHITE);
+    spec.textures[0] = Some(texture);
+    let material = client.create_material(spec).unwrap();
+    client
+        .create_node(sphere, material, Mat4::IDENTITY)
+        .unwrap();
+    let camera = Camera::default().looking_at(Vec3::new(2.0, 1.5, 3.0), Vec3::ZERO, Vec3::Y);
+    client.set_camera(camera).unwrap();
+    let (held_sender, held) = channel();
+    let (release, release_receiver) = channel();
+    app.painter = register_painter(Box::new(Held {
+        inner: painter,
+        ready: Arc::new(AtomicU64::new(0)),
+        armed: Arc::new(AtomicBool::new(true)),
+        held: held_sender,
+        release: release_receiver,
+    }));
+    let start = Instant::now();
+    loop {
+        app.tick();
+        if held.try_recv().is_ok() {
+            break;
+        }
+        assert!(start.elapsed() < BOUND, "no first frame was encoded");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    close(CloseReason::Resign);
+    release.send(()).unwrap();
+    app.until("first frame dropped", |_| {
+        client.stats().frames_dropped == 1
+    });
+    app_phase(Phase::Active);
+    let drawn = app.until("drawn after the drop", |s| {
+        s.handle > previous && s.state == State::Running && client.is_idle()
+    });
+    let errors = std::iter::from_fn(|| client.poll_error()).collect();
+    (drawn, errors, client.stats())
 }
 
 fn summary(label: &str, d: &Diagnostics) {
@@ -881,6 +943,57 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
         2,
         "told of the new device"
     );
+
+    // 19b. A first frame dropped with more than the deferred limit of writes. A scene that
+    // released its CPU copies keeps the writes for the next admitted frame: re-creating would
+    // find nothing to upload. A scene that kept them gives the writes up and uploads again.
+    detach(again.handle);
+    app.until("triangle dropped for the deferred limit", |s| {
+        s.state.is_dropped()
+    });
+    assert_eq!(destroy(again.handle), Destroyed::Retired);
+    let (released, errors, stats) = drop_the_first_frame(
+        &mut app,
+        ResourceRetention::ReleaseAfterUpload,
+        again.handle,
+    );
+    assert!(
+        !errors.iter().any(|e| e.contains("resource unavailable")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("kept until GPU work is admitted")),
+        "{errors:?}"
+    );
+    assert_eq!(stats.draw_calls, 1, "{stats:?}");
+    detach(released.handle);
+    app.until("released scene dropped", |s| s.state.is_dropped());
+    assert_eq!(destroy(released.handle), Destroyed::Retired);
+    unregister_painter(app.painter);
+    let (kept, errors, stats) =
+        drop_the_first_frame(&mut app, ResourceRetention::KeepCpuCopies, released.handle);
+    assert!(
+        !errors.iter().any(|e| e.contains("resource unavailable")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("the scene is uploaded again")),
+        "{errors:?}"
+    );
+    assert_eq!(stats.draw_calls, 1, "{stats:?}");
+    detach(kept.handle);
+    app.until("kept scene dropped", |s| s.state.is_dropped());
+    assert_eq!(destroy(kept.handle), Destroyed::Retired);
+    unregister_painter(app.painter);
+    app.painter = triangle;
+    let before = status().presented;
+    let again = app.until("triangle after the deferred limit", |s| {
+        s.handle > kept.handle && s.state == State::Running && s.presented >= before + 3
+    });
 
     let end = app.diagnostics();
     assert_eq!(end.ledger.unseen, 0, "buffers made without a record");
