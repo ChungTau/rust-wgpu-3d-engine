@@ -21,7 +21,7 @@ let mut engine = Engine::new_headless(&GpuConfig::default(), EngineConfig::defau
 let mut engine = Engine::with_surface(window, (width, height), &GpuConfig::default(), EngineConfig::default())?;
 ```
 
-`EngineConfig` holds `RenderSettings` (MSAA sample count, default 4; depth format, default `Depth32Float`), the `RenderMode`, `FramePacing`, the headless target size and format (default 640x480 `Rgba8UnormSrgb`) and `SurfaceConfig` (present mode, sRGB preference, frame latency). `GpuConfig` selects backends, power preference, limits and required features. The defaults use the primary backends and downlevel limits (portable across mobile and desktop GPUs).
+`EngineConfig` holds `RenderSettings` (MSAA sample count, default 4; depth format, default `Depth32Float`; frustum culling, default on; tone mapping, default off), the `RenderMode`, `FramePacing`, the headless target size and format (default 640x480 `Rgba8UnormSrgb`) and `SurfaceConfig` (present mode, sRGB preference, frame latency). `GpuConfig` selects backends, power preference, limits and required features. The defaults use the primary backends and downlevel limits (portable across mobile and desktop GPUs).
 
 The main loop methods are `resize(w, h)`, `render_frame(now)`, `needs_frame()`, `request_frame()`, `pause()`/`resume()`, `scene()`/`scene_mut()`, `take_errors()`, `recover_device()` and `replace_surface(surface)`. `now` is a monotonic `Duration`; when `render_frame` actually renders, it also becomes the scene time that shaders see.
 
@@ -233,6 +233,23 @@ match engine.render_frame(now)? {
 In `OnDemand` mode, any scene mutation, `resize`, `request_frame`, `resume`, `set_hooks`, `take_hooks` or a successful `hooks_mut` causes a frame; with none pending, `render_frame` returns `Skipped(SkipReason::Idle)` without touching the GPU. `Continuous` draws on every call. `Engine::submissions()` counts command-buffer submissions, which makes "idle means idle" testable. `FrameOutcome::Rendered` carries `RenderStats`: draw calls, instances, triangles, nodes drawn and skipped, pipeline switches and creations, bytes staged, the MSAA sample count in use, and two CPU timings: `encode_time` (inside `Renderer::encode`, up to and including `CommandEncoder::finish`) and `submit_time` (the engine flushing the upload queue and calling `Queue::submit`). `submit_time` does not include waiting for the GPU, surface acquisition or presentation, and is zero when you call `Renderer::encode` yourself. Nodes whose bounds are entirely outside the camera's view are not drawn and are counted in `nodes_culled` (`RenderSettings::frustum_culling`, on by default; `Node::cull` per node). Only nodes drawn with a built-in shader, not instanced, with a `MeshUsage::Static` mesh are culled, because only for those do the mesh's bounds show where the geometry ends up; `engine_core::Frustum` does the same test for application code. With `EngineConfig::gpu_timing` on a device created with `GpuConfig::timestamp_queries` (where the adapter offers `TIMESTAMP_QUERY`; `GpuCapabilities::timestamp_queries` says whether it did), `gpu_main_pass_time` is the GPU time of the main pass of a recent frame, read back a few frames late without waiting. Code that drives a `Renderer` itself can have a frame write the two timestamps into its own query set with `Renderer::write_main_pass_timestamps` and resolve them once the frame has completed. `engine_render::RenderStats` is distinct from `engine_core::FrameStats`, the scheduler's statistics.
 
 `FrameScheduler` (in `engine-core`) is available on its own for hosts that drive their own loop; `Engine::scheduler()` exposes its statistics (idle, paused, paced and dropped ticks).
+
+## HDR and tone mapping
+
+By default the main pass renders straight into the output, so colours above 1 clip. Set `RenderSettings::tone_mapping` to keep them: the main pass then renders into an `Rgba16Float` texture (`engine_render::HDR_FORMAT`; MSAA resolves into it), and a built-in pass maps it into the output.
+
+```rust
+use engine_render::{RenderSettings, ToneMapping};
+
+let config = EngineConfig {
+    render: RenderSettings { tone_mapping: ToneMapping::Neutral, ..RenderSettings::default() },
+    ..EngineConfig::default()
+};
+// Later, per scene: one stop brighter.
+engine.scene_mut().set_exposure(2.0);
+```
+
+The curves are `Clamp` (exposure only, then clipped), `Reinhard`, `Aces` (Krzysztof Narkowicz's fit of the ACES filmic curve) and `Neutral` (the Khronos PBR Neutral curve, which keeps base colours recognisable). `Scene::exposure` multiplies the scene colour before the curve; it is part of the scene, so changing it renders a new frame in on-demand mode. Hooks see the `Rgba16Float` scene colour as `FrameContext::scene_color` and find the output already tone-mapped, so overlays drawn into `ctx.output_view` stay untouched. Hooks that request an intermediate format of their own keep it and write the output themselves; the renderer does not tone map for them, and their passes can use the same curves from `engine_render::TONE_MAPPING_WGSL`. The cost is one fullscreen pass and twice the colour bandwidth of an 8-bit target; see [performance.md](performance.md#hdr-and-tone-mapping). Tone mapping is not yet configurable through the C ABI or Swift.
 
 ## Offscreen rendering
 

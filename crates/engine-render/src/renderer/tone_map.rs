@@ -1,0 +1,279 @@
+//! High dynamic range rendering: [`ToneMapping`] and the built-in pass that
+//! maps the floating-point scene colour into the frame's output.
+
+use crate::error::{RenderError, ShaderError};
+use crate::postfx::{FullscreenPass, FullscreenPassDesc};
+use crate::upload::UploadQueue;
+
+use super::shared::create_buffer;
+
+/// Format of the scene colour while tone mapping is on.
+pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// How the renderer turns scene colours into output colours.
+///
+/// With [`ToneMapping::None`] (the default) the main pass renders straight
+/// into the output, and colours above 1 clip there. With any other value the
+/// main pass renders into an engine-owned [`HDR_FORMAT`] texture (MSAA
+/// resolves into it), and a built-in pass multiplies every pixel by the
+/// scene's exposure ([`Scene::exposure`](crate::Scene::exposure)), applies
+/// the curve and writes the output, sRGB-encoded where the output format
+/// needs it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ToneMapping {
+    /// No floating-point scene colour, no tone mapping.
+    #[default]
+    None,
+    /// Exposure only, then clipped to 0..1: for checking an HDR scene
+    /// against the unmapped image.
+    Clamp,
+    /// `c / (1 + c)` per channel.
+    Reinhard,
+    /// An analytic fit of the ACES filmic curve (Krzysztof Narkowicz, 2015),
+    /// applied per channel after scaling by 0.6. Contrasty and saturated:
+    /// bright colours shift towards white and hue.
+    Aces,
+    /// The Khronos PBR Neutral curve: keeps hue and saturation up to a
+    /// shoulder near 0.76 and compresses only above it, so material base
+    /// colours stay recognisable.
+    Neutral,
+}
+
+impl ToneMapping {
+    /// The value of `tone_operator` that [`TONE_MAPPING_WGSL`]'s
+    /// `tone_map` takes for this mapping (`None` has none).
+    pub fn wgsl_operator(self) -> Option<u32> {
+        match self {
+            ToneMapping::None => None,
+            ToneMapping::Clamp => Some(0),
+            ToneMapping::Reinhard => Some(1),
+            ToneMapping::Aces => Some(2),
+            ToneMapping::Neutral => Some(3),
+        }
+    }
+}
+
+/// WGSL of the tone-mapping curves, for application post-processing passes
+/// that do their own tone mapping (for example hooks that request an
+/// intermediate format, where the renderer leaves the output to them).
+///
+/// `tone_map(color: vec3<f32>, tone_operator: u32) -> vec3<f32>` takes a
+/// linear colour (already multiplied by the exposure) and returns a linear
+/// colour in 0..1; encode it for the output, e.g. with
+/// [`FULLSCREEN_OUTPUT_WGSL`](crate::postfx::FULLSCREEN_OUTPUT_WGSL)'s
+/// `fullscreen_output`. `tone_operator` is
+/// [`ToneMapping::wgsl_operator`]. The individual curves are
+/// `tone_map_reinhard`, `tone_map_aces` and `tone_map_neutral`.
+pub const TONE_MAPPING_WGSL: &str = "
+fn tone_map_reinhard(c: vec3<f32>) -> vec3<f32> {
+    return c / (vec3<f32>(1.0) + c);
+}
+
+// Analytic fit of the ACES filmic curve by Krzysztof Narkowicz (2015),
+// with his suggested input scale of 0.6.
+fn tone_map_aces(color: vec3<f32>) -> vec3<f32> {
+    let c = color * 0.6;
+    return clamp(
+        (c * (2.51 * c + vec3<f32>(0.03))) / (c * (2.43 * c + vec3<f32>(0.59)) + vec3<f32>(0.14)),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+}
+
+// The Khronos PBR Neutral tone mapper, implemented from its published
+// specification: a small toe offset, then a shoulder that compresses only
+// the brightest channel's excess and desaturates towards white.
+fn tone_map_neutral(color: vec3<f32>) -> vec3<f32> {
+    let start_compression = 0.8 - 0.04;
+    let desaturation = 0.15;
+    let x = min(color.r, min(color.g, color.b));
+    var offset = 0.04;
+    if x < 0.08 {
+        offset = x - 6.25 * x * x;
+    }
+    var c = color - vec3<f32>(offset);
+    let peak = max(c.r, max(c.g, c.b));
+    if peak < start_compression {
+        return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let d = 1.0 - start_compression;
+    let new_peak = 1.0 - d * d / (peak + d - start_compression);
+    c = c * (new_peak / peak);
+    let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return clamp(mix(c, vec3<f32>(new_peak), g), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn tone_map(color: vec3<f32>, tone_operator: u32) -> vec3<f32> {
+    let c = max(color, vec3<f32>(0.0));
+    switch tone_operator {
+        case 1u: { return tone_map_reinhard(c); }
+        case 2u: { return tone_map_aces(c); }
+        case 3u: { return tone_map_neutral(c); }
+        default: { return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)); }
+    }
+}
+";
+
+/// The fragment shader of the built-in tone-mapping pass. The scene colour
+/// has the output's size, so each pixel loads its own texel.
+const PASS_WGSL: &str = "
+struct ToneParams {
+    exposure: f32,
+    tone_operator: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var scene_hdr: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> tone: ToneParams;
+
+@fragment
+fn fs_main(v: FullscreenVertex) -> @location(0) vec4<f32> {
+    let texel = textureLoad(scene_hdr, vec2<i32>(v.position.xy), 0);
+    let rgb = tone_map(texel.rgb * tone.exposure, tone.tone_operator);
+    return fullscreen_output(vec4<f32>(rgb, clamp(texel.a, 0.0, 1.0)));
+}
+";
+
+/// The uniform block of [`PASS_WGSL`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct ToneParams {
+    exposure: f32,
+    tone_operator: u32,
+    pad: [u32; 2],
+}
+
+/// The built-in tone-mapping pass of one device.
+#[derive(Debug)]
+pub(crate) struct ToneMapper {
+    pass: FullscreenPass,
+    params: wgpu::Buffer,
+}
+
+impl ToneMapper {
+    /// Creates the pass with a pipeline for `format`.
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> Result<Self, ShaderError> {
+        let source = format!("{TONE_MAPPING_WGSL}\n{PASS_WGSL}");
+        let pass = FullscreenPass::new(
+            device,
+            &FullscreenPassDesc {
+                label: "engine tone mapping",
+                fragment_wgsl: &source,
+                fragment_entry: None,
+                format,
+                blend: None,
+                bind_group_layouts: None,
+            },
+        )?;
+        let params = create_buffer(
+            device,
+            "engine tone mapping params",
+            std::mem::size_of::<ToneParams>() as u64,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        Ok(Self { pass, params })
+    }
+
+    /// Stages this frame's parameters and records the pass from `scene_hdr`
+    /// (identified by `generation`, see
+    /// [`FrameContext::scene_color_generation`](crate::FrameContext::scene_color_generation))
+    /// into `output`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        uploads: &mut UploadQueue,
+        scene_hdr: &wgpu::TextureView,
+        generation: u64,
+        output: &wgpu::TextureView,
+        output_format: wgpu::TextureFormat,
+        mapping: ToneMapping,
+        exposure: f32,
+    ) -> Result<(), RenderError> {
+        let Some(tone_operator) = mapping.wgsl_operator() else {
+            return Ok(());
+        };
+        let params = ToneParams {
+            exposure,
+            tone_operator,
+            pad: [0; 2],
+        };
+        uploads.stage_buffer(&self.params, 0, bytemuck::bytes_of(&params))?;
+        let layout = self.pass.bind_group_layout(0).cloned().ok_or_else(|| {
+            RenderError::Shader(ShaderError::Interface {
+                name: "engine tone mapping".to_owned(),
+                message: "no bind group 0".to_owned(),
+            })
+        })?;
+        let buffer = &self.params;
+        let group = self.pass.bind_group(generation, |_| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("engine tone mapping"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(scene_hdr),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: buffer.as_entire_binding(),
+                    },
+                ],
+            })
+        });
+        self.pass
+            .draw(
+                device,
+                encoder,
+                output,
+                output_format,
+                &[&group],
+                Some(wgpu::Color::BLACK),
+            )
+            .map_err(RenderError::Shader)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::postfx::{FULLSCREEN_OUTPUT_WGSL, FULLSCREEN_VERTEX_WGSL};
+    use crate::shader::{contains_private_var, validate_wgsl_with_info};
+
+    #[test]
+    fn the_pass_shader_validates() {
+        let source = format!(
+            "const FULLSCREEN_ENCODE_SRGB: bool = true;\n{FULLSCREEN_VERTEX_WGSL}\n\
+             {FULLSCREEN_OUTPUT_WGSL}\n{TONE_MAPPING_WGSL}\n{PASS_WGSL}"
+        );
+        validate_wgsl_with_info("tone mapping", &source).unwrap();
+        assert!(!contains_private_var(TONE_MAPPING_WGSL));
+        assert!(!contains_private_var(PASS_WGSL));
+    }
+
+    #[test]
+    fn the_params_match_the_wgsl_block() {
+        assert_eq!(std::mem::size_of::<ToneParams>(), 16);
+    }
+
+    #[test]
+    fn operators_are_distinct() {
+        let all = [
+            ToneMapping::Clamp,
+            ToneMapping::Reinhard,
+            ToneMapping::Aces,
+            ToneMapping::Neutral,
+        ];
+        let mut ops: Vec<u32> = all.iter().filter_map(|m| m.wgsl_operator()).collect();
+        ops.dedup();
+        assert_eq!(ops.len(), all.len());
+        assert_eq!(ToneMapping::None.wgsl_operator(), None);
+        assert_eq!(ToneMapping::default(), ToneMapping::None);
+    }
+}

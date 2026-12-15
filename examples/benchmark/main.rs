@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use engine_core::ImageData;
 use engine_render::{
     wgpu, Engine, EngineConfig, FrameOutcome, GpuConfig, RenderMode, RenderSettings, RenderStats,
-    ResourceCounts, Scene, TextureOptions,
+    ResourceCounts, Scene, TextureOptions, ToneMapping,
 };
 use examples_common::mem::{format_mib, resident_set_size};
 use examples_common::{Args, ExampleError, Size};
@@ -164,21 +164,21 @@ fn steady_state(
     animate: bool,
     rows: &mut Vec<Row>,
 ) -> Result<RenderStats, ExampleError> {
-    steady_state_culled(config, label, build, animate, true, rows)
+    steady_state_with(config, label, build, animate, |_| {}, rows)
 }
 
-/// As [`steady_state`], with frustum culling on or off.
-fn steady_state_culled(
+/// As [`steady_state`], with the render settings changed by `adjust`.
+fn steady_state_with(
     config: &Config,
     label: &str,
     build: fn(&mut Scene) -> Result<(), ExampleError>,
     animate: bool,
-    frustum_culling: bool,
+    adjust: fn(&mut RenderSettings),
     rows: &mut Vec<Row>,
 ) -> Result<RenderStats, ExampleError> {
     let (mut bench, _) = Bench::with_timing(config, true)?;
     let mut settings = bench.engine.renderer().settings();
-    settings.frustum_culling = frustum_culling;
+    adjust(&mut settings);
     bench.engine.renderer_mut().set_settings(settings);
     build(bench.scene())?;
     let nodes: Vec<_> = bench.scene().nodes().map(|(h, _)| h).collect();
@@ -648,20 +648,28 @@ fn run() -> Result<(), ExampleError> {
         false,
         &mut rows,
     )?;
-    steady_state_culled(
+    steady_state_with(
         &config,
         "8 192-node field, culling on",
         scenes::field,
         false,
-        true,
+        |_| {},
         &mut rows,
     )?;
-    steady_state_culled(
+    steady_state_with(
         &config,
         "8 192-node field, culling off",
         scenes::field,
         false,
+        |s| s.frustum_culling = false,
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
+        "1 000 static nodes, HDR + ACES",
+        scenes::nodes,
         false,
+        |s| s.tone_mapping = ToneMapping::Aces,
         &mut rows,
     )?;
     let gpu_timed = rows

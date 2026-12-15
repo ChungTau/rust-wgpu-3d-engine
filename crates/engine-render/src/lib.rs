@@ -110,7 +110,7 @@ pub use postfx::{
 };
 pub use renderer::{
     needs_manual_srgb, EncodedFrame, EncodedFrames, RenderSettings, RenderStats, Renderer,
-    ResourceCounts,
+    ResourceCounts, ToneMapping, HDR_FORMAT, TONE_MAPPING_WGSL,
 };
 pub use scene::{
     ImmediateData, InstanceTransform, MeshInfo, MeshUsage, Node, ResourceRetention, Scene,
@@ -136,7 +136,7 @@ pub mod prelude {
         FrameOutcome, FrameTarget, GpuConfig, GpuContext, ImmediateData, InstanceTransform,
         Material, MaterialHandle, MeshHandle, MeshUsage, Node, NodeHandle, OffscreenTarget,
         RenderError, RenderSettings, RenderStats, Renderer, Scene, ShaderHandle, SkipReason,
-        TextureHandle, TextureOptions, UploadQueue,
+        TextureHandle, TextureOptions, ToneMapping, UploadQueue,
     };
     pub use engine_core::prelude::*;
 }

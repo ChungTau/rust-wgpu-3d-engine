@@ -101,6 +101,17 @@ The benchmark's field scene has 8 192 nodes (3 meshes, 8 lit materials) on a 128
 
 The encode time includes the culling test for every node; the remaining GPU time is mostly the visible geometry and the fixed cost of the pass at this resolution. In the scenes whose nodes are all in view, culling changes little: in the same runs the 1 000-node grid encoded in 0.046 / 0.042 ms with no node culled, and the 512-material scene culled one node (4 095 drawn) and encoded in 0.329 / 0.332 ms.
 
+#### HDR and tone mapping
+
+The 1 000-static-node scene was also rendered with `ToneMapping::Aces` (an `Rgba16Float` scene colour, 4x MSAA resolved into it, then the tone-mapping pass into the `Rgba8UnormSrgb` output), under the same conditions as above (two runs):
+
+| 1 000 static nodes | Frame encode (CPU) | GPU submission | Main pass GPU time |
+|---|---:|---:|---:|
+| No tone mapping | 0.042 / 0.042 ms | 0.417 / 0.427 ms | 0.186 / 0.186 ms |
+| HDR + ACES | 0.047 / 0.047 ms | 0.449 / 0.445 ms | 0.187 / 0.187 ms |
+
+The main pass itself costs the same at this resolution; the tone-mapping pass, which the main-pass timestamps do not include, shows in the submission time, about 0.02 to 0.03 ms more per frame. These are desktop numbers: on a phone the extra full-screen read and write weigh more, which has not been measured.
+
 Example windows, run with `--frames 120` in a 1920x1280 window on a 120 Hz display, showed about 8.1-8.3 ms between presents. That is the display refresh interval: those runs are display-bound, and say nothing about the renderer's own cost.
 
 ### How to read the table

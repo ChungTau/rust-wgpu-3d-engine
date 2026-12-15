@@ -1,5 +1,6 @@
 //! [`RenderSettings`]: the renderer configuration.
 
+use super::ToneMapping;
 #[cfg(doc)]
 use super::{RenderStats, Renderer};
 
@@ -25,15 +26,24 @@ pub struct RenderSettings {
     ///
     /// [`Node::cull`]: crate::Node::cull
     pub frustum_culling: bool,
+    /// High dynamic range rendering and its tone-mapping curve (see
+    /// [`ToneMapping`]); [`ToneMapping::None`], the default, renders
+    /// straight into the output. Hooks that request an intermediate format
+    /// ([`FrameHooks::intermediate_format`](crate::FrameHooks::intermediate_format))
+    /// own the output, so the renderer does not tone map for them: their
+    /// passes can use [`TONE_MAPPING_WGSL`](crate::TONE_MAPPING_WGSL).
+    pub tone_mapping: ToneMapping,
 }
 
 impl Default for RenderSettings {
-    /// 4× MSAA with a `Depth32Float` depth buffer, frustum culling on.
+    /// 4× MSAA with a `Depth32Float` depth buffer, frustum culling on, no
+    /// tone mapping.
     fn default() -> Self {
         Self {
             sample_count: 4,
             depth_format: Some(wgpu::TextureFormat::Depth32Float),
             frustum_culling: true,
+            tone_mapping: ToneMapping::None,
         }
     }
 }
@@ -48,5 +58,6 @@ mod tests {
         assert_eq!(s.sample_count, 4);
         assert_eq!(s.depth_format, Some(wgpu::TextureFormat::Depth32Float));
         assert!(s.frustum_culling);
+        assert_eq!(s.tone_mapping, ToneMapping::None);
     }
 }

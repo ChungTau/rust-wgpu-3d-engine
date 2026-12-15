@@ -1,4 +1,4 @@
-//! The scene's camera, lights and clear colour.
+//! The scene's camera, lights, clear colour and exposure.
 
 use engine_core::{AmbientLight, Camera, Color, DirectionalLight};
 
@@ -73,6 +73,27 @@ impl Scene {
             return false;
         }
         self.clear_color = color;
+        self.bump();
+        true
+    }
+
+    /// The exposure: the factor linear scene colours are multiplied by
+    /// before tone mapping. 1 by default. It has an effect only when
+    /// [`RenderSettings::tone_mapping`](crate::RenderSettings::tone_mapping)
+    /// is on.
+    #[inline]
+    pub fn exposure(&self) -> f32 {
+        self.exposure
+    }
+
+    /// Sets the exposure (see [`Scene::exposure`]); photographic stops are
+    /// `2f32.powf(ev)`. Returns whether it changed. A negative or non-finite
+    /// value is ignored (returns `false`).
+    pub fn set_exposure(&mut self, exposure: f32) -> bool {
+        if !exposure.is_finite() || exposure < 0.0 || self.exposure == exposure {
+            return false;
+        }
+        self.exposure = exposure;
         self.bump();
         true
     }

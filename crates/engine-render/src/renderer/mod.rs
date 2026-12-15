@@ -11,6 +11,7 @@ mod shared;
 mod stats;
 mod sync;
 mod timestamps;
+mod tone_map;
 
 use std::collections::HashMap;
 
@@ -29,6 +30,7 @@ pub use encode::{needs_manual_srgb, EncodedFrame, EncodedFrames};
 pub(crate) use mirrors::Mirrors;
 pub use settings::RenderSettings;
 pub use stats::{RenderStats, ResourceCounts};
+pub use tone_map::{ToneMapping, HDR_FORMAT, TONE_MAPPING_WGSL};
 
 use pipeline_cache::Pipelines;
 use samples::SampleKey;
@@ -84,6 +86,8 @@ pub struct Renderer {
     /// Where the next frame writes its main-pass timestamps
     /// ([`Renderer::write_main_pass_timestamps`]).
     timestamp_destination: Option<Destination>,
+    /// The built-in tone-mapping pass, created when first needed.
+    tone_mapper: Option<tone_map::ToneMapper>,
 }
 
 impl std::fmt::Debug for Renderer {
@@ -122,6 +126,7 @@ impl Renderer {
             resolved_samples: None,
             scene_color_generation: 0,
             timestamp_destination: None,
+            tone_mapper: None,
         }
     }
 
@@ -238,6 +243,7 @@ impl Renderer {
         self.last_upload_mark = None;
         self.resolved_samples = None;
         self.timestamp_destination = None;
+        self.tone_mapper = None;
     }
 
     /// Drops caches that are rebuilt on demand (pipelines, samplers not in
@@ -248,7 +254,32 @@ impl Renderer {
         self.pipelines.layouts.clear();
         self.samplers.clear();
         self.attachments.clear();
+        self.tone_mapper = None;
         self.draws = Vec::new();
+    }
+
+    /// The colour format the main pass renders in for a target of
+    /// `output` format when the hooks request `hook_intermediate`
+    /// ([`FrameHooks::intermediate_format`](crate::FrameHooks::intermediate_format)):
+    /// the hooks' format, otherwise [`HDR_FORMAT`] while
+    /// [`RenderSettings::tone_mapping`] is on, otherwise `output`. Pass it
+    /// to [`Renderer::resolve_sample_count`].
+    pub fn main_pass_format(
+        &self,
+        hook_intermediate: Option<wgpu::TextureFormat>,
+        output: wgpu::TextureFormat,
+    ) -> wgpu::TextureFormat {
+        self.intermediate_format(hook_intermediate)
+            .unwrap_or(output)
+    }
+
+    /// The format of the engine-owned intermediate scene colour, if any.
+    fn intermediate_format(
+        &self,
+        hook_intermediate: Option<wgpu::TextureFormat>,
+    ) -> Option<wgpu::TextureFormat> {
+        hook_intermediate
+            .or((self.settings.tone_mapping != ToneMapping::None).then_some(HDR_FORMAT))
     }
 
     fn record(&mut self, error: RenderError) {

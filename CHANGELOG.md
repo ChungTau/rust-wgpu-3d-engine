@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- HDR rendering and tone mapping: `RenderSettings::tone_mapping` (`ToneMapping::None` by default; `Clamp`, `Reinhard`, `Aces` — Krzysztof Narkowicz's fit of the ACES filmic curve — and `Neutral`, the Khronos PBR Neutral curve) renders the main pass into an engine-owned `Rgba16Float` texture (`HDR_FORMAT`; MSAA resolves into it) and maps it into the output with a built-in fullscreen pass, which also does the sRGB encode the output needs. `Scene::exposure` / `Scene::set_exposure` scale the scene colour before the curve. Hooks see the floating-point scene colour; hooks that request an intermediate format of their own get no tone mapping and can use the curves from `TONE_MAPPING_WGSL`. `Renderer::main_pass_format` gives the main pass's format for `Renderer::resolve_sample_count`.
+- Benchmark: the 1 000-node scene is also measured with HDR and ACES tone mapping.
 - Frustum culling: nodes drawn with a built-in shader, not instanced and with a `MeshUsage::Static` mesh are skipped when their bounds (the mesh's bounds under the node's transform) are entirely outside the camera's view, counted in the new `RenderStats::nodes_culled`. On by default; `RenderSettings::frustum_culling` and `Node::cull` (`Node::with_cull`) turn it off. Nodes with custom shaders, instanced nodes and nodes with dynamic meshes are always drawn. The test is conservative, and a GPU test checks that culled and unculled frames are pixel-identical. `engine_core::Frustum` (planes from a view-projection matrix; point, box and sphere tests) is new.
 - Benchmark: a scene of 8 192 nodes mostly outside the view, measured with culling on and off.
 - GPU timing: `GpuConfig::timestamp_queries` requests `wgpu::Features::TIMESTAMP_QUERY` where the adapter offers it (never failing without it), `GpuCapabilities::timestamp_queries` reports it, and `EngineConfig::gpu_timing` makes the `Engine` time each frame's main pass on the GPU, reported in the new `RenderStats::gpu_main_pass_time` a few frames late and without waiting. `Renderer::write_main_pass_timestamps` writes a frame's main-pass start and end timestamps into the caller's query set, for code that drives a `Renderer` itself. The timestamps are resolved only once their frame has completed: on Metal, a pass's end timestamp resolved in its own command buffer can still hold the previous value. The Apple host does not request the feature and is unchanged.
@@ -23,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Breaking for code that builds `RenderSettings` with a literal: it has the new public field `tone_mapping`. With the default (`ToneMapping::None`) frames are rendered exactly as before.
 - Blended nodes sort back to front by the distance to the centre of their bounds instead of their origin (the origin still for nodes whose bounds are not used, as for culling).
 - Breaking for code that builds these structs with literals: `RenderSettings`, `Node` and `RenderStats` have new public fields (`frustum_culling`, `cull`, `nodes_culled`). With the default settings, nodes outside the view now count in `nodes_culled` instead of `nodes_drawn`.
 - The iOS host and the C ABI use the default settings, so they cull too; the header and the Swift API are unchanged.

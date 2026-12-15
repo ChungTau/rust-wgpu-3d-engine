@@ -212,14 +212,14 @@ impl Engine {
     }
 
     /// Clamps the requested sample count to what the adapter supports for
-    /// the main pass's colour format (the hooks' intermediate format, or
+    /// the main pass's colour format (the hooks' intermediate format, the
+    /// HDR format while tone mapping is on, or
     /// the output format) and depth format, and resolves it on the device,
     /// so [`Engine::sample_count`] is known before the first frame.
     fn apply_sample_count(&mut self) {
         let color = self
-            .hooks
-            .intermediate_format()
-            .unwrap_or_else(|| self.color_format());
+            .renderer
+            .main_pass_format(self.hooks.intermediate_format(), self.color_format());
         let mut settings = self.config.render;
         let mut formats = vec![color];
         formats.extend(settings.depth_format);

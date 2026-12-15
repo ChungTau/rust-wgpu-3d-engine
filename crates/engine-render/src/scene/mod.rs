@@ -83,6 +83,7 @@ pub struct Scene {
     ambient: AmbientLight,
     directional: DirectionalLight,
     clear_color: Color,
+    exposure: f32,
     retention: ResourceRetention,
     revision: u64,
     /// Revision of the last resource (non-node) mutation.
@@ -149,6 +150,7 @@ impl Scene {
             ambient: AmbientLight::default(),
             directional: DirectionalLight::default(),
             clear_color: Color::rgb(0.02, 0.02, 0.025),
+            exposure: 1.0,
             retention: ResourceRetention::default(),
             revision: 1,
             resource_revision: 1,
@@ -263,6 +265,13 @@ mod tests {
         scene.camera_mut();
         scene.set_clear_color(Color::BLACK);
         assert_eq!(scene.revision(), r2 + 3);
+        // Exposure: changes bump, equal or invalid values do not.
+        assert!(scene.set_exposure(2.0));
+        assert!(!scene.set_exposure(2.0));
+        assert!(!scene.set_exposure(-1.0));
+        assert!(!scene.set_exposure(f32::NAN));
+        assert_eq!(scene.exposure(), 2.0);
+        assert_eq!(scene.revision(), r2 + 4);
         // Failed mutations do not bump.
         let r3 = scene.revision();
         assert!(scene.remove_node(NodeHandle::from_raw_parts(9, 9)).is_err());

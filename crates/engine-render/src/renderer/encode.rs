@@ -9,7 +9,8 @@ use engine_core::Color;
 use super::mirrors::{Group2Bind, Mirrors};
 use super::samples::SampleKey;
 use super::shared::create_buffer;
-use super::{RenderStats, Renderer};
+use super::tone_map::ToneMapper;
+use super::{RenderStats, Renderer, ToneMapping};
 use crate::draw_list;
 use crate::error::RenderError;
 use crate::hooks::{FrameContext, FrameHooks, FrameStage};
@@ -178,7 +179,14 @@ impl Renderer {
         // discards the queue, the next encode re-uploads everything.
         self.last_upload_mark = Some((uploads.id(), uploads.flush_count()));
 
-        let intermediate = hooks.intermediate_format();
+        let hook_intermediate = hooks.intermediate_format();
+        // Tone mapping is the renderer's only when the hooks leave the
+        // output to it.
+        let tone_mapping = match hook_intermediate {
+            Some(_) => ToneMapping::None,
+            None => self.settings.tone_mapping,
+        };
+        let intermediate = self.intermediate_format(hook_intermediate);
         let main_format = intermediate.unwrap_or(target.format);
         let attachment_key = AttachmentKey {
             width: target.width,
@@ -219,6 +227,11 @@ impl Renderer {
         let aspect = target.width as f32 / target.height as f32;
         self.build_draws(device, scene, target_key, aspect, &mut stats);
         draw_list::sort(&mut self.draws);
+
+        if tone_mapping != ToneMapping::None && self.tone_mapper.is_none() {
+            self.tone_mapper =
+                Some(ToneMapper::new(device, target.format).map_err(RenderError::Shader)?);
+        }
 
         let Some(core) = self.core.as_mut() else {
             return Err(RenderError::InvalidTarget(
@@ -454,6 +467,27 @@ impl Renderer {
                 stats.instances += batch.instance_count;
                 stats.triangles += mesh.triangles * u64::from(batch.instance_count);
             }
+        }
+
+        // The scene colour is a floating-point texture of the renderer's:
+        // map it into the output before any hook sees the output.
+        if let (Some(mapper), Some(hdr)) = (
+            self.tone_mapper
+                .as_mut()
+                .filter(|_| tone_mapping != ToneMapping::None),
+            self.attachments.intermediate.as_ref(),
+        ) {
+            mapper.encode(
+                device,
+                &mut encoder,
+                uploads,
+                hdr,
+                scene_color_generation,
+                target.color_view,
+                target.format,
+                tone_mapping,
+                scene.exposure(),
+            )?;
         }
 
         stage!(FrameStage::AfterMainPass);
