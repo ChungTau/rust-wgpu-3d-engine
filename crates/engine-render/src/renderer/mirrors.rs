@@ -66,7 +66,9 @@ pub(super) struct MaterialGpu {
 pub(super) struct MaterialMirror {
     pub(super) generation: u32,
     pub(super) revision: u64,
-    pub(super) deps: [u64; 8],
+    /// The epochs of the four textures, then of the four storage buffers,
+    /// then 1 if the shader has a mirror of the handle's generation (else 0).
+    pub(super) deps: [u64; 9],
     pub(super) params: Option<wgpu::Buffer>,
     pub(super) gpu: Option<MaterialGpu>,
 }

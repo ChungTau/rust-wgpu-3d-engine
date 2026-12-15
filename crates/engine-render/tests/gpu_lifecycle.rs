@@ -460,3 +460,75 @@ fn reports_adapter_capabilities() {
     eprintln!("max MSAA (<= 8) for Rgba8UnormSrgb + Depth32Float: {samples}");
     assert!(samples >= 4);
 }
+
+/// Renders `engine` into a new 64×64 target: the frame's stats and its pixels.
+fn draw_64(engine: &mut Engine) -> (RenderStats, ImageData) {
+    let target = OffscreenTarget::new(engine.device(), 64, 64, wgpu::TextureFormat::Rgba8UnormSrgb)
+        .expect("target");
+    let stats = engine.render_to(&target).expect("render");
+    let image = target
+        .read_pixels(engine.device(), engine.queue())
+        .expect("readback");
+    (stats, image)
+}
+
+/// A red quad drawn with a custom copy of the unlit shader.
+fn custom_shader_scene(engine: &mut Engine) -> ShaderHandle {
+    let scene = engine.scene_mut();
+    scene.set_camera(ortho_camera());
+    scene.set_clear_color(Color::BLACK);
+    let shader = scene
+        .add_shader("copy", engine_render::shader::UNLIT_WGSL)
+        .expect("shader");
+    let mut material = Material::unlit(Color::RED);
+    material.shader = shader;
+    let mesh = scene.add_mesh(primitives::quad(Vec2::ONE)).expect("mesh");
+    let material = scene.add_material(material).expect("material");
+    scene.add_node(Node::new(mesh, material));
+    shader
+}
+
+#[test]
+fn a_removed_shader_stops_drawing_before_any_trim() {
+    let Some(mut engine) = engine(64, 64) else {
+        return;
+    };
+    let shader = custom_shader_scene(&mut engine);
+    let (stats, image) = draw_64(&mut engine);
+    assert_px(&image, 32, 32, [255, 0, 0], 1);
+    assert_eq!(stats.nodes_skipped, 0);
+    assert!(engine.take_errors().is_empty());
+
+    engine.scene_mut().remove_shader(shader).expect("remove");
+    let (stats, image) = draw_64(&mut engine);
+    assert_px(&image, 32, 32, [0, 0, 0], 1);
+    assert_eq!(stats.nodes_skipped, 1);
+    let errors = engine.take_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].to_string().contains("shader"), "{errors:?}");
+
+    // Reported once, not every frame.
+    let (stats, _) = draw_64(&mut engine);
+    assert_eq!(stats.nodes_skipped, 1);
+    assert!(engine.take_errors().is_empty());
+}
+
+#[test]
+fn a_shader_in_a_reused_slot_does_not_revive_the_old_material() {
+    let Some(mut engine) = engine(64, 64) else {
+        return;
+    };
+    let shader = custom_shader_scene(&mut engine);
+    let (_, image) = draw_64(&mut engine);
+    assert_px(&image, 32, 32, [255, 0, 0], 1);
+    engine.scene_mut().remove_shader(shader).expect("remove");
+    let replacement = engine
+        .scene_mut()
+        .add_shader("other", engine_render::shader::UNLIT_WGSL)
+        .expect("shader");
+    assert_eq!(replacement.index(), shader.index(), "the slot is reused");
+    assert_ne!(replacement, shader);
+    let (stats, image) = draw_64(&mut engine);
+    assert_px(&image, 32, 32, [0, 0, 0], 1);
+    assert_eq!(stats.nodes_skipped, 1);
+}

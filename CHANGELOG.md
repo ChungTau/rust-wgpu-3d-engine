@@ -36,6 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `GltfLoader` checks that every buffer view lies inside its buffer and every accessor (and sparse range) inside its view before reading any of them: a malformed document is `AssetError::Parse` instead of a panic in the image decoder. An accessor that does not fit its view, which used to drop the primitive silently, is now also a parse error.
 - Strips loaded from glTF keep 32-bit indices when an index is 65 535, which a 16-bit strip reads as a primitive restart. New: `Indices::compact(indices, topology)`.
 - `BoundingSphere::transformed` contains the transformed sphere also under shear (the radius was scaled by the longest column, which is not an upper bound there); for rotations with axis scales the radius is unchanged. `Ray::intersect_plane` no longer depends on the length of the normal (a zero or non-finite normal returns `None`). `OrbitController::frame_sphere` with a perspective projection never moves closer than `near + radius`, so a small sphere is no longer cut by the near plane. `Camera::world_to_ndc` and `world_to_screen` document that orthographic projections project every point, also behind the camera.
+- Removing a shader skips the materials that use it from the next frame, as documented, with one error per material; they used to keep drawing from cached pipelines until `trim`. A new shader in the same slot does not revive them.
 
 ## 0.1.1 - 2026-12-15
 

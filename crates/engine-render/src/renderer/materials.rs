@@ -25,7 +25,7 @@ impl Renderer {
         let mut errors = Vec::new();
         for (index, generation, entry) in scene.materials.iter() {
             let material = &entry.material;
-            let mut deps = [0u64; 8];
+            let mut deps = [0u64; 9];
             for (i, t) in material.textures.iter().enumerate() {
                 deps[i] = t
                     .and_then(|h| {
@@ -41,6 +41,17 @@ impl Renderer {
                 })
                 .map_or(0, |m| m.epoch);
             }
+            // A removed shader (or a new one in its slot) rebuilds the
+            // material, which then fails and is skipped by the draws.
+            deps[8] = u64::from(
+                lookup(
+                    &self.mirrors.shaders,
+                    material.shader.index(),
+                    material.shader.generation(),
+                    |m| m.generation,
+                )
+                .is_some(),
+            );
             let previous = slot(&mut self.mirrors.materials, index)
                 .take()
                 .filter(|m| m.generation == generation);
