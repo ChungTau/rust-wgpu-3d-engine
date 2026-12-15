@@ -16,7 +16,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine_core::glam::{Mat4, Vec3};
-use engine_core::{primitives, AmbientLight, Camera, Color, DirectionalLight, ImageData};
+use engine_core::{
+    primitives, AmbientLight, Camera, Color, DirectionalLight, ImageData, LocalLight,
+};
 use engine_ios::painters::TrianglePainter;
 use engine_ios::{
     app_phase, close, configure, destroy, detach, diagnostics, memory_warning, now,
@@ -723,7 +725,21 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
 
     // 12a. The optional passes, switched on through the client while the scene runs, then off:
     // a coarser level of detail for the cube, ambient occlusion, the depth prepass, occlusion
-    // culling, tiled lighting and order-independent transparency (for a translucent pane).
+    // culling, tiled lighting with three local lights (two point, one spot) and
+    // order-independent transparency (for a translucent pane).
+    let lights = [
+        LocalLight::point(Vec3::new(1.0, 1.0, 1.0), Color::rgb(1.0, 0.3, 0.2), 3.0),
+        LocalLight::point(Vec3::new(-1.0, 1.0, 1.0), Color::rgb(0.2, 0.4, 1.0), 3.0),
+        LocalLight::spot(
+            Vec3::new(0.0, 2.0, 0.5),
+            Vec3::NEG_Y,
+            Color::WHITE,
+            5.0,
+            0.3,
+            0.6,
+        ),
+    ]
+    .map(|light| client.create_light(light.with_range(6.0)).unwrap());
     let coarse = client
         .create_mesh(primitives::uv_sphere(0.5, 8, 4), MeshUsage::Static)
         .unwrap();
@@ -773,13 +789,26 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
     assert_eq!(passes.nodes_lod_culled, 0, "{passes:?}");
     assert!(passes.occlusion_culled_draws >= 1, "{passes:?}");
     assert!(passes.occlusion_tested_instances >= 1, "{passes:?}");
-    assert_eq!(passes.local_lights, 0, "the host has no local lights");
+    assert_eq!(passes.local_lights, 3, "{passes:?}");
     assert!(passes.light_tiles > 0, "{passes:?}");
     // Order-independent transparency needs an Apple GPU, which every Apple-silicon Mac has.
     if cfg!(all(feature = "experimental-metal", target_arch = "aarch64")) {
         assert!(passes.transparency_draw_calls >= 1, "{passes:?}");
     }
     assert_eq!(client.poll_error(), None);
+    // A light moved behind the camera (culled by its range) and one removed: one left.
+    client
+        .set_light(
+            lights[0],
+            LocalLight::point(Vec3::new(40.0, 30.0, 60.0), Color::WHITE, 1.0).with_range(1.0),
+        )
+        .unwrap();
+    client.destroy_light(lights[1]).unwrap();
+    let before = status().presented;
+    app.until("lights changed", |s| {
+        s.presented >= before + 2 && client.is_idle()
+    });
+    assert_eq!(client.stats().local_lights, 1, "{:?}", client.stats());
     // The cube hidden by its cull distance instead.
     client
         .set_node_lod(node, Some(LodSpec::new(vec![]).with_cull_distance(0.01)))
@@ -800,6 +829,8 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
     client.destroy_node(pane).unwrap();
     client.destroy_material(glass).unwrap();
     client.destroy_mesh(coarse).unwrap();
+    client.destroy_light(lights[0]).unwrap();
+    client.destroy_light(lights[2]).unwrap();
     let before = status().presented;
     app.until("the passes off", |s| {
         s.presented >= before + 3 && client.is_idle()
@@ -812,10 +843,11 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
         off.nodes_lod_culled,
         off.occlusion_culled_draws,
         off.occlusion_tested_instances,
+        off.local_lights,
         off.light_tiles,
         off.transparency_draw_calls,
     ];
-    assert_eq!(counters, [0; 8], "{off:?}");
+    assert_eq!(counters, [0; 9], "{off:?}");
     assert_eq!((off.draw_calls, off.triangles), (1, 12), "{off:?}");
     assert_eq!(client.poll_error(), None);
 

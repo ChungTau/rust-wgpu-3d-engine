@@ -1,17 +1,19 @@
-//! Scene resources: shaders, meshes, textures, buffers, materials and nodes. UI thread.
+//! Scene resources: shaders, meshes, textures, buffers, materials, nodes and local lights. UI
+//! thread.
 //!
 //! Every function copies what it is given, validates it on the calling thread (so data errors
 //! are reported synchronously) and queues the change for the render thread.
 //!
 //! One file per kind of resource: `shader`, `mesh` (and `primitive`, the procedural meshes),
-//! `texture`, `buffer`, `material` and `node`. The limits and the checks every kind shares are
-//! here.
+//! `texture`, `buffer`, `material`, `node` and `light`. The limits and the checks every kind
+//! shares are here.
 use engine_core::Color;
 
 use crate::guard::{bad_handle, Outcome};
 use crate::types::W3DEngine;
 
 mod buffer;
+mod light;
 mod material;
 mod mesh;
 mod node;
@@ -20,6 +22,7 @@ mod shader;
 mod texture;
 
 pub use buffer::*;
+pub use light::*;
 pub use material::*;
 pub use mesh::*;
 pub use node::*;

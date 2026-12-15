@@ -6,7 +6,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
 use engine_core::glam::Mat4;
-use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, MeshData};
+use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, LocalLight, MeshData};
 use engine_render::shader::{ValidatedShader, MATERIAL_BUFFER_SLOTS};
 use engine_render::{
     AmbientOcclusion, FrameHooks, ImmediateData, InstanceTransform, Material, MeshUsage,
@@ -15,10 +15,11 @@ use engine_render::{
 
 use super::ids::{allocate, Kind};
 use super::shared::Shared;
-use super::validate::{argument, check_camera, data, finite_color, finite_matrix};
+use super::validate::{argument, check_camera, check_light, data, finite_color, finite_matrix};
 use super::{
-    BufferId, ClientError, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId, SceneCommand,
-    SceneHooks, SceneInbox, SceneStats, ShaderId, TextureId, MAX_BUFFER_SIZE, MAX_TEXTURE_SIZE,
+    BufferId, ClientError, LightId, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId,
+    SceneCommand, SceneHooks, SceneInbox, SceneStats, ShaderId, TextureId, MAX_BUFFER_SIZE,
+    MAX_TEXTURE_SIZE,
 };
 
 /// What the client knows of a mesh.
@@ -49,6 +50,7 @@ pub struct SceneClient {
     shaders: HashMap<ShaderId, ShaderMeta>,
     materials: HashMap<MaterialId, ShaderId>,
     pub(super) nodes: HashMap<NodeId, ()>,
+    lights: HashMap<LightId, ()>,
 }
 
 /// A scene's two ends: the inbox for the thread that draws it, the client for the UI thread.
@@ -77,6 +79,7 @@ pub fn scene_channel(retention: ResourceRetention) -> (SceneInbox, SceneClient) 
         shaders,
         materials: HashMap::new(),
         nodes: HashMap::new(),
+        lights: HashMap::new(),
     };
     let inbox = SceneInbox {
         scene,
@@ -91,6 +94,7 @@ pub fn scene_channel(retention: ResourceRetention) -> (SceneInbox, SceneClient) 
         ]),
         materials: HashMap::new(),
         nodes: HashMap::new(),
+        lights: HashMap::new(),
         received: 0,
         backlog: Vec::new(),
         hooks: None,
@@ -184,6 +188,11 @@ impl SceneClient {
     /// Whether `id` is a live node of this client.
     pub fn has_node(&self, id: NodeId) -> bool {
         self.nodes.contains_key(&id)
+    }
+
+    /// Whether `id` is a live local light of this client.
+    pub fn has_light(&self, id: LightId) -> bool {
+        self.lights.contains_key(&id)
     }
 
     /// Adds a mesh. Its layout and data are validated here.
@@ -613,6 +622,41 @@ impl SceneClient {
             return Err(argument("the light must be finite, with intensity >= 0"));
         }
         self.send(SceneCommand::SetDirectionalLight(light));
+        Ok(())
+    }
+
+    /// Adds a local (point or spot) light. The position must be finite, the colour and the
+    /// intensity finite and not negative, and the range positive and finite (the host's lights
+    /// are bounded, so tiled lighting and frustum culling can skip them where they cannot
+    /// reach); a spot light's direction must be finite and non-zero (it is normalised here) and
+    /// its angles finite with `0 <= inner <= outer <= pi/2`. Any number may be added; each frame
+    /// shades with the nearest [`MAX_LOCAL_LIGHTS`](engine_render::MAX_LOCAL_LIGHTS) of those
+    /// that reach the view, or [`MAX_TILED_LIGHTS`](engine_render::MAX_TILED_LIGHTS) with tiled
+    /// lighting. See [`Scene::add_light`].
+    pub fn create_light(&mut self, light: LocalLight) -> Result<LightId, ClientError> {
+        let light = check_light(&light)?;
+        let id = LightId(allocate(Kind::Light));
+        self.lights.insert(id, ());
+        self.send(SceneCommand::CreateLight { id, light });
+        Ok(id)
+    }
+
+    /// Replaces a local light, with the checks of [`create_light`](Self::create_light).
+    pub fn set_light(&mut self, id: LightId, light: LocalLight) -> Result<(), ClientError> {
+        if !self.lights.contains_key(&id) {
+            return Err(ClientError::InvalidHandle("light"));
+        }
+        let light = check_light(&light)?;
+        self.send(SceneCommand::SetLight { id, light });
+        Ok(())
+    }
+
+    /// Removes a local light.
+    pub fn destroy_light(&mut self, id: LightId) -> Result<(), ClientError> {
+        self.lights
+            .remove(&id)
+            .ok_or(ClientError::InvalidHandle("light"))?;
+        self.send(SceneCommand::DestroyLight(id));
         Ok(())
     }
 

@@ -37,6 +37,8 @@ pub type W3DShader = u64;
 pub type W3DMaterial = u64;
 /// A handle of a node.
 pub type W3DNode = u64;
+/// A handle of a local (point or spot) light.
+pub type W3DLight = u64;
 
 constants! {
     /// ABI revision of this library.
@@ -290,6 +292,11 @@ constants! {
     W3D_RENDER_FEATURE_TILED_LIGHTING: u32 = 4;
     /// `W3DRenderFeature`: order-independent transparency (experimental, Apple GPUs).
     W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY: u32 = 8;
+
+    /// `W3DLightKind`: a point light, shining in every direction.
+    W3D_LIGHT_KIND_POINT: u32 = 0;
+    /// `W3DLightKind`: a spot light, shining in a cone.
+    W3D_LIGHT_KIND_SPOT: u32 = 1;
 }
 
 /// Process-wide host settings.
@@ -732,6 +739,30 @@ pub struct W3DLodLevel {
     pub reserved: u32,
 }
 
+/// A local (point or spot) light.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct W3DLightDesc {
+    /// A `W3DLightKind`.
+    pub kind: u32,
+    /// World-space position.
+    pub position: [f32; 3],
+    /// Linear RGB, not negative.
+    pub color: [f32; 3],
+    /// Strength at distance 1, not negative.
+    pub intensity: f32,
+    /// Distance at which the light has faded to zero; positive.
+    pub range: f32,
+    /// Spot lights: the direction the cone points in, non-zero (normalised by the library).
+    pub direction: [f32; 3],
+    /// Spot lights: the half-angle in radians inside which the light is at full strength.
+    pub inner_angle: f32,
+    /// Spot lights: the half-angle in radians outside which the light is dark, up to pi/2.
+    pub outer_angle: f32,
+    /// Ignored.
+    pub reserved: [u32; 4],
+}
+
 /// One instance of an instanced node.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -803,6 +834,9 @@ layouts! {
         params_len, disable_depth_test, disable_depth_write, reserved,
     }
     W3DLodLevel { mesh, distance, reserved }
+    W3DLightDesc {
+        kind, position, color, intensity, range, direction, inner_angle, outer_angle, reserved,
+    }
     W3DInstance { transform, tint }
     W3DNativeDeviceInfo {
         device, scene_color_format, output_format, apple_gpu_family, tile_shaders, simulator,
@@ -840,4 +874,5 @@ pub const ALL_ENUMS: &[&str] = &[
     "W3DCullMode",
     "W3DNativeStage",
     "W3DRenderFeature",
+    "W3DLightKind",
 ];

@@ -66,3 +66,12 @@ public struct Node: Hashable, Sendable, CustomStringConvertible {
     public init(rawValue: UInt64) { self.rawValue = rawValue }
     public var description: String { "node#\(rawValue)" }
 }
+
+/// A local (point or spot) light of a scene. See ``LocalLight``.
+public struct Light: Hashable, Sendable, CustomStringConvertible {
+    /// The C handle (`W3DLight`).
+    public let rawValue: UInt64
+    /// Wraps a C handle, for interoperation with code that calls the C ABI directly.
+    public init(rawValue: UInt64) { self.rawValue = rawValue }
+    public var description: String { "light#\(rawValue)" }
+}

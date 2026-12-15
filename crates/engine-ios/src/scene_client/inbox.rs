@@ -7,13 +7,13 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 
 use engine_render::{
-    BufferHandle, Lod, LodLevel, Material, MaterialHandle, MeshHandle, Node, NodeHandle,
-    RenderSettings, Scene, ShaderHandle, TextureHandle,
+    BufferHandle, LightHandle, Lod, LodLevel, Material, MaterialHandle, MeshHandle, Node,
+    NodeHandle, RenderSettings, Scene, ShaderHandle, TextureHandle,
 };
 
 use super::shared::Shared;
 use super::{
-    BufferId, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId, SceneCommand, SceneHooks,
+    BufferId, LightId, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId, SceneCommand, SceneHooks,
     ShaderId, TextureId, MAX_QUEUED_ERRORS,
 };
 
@@ -35,6 +35,7 @@ pub struct SceneInbox {
     pub(super) shaders: HashMap<ShaderId, ShaderHandle>,
     pub(super) materials: HashMap<MaterialId, MaterialHandle>,
     pub(super) nodes: HashMap<NodeId, NodeHandle>,
+    pub(super) lights: HashMap<LightId, LightHandle>,
     /// Commands taken from the channel.
     pub(super) received: u64,
     /// Errors not yet handed to the UI thread.
@@ -127,6 +128,11 @@ impl SceneInbox {
     /// The scene handle of a node id.
     pub fn node_handle(&self, id: NodeId) -> Option<NodeHandle> {
         self.nodes.get(&id).copied()
+    }
+
+    /// The scene handle of a local light id.
+    pub fn light_handle(&self, id: LightId) -> Option<LightHandle> {
+        self.lights.get(&id).copied()
     }
 
     /// Queues an error for the UI thread: handed over now if the queue is free, or later.
@@ -390,6 +396,24 @@ impl SceneInbox {
             SceneCommand::SetAmbientLight(light) => {
                 self.scene.set_ambient(light);
                 Ok(())
+            }
+            SceneCommand::CreateLight { id, light } => {
+                let handle = self.scene.add_light(light);
+                self.lights.insert(id, handle);
+                Ok(())
+            }
+            SceneCommand::SetLight { id, light } => {
+                let handle = self.lights.get(&id).copied();
+                self.scene
+                    .set_light(handle.unwrap_or(stale(LightHandle::from_raw_parts)), light)
+                    .map(drop)
+                    .map_err(|error| failed("updating a light", &error))
+            }
+            SceneCommand::DestroyLight(id) => {
+                let handle = self.lights.remove(&id);
+                self.scene
+                    .remove_light(handle.unwrap_or(stale(LightHandle::from_raw_parts)))
+                    .map_err(|error| failed("destroying a light", &error))
             }
             SceneCommand::SetClearColor(color) => {
                 self.scene.set_clear_color(color);

@@ -625,6 +625,112 @@ fn every_entry_point_checks_ownership_input_and_thread() {
             w3d_engine_render_stats(0, &mut render),
             W3D_STATUS_INVALID_HANDLE,
         );
+
+        // Local lights: checked descriptions; handles of the engine that made them.
+        let point = W3DLightDesc {
+            kind: W3D_LIGHT_KIND_POINT,
+            position: [1.0, 2.0, 3.0],
+            color: [1.0, 0.8, 0.6],
+            intensity: 2.0,
+            range: 5.0,
+            ..W3DLightDesc::default()
+        };
+        let spot = W3DLightDesc {
+            kind: W3D_LIGHT_KIND_SPOT,
+            direction: [0.0, -3.0, 0.0],
+            inner_angle: 0.2,
+            outer_angle: std::f32::consts::FRAC_PI_2,
+            reserved: [7; 4],
+            ..point
+        };
+        let mut light: W3DLight = 0;
+        expect(w3d_light_create(a, &point, &mut light), W3D_STATUS_OK);
+        assert_ne!(light, 0);
+        let mut cone: W3DLight = 0;
+        expect(w3d_light_create(a, &spot, &mut cone), W3D_STATUS_OK);
+        assert_ne!(cone, light);
+        expect(w3d_light_update(a, light, &spot), W3D_STATUS_OK);
+        expect(w3d_light_update(a, cone, &point), W3D_STATUS_OK);
+        let refused = [
+            W3DLightDesc { kind: 2, ..point },
+            W3DLightDesc {
+                position: [f32::NAN, 0.0, 0.0],
+                ..point
+            },
+            W3DLightDesc {
+                color: [-1.0, 0.0, 0.0],
+                ..point
+            },
+            W3DLightDesc {
+                intensity: -1.0,
+                ..point
+            },
+            W3DLightDesc {
+                range: 0.0,
+                ..point
+            },
+            W3DLightDesc {
+                range: f32::INFINITY,
+                ..point
+            },
+            W3DLightDesc {
+                direction: [0.0; 3],
+                ..spot
+            },
+            W3DLightDesc {
+                inner_angle: 0.5,
+                outer_angle: 0.4,
+                ..spot
+            },
+            W3DLightDesc {
+                outer_angle: 1.6,
+                ..spot
+            },
+            W3DLightDesc {
+                inner_angle: -0.1,
+                ..spot
+            },
+        ];
+        for desc in &refused {
+            let mut out = 5;
+            expect(
+                w3d_light_create(a, desc, &mut out),
+                W3D_STATUS_INVALID_ARGUMENT,
+            );
+            assert_eq!(out, 5, "nothing written");
+            expect(
+                w3d_light_update(a, light, desc),
+                W3D_STATUS_INVALID_ARGUMENT,
+            );
+        }
+        expect(
+            w3d_light_create(a, null(), &mut light),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_light_create(a, &point, null_mut()),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_light_update(a, light, null()),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_light_create(0, &point, &mut light),
+            W3D_STATUS_INVALID_HANDLE,
+        );
+        expect(w3d_light_update(a, 0, &point), W3D_STATUS_INVALID_HANDLE);
+        expect(
+            w3d_light_update(b, light, &point),
+            W3D_STATUS_INVALID_HANDLE,
+        );
+        expect(w3d_light_update(a, node, &point), W3D_STATUS_INVALID_HANDLE);
+        expect(w3d_light_destroy(b, light), W3D_STATUS_INVALID_HANDLE);
+        expect(w3d_light_destroy(a, 0), W3D_STATUS_INVALID_HANDLE);
+        expect(w3d_light_destroy(a, cone), W3D_STATUS_OK);
+        expect(w3d_light_destroy(a, cone), W3D_STATUS_INVALID_HANDLE);
+        expect(w3d_light_update(a, cone, &point), W3D_STATUS_INVALID_HANDLE);
+        expect(w3d_light_destroy(a, light), W3D_STATUS_OK);
         let mut len = 7;
         let mut buf = [0 as c_char; 8];
         expect(

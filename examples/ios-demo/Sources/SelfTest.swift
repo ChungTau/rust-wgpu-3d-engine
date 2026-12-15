@@ -233,11 +233,20 @@ struct SelfTest {
                                        inactive: { $0.occlusionCulledDraws == 0 })
             }
             try await step("tiled-lighting") {
-                try await checkFeature("tiled-lighting", engine,
-                                       on: { try engine.setRenderFeatures(.tiledLighting) },
-                                       active: { $0.lightTiles > 0 },
-                                       off: { try engine.setRenderFeatures([]) },
-                                       inactive: { $0.lightTiles == 0 })
+                // With the scene's coloured local lights: every one of them reaches the view.
+                let lights = UInt32(DemoScene.localLightCount)
+                return try await checkFeature(
+                    "tiled-lighting", engine,
+                    on: {
+                        try scene.setLocalLights(true)
+                        try engine.setRenderFeatures(.tiledLighting)
+                    },
+                    active: { $0.lightTiles > 0 && $0.localLights == lights },
+                    off: {
+                        try engine.setRenderFeatures([])
+                        try scene.setLocalLights(false)
+                    },
+                    inactive: { $0.lightTiles == 0 && $0.localLights == 0 })
             }
             try await step("order-independent-transparency") {
                 #if targetEnvironment(simulator)

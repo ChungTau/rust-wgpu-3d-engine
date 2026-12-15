@@ -28,6 +28,8 @@ final class DemoScene {
     private let coarseSphere: Mesh
     /// A translucent pane drawn by the built-in lit shader with alpha blending; hidden.
     private let glassPane: Node
+    /// The coloured local lights, while they are on.
+    private var localLights: [Light] = []
 
     /// Whether the lens is built. The simulator's Metal cannot read render targets in a fragment
     /// function ("reading from a rendertarget is not supported"), so there the lens's pipeline
@@ -257,6 +259,29 @@ final class DemoScene {
     /// Shows or hides the translucent pane.
     func setGlassVisible(_ visible: Bool) throws {
         try engine.setVisible(visible, of: glassPane)
+    }
+
+    /// The number of local lights ``setLocalLights(_:)`` adds.
+    static let localLightCount = 5
+
+    /// Adds (or removes) coloured local lights over the ground: four point lights around the
+    /// primitives and a white spot light over the centre (used by the self-test).
+    func setLocalLights(_ on: Bool) throws {
+        for light in localLights {
+            try engine.destroy(light)
+        }
+        localLights = []
+        guard on else { return }
+        let points: [(SIMD3<Float>, SIMD3<Float>)] = [
+            ([-2.6, 1.6, 0.6], [1, 0.35, 0.2]), ([2.6, 1.6, 0.6], [0.25, 0.5, 1]),
+            ([0, 1.4, -2.4], [0.3, 1, 0.45]), ([0, 1.4, 2.4], [1, 0.8, 0.3]),
+        ]
+        localLights = try points.map { position, color in
+            try engine.makeLight(.point(at: position, color: color, intensity: 3, range: 6))
+        }
+        localLights.append(try engine.makeLight(
+            .spot(at: [0, 4, 0], direction: [0, -1, 0], innerAngle: 0.35, outerAngle: 0.6,
+                  intensity: 12, range: 9)))
     }
 
     // MARK: Geometry and data
