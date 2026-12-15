@@ -45,7 +45,10 @@ public struct Diagnostics: Equatable, Sendable, Codable {
     public var buffersScheduled: UInt64
     public var buffersCompleted: UInt64
     public var buffersErrored: UInt64
-    /// Command buffers committed after submission was closed. Must stay 0.
+    /// Command buffers first seen committed after the render thread acknowledged a close (its
+    /// closing snapshot). Must stay 0. A frame section admitted before the close may still
+    /// commit after ``lastClosedAtNanoseconds``: see ``lastCommitNanoseconds``.
+    /// ``lastScheduledAfterBackground`` is the fact Apple's background rule is about.
     public var commitsAfterClose: UInt64
     /// Command buffers committed outside an admitted section. Must stay 0.
     public var commitsOutsideSections: UInt64

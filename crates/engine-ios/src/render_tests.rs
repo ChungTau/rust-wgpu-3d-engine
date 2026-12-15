@@ -576,6 +576,26 @@ fn a_close_inside_the_section_is_followed_by_the_submit_and_its_present() {
     assert_eq!(rig.uncommitted(), 0);
     let diagnostics = rig.mail.diagnostics().unwrap();
     assert_eq!(diagnostics.acknowledged, 1);
+    // What a close guarantees: the admitted section finishes, after the close in time, and is
+    // not counted as a commit after the close; nothing follows it.
+    assert_eq!(diagnostics.ledger.commits_after_close, 0);
+    let buffers = rig.ledger.borrow().buffers.len();
+    rig.frame(32.0);
+    rig.finish(40.0);
+    rig.turn(41.0);
+    assert!(!rig.calls().contains(&"frame_begin"));
+    assert_eq!(
+        rig.ledger.borrow().buffers.len(),
+        buffers,
+        "nothing created"
+    );
+    let diagnostics = rig.mail.diagnostics().unwrap();
+    assert_eq!(diagnostics.ledger.commits_after_close, 0);
+    let last = diagnostics.last_closed.expect("closed out");
+    assert!(
+        last.close_to_last_commit_ns().is_some_and(|ns| ns > 0),
+        "{last:?}"
+    );
 }
 
 #[test]

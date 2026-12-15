@@ -393,7 +393,12 @@ typedef struct W3DDiagnostics {
     uint64_t buffers_scheduled;
     uint64_t buffers_completed;
     uint64_t buffers_errored;
-    /** Command buffers committed after submission was closed. Must stay 0. */
+    /**
+     * Command buffers first seen committed after the render thread acknowledged a close (its
+     * closing snapshot). Must stay 0. A frame section admitted before the close may still
+     * commit after last_closed_at_ns: see last_commit_ns. last_scheduled_after_background is
+     * the fact Apple's background rule is about.
+     */
     uint64_t commits_after_close;
     /** Command buffers committed outside an admitted section. Must stay 0. */
     uint64_t commits_outside_sections;
