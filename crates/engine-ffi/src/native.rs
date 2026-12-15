@@ -2,9 +2,11 @@
 //! render thread, inside the frame's encode, before its admission (see `engine_ios::NativeMetal`
 //! for the contract and how the host's gate and ledger stay whole).
 //!
-//! A pass is handed to `encode` as an opaque pointer, valid during that call on that thread only:
-//! the accessors compare it with the pass of the call in progress on the calling thread, and
-//! answer null for any other pointer, on any other thread, or after the call.
+//! A pass is handed to `encode` as an opaque pointer, valid during that call on that thread only.
+//! It is a one-time cookie, not an address (`crate::lease`): the accessors use the pass only if
+//! the pointer is the cookie of the call in progress on the calling thread, and answer null for
+//! any other pointer (also one from an earlier call), on any other thread, after the call, or
+//! from inside another accessor. They never dereference the pointer they are given.
 //!
 //! Without the `experimental-metal` feature (on by default), or off Apple platforms, the functions
 //! exist but install nothing: `w3d_engine_set_native_hooks` answers `W3D_STATUS_UNSUPPORTED` and
@@ -107,7 +109,6 @@ mod apple {
 
 #[cfg(all(target_vendor = "apple", feature = "experimental-metal"))]
 mod apple {
-    use std::cell::Cell;
     use std::ffi::c_void;
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -118,13 +119,9 @@ mod apple {
     use objc2_metal::MTLRenderPassDescriptor;
 
     use crate::guard::Outcome;
+    use crate::lease;
     use crate::registry::with_engine;
     use crate::types::*;
-
-    thread_local! {
-        /// The pass of the `encode` call in progress on this thread, or null.
-        static CURRENT: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
-    }
 
     /// The C hooks, as native Metal work.
     struct CHooks(W3DNativeHooks);
@@ -195,11 +192,11 @@ mod apple {
                 scene_color: pointer(pass.scene_color()),
                 output: pointer(pass.output()),
             };
-            let token: *mut c_void = (pass as *mut NativePass<'_>).cast();
-            let outer = CURRENT.with(|current| current.replace(token));
-            // SAFETY: as above; `frame` and the pass live across the call.
-            let encoded = unsafe { encode(self.0.context, &frame, token) };
-            CURRENT.with(|current| current.set(outer));
+            // The pass is lent for the call; the guard ends the loan when it returns (or unwinds).
+            let (cookie, _loan) = lease::lend(pass);
+            // SAFETY: as above; `frame` lives across the call. The pass is reached only through
+            // the cookie, which is not a pointer.
+            let encoded = unsafe { encode(self.0.context, &frame, cookie as *mut c_void) };
             if encoded {
                 Ok(())
             } else {
@@ -227,18 +224,19 @@ mod apple {
         })
     }
 
-    /// Runs `body` with the pass of the call in progress, if `token` names it.
+    /// Runs `body` with the pass of the call in progress, if `token` is its cookie. The token
+    /// is compared, never dereferenced.
     fn with_pass(
         token: *mut c_void,
         body: impl FnOnce(&mut NativePass<'_>) -> *mut c_void,
     ) -> *mut c_void {
-        if token.is_null() || CURRENT.with(Cell::get) != token {
-            return std::ptr::null_mut();
-        }
-        // SAFETY: the token is the address of the pass that `encode` above lent to the callback
-        // in progress on this thread, alive and not otherwise borrowed until it returns.
-        let pass = unsafe { &mut *token.cast::<NativePass<'_>>() };
-        catch_unwind(AssertUnwindSafe(|| body(pass))).unwrap_or(std::ptr::null_mut())
+        catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: `encode` above lends only `NativePass`es.
+            unsafe { lease::with(token as usize, |pass: &mut NativePass<'_>| body(pass)) }
+        }))
+        .ok()
+        .flatten()
+        .unwrap_or(std::ptr::null_mut())
     }
 
     pub(super) unsafe fn render(token: *mut c_void, descriptor: *mut c_void) -> *mut c_void {

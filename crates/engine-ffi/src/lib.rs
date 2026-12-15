@@ -45,6 +45,8 @@ mod camera;
 mod engine;
 mod guard;
 mod host;
+#[cfg(all(target_vendor = "apple", feature = "experimental-metal"))]
+mod lease;
 mod library;
 mod native;
 mod read;

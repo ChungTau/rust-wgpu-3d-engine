@@ -601,8 +601,9 @@ typedef struct W3DNativeFrameInfo {
 typedef uint32_t (*W3DNativeStagesFn)(void *context);
 /** A device is ready, or the frame's pixel formats changed: create pipeline states here. */
 typedef void (*W3DNativeDeviceReadyFn)(void *context, const W3DNativeDeviceInfo *info);
-/** Encodes one stage through `pass` (see w3d_native_pass_*). Returning false drops the frame,
- *  removes the hooks and queues an error for w3d_engine_poll_error. */
+/** Encodes one stage through `pass` (see w3d_native_pass_*), an opaque token valid for this call
+ *  only, never to be dereferenced. Returning false drops the frame, removes the hooks and queues
+ *  an error for w3d_engine_poll_error. */
 typedef bool (*W3DNativeEncodeFn)(void *context, const W3DNativeFrameInfo *frame, void *pass);
 /** A notification that carries only the context. */
 typedef void (*W3DNativeContextFn)(void *context);
@@ -967,6 +968,8 @@ W3DStatus w3d_engine_set_native_hooks(W3DEngine engine, const W3DNativeHooks *ho
  * The encoders of a pass. Render thread only, inside the encode callback that received `pass`;
  * any other pass, thread or time gets null. Each returns an encoder borrowed until the next one
  * is asked for or encode returns, and ends the encoder returned before; the engine ends the last.
+ * `pass` is an opaque token that names one encode call (a pass from an earlier call is refused,
+ * whatever its value); never dereference it.
  */
 
 /** id<MTLRenderCommandEncoder> for `descriptor` (an MTLRenderPassDescriptor *); null if it is
