@@ -45,6 +45,8 @@ pub unsafe extern "C" fn w3d_shader_create(
 
 /// Experimental: registers a shader whose vertex stage and interface come from WGSL (validated
 /// as by `w3d_shader_create`) and whose fragment stage is MSL, passed to Metal unchecked.
+/// `W3D_STATUS_UNSUPPORTED` without the `experimental-metal` feature (on by default), after the
+/// arguments are checked.
 ///
 /// # Safety
 ///
@@ -71,19 +73,30 @@ pub unsafe extern "C" fn w3d_shader_create_with_msl_fragment(
         // SAFETY: null or NUL-terminated by the caller's contract.
         let name = unsafe { label(name) };
         ui_thread()?;
-        let id = with_engine(engine, |engine| {
-            // SAFETY: the C caller vouches for the MSL, as this function's contract states.
-            let id = unsafe {
-                engine
-                    .client
-                    .create_shader_with_msl_fragment(&name, &source, &msl)
-            }?;
-            engine.changed();
-            Ok(id)
-        })?;
-        // SAFETY: checked non-null; writable by the caller's contract.
-        unsafe { write(out_shader, id.get()) };
-        Ok(())
+        #[cfg(not(feature = "experimental-metal"))]
+        {
+            let _ = (name, source, msl);
+            Err(crate::guard::fail(
+                W3D_STATUS_UNSUPPORTED,
+                "MSL fragment stages need the experimental-metal feature",
+            ))
+        }
+        #[cfg(feature = "experimental-metal")]
+        {
+            let id = with_engine(engine, |engine| {
+                // SAFETY: the C caller vouches for the MSL, as this function's contract states.
+                let id = unsafe {
+                    engine
+                        .client
+                        .create_shader_with_msl_fragment(&name, &source, &msl)
+                }?;
+                engine.changed();
+                Ok(id)
+            })?;
+            // SAFETY: checked non-null; writable by the caller's contract.
+            unsafe { write(out_shader, id.get()) };
+            Ok(())
+        }
     })
 }
 

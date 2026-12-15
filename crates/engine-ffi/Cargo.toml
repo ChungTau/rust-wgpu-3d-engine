@@ -13,14 +13,26 @@ categories = ["graphics", "rendering", "external-ffi-bindings"]
 name = "engine_ffi"
 crate-type = ["staticlib", "rlib"]
 
+[features]
+# On by default, so the static library and the header always have the same functions. Without
+# it the experimental functions (`w3d_engine_set_native_hooks`, `w3d_native_pass_*`,
+# `w3d_shader_create_with_msl_fragment`) still exist and return `W3D_STATUS_UNSUPPORTED` or null.
+default = ["experimental-metal"]
+experimental-metal = [
+    "engine-render/experimental-metal",
+    "engine-ios/experimental-metal",
+    "dep:objc2",
+    "dep:objc2-metal",
+]
+
 [dependencies]
 engine-core = { workspace = true }
 engine-render = { workspace = true }
 engine-ios = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-objc2 = "0.6.5"
-objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLRenderPass"] }
+objc2 = { version = "0.6.5", optional = true }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLRenderPass"], optional = true }
 
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]
 objc2 = "0.6.5"

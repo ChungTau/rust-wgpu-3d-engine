@@ -8,13 +8,16 @@
 
 use std::ffi::{c_char, c_void};
 use std::ptr::{null, null_mut};
+#[cfg(feature = "experimental-metal")]
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use engine_ffi::*;
 use objc2::rc::Retained;
+#[cfg(feature = "experimental-metal")]
 use objc2::runtime::ProtocolObject;
 use objc2::{msg_send, Encode, Encoding};
+#[cfg(feature = "experimental-metal")]
 use objc2_metal::{MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction, MTLTexture};
 use objc2_quartz_core::CAMetalLayer;
 
@@ -150,6 +153,7 @@ struct App {
 }
 
 /// The oldest queued render-thread error of `engine`.
+#[cfg(feature = "experimental-metal")]
 fn app_error(engine: W3DEngine) -> Option<String> {
     let mut buf = [0 as c_char; 512];
     let mut len = 0;
@@ -221,6 +225,7 @@ impl App {
     }
 }
 
+#[cfg(feature = "experimental-metal")]
 /// What the native hooks saw, written on the render thread.
 #[derive(Default)]
 struct NativeSeen {
@@ -235,6 +240,7 @@ struct NativeSeen {
     fail: AtomicBool,
 }
 
+#[cfg(feature = "experimental-metal")]
 static NATIVE: NativeSeen = NativeSeen {
     ready: AtomicU64::new(0),
     family: AtomicU64::new(0),
@@ -245,12 +251,14 @@ static NATIVE: NativeSeen = NativeSeen {
     fail: AtomicBool::new(false),
 };
 
+#[cfg(feature = "experimental-metal")]
 unsafe extern "C" fn native_stages(_: *mut c_void) -> u32 {
     W3D_NATIVE_STAGE_BEFORE_MAIN_PASS
         | W3D_NATIVE_STAGE_AFTER_MAIN_PASS
         | W3D_NATIVE_STAGE_AFTER_FRAME
 }
 
+#[cfg(feature = "experimental-metal")]
 unsafe extern "C" fn native_ready(_: *mut c_void, info: *const W3DNativeDeviceInfo) {
     // SAFETY: valid for the call.
     let info = unsafe { &*info };
@@ -261,6 +269,7 @@ unsafe extern "C" fn native_ready(_: *mut c_void, info: *const W3DNativeDeviceIn
     NATIVE.ready.fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(feature = "experimental-metal")]
 unsafe extern "C" fn native_encode(
     _: *mut c_void,
     frame: *const W3DNativeFrameInfo,
@@ -300,10 +309,12 @@ unsafe extern "C" fn native_encode(
     !encoder.is_null()
 }
 
+#[cfg(feature = "experimental-metal")]
 unsafe extern "C" fn native_release(_: *mut c_void) {
     NATIVE.released.fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(feature = "experimental-metal")]
 fn native_hooks() -> W3DNativeHooks {
     W3DNativeHooks {
         context: null_mut(),
@@ -314,6 +325,88 @@ fn native_hooks() -> W3DNativeHooks {
         frame_dropped: None,
         release: Some(native_release),
     }
+}
+
+/// Native Metal hooks: every stage gets its encoder on the render thread; a pass used on
+/// another thread and an object that is not a render pass descriptor are refused; removing the
+/// hooks releases them once. Then hooks that fail: the frame is dropped, the hooks removed and
+/// released, the error queued, and frames go on without them.
+#[cfg(feature = "experimental-metal")]
+fn native_step(app: &mut App, engine: W3DEngine) {
+    let missing = W3DNativeHooks {
+        encode: None,
+        ..native_hooks()
+    };
+    // SAFETY: a valid structure.
+    assert_eq!(
+        unsafe { w3d_engine_set_native_hooks(engine, &missing) },
+        W3D_STATUS_INVALID_ARGUMENT
+    );
+    // SAFETY: a valid structure whose functions follow the contract.
+    ok(unsafe { w3d_engine_set_native_hooks(engine, &native_hooks()) });
+    let before = status().presented;
+    app.until("native stages", |_, status| {
+        status.presented >= before + 5 && NATIVE.encoders.load(Ordering::Relaxed) >= 15
+    });
+    assert_eq!(NATIVE.ready.load(Ordering::Relaxed), 1);
+    assert!(NATIVE.family.load(Ordering::Relaxed) >= 1);
+    let last = NATIVE.last_pass.load(Ordering::Relaxed);
+    assert!(
+        w3d_native_pass_blit_encoder(last).is_null(),
+        "not on this thread"
+    );
+    assert_eq!(app.poll_error(), None);
+    // SAFETY: null removes them.
+    ok(unsafe { w3d_engine_set_native_hooks(engine, null()) });
+    app.until("released", |_, _| {
+        NATIVE.released.load(Ordering::Relaxed) == 1
+    });
+    NATIVE.fail.store(true, Ordering::Relaxed);
+    let failing_from = NATIVE.encoded.load(Ordering::Relaxed);
+    // SAFETY: as above.
+    ok(unsafe { w3d_engine_set_native_hooks(engine, &native_hooks()) });
+    let mut reported = None;
+    let before = status().presented;
+    app.until("failing hooks removed", |_, status| {
+        reported = reported.take().or_else(|| app_error(engine));
+        reported.is_some() && status.presented >= before + 3
+    });
+    assert!(reported.unwrap().contains("returned false"));
+    assert_eq!(NATIVE.encoded.load(Ordering::Relaxed), failing_from + 1);
+    assert_eq!(NATIVE.released.load(Ordering::Relaxed), 2);
+    let native_end = diagnostics();
+    assert_eq!(native_end.unseen, 0);
+    assert_eq!(native_end.commits_outside_sections, 0);
+    assert_eq!(native_end.missing_reason, 0);
+}
+
+/// Without `experimental-metal` the experimental functions exist and refuse.
+#[cfg(not(feature = "experimental-metal"))]
+fn native_step(_: &mut App, engine: W3DEngine) {
+    // SAFETY: null removes hooks (none can be installed).
+    assert_eq!(
+        unsafe { w3d_engine_set_native_hooks(engine, null()) },
+        W3D_STATUS_UNSUPPORTED
+    );
+    assert!(w3d_native_pass_compute_encoder(null_mut()).is_null());
+    assert!(w3d_native_pass_blit_encoder(null_mut()).is_null());
+    let wgsl = PALETTE_WGSL;
+    let msl = "fragment float4 fs_main() { return float4(1.0); }";
+    let mut shader = 0;
+    // SAFETY: valid buffers of the given lengths and a writable output.
+    let status = unsafe {
+        w3d_shader_create_with_msl_fragment(
+            engine,
+            null(),
+            wgsl.as_ptr().cast(),
+            wgsl.len(),
+            msl.as_ptr().cast(),
+            msl.len(),
+            &mut shader,
+        )
+    };
+    assert_eq!(status, W3D_STATUS_UNSUPPORTED);
+    assert_eq!(shader, 0);
 }
 
 fn status() -> W3DHostStatus {
@@ -652,54 +745,7 @@ fn an_application_drives_the_engine_through_the_c_abi_on_metal() {
     assert!(stats.triangles > 1000);
     assert_eq!(app.poll_error(), None);
 
-    // Native Metal hooks: every stage gets its encoder on the render thread; a pass used on
-    // another thread and an object that is not a render pass descriptor are refused; removing the hooks releases them once. Then hooks that fail: the frame is dropped,
-    // the hooks removed and released, the error queued, and frames go on without them.
-    let missing = W3DNativeHooks {
-        encode: None,
-        ..native_hooks()
-    };
-    // SAFETY: a valid structure.
-    assert_eq!(
-        unsafe { w3d_engine_set_native_hooks(engine, &missing) },
-        W3D_STATUS_INVALID_ARGUMENT
-    );
-    // SAFETY: a valid structure whose functions follow the contract.
-    ok(unsafe { w3d_engine_set_native_hooks(engine, &native_hooks()) });
-    let before = status().presented;
-    app.until("native stages", |_, status| {
-        status.presented >= before + 5 && NATIVE.encoders.load(Ordering::Relaxed) >= 15
-    });
-    assert_eq!(NATIVE.ready.load(Ordering::Relaxed), 1);
-    assert!(NATIVE.family.load(Ordering::Relaxed) >= 1);
-    let last = NATIVE.last_pass.load(Ordering::Relaxed);
-    assert!(
-        w3d_native_pass_blit_encoder(last).is_null(),
-        "not on this thread"
-    );
-    assert_eq!(app.poll_error(), None);
-    // SAFETY: null removes them.
-    ok(unsafe { w3d_engine_set_native_hooks(engine, null()) });
-    app.until("released", |_, _| {
-        NATIVE.released.load(Ordering::Relaxed) == 1
-    });
-    NATIVE.fail.store(true, Ordering::Relaxed);
-    let failing_from = NATIVE.encoded.load(Ordering::Relaxed);
-    // SAFETY: as above.
-    ok(unsafe { w3d_engine_set_native_hooks(engine, &native_hooks()) });
-    let mut reported = None;
-    let before = status().presented;
-    app.until("failing hooks removed", |_, status| {
-        reported = reported.take().or_else(|| app_error(engine));
-        reported.is_some() && status.presented >= before + 3
-    });
-    assert!(reported.unwrap().contains("returned false"));
-    assert_eq!(NATIVE.encoded.load(Ordering::Relaxed), failing_from + 1);
-    assert_eq!(NATIVE.released.load(Ordering::Relaxed), 2);
-    let native_end = diagnostics();
-    assert_eq!(native_end.unseen, 0);
-    assert_eq!(native_end.commits_outside_sections, 0);
-    assert_eq!(native_end.missing_reason, 0);
+    native_step(&mut app, engine);
 
     // Screen-space calls use the tick's view size, and follow it when it changes (a rotation):
     // the ray through the centre is the camera's forward direction, the rays through the

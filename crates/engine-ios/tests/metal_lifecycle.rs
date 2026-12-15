@@ -25,11 +25,9 @@ use engine_ios::{
     Painter, PainterId, Phase, RenderMode, SceneClient, ScenePainter, ScenePainterConfig,
     SceneStats, State, Status, Ticked, UploadSink, View,
 };
-use engine_ios::{NativeDevice, NativeMetal, NativeMetalHooks, NativePass};
-use engine_render::{FrameStage, FrameStages, MeshUsage, TextureOptions};
+use engine_render::{FrameHooks, MeshUsage, TextureOptions};
 use objc2::msg_send;
 use objc2::rc::Retained;
-use objc2_metal::{MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction};
 use objc2_quartz_core::CAMetalLayer;
 
 const SETTLE_NS: u64 = 50_000_000;
@@ -152,66 +150,163 @@ impl Painter for Held {
     }
 }
 
-/// What the native stages saw, from the render thread.
+/// What the stage hooks saw, from the render thread.
 #[derive(Default)]
-struct NativeCounts {
+struct StageCounts {
     ready: AtomicU64,
     lost: AtomicU64,
     encoded: AtomicU64,
     dropped: AtomicU64,
 }
 
-/// Native Metal work in every stage: an empty compute encoder before the main pass, a render
-/// pass that loads and stores the scene after it, and an empty blit encoder at the end. It draws
-/// nothing; what matters is that its command buffers go through the observer and the gate. With
-/// `fail`, every stage fails.
-struct Native {
-    counts: Arc<NativeCounts>,
-    fail: bool,
+/// Work in every frame stage: an empty compute pass before the main pass, a render pass that
+/// loads and stores the scene after it, and an empty pass at the end. It draws nothing; what
+/// matters is that the stages' command buffers go through the observer and the gate. With
+/// `fail`, every stage fails. With the `experimental-metal` feature the stages are native Metal
+/// (`NativeMetalHooks`); without it they are recorded with wgpu calls.
+fn stage_hooks(counts: &Arc<StageCounts>, fail: bool) -> Box<dyn FrameHooks + Send> {
+    stages::hooks(Arc::clone(counts), fail)
 }
 
-// SAFETY: it encodes only into the encoders it is given and keeps nothing.
-unsafe impl NativeMetal for Native {
-    fn stages(&mut self) -> FrameStages {
-        FrameStages::ALL
+#[cfg(feature = "experimental-metal")]
+mod stages {
+    use super::*;
+    use engine_ios::{NativeDevice, NativeMetal, NativeMetalHooks, NativePass};
+    use engine_render::{FrameStage, FrameStages};
+    use objc2_metal::{MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction};
+
+    pub(super) const KIND: &str = "native Metal";
+
+    struct Native {
+        counts: Arc<StageCounts>,
+        fail: bool,
     }
 
-    fn device_ready(&mut self, _: &NativeDevice<'_>) {
-        self.counts.ready.fetch_add(1, Ordering::Relaxed);
+    pub(super) fn hooks(counts: Arc<StageCounts>, fail: bool) -> Box<dyn FrameHooks + Send> {
+        Box::new(NativeMetalHooks::new(Native { counts, fail }))
     }
 
-    fn device_lost(&mut self) {
-        self.counts.lost.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn encode(&mut self, stage: FrameStage, pass: &mut NativePass<'_>) -> Result<(), String> {
-        self.counts.encoded.fetch_add(1, Ordering::Relaxed);
-        if self.fail {
-            return Err("a native stage failed on purpose".into());
+    // SAFETY: it encodes only into the encoders it is given and keeps nothing.
+    unsafe impl NativeMetal for Native {
+        fn stages(&mut self) -> FrameStages {
+            FrameStages::ALL
         }
-        match stage {
-            FrameStage::BeforeMainPass => {
-                pass.compute().ok_or("no compute encoder")?;
-            }
-            FrameStage::AfterMainPass => {
-                let descriptor = MTLRenderPassDescriptor::new();
-                // SAFETY: index 0 is a colour attachment of every render pass descriptor.
-                let attachment =
-                    unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
-                attachment.setTexture(Some(pass.scene_color()));
-                attachment.setLoadAction(MTLLoadAction::Load);
-                attachment.setStoreAction(MTLStoreAction::Store);
-                pass.render(&descriptor).ok_or("no render encoder")?;
-            }
-            FrameStage::AfterFrame => {
-                pass.blit().ok_or("no blit encoder")?;
-            }
+
+        fn device_ready(&mut self, _: &NativeDevice<'_>) {
+            self.counts.ready.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(())
+
+        fn device_lost(&mut self) {
+            self.counts.lost.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn encode(&mut self, stage: FrameStage, pass: &mut NativePass<'_>) -> Result<(), String> {
+            self.counts.encoded.fetch_add(1, Ordering::Relaxed);
+            if self.fail {
+                return Err("a stage failed on purpose".into());
+            }
+            match stage {
+                FrameStage::BeforeMainPass => {
+                    pass.compute().ok_or("no compute encoder")?;
+                }
+                FrameStage::AfterMainPass => {
+                    let descriptor = MTLRenderPassDescriptor::new();
+                    // SAFETY: index 0 is a colour attachment of every render pass descriptor.
+                    let attachment =
+                        unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+                    attachment.setTexture(Some(pass.scene_color()));
+                    attachment.setLoadAction(MTLLoadAction::Load);
+                    attachment.setStoreAction(MTLStoreAction::Store);
+                    pass.render(&descriptor).ok_or("no render encoder")?;
+                }
+                FrameStage::AfterFrame => {
+                    pass.blit().ok_or("no blit encoder")?;
+                }
+            }
+            Ok(())
+        }
+
+        fn frame_dropped(&mut self) {
+            self.counts.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(not(feature = "experimental-metal"))]
+mod stages {
+    use super::*;
+    use engine_render::{FrameContext, FrameStage, FrameStages};
+
+    pub(super) const KIND: &str = "wgpu";
+
+    struct Wgpu {
+        counts: Arc<StageCounts>,
+        fail: bool,
+        device: Option<engine_render::wgpu::Device>,
     }
 
-    fn frame_dropped(&mut self) {
-        self.counts.dropped.fetch_add(1, Ordering::Relaxed);
+    pub(super) fn hooks(counts: Arc<StageCounts>, fail: bool) -> Box<dyn FrameHooks + Send> {
+        Box::new(Wgpu {
+            counts,
+            fail,
+            device: None,
+        })
+    }
+
+    impl FrameHooks for Wgpu {
+        fn stages(&mut self) -> FrameStages {
+            FrameStages::ALL
+        }
+
+        fn encode_stage(
+            &mut self,
+            stage: FrameStage,
+            ctx: &mut FrameContext<'_>,
+        ) -> Result<(), String> {
+            if self.device.as_ref() != Some(ctx.device) {
+                self.device = Some(ctx.device.clone());
+                self.counts.ready.fetch_add(1, Ordering::Relaxed);
+            }
+            self.counts.encoded.fetch_add(1, Ordering::Relaxed);
+            if self.fail {
+                return Err("a stage failed on purpose".into());
+            }
+            match stage {
+                FrameStage::AfterMainPass => {
+                    let _pass =
+                        ctx.encoder
+                            .begin_render_pass(&engine_render::wgpu::RenderPassDescriptor {
+                                label: Some("test stage"),
+                                color_attachments: &[Some(
+                                    engine_render::wgpu::RenderPassColorAttachment {
+                                        view: ctx.scene_color,
+                                        depth_slice: None,
+                                        resolve_target: None,
+                                        ops: engine_render::wgpu::Operations {
+                                            load: engine_render::wgpu::LoadOp::Load,
+                                            store: engine_render::wgpu::StoreOp::Store,
+                                        },
+                                    },
+                                )],
+                                ..Default::default()
+                            });
+                }
+                FrameStage::BeforeMainPass | FrameStage::AfterFrame => {
+                    let _pass = ctx.encoder.begin_compute_pass(&Default::default());
+                }
+            }
+            Ok(())
+        }
+
+        fn frame_dropped(&mut self) {
+            self.counts.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn device_lost(&mut self) {
+            if self.device.take().is_some() {
+                self.counts.lost.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -562,20 +657,21 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
     let scene_buffers = buffers_per_frame(&mut app, 30);
     println!("command buffers per frame: triangle {triangle_buffers:.2}, scene {scene_buffers:.2}");
 
-    // 12b. Native Metal stages: their command buffers are made by the observed queue during the
-    // encode, and committed by the frame's one submit inside its section.
-    let native = Arc::new(NativeCounts::default());
-    client.set_frame_hooks(Some(Box::new(NativeMetalHooks::new(Native {
-        counts: Arc::clone(&native),
-        fail: false,
-    }))));
+    // 12b. Frame stages (native Metal with `experimental-metal`): their command buffers are made
+    // by the observed queue during the encode, and committed by the frame's one submit inside
+    // its section.
+    let native = Arc::new(StageCounts::default());
+    client.set_frame_hooks(Some(stage_hooks(&native, false)));
     let before = status().presented;
     app.until("native stages", |s| {
         s.presented >= before + 5 && native.encoded.load(Ordering::Relaxed) >= 15
     });
     assert_eq!(native.ready.load(Ordering::Relaxed), 1);
     let native_buffers = buffers_per_frame(&mut app, 30);
-    println!("command buffers per frame with native stages: {native_buffers:.2}");
+    println!(
+        "command buffers per frame with {} stages: {native_buffers:.2}",
+        stages::KIND
+    );
     assert!(native_buffers >= scene_buffers + 4.0, "{native_buffers}");
     // Room for one more section is more than a frame makes.
     assert!(
@@ -748,18 +844,15 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
     assert_eq!(gpu_counts(&stats)[..4], realised[..4], "{stats:?}");
     assert_eq!(stats.draw_calls, 2);
     assert_eq!(client.poll_error(), None);
-    // The native stages were told of the dropped frame (step 17) and of the new device.
+    // The stage hooks were told of the dropped frame (step 17) and of the new device.
     assert!(native.dropped.load(Ordering::Relaxed) >= 1);
     assert_eq!(native.lost.load(Ordering::Relaxed), 1);
     assert_eq!(native.ready.load(Ordering::Relaxed), 2);
 
-    // 18b. A failing native stage drops its frame, is removed and reported; the frames that
-    // follow draw without it, and the dropped frame's buffers were let go, not left behind.
-    let failing = Arc::new(NativeCounts::default());
-    client.set_frame_hooks(Some(Box::new(NativeMetalHooks::new(Native {
-        counts: Arc::clone(&failing),
-        fail: true,
-    }))));
+    // 18b. A failing stage drops its frame, is removed and reported; the frames that follow
+    // draw without it, and the dropped frame's buffers were let go, not left behind.
+    let failing = Arc::new(StageCounts::default());
+    client.set_frame_hooks(Some(stage_hooks(&failing, true)));
     let dropped_before = app.diagnostics().ledger.frames_dropped;
     let before = status().presented;
     let mut reported = None;

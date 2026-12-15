@@ -51,6 +51,17 @@ Dependency direction: `engine-core` <- `engine-render` <- `engine-ios` <- `engin
 
 The crates are not published on crates.io; use them as git or path dependencies (see [docs/getting-started.md](docs/getting-started.md)).
 
+### Cargo features
+
+| Crate | Feature | Default | Enables |
+|---|---|---|---|
+| `engine-core` | `gltf` | off | `GltfLoader` for static glTF 2.0 geometry. |
+| `engine-render` | `experimental-metal` | off | Shaders with a Metal Shading Language fragment stage (programmable blending). |
+| `engine-ios` | `experimental-metal` | off | The above, plus native Metal frame stages (`NativeMetal`), including tile shaders and imageblocks. |
+| `engine-ffi` | `experimental-metal` | **on** | Both of the above behind the C ABI. Off, the same functions exist and return `W3D_STATUS_UNSUPPORTED`, so the header never changes. |
+
+Experimental features are outside the semver guarantees: their APIs may change or go away in any release. Everything else, including per-node immediate data, frame stages and `BlendMode::Programmable`, is available without them. See [Experimental features](docs/getting-started.md#experimental-features).
+
 ## Quick start
 
 ```sh

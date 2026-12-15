@@ -145,7 +145,7 @@ Using the ABI directly, and the Swift package built on it, are described in [swi
 | Application storage buffers (`Scene::add_buffer`, `Material::with_buffer`) | Read-only data tables in `@group(2)`, rewritten from the CPU or written by compute. |
 | `RawBindGroup` | A complete application-built `@group(2)`. |
 | `FrameHooks` | Code that runs inside the frame's encoder before and after the main pass, and frame stages recorded into encoders of their own. Installed hooks are reachable by type (`Engine::hooks`, `hooks_mut`, `take_hooks`). |
-| `NativeMetal` (Apple host, experimental) | Metal encoded into frame stages with encoders the engine creates, ends and submits; never a command buffer, queue or drawable. |
+| `NativeMetal` (Apple host; experimental, feature `experimental-metal`) | Metal encoded into frame stages with encoders the engine creates, ends and submits; never a command buffer, queue or drawable. |
 | `FullscreenPass` | Post-processing: a fullscreen triangle with your fragment shader. The pass owns the sRGB output encoding and caches pipelines per output format. |
 | `ComputeTask` | Compute dispatches from hooks. |
 | `ModelLoader` trait | Loaders for other model formats; the output is plain `ModelData`. |

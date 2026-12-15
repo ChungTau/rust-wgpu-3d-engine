@@ -17,6 +17,13 @@ default = []
 # Exposes `ledger::fake`, a simulated command-buffer observer with injected time, so that tests
 # of other crates can drive the render-thread logic without Metal.
 test-support = []
+# Experimental, Metal-only APIs outside the semver guarantees: native Metal frame stages
+# (`NativeMetal`, `NativeMetalHooks`, `NativePass`) and shaders with an MSL fragment stage
+# (`SceneClient::create_shader_with_msl_fragment`).
+experimental-metal = ["engine-render/experimental-metal"]
+
+[package.metadata.docs.rs]
+features = ["experimental-metal"]
 
 [dependencies]
 # The scene drawn through the host (`SceneClient`, `ScenePainter`). It brings wgpu on every platform;
@@ -60,6 +67,14 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLRenderPipeline",
     "MTLTypes",
 ] }
+
+[[test]]
+name = "metal_native"
+required-features = ["experimental-metal"]
+
+[[test]]
+name = "metal_tile"
+required-features = ["experimental-metal"]
 
 [lints]
 workspace = true
