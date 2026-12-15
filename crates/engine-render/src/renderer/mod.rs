@@ -1,15 +1,27 @@
 //! The renderer: realises a [`Scene`] on a device and encodes frames.
 
+mod bloom;
 mod draws;
 mod encode;
+mod ibl;
+mod light_tiles;
+mod lights;
+mod local_shadows;
+mod lod;
 mod materials;
 mod mirrors;
+mod occlusion;
+mod oit;
 mod pipeline_cache;
 mod samples;
 mod settings;
+mod shadows;
 mod shared;
+mod ssao;
 mod stats;
 mod sync;
+mod timestamps;
+mod tone_map;
 
 use std::collections::HashMap;
 
@@ -24,14 +36,17 @@ use crate::texture::SamplerDesc;
 #[cfg(doc)]
 use crate::upload::UploadQueue;
 
+pub use bloom::MAX_BLOOM_LEVELS;
 pub use encode::{needs_manual_srgb, EncodedFrame, EncodedFrames};
 pub(crate) use mirrors::Mirrors;
 pub use settings::RenderSettings;
 pub use stats::{RenderStats, ResourceCounts};
+pub use tone_map::{ToneMapping, HDR_FORMAT, TONE_MAPPING_WGSL};
 
 use pipeline_cache::Pipelines;
 use samples::SampleKey;
 use shared::Core;
+use timestamps::Destination;
 
 /// Maximum number of errors kept by [`Renderer::take_errors`].
 const MAX_ERRORS: usize = 64;
@@ -88,6 +103,41 @@ pub struct Renderer {
     /// Identity of the view behind [`FrameContext::scene_color`]; see
     /// [`FrameContext::scene_color_generation`].
     scene_color_generation: u64,
+    /// Where the next frame writes its main-pass timestamps
+    /// ([`Renderer::write_main_pass_timestamps`]).
+    timestamp_destination: Option<Destination>,
+    /// The built-in tone-mapping pass, created when first needed.
+    tone_mapper: Option<tone_map::ToneMapper>,
+    bloomer: Option<bloom::Bloomer>,
+    /// Each node's level of detail this frame (and the previous level, for
+    /// the hysteresis).
+    lod_levels: lod::LodLevels,
+    /// The ambient occlusion passes, created when first needed.
+    ssao: Option<ssao::Ssao>,
+    /// The occlusion culling passes, created with the first frame that
+    /// culls.
+    occlusion: Option<occlusion::Occlusion>,
+    /// Where the next frame that culls copies its counters.
+    occlusion_counts: Option<(wgpu::Buffer, u64)>,
+    /// The tiled light culling pass, created with the first frame that
+    /// uses it.
+    light_tiles: Option<light_tiles::LightTiles>,
+    /// The order-independent transparency composite pipelines.
+    composite: oit::Composite,
+    shadow_map: Option<shadows::ShadowMap>,
+    /// The local lights' shadow map and its draws.
+    local_shadow_map: Option<shadows::ShadowMap>,
+    local_shadow_draws: Vec<shadows::ShadowDraw>,
+    /// Per-device image-based lighting objects and the baked environment.
+    ibl: Option<ibl::IblResources>,
+    environment: Option<ibl::BakedEnvironment>,
+    /// The `@group(3)` bind group and the (shadow map, environment) ids it
+    /// was built from (0 = placeholder).
+    group3: Option<([u64; 5], wgpu::BindGroup)>,
+    /// Source of shadow map and environment ids.
+    next_group3_id: u64,
+    /// Shadow casters of the frame being encoded (reused allocation).
+    shadow_draws: Vec<shadows::ShadowDraw>,
 }
 
 impl std::fmt::Debug for Renderer {
@@ -126,6 +176,23 @@ impl Renderer {
             scratch_growth: 0,
             resolved_samples: None,
             scene_color_generation: 0,
+            timestamp_destination: None,
+            tone_mapper: None,
+            bloomer: None,
+            lod_levels: Vec::new(),
+            ssao: None,
+            occlusion: None,
+            occlusion_counts: None,
+            light_tiles: None,
+            composite: oit::Composite::default(),
+            shadow_map: None,
+            local_shadow_map: None,
+            local_shadow_draws: Vec::new(),
+            ibl: None,
+            environment: None,
+            group3: None,
+            next_group3_id: 0,
+            shadow_draws: Vec::new(),
         }
     }
 
@@ -144,6 +211,50 @@ impl Renderer {
     /// seconds. Values wrap every hour to keep `f32` precision.
     pub fn set_time(&mut self, seconds: f64) {
         self.time_seconds = seconds.rem_euclid(3600.0) as f32;
+    }
+
+    /// Has the next encoded frame write its main pass's GPU start and end
+    /// timestamps into `queries` (a [`wgpu::QueryType::Timestamp`] set of
+    /// this renderer's device): the start into query `first`, the end into
+    /// `first + 1`. With the depth prepass (or ambient occlusion, which runs
+    /// it), the start is the prepass's. Resolving and reading them is the caller's, as it needs
+    /// the queue: resolve them only after that frame's command buffers have
+    /// completed (on Metal the end timestamp is written late), then multiply
+    /// the difference by `wgpu::Queue::get_timestamp_period` for nanoseconds.
+    /// [`Engine`](crate::Engine) does all of it with
+    /// [`EngineConfig::gpu_timing`](crate::EngineConfig::gpu_timing).
+    ///
+    /// Returns `false` and records nothing if the renderer's device lacks
+    /// [`wgpu::Features::TIMESTAMP_QUERY`] (see
+    /// [`GpuConfig::timestamp_queries`](crate::GpuConfig::timestamp_queries)).
+    /// A later call before the encode replaces the request; an encode on
+    /// another device, or one that fails, drops it. A query set too small
+    /// for `first + 1` is a validation error of the encoded frame.
+    pub fn write_main_pass_timestamps(&mut self, queries: &wgpu::QuerySet, first: u32) -> bool {
+        let supported = self
+            .device
+            .as_ref()
+            .is_some_and(|device| device.features().contains(wgpu::Features::TIMESTAMP_QUERY));
+        self.timestamp_destination = supported.then(|| Destination {
+            queries: queries.clone(),
+            first,
+        });
+        supported
+    }
+
+    /// Has the next encoded frame that culls occluded instances
+    /// ([`RenderSettings::occlusion_culling`](crate::RenderSettings::occlusion_culling))
+    /// copy its GPU counters into `buffer` at `offset`: four little-endian
+    /// `u32`s, the instances tested, those drawn by the depth prepass
+    /// before the depth pyramid was built (the ones visible in the previous
+    /// frame), those it drew after it (newly visible) and those drawn by the
+    /// main pass (visible). `buffer` must be of this renderer's device, have
+    /// [`wgpu::BufferUsages::COPY_DST`] and room for 16 bytes; `offset`
+    /// must be a multiple of 4. Reading it is the caller's, after the frame
+    /// has completed. A later call before such a frame replaces the
+    /// request; a new device drops it.
+    pub fn write_occlusion_culling_counts(&mut self, buffer: &wgpu::Buffer, offset: u64) {
+        self.occlusion_counts = Some((buffer.clone(), offset));
     }
 
     /// Number of frames encoded so far.
@@ -203,6 +314,12 @@ impl Renderer {
     /// recovery). Resources whose CPU data was released are reported as
     /// [`RenderError::ResourceUnavailable`] and skipped.
     pub fn invalidate_device(&mut self) {
+        self.bloomer = None;
+        self.ssao = None;
+        self.occlusion = None;
+        self.occlusion_counts = None;
+        self.light_tiles = None;
+        self.composite.clear();
         self.device = None;
         self.core = None;
         self.mirrors = Mirrors::default();
@@ -213,17 +330,81 @@ impl Renderer {
         self.synced_removal_epoch = 0;
         self.last_upload_mark = None;
         self.resolved_samples = None;
+        self.timestamp_destination = None;
+        self.tone_mapper = None;
+        self.shadow_map = None;
+        self.local_shadow_map = None;
+        self.ibl = None;
+        self.environment = None;
+        self.group3 = None;
+    }
+
+    /// Tells the renderer that the command buffers of the last frame it
+    /// encoded will not be submitted, while its staged uploads are kept
+    /// (for example with [`UploadQueue::defer_into`]).
+    ///
+    /// Most of a frame is recorded again every frame, but the environment
+    /// bake (see [`Scene::set_environment`](crate::Scene::set_environment))
+    /// is recorded once, into the frame that needs it: after this call the
+    /// next [`Renderer::encode`] bakes it again. Not needed when the uploads
+    /// are discarded as well; the renderer notices that by itself.
+    ///
+    /// [`UploadQueue::defer_into`]: crate::UploadQueue::defer_into
+    pub fn frame_dropped(&mut self) {
+        self.environment = None;
     }
 
     /// Drops caches that are rebuilt on demand (pipelines, samplers not in
     /// use, transient attachments, scratch capacity). Call on memory
     /// pressure.
     pub fn trim(&mut self) {
+        if let Some(bloomer) = &mut self.bloomer {
+            bloomer.trim();
+        }
+        if let Some(ssao) = &mut self.ssao {
+            ssao.trim();
+        }
+        if let Some(tiles) = &mut self.light_tiles {
+            tiles.trim();
+        }
+        if let Some(occlusion) = &mut self.occlusion {
+            occlusion.trim();
+        }
         self.pipelines.clear_pipelines();
         self.pipelines.layouts.clear();
         self.samplers.clear();
         self.attachments.clear();
+        self.tone_mapper = None;
+        self.shadow_map = None;
+        self.local_shadow_map = None;
+        self.ibl = None;
+        self.environment = None;
+        self.group3 = None;
         self.draws = Vec::new();
+    }
+
+    /// The colour format the main pass renders in for a target of
+    /// `output` format when the hooks request `hook_intermediate`
+    /// ([`FrameHooks::intermediate_format`](crate::FrameHooks::intermediate_format)):
+    /// the hooks' format, otherwise [`HDR_FORMAT`] while
+    /// [`RenderSettings::tone_mapping`] is on, otherwise `output`. Pass it
+    /// to [`Renderer::resolve_sample_count`].
+    pub fn main_pass_format(
+        &self,
+        hook_intermediate: Option<wgpu::TextureFormat>,
+        output: wgpu::TextureFormat,
+    ) -> wgpu::TextureFormat {
+        self.intermediate_format(hook_intermediate)
+            .unwrap_or(output)
+    }
+
+    /// The format of the engine-owned intermediate scene colour, if any.
+    fn intermediate_format(
+        &self,
+        hook_intermediate: Option<wgpu::TextureFormat>,
+    ) -> Option<wgpu::TextureFormat> {
+        hook_intermediate
+            .or((self.settings.tone_mapping != ToneMapping::None).then_some(HDR_FORMAT))
     }
 
     fn record(&mut self, error: RenderError) {

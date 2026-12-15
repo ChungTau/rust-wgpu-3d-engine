@@ -11,6 +11,8 @@
 mod buffers;
 mod environment;
 mod immediates;
+mod lights;
+mod lod;
 mod materials;
 mod meshes;
 mod nodes;
@@ -19,7 +21,7 @@ mod textures;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use engine_core::{AmbientLight, Camera, Color, DirectionalLight};
+use engine_core::{AmbientLight, Camera, Color, DirectionalLight, LocalLight};
 
 #[cfg(doc)]
 use crate::error::SceneError;
@@ -27,7 +29,9 @@ use crate::handle::{ShaderHandle, Slots};
 use shaders::builtin_entry;
 
 pub(crate) use buffers::BufferEntry;
+pub use environment::{AmbientOcclusion, Bloom, Environment, EnvironmentSource, ShadowSettings};
 pub use immediates::ImmediateData;
+pub use lod::{Lod, LodLevel, DEFAULT_LOD_HYSTERESIS};
 pub(crate) use materials::MaterialEntry;
 pub(crate) use meshes::MeshEntry;
 pub use meshes::{MeshInfo, MeshUsage};
@@ -84,7 +88,14 @@ pub struct Scene {
     camera: Camera,
     ambient: AmbientLight,
     directional: DirectionalLight,
+    pub(crate) lights: Slots<LocalLight>,
     clear_color: Color,
+    exposure: f32,
+    lod_bias: f32,
+    shadows: ShadowSettings,
+    environment: Option<Environment>,
+    bloom: Option<Bloom>,
+    ambient_occlusion: Option<AmbientOcclusion>,
     retention: ResourceRetention,
     revision: u64,
     /// Revision of the last resource (non-node) mutation.
@@ -131,20 +142,15 @@ impl Scene {
     /// origin, default lights and a dark grey clear colour.
     pub fn new() -> Self {
         let mut shaders = Slots::default();
-        let unlit = shaders.insert(builtin_entry(true));
-        let standard = shaders.insert(builtin_entry(false));
+        let builtins = crate::shader::Builtin::ALL.map(|b| shaders.insert(builtin_entry(b)));
         debug_assert_eq!(
-            (unlit, standard),
-            (
-                (
-                    ShaderHandle::UNLIT.index(),
-                    ShaderHandle::UNLIT.generation()
-                ),
-                (
-                    ShaderHandle::STANDARD.index(),
-                    ShaderHandle::STANDARD.generation()
-                )
-            )
+            builtins,
+            [
+                ShaderHandle::UNLIT,
+                ShaderHandle::STANDARD,
+                ShaderHandle::PBR
+            ]
+            .map(|h| (h.index(), h.generation()))
         );
         Self {
             meshes: Slots::default(),
@@ -156,7 +162,14 @@ impl Scene {
             camera: Camera::default(),
             ambient: AmbientLight::default(),
             directional: DirectionalLight::default(),
+            lights: Slots::default(),
             clear_color: Color::rgb(0.02, 0.02, 0.025),
+            exposure: 1.0,
+            lod_bias: 1.0,
+            shadows: ShadowSettings::default(),
+            environment: None,
+            bloom: None,
+            ambient_occlusion: None,
             retention: ResourceRetention::default(),
             revision: 1,
             resource_revision: 1,
@@ -240,6 +253,56 @@ mod tests {
     }
 
     #[test]
+    fn ambient_occlusion_is_validated() {
+        let mut scene = Scene::new();
+        assert_eq!(scene.ambient_occlusion(), None);
+        let revision = scene.revision();
+        let good = AmbientOcclusion::default();
+        assert!(scene.set_ambient_occlusion(Some(good)));
+        assert!(scene.revision() > revision);
+        assert!(!scene.set_ambient_occlusion(Some(good)), "unchanged");
+        for bad in [
+            AmbientOcclusion {
+                radius: 0.0,
+                ..good
+            },
+            AmbientOcclusion {
+                radius: f32::INFINITY,
+                ..good
+            },
+            AmbientOcclusion {
+                intensity: -0.1,
+                ..good
+            },
+            AmbientOcclusion {
+                intensity: 4.5,
+                ..good
+            },
+            AmbientOcclusion {
+                intensity: f32::NAN,
+                ..good
+            },
+            AmbientOcclusion {
+                bias: -0.01,
+                ..good
+            },
+            AmbientOcclusion {
+                bias: f32::NAN,
+                ..good
+            },
+        ] {
+            assert!(!scene.set_ambient_occlusion(Some(bad)), "{bad:?}");
+        }
+        assert_eq!(scene.ambient_occlusion(), Some(&good));
+        assert!(scene.set_ambient_occlusion(Some(AmbientOcclusion {
+            intensity: 0.0,
+            ..good
+        })));
+        assert!(scene.set_ambient_occlusion(None));
+        assert_eq!(scene.ambient_occlusion(), None);
+    }
+
+    #[test]
     fn handles_are_generational() {
         let mut scene = Scene::new();
         let a = scene.add_mesh(primitives::cube(1.0)).unwrap();
@@ -279,6 +342,58 @@ mod tests {
         scene.camera_mut();
         scene.set_clear_color(Color::BLACK);
         assert_eq!(scene.revision(), r2 + 3);
+        // Exposure: changes bump, equal or invalid values do not.
+        assert!(scene.set_exposure(2.0));
+        assert!(!scene.set_exposure(2.0));
+        assert_eq!(scene.lod_bias(), 1.0);
+        assert!(scene.set_lod_bias(2.0));
+        assert!(!scene.set_lod_bias(2.0));
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(!scene.set_lod_bias(bad));
+        }
+        assert_eq!(scene.lod_bias(), 2.0);
+        assert!(!scene.set_exposure(-1.0));
+        assert!(!scene.set_exposure(f32::NAN));
+        assert_eq!(scene.exposure(), 2.0);
+        // Exposure and LOD bias: one bump each.
+        assert_eq!(scene.revision(), r2 + 5);
+        // Shadow settings: the same rule, and out-of-range values rejected.
+        let shadows = ShadowSettings {
+            cascades: 4,
+            ..ShadowSettings::default()
+        };
+        assert!(scene.set_shadows(shadows));
+        assert!(!scene.set_shadows(shadows));
+        for bad in [
+            ShadowSettings {
+                cascades: 0,
+                ..shadows
+            },
+            ShadowSettings {
+                cascades: 5,
+                ..shadows
+            },
+            ShadowSettings {
+                split_lambda: 1.5,
+                ..shadows
+            },
+            ShadowSettings {
+                cascade_blend: 0.6,
+                ..shadows
+            },
+            ShadowSettings {
+                distance: 0.0,
+                ..shadows
+            },
+            ShadowSettings {
+                depth_bias: f32::NAN,
+                ..shadows
+            },
+        ] {
+            assert!(!scene.set_shadows(bad), "{bad:?}");
+        }
+        assert_eq!(scene.shadows(), &shadows);
+        assert_eq!(scene.revision(), r2 + 6);
         // Failed mutations do not bump.
         let r3 = scene.revision();
         assert!(scene.remove_node(NodeHandle::from_raw_parts(9, 9)).is_err());
@@ -480,5 +595,56 @@ mod tests {
             Err(SceneError::InvalidMaterial(_))
         ));
         assert!(scene.add_shader("bad", "not wgsl").is_err());
+    }
+
+    #[test]
+    fn environments_are_validated() {
+        use engine_core::{Color, SkyGradient};
+        let mut scene = Scene::new();
+        let sky = SkyGradient::uniform(Color::WHITE);
+        let gradient = Environment::new(EnvironmentSource::Gradient(sky));
+        assert!(scene.environment().is_none());
+        let r = scene.revision();
+        assert!(scene.set_environment(Some(gradient)));
+        assert!(!scene.set_environment(Some(gradient)));
+        assert_eq!(scene.revision(), r + 1);
+        for bad in [
+            Environment {
+                intensity: -1.0,
+                ..gradient
+            },
+            Environment {
+                intensity: f32::INFINITY,
+                ..gradient
+            },
+            Environment {
+                cube_size: 8,
+                ..gradient
+            },
+            Environment {
+                cube_size: 4096,
+                ..gradient
+            },
+            Environment::new(EnvironmentSource::Gradient(SkyGradient::uniform(
+                Color::rgb(f32::NAN, 0.0, 0.0),
+            ))),
+        ] {
+            assert!(!scene.set_environment(Some(bad)), "{bad:?}");
+        }
+        assert_eq!(scene.environment(), Some(&gradient));
+        // Textures must be the scene's own.
+        let image = ImageData::new(2, 1, PixelFormat::Rgba8Unorm, vec![0; 8]).expect("image");
+        let texture = scene
+            .add_texture(image, TextureOptions::default())
+            .expect("texture");
+        let equirect = Environment::new(EnvironmentSource::Equirect(texture));
+        assert!(scene.set_environment(Some(equirect)));
+        scene.remove_texture(texture).expect("remove");
+        assert!(!scene.set_environment(Some(Environment {
+            intensity: 2.0,
+            ..equirect
+        })));
+        assert!(scene.set_environment(None));
+        assert!(scene.environment().is_none());
     }
 }

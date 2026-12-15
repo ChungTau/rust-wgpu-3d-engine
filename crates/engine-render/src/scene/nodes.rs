@@ -4,7 +4,7 @@
 use engine_core::glam::Mat4;
 use engine_core::Color;
 
-use super::{ImmediateData, Scene};
+use super::{ImmediateData, Lod, Scene};
 use crate::error::SceneError;
 use crate::handle::{MaterialHandle, MeshHandle, NodeHandle};
 
@@ -57,6 +57,25 @@ pub struct Node {
     /// Bytes for the shader's immediate data block (`var<immediate>`),
     /// set before this node is drawn. `None` fills the block with zeros.
     pub immediates: Option<ImmediateData>,
+    /// Whether the renderer may skip the node when its bounds (the mesh's
+    /// bounds under [`Node::transform`]) are outside the camera's view
+    /// ([`RenderSettings::frustum_culling`](crate::RenderSettings::frustum_culling)).
+    /// Only nodes drawn with a built-in shader are culled: the engine cannot
+    /// know where a custom shader puts its vertices. Instanced nodes and
+    /// nodes with a [`MeshUsage::Dynamic`](crate::MeshUsage::Dynamic) mesh
+    /// are never culled either. On by default; turn it off to always draw
+    /// the node.
+    pub cull: bool,
+    /// Whether the node casts shadows when shadows are on
+    /// ([`RenderSettings::shadow_map_size`](crate::RenderSettings::shadow_map_size)).
+    /// Only nodes drawn with a built-in shader and an opaque (not blended)
+    /// material cast; alpha-tested materials cast as if solid. On by
+    /// default.
+    pub cast_shadows: bool,
+    /// Coarser meshes for larger distances from the camera, and the distance
+    /// from which the node is hidden (see [`Lod`]); `None`, the default,
+    /// always draws [`Node::mesh`].
+    pub lod: Option<Lod>,
 }
 
 impl Node {
@@ -70,7 +89,24 @@ impl Node {
             visible: true,
             instances: None,
             immediates: None,
+            cull: true,
+            cast_shadows: true,
+            lod: None,
         }
+    }
+
+    /// Sets the levels of detail ([`Node::lod`]).
+    #[must_use]
+    pub fn with_lod(mut self, lod: Lod) -> Self {
+        self.lod = Some(lod);
+        self
+    }
+
+    /// Sets [`Node::cast_shadows`].
+    #[must_use]
+    pub fn with_cast_shadows(mut self, cast_shadows: bool) -> Self {
+        self.cast_shadows = cast_shadows;
+        self
     }
 
     /// Sets the immediate data.
@@ -98,6 +134,13 @@ impl Node {
     #[must_use]
     pub fn with_visible(mut self, visible: bool) -> Self {
         self.visible = visible;
+        self
+    }
+
+    /// Sets whether the node may be culled ([`Node::cull`]).
+    #[must_use]
+    pub fn with_cull(mut self, cull: bool) -> Self {
+        self.cull = cull;
         self
     }
 

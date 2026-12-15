@@ -4,19 +4,30 @@
 use std::time::Instant;
 
 use engine_core::color::linear_to_srgb;
-use engine_core::Color;
+use engine_core::{Color, Frustum};
 
-use super::mirrors::{Group2Bind, Mirrors};
+use super::bloom::Bloomer;
+use super::light_tiles::{self, LightTiles};
+use super::mirrors::{Group2Bind, MeshMirror, Mirrors};
+use super::occlusion::{self, List, Occlusion};
+use super::oit;
+use super::pipeline_cache::DrawStage;
 use super::samples::SampleKey;
 use super::shared::{create_buffer, instance_capacity};
-use super::{RenderStats, Renderer};
+use super::ssao::Ssao;
+use super::tone_map::{BloomInput, ToneMapper};
+use super::{lights, shadows};
+use super::{RenderStats, Renderer, ToneMapping};
 use crate::draw_list;
 use crate::error::RenderError;
 use crate::hooks::{FrameContext, FrameHooks, FrameStage};
 use crate::pipeline::TargetKey;
 use crate::scene::Scene;
 use crate::target::{AttachmentKey, FrameTarget};
-use crate::uniforms::{FrameGlobals, FrameGlobalsInput, InstanceRecord, INSTANCE_STRIDE};
+use crate::uniforms::{
+    EnvironmentGlobals, FrameGlobals, FrameGlobalsInput, InstanceRecord, INSTANCE_STRIDE,
+    MAX_LOCAL_LIGHTS, MAX_TILED_LIGHTS,
+};
 use crate::upload::UploadQueue;
 
 /// Zeros for the part of an immediate data block a node does not cover.
@@ -73,6 +84,22 @@ fn clear_color(color: Color, encode: bool) -> wgpu::Color {
 
 fn mul_color(a: Color, b: Color) -> Color {
     Color::new(a.r * b.r, a.g * b.g, a.b * b.b, a.a * b.a)
+}
+
+/// Draws `mesh`: `instances` of the bound instance buffer, or as the
+/// indirect arguments at `indirect` say.
+fn draw_mesh(
+    pass: &mut wgpu::RenderPass<'_>,
+    mesh: &MeshMirror,
+    instances: std::ops::Range<u32>,
+    indirect: Option<(&wgpu::Buffer, u64)>,
+) {
+    match (indirect, mesh.index.is_some()) {
+        (Some((buffer, offset)), true) => pass.draw_indexed_indirect(buffer, offset),
+        (Some((buffer, offset)), false) => pass.draw_indirect(buffer, offset),
+        (None, true) => pass.draw_indexed(0..mesh.element_count, 0, instances),
+        (None, false) => pass.draw(0..mesh.element_count, instances),
+    }
 }
 
 impl Renderer {
@@ -158,6 +185,8 @@ impl Renderer {
             self.invalidate_device();
             self.device = Some(device.clone());
         }
+        // Taken now, so a failed encode drops the request.
+        let timestamp_destination = self.timestamp_destination.take();
         let capacities_before = (self.draws.capacity(), uploads.capacities());
         let staged_before = uploads.pending_bytes();
 
@@ -166,9 +195,16 @@ impl Renderer {
             // flushed: re-create everything so no mirror references
             // unwritten data.
             self.core = None;
+            self.ibl = None;
+            self.environment = None;
+            self.group3 = None;
             self.mirrors = Mirrors::default();
             self.synced_revision = 0;
             self.synced_removal_epoch = 0;
+            // The culling state written with those uploads never arrived.
+            if let Some(culler) = &mut self.occlusion {
+                culler.reset();
+            }
         }
         self.ensure_core(device, uploads);
         self.sync_resources(device, scene, uploads);
@@ -176,15 +212,47 @@ impl Renderer {
         // discards the queue, the next encode re-uploads everything.
         self.last_upload_mark = Some((uploads.id(), uploads.flush_count()));
 
-        let intermediate = hooks.intermediate_format();
+        let hook_intermediate = hooks.intermediate_format();
+        // Tone mapping is the renderer's only when the hooks leave the
+        // output to it.
+        let tone_mapping = match hook_intermediate {
+            Some(_) => ToneMapping::None,
+            None => self.settings.tone_mapping,
+        };
+        let intermediate = self.intermediate_format(hook_intermediate);
         let main_format = intermediate.unwrap_or(target.format);
+        // Ambient occlusion reads the depth prepass's depth buffer.
+        let occlusion = scene
+            .ambient_occlusion()
+            .copied()
+            .filter(|o| o.intensity > 0.0 && self.settings.depth_format.is_some());
+        // Occlusion culling tests against the prepass's depth.
+        let culling = self.settings.occlusion_culling
+            && self.settings.depth_format.is_some()
+            && occlusion::supported(device);
+        // Tiled lighting bounds its tiles by the prepass's depth.
+        let tiled = self.settings.tiled_lighting
+            && self.settings.depth_format.is_some()
+            && light_tiles::supported(device);
+        let prepass_on = self.settings.depth_prepass || occlusion.is_some() || culling || tiled;
+        let transparency = self.settings.order_independent_transparency && oit::supported(device);
         let attachment_key = AttachmentKey {
             width: target.width,
             height: target.height,
             color: main_format,
             requested_samples: self.settings.sample_count,
             depth: self.settings.depth_format,
+            // The depth prepass leaves its depth for the main pass (and
+            // the occlusion pass), so the buffer cannot be memoryless then.
+            depth_usage: if occlusion.is_some() || culling || tiled {
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+            } else if prepass_on {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+            } else {
+                crate::target::TRANSIENT
+            },
             intermediate,
+            oit: transparency,
         };
         let reallocated = self
             .attachments
@@ -208,14 +276,75 @@ impl Renderer {
             color: main_format,
             depth: self.settings.depth_format,
             samples: self.attachments.samples,
+            oit: transparency,
         };
 
         let mut stats = RenderStats {
             sample_count: self.attachments.samples,
             ..RenderStats::default()
         };
-        self.build_draws(device, scene, target_key, &mut stats);
+        let aspect = target.width as f32 / target.height as f32;
+        self.select_lods(scene);
+        self.build_draws(device, scene, target_key, aspect, prepass_on, &mut stats);
         draw_list::sort(&mut self.draws);
+
+        if tone_mapping != ToneMapping::None && self.tone_mapper.is_none() {
+            self.tone_mapper =
+                Some(ToneMapper::new(device, target.format).map_err(RenderError::Shader)?);
+        }
+        // Bloom needs the floating-point scene colour of tone mapping.
+        let bloom = scene
+            .bloom()
+            .copied()
+            .filter(|b| b.intensity > 0.0 && tone_mapping != ToneMapping::None);
+        if bloom.is_some() && self.bloomer.is_none() {
+            self.bloomer = Some(Bloomer::new(device).map_err(RenderError::Shader)?);
+        }
+        if occlusion.is_some() && self.ssao.is_none() {
+            self.ssao = Some(Ssao::new(device).map_err(RenderError::Shader)?);
+        }
+        if culling && self.occlusion.is_none() {
+            self.occlusion = Some(Occlusion::new(device).map_err(RenderError::Shader)?);
+        }
+        if tiled && self.light_tiles.is_none() {
+            self.light_tiles = Some(LightTiles::new(device).map_err(RenderError::Shader)?);
+        }
+
+        let shadow = self.prepare_shadows(device, scene, aspect, &mut stats);
+        let camera = scene.camera();
+        let frustum = self
+            .settings
+            .frustum_culling
+            .then(|| Frustum::from_view_projection(&camera.view_projection(aspect)));
+        let lights = lights::select(
+            scene.lights.iter().map(|(_, _, light)| light),
+            frustum.as_ref(),
+            camera.position(),
+            if tiled {
+                MAX_TILED_LIGHTS
+            } else {
+                MAX_LOCAL_LIGHTS
+            },
+        );
+        stats.local_lights = lights.records.len() as u32;
+        stats.local_lights_dropped = lights.dropped;
+        // Shadows stay with the nearest lights, those of `FrameGlobals`.
+        let nearest = &lights.lights[..lights.lights.len().min(MAX_LOCAL_LIGHTS)];
+        let local_shadow = self.prepare_local_shadows(device, scene, nearest, &mut stats);
+        let bake = self.prepare_environment(device, scene, uploads, &mut stats);
+        let environment = scene
+            .environment()
+            .zip(self.environment.as_ref())
+            .map(|(e, baked)| (*e, baked));
+        let environment_globals = environment.map(|(e, baked)| EnvironmentGlobals {
+            intensity: e.intensity,
+            max_specular_lod: baked.max_specular_lod(),
+            sh: baked.sh,
+        });
+        let sky = match (environment, self.ibl.as_mut()) {
+            (Some((e, baked)), Some(ibl)) if e.skybox => Some(ibl.sky(device, &target_key, baked)),
+            _ => None,
+        };
 
         let Some(core) = self.core.as_mut() else {
             return Err(RenderError::InvalidTarget(
@@ -223,9 +352,17 @@ impl Renderer {
             ));
         };
 
-        // Instance data, written in sorted draw order.
+        // Instance data: the main pass's in sorted draw order, then the
+        // shadow casters'.
         let total_instances: u64 = self.draws.iter().map(|d| u64::from(d.instances)).sum();
-        let instance_bytes = total_instances * INSTANCE_STRIDE;
+        let main_instance_bytes = total_instances * INSTANCE_STRIDE;
+        let instances_of = |draws: &[shadows::ShadowDraw]| -> u64 {
+            draws.iter().map(|d| u64::from(d.instances)).sum()
+        };
+        let shadow_instance_bytes =
+            main_instance_bytes + instances_of(&self.shadow_draws) * INSTANCE_STRIDE;
+        let instance_bytes =
+            shadow_instance_bytes + instances_of(&self.local_shadow_draws) * INSTANCE_STRIDE;
         if instance_bytes > core.instance_capacity {
             let capacity = instance_capacity(
                 instance_bytes,
@@ -236,11 +373,17 @@ impl Renderer {
                 device,
                 "engine instances",
                 capacity,
-                wgpu::BufferUsages::VERTEX,
+                // Occlusion culling reads the records in a compute pass.
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
             );
             core.instance_capacity = capacity;
         }
-        let draws = &self.draws;
+        let draws = self
+            .draws
+            .iter()
+            .map(|d| d.node)
+            .chain(self.shadow_draws.iter().map(|d| d.node))
+            .chain(self.local_shadow_draws.iter().map(|d| d.node));
         let nodes = &scene.nodes;
         uploads.stage_buffer_with(&core.instances, 0, instance_bytes as usize, |dst| {
             let mut offset = 0;
@@ -249,8 +392,8 @@ impl Renderer {
                     .copy_from_slice(bytemuck::bytes_of(&record));
                 offset += INSTANCE_STRIDE as usize;
             };
-            for draw in draws {
-                let Some(node) = nodes.get_by_index(draw.node) else {
+            for node in draws {
+                let Some(node) = nodes.get_by_index(node) else {
                     continue;
                 };
                 match &node.instances {
@@ -267,6 +410,34 @@ impl Renderer {
             }
         })?;
 
+        // Occlusion culling: which batches the GPU tests.
+        let batches: Vec<draw_list::Batch> = draw_list::batches(&self.draws).collect();
+        let cull_plan = match (culling, self.occlusion.as_mut()) {
+            (true, Some(culler)) => {
+                let mirrors = &self.mirrors;
+                let meshes = &scene.meshes;
+                culler.prepare(
+                    device,
+                    uploads,
+                    &batches,
+                    |mesh| {
+                        let bounds = meshes.get_by_index(mesh)?.info.bounds;
+                        let elements = mirrors.meshes.get(mesh as usize)?.as_ref()?.element_count;
+                        Some((bounds, elements))
+                    },
+                    &core.instances,
+                    total_instances as u32,
+                    scene.camera().view_projection(aspect),
+                    (target.width, target.height),
+                )?
+            }
+            _ => None,
+        };
+        if let Some(plan) = &cull_plan {
+            stats.occlusion_culled_draws = plan.slots.iter().flatten().count() as u32;
+            stats.occlusion_tested_instances = plan.tested;
+        }
+
         let encode_srgb = needs_manual_srgb(main_format);
         let globals = FrameGlobals::new(&FrameGlobalsInput {
             camera: scene.camera(),
@@ -277,6 +448,17 @@ impl Renderer {
             time_seconds: self.time_seconds,
             encode_srgb,
             frame_index: self.frame_index,
+            local_lights: &lights.records,
+            shadow: shadow
+                .as_ref()
+                .map(|(cascades, size)| cascades.globals(scene.shadows(), *size)),
+            environment: environment_globals,
+            local_shadow: local_shadow.as_ref().map(|p| &p.globals),
+            ambient_occlusion: occlusion.is_some(),
+            tiled_lights: tiled.then(|| {
+                let (x, _) = light_tiles::tile_counts((target.width, target.height));
+                (lights.records.len() as u32, x)
+            }),
         });
         uploads.stage_buffer(&core.frame_buffer, 0, bytemuck::bytes_of(&globals))?;
 
@@ -290,7 +472,8 @@ impl Renderer {
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
         };
         let mut commands = Vec::with_capacity(1 + 2 * stages.bits().count_ones() as usize);
-        let mut encoder = new_encoder("engine frame");
+        // The environment bake, if any, comes first in the frame's encoder.
+        let mut encoder = bake.unwrap_or_else(|| new_encoder("engine frame"));
         let scene_color = self
             .attachments
             .intermediate
@@ -341,40 +524,355 @@ impl Renderer {
         hooks.before_main_pass(&mut context!(&mut encoder));
         stage!(FrameStage::BeforeMainPass);
 
+        let shadow_map = match (&shadow, &self.shadow_map) {
+            (Some((cascades, _)), Some(map)) => {
+                let view_proj = cascades.fits.map(|fit| fit.view_proj);
+                stats.shadow_draw_calls = map.encode(
+                    &mut encoder,
+                    uploads,
+                    &view_proj[..cascades.count],
+                    &self.shadow_draws,
+                    &self.mirrors,
+                    &core.instances,
+                    main_instance_bytes..shadow_instance_bytes,
+                )?;
+                Some(map)
+            }
+            _ => None,
+        };
+        let local_shadow_map = match (&local_shadow, &self.local_shadow_map) {
+            (Some(plan), Some(map)) => {
+                stats.local_shadow_draw_calls = map.encode(
+                    &mut encoder,
+                    uploads,
+                    &plan.view_proj,
+                    &self.local_shadow_draws,
+                    &self.mirrors,
+                    &core.instances,
+                    shadow_instance_bytes..instance_bytes,
+                )?;
+                Some(map)
+            }
+            _ => None,
+        };
+        let occlusion_target = match (occlusion, self.ssao.as_mut()) {
+            (Some(_), Some(ssao)) => Some(ssao.prepare(device, (target.width, target.height))),
+            _ => None,
+        };
+        let tiles = match self.light_tiles.as_mut().filter(|_| tiled) {
+            Some(culler) => {
+                culler.stage_lights(uploads, &lights.records)?;
+                let id = culler.prepare(device, (target.width, target.height));
+                stats.light_tiles = {
+                    let (x, y) = light_tiles::tile_counts((target.width, target.height));
+                    x * y
+                };
+                Some(id)
+            }
+            None => None,
+        };
+        // What `@group(3)` binds: ambient occlusion, light tiles, shadow
+        // map, environment, local shadow map (0 for placeholders).
+        let ids = [
+            occlusion_target.as_ref().map_or(0, |t| t.id),
+            tiles.unwrap_or(0),
+            shadow_map.map_or(0, |m| m.id),
+            self.environment
+                .as_ref()
+                .filter(|_| environment.is_some())
+                .map_or(0, |e| e.id),
+            local_shadow_map.map_or(0, |m| m.id),
+        ];
+        if self.group3.as_ref().is_none_or(|(k, _)| *k != ids) {
+            let (cube, flat) = &core.environment_placeholders;
+            let baked = self.environment.as_ref().filter(|_| ids[3] != 0);
+            let group = shadows::group3(
+                device,
+                &core.shadow_layout,
+                &shadows::Group3Views {
+                    shadow: shadow_map.map_or(&core.shadow_placeholder, |m| &m.view),
+                    local_shadow: local_shadow_map.map_or(&core.shadow_placeholder, |m| &m.view),
+                    shadow_sampler: &core.shadow_sampler,
+                    specular: baked.map_or(cube, |b| &b.specular_view),
+                    brdf: match (baked, self.ibl.as_ref()) {
+                        (Some(_), Some(ibl)) => &ibl.lut_view,
+                        _ => flat,
+                    },
+                    sampler: &core.environment_sampler,
+                    ambient_occlusion: occlusion_target.as_ref().map_or(flat, |t| t.view),
+                    light_tiles: match (tiles, self.light_tiles.as_ref()) {
+                        (Some(_), Some(culler)) => {
+                            culler.view().unwrap_or(&core.light_tiles_placeholder)
+                        }
+                        _ => &core.light_tiles_placeholder,
+                    },
+                    tiled_lights: match (tiles, self.light_tiles.as_ref()) {
+                        (Some(_), Some(culler)) => &culler.lights,
+                        _ => &core.tiled_lights_placeholder,
+                    },
+                },
+            );
+            self.group3 = Some((ids, group));
+        }
+        let shadow_group = self.group3.as_ref().map(|(_, g)| g);
+
+        // The depth prepass: the opaque draws that take part write the
+        // depth buffer first, so the main pass shades only the surface in
+        // front at each pixel. Instance ranges are the main pass's.
+        let prepass = self
+            .attachments
+            .depth
+            .as_ref()
+            .filter(|_| occlusion.is_some() || self.draws.iter().any(|d| d.prepass.is_some()));
+        if let Some(depth) = prepass {
+            // With occlusion culling the prepass has two phases: the culled
+            // batches' instances visible in the previous frame, then (after
+            // the depth pyramid and the second cull pass) those that became
+            // visible. Other batches are drawn whole in the first phase.
+            let phases: &[List] = if cull_plan.is_some() {
+                &[List::FirstPhase, List::SecondPhase]
+            } else {
+                &[List::FirstPhase]
+            };
+            for &phase in phases {
+                let culler = self.occlusion.as_mut();
+                match (phase, &cull_plan, culler) {
+                    (List::FirstPhase, Some(plan), Some(culler)) => {
+                        culler.encode_first(&mut encoder, plan);
+                    }
+                    (List::SecondPhase, Some(plan), Some(culler)) => {
+                        if let Some(depth) = self.attachments.depth_sampled.as_ref() {
+                            culler.encode_second(
+                                device,
+                                &mut encoder,
+                                plan,
+                                depth,
+                                self.attachments.samples,
+                                self.attachments.generation,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                let first = phase == List::FirstPhase;
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("engine depth prepass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: if first {
+                                wgpu::LoadOp::Clear(1.0)
+                            } else {
+                                wgpu::LoadOp::Load
+                            },
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: timestamp_destination
+                        .as_ref()
+                        .filter(|_| first)
+                        .map(|d| d.pass_writes(true, false)),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, Some(&core.frame_group), &[]);
+                pass.set_bind_group(3, shadow_group, &[]);
+                let mut direct_bound = false;
+                let mut current_pipeline = u32::MAX;
+                let mut current_material = u32::MAX;
+                let mut current_mesh = u32::MAX;
+                for (position, batch) in batches.iter().enumerate() {
+                    let Some(prepass_pipeline) = batch.prepass else {
+                        continue;
+                    };
+                    let culled = cull_plan
+                        .as_ref()
+                        .and_then(|plan| plan.slots[position].map(|slot| (plan, slot)))
+                        .zip(self.occlusion.as_ref());
+                    // The second phase draws only the culled batches.
+                    if !first && culled.is_none() {
+                        continue;
+                    }
+                    let (Some(Some(pipeline)), Some(Some(material)), Some(Some(mesh))) = (
+                        self.pipelines
+                            .entries
+                            .get(prepass_pipeline as usize)
+                            .filter(|e| e.immediate_size == 0)
+                            .map(|e| e.pipeline.as_ref().map(|p| (p, e.needs_defaults))),
+                        self.mirrors
+                            .materials
+                            .get(batch.material as usize)
+                            .map(|m| m.as_ref().and_then(|m| m.gpu.as_ref())),
+                        self.mirrors
+                            .meshes
+                            .get(batch.mesh as usize)
+                            .map(Option::as_ref),
+                    ) else {
+                        continue;
+                    };
+                    if prepass_pipeline != current_pipeline {
+                        pass.set_pipeline(pipeline.0);
+                        if pipeline.1 {
+                            pass.set_vertex_buffer(2, core.defaults_buffer.slice(..));
+                        }
+                        current_pipeline = prepass_pipeline;
+                    }
+                    if batch.material != current_material {
+                        pass.set_bind_group(1, Some(&material.group1), &[]);
+                        match &material.group2 {
+                            Group2Bind::None => {}
+                            Group2Bind::Owned(g) => pass.set_bind_group(2, Some(g), &[]),
+                            Group2Bind::Raw(g) => pass.set_bind_group(2, Some(&**g), &[]),
+                        }
+                        current_material = batch.material;
+                    }
+                    if batch.mesh != current_mesh {
+                        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                        if let Some((buffer, format)) = &mesh.index {
+                            pass.set_index_buffer(buffer.slice(..), *format);
+                        }
+                        current_mesh = batch.mesh;
+                    }
+                    let indirect = match culled {
+                        Some(((plan, slot), culler)) => {
+                            pass.set_vertex_buffer(
+                                1,
+                                culler.instances(plan, phase, batch.first_instance),
+                            );
+                            direct_bound = false;
+                            Some(culler.args(slot, phase))
+                        }
+                        None => {
+                            if !direct_bound {
+                                pass.set_vertex_buffer(
+                                    1,
+                                    core.instances.slice(..main_instance_bytes),
+                                );
+                                direct_bound = true;
+                            }
+                            None
+                        }
+                    };
+                    let instances =
+                        batch.first_instance..batch.first_instance + batch.instance_count;
+                    draw_mesh(&mut pass, mesh, instances, indirect);
+                    stats.prepass_draw_calls += 1;
+                }
+            }
+        }
+        if let (Some(settings), Some(ssao), Some(depth)) = (
+            occlusion,
+            self.ssao.as_mut(),
+            self.attachments.depth_sampled.as_ref(),
+        ) {
+            let camera = scene.camera();
+            ssao.encode(
+                device,
+                &mut encoder,
+                uploads,
+                depth,
+                self.attachments.samples,
+                self.attachments.generation,
+                camera.projection_matrix(aspect),
+                camera.projection.is_orthographic(),
+                &settings,
+            )?;
+            stats.ambient_occlusion_passes = 2;
+        }
+        if let (Some(_), Some(culler), Some(depth)) = (
+            tiles,
+            self.light_tiles.as_mut(),
+            self.attachments.depth_sampled.as_ref(),
+        ) {
+            culler.encode(
+                device,
+                &mut encoder,
+                uploads,
+                depth,
+                self.attachments.samples,
+                self.attachments.generation,
+                scene.camera(),
+                lights.records.len() as u32,
+            )?;
+        }
+
         {
             let (view, resolve_target, store) = match &self.attachments.msaa {
                 Some(msaa) => (msaa, Some(scene_color), wgpu::StoreOp::Discard),
                 None => (scene_color, None, wgpu::StoreOp::Store),
             };
+            let mut color_attachments = vec![Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear_color(scene.clear_color(), encode_srgb)),
+                    store,
+                },
+            })];
+            // The transparency sums start empty (no colour, revealage 1)
+            // and never leave tile memory.
+            if let Some((accum, reveal)) = self.attachments.oit.as_ref().filter(|_| transparency) {
+                for (view, clear) in [
+                    (accum, wgpu::Color::TRANSPARENT),
+                    (reveal, wgpu::Color::WHITE),
+                ] {
+                    color_attachments.push(Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear),
+                            store: wgpu::StoreOp::Discard,
+                        },
+                    }));
+                }
+            }
+            let composite = if transparency {
+                let mut errors = Vec::new();
+                let pipeline = self
+                    .composite
+                    .pipeline(device, &target_key, encode_srgb, &mut errors)
+                    .cloned();
+                for e in errors {
+                    if self.errors.len() < super::MAX_ERRORS {
+                        self.errors.push(e);
+                    } else {
+                        self.dropped_errors += 1;
+                    }
+                }
+                pipeline
+            } else {
+                None
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("engine main pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color(scene.clear_color(), encode_srgb)),
-                        store,
-                    },
-                })],
+                color_attachments: &color_attachments,
                 depth_stencil_attachment: self.attachments.depth.as_ref().map(|depth| {
                     wgpu::RenderPassDepthStencilAttachment {
                         view: depth,
                         depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
+                            load: if prepass.is_some() {
+                                wgpu::LoadOp::Load
+                            } else {
+                                wgpu::LoadOp::Clear(1.0)
+                            },
                             store: wgpu::StoreOp::Discard,
                         }),
                         stencil_ops: None,
                     }
                 }),
-                timestamp_writes: None,
+                timestamp_writes: timestamp_destination
+                    .as_ref()
+                    .map(|d| d.pass_writes(prepass.is_none(), true)),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
             pass.set_bind_group(0, Some(&core.frame_group), &[]);
-            if instance_bytes > 0 {
-                pass.set_vertex_buffer(1, core.instances.slice(..instance_bytes));
-            }
+            pass.set_bind_group(3, shadow_group, &[]);
+            let mut direct_bound = false;
             let mut current_pipeline = u32::MAX;
             let mut current_material = u32::MAX;
             let mut current_mesh = u32::MAX;
@@ -382,79 +880,193 @@ impl Renderer {
             // pass keeps it across pipeline changes, so a draw needing the
             // same bytes for a block of the same size writes nothing.
             let mut current_immediates: Option<(u32, Option<u32>)> = None;
-            for batch in draw_list::batches(&self.draws) {
-                let (Some(Some(pipeline)), Some(Some(material)), Some(Some(mesh))) = (
-                    self.pipelines
-                        .entries
-                        .get(batch.pipeline as usize)
-                        .map(|e| e.pipeline.as_ref().map(|p| (p, e.needs_defaults))),
-                    self.mirrors
-                        .materials
-                        .get(batch.material as usize)
-                        .map(|m| m.as_ref().and_then(|m| m.gpu.as_ref())),
-                    self.mirrors
-                        .meshes
-                        .get(batch.mesh as usize)
-                        .map(Option::as_ref),
-                ) else {
-                    continue;
-                };
-                if batch.pipeline != current_pipeline {
-                    pass.set_pipeline(pipeline.0);
-                    if pipeline.1 {
-                        pass.set_vertex_buffer(2, core.defaults_buffer.slice(..));
-                    }
-                    current_pipeline = batch.pipeline;
-                    stats.pipeline_switches += 1;
-                }
-                let immediate_size = self.pipelines.entries[batch.pipeline as usize].immediate_size;
-                if immediate_size > 0
-                    && current_immediates != Some((immediate_size, batch.immediates))
-                {
-                    let data = batch
-                        .immediates
-                        .and_then(|node| scene.nodes.get_by_index(node))
-                        .and_then(|node| node.immediates.as_ref())
-                        .map_or(&[][..], |data| data.as_bytes());
-                    // Every byte of the block must be written before a
-                    // draw; what the node's data does not cover is zero.
-                    let size = immediate_size as usize;
-                    let len = data.len().min(size);
-                    if len > 0 {
-                        pass.set_immediates(0, &data[..len]);
-                    }
-                    if len < size {
-                        pass.set_immediates(len as u32, &IMMEDIATE_ZEROS[..size - len]);
-                    }
-                    current_immediates = Some((immediate_size, batch.immediates));
-                    stats.immediate_writes += 1;
-                }
-                if batch.material != current_material {
-                    pass.set_bind_group(1, Some(&material.group1), &[]);
-                    match &material.group2 {
-                        Group2Bind::None => {}
-                        Group2Bind::Owned(g) => pass.set_bind_group(2, Some(g), &[]),
-                        Group2Bind::Raw(g) => pass.set_bind_group(2, Some(&**g), &[]),
-                    }
-                    current_material = batch.material;
-                }
-                if batch.mesh != current_mesh {
-                    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-                    if let Some((buffer, format)) = &mesh.index {
-                        pass.set_index_buffer(buffer.slice(..), *format);
-                    }
-                    current_mesh = batch.mesh;
-                }
-                let instances = batch.first_instance..batch.first_instance + batch.instance_count;
-                if mesh.index.is_some() {
-                    pass.draw_indexed(0..mesh.element_count, 0, instances);
-                } else {
-                    pass.draw(0..mesh.element_count, instances);
-                }
+            // The sky first, behind everything: it neither tests nor writes
+            // depth, so draws that skip depth writes still cover it, and
+            // tile-based GPUs discard the sky's hidden fragments.
+            if let Some((pipeline, group)) = &sky {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(1, Some(group), &[]);
+                pass.draw(0..3, 0..1);
                 stats.draw_calls += 1;
-                stats.instances += batch.instance_count;
-                stats.triangles += mesh.triangles * u64::from(batch.instance_count);
             }
+            // Without order-independent transparency every batch is drawn
+            // in draw-list order. With it, the opaque ones come first, then
+            // the blended ones that add to the sums, the composite of the
+            // sums, and last the other blended ones, back to front.
+            let stages: &[Option<DrawStage>] = if transparency {
+                &[
+                    Some(DrawStage::Opaque),
+                    Some(DrawStage::Accumulate),
+                    Some(DrawStage::Sorted),
+                ]
+            } else {
+                &[None]
+            };
+            for &stage in stages {
+                if stage == Some(DrawStage::Sorted) && stats.transparency_draw_calls > 0 {
+                    if let Some(composite) = &composite {
+                        pass.set_pipeline(composite);
+                        pass.draw(0..3, 0..1);
+                        stats.draw_calls += 1;
+                        current_pipeline = u32::MAX;
+                    }
+                }
+                for (position, batch) in batches.iter().enumerate() {
+                    if stage.is_some_and(|stage| {
+                        self.pipelines
+                            .entries
+                            .get(batch.pipeline as usize)
+                            .is_none_or(|e| e.stage != stage)
+                    }) {
+                        continue;
+                    }
+                    let (Some(Some(pipeline)), Some(Some(material)), Some(Some(mesh))) = (
+                        self.pipelines
+                            .entries
+                            .get(batch.pipeline as usize)
+                            .map(|e| e.pipeline.as_ref().map(|p| (p, e.needs_defaults))),
+                        self.mirrors
+                            .materials
+                            .get(batch.material as usize)
+                            .map(|m| m.as_ref().and_then(|m| m.gpu.as_ref())),
+                        self.mirrors
+                            .meshes
+                            .get(batch.mesh as usize)
+                            .map(Option::as_ref),
+                    ) else {
+                        continue;
+                    };
+                    if batch.pipeline != current_pipeline {
+                        pass.set_pipeline(pipeline.0);
+                        if pipeline.1 {
+                            pass.set_vertex_buffer(2, core.defaults_buffer.slice(..));
+                        }
+                        current_pipeline = batch.pipeline;
+                        stats.pipeline_switches += 1;
+                    }
+                    let immediate_size =
+                        self.pipelines.entries[batch.pipeline as usize].immediate_size;
+                    if immediate_size > 0
+                        && current_immediates != Some((immediate_size, batch.immediates))
+                    {
+                        let data = batch
+                            .immediates
+                            .and_then(|node| scene.nodes.get_by_index(node))
+                            .and_then(|node| node.immediates.as_ref())
+                            .map_or(&[][..], |data| data.as_bytes());
+                        // Every byte of the block must be written before a
+                        // draw; what the node's data does not cover is zero.
+                        let size = immediate_size as usize;
+                        let len = data.len().min(size);
+                        if len > 0 {
+                            pass.set_immediates(0, &data[..len]);
+                        }
+                        if len < size {
+                            pass.set_immediates(len as u32, &IMMEDIATE_ZEROS[..size - len]);
+                        }
+                        current_immediates = Some((immediate_size, batch.immediates));
+                        stats.immediate_writes += 1;
+                    }
+                    if batch.material != current_material {
+                        pass.set_bind_group(1, Some(&material.group1), &[]);
+                        match &material.group2 {
+                            Group2Bind::None => {}
+                            Group2Bind::Owned(g) => pass.set_bind_group(2, Some(g), &[]),
+                            Group2Bind::Raw(g) => pass.set_bind_group(2, Some(&**g), &[]),
+                        }
+                        current_material = batch.material;
+                    }
+                    if batch.mesh != current_mesh {
+                        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                        if let Some((buffer, format)) = &mesh.index {
+                            pass.set_index_buffer(buffer.slice(..), *format);
+                        }
+                        current_mesh = batch.mesh;
+                    }
+                    let culled = cull_plan
+                        .as_ref()
+                        .and_then(|plan| plan.slots[position].map(|slot| (plan, slot)))
+                        .zip(self.occlusion.as_ref());
+                    let indirect = match culled {
+                        Some(((plan, slot), culler)) => {
+                            pass.set_vertex_buffer(
+                                1,
+                                culler.instances(plan, List::Main, batch.first_instance),
+                            );
+                            direct_bound = false;
+                            Some(culler.args(slot, List::Main))
+                        }
+                        None => {
+                            if !direct_bound && main_instance_bytes > 0 {
+                                pass.set_vertex_buffer(
+                                    1,
+                                    core.instances.slice(..main_instance_bytes),
+                                );
+                                direct_bound = true;
+                            }
+                            None
+                        }
+                    };
+                    let instances =
+                        batch.first_instance..batch.first_instance + batch.instance_count;
+                    draw_mesh(&mut pass, mesh, instances, indirect);
+                    stats.draw_calls += 1;
+                    if stage == Some(DrawStage::Accumulate) {
+                        stats.transparency_draw_calls += 1;
+                    }
+                    stats.instances += batch.instance_count;
+                    stats.triangles += mesh.triangles * u64::from(batch.instance_count);
+                }
+            }
+        }
+        if let (Some(plan), Some(culler)) = (&cull_plan, self.occlusion.as_ref()) {
+            if let Some((buffer, offset)) = self.occlusion_counts.take() {
+                culler.encode_counts(&mut encoder, plan, &buffer, offset);
+            }
+        }
+
+        // The scene colour is a floating-point texture of the renderer's:
+        // map it into the output before any hook sees the output.
+        if let (Some(mapper), Some(hdr)) = (
+            self.tone_mapper
+                .as_mut()
+                .filter(|_| tone_mapping != ToneMapping::None),
+            self.attachments.intermediate.as_ref(),
+        ) {
+            let glow = match (bloom, self.bloomer.as_mut()) {
+                (Some(bloom), Some(bloomer)) => bloomer
+                    .encode(
+                        device,
+                        &mut encoder,
+                        uploads,
+                        hdr,
+                        scene_color_generation,
+                        (target.width, target.height),
+                        &bloom,
+                        scene.exposure(),
+                    )?
+                    .map(|out| {
+                        stats.bloom_levels = out.levels;
+                        BloomInput {
+                            view: out.view,
+                            id: out.id,
+                            intensity: bloom.intensity / out.levels as f32,
+                        }
+                    }),
+                _ => None,
+            };
+            mapper.encode(
+                device,
+                &mut encoder,
+                uploads,
+                hdr,
+                scene_color_generation,
+                target.color_view,
+                target.format,
+                tone_mapping,
+                scene.exposure(),
+                glow,
+            )?;
         }
 
         stage!(FrameStage::AfterMainPass);

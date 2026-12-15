@@ -215,6 +215,28 @@ impl Renderer {
             group2_key,
             pipelines: Vec::new(),
             pipelines_epoch: self.pipelines.epoch,
+            prepass: prepass_eligible(material),
         })
     }
+}
+
+/// Whether the depth prepass can draw `material`'s depth ahead of the main
+/// pass: a built-in shader (its vertex stage places the mesh and its
+/// position output is invariant), opaque, depth tested and written with
+/// `<=` (so the main pass passes where the prepass wrote), and no alpha
+/// cutoff (no fragment is discarded, so the vertex stage alone gives the
+/// depth).
+fn prepass_eligible(material: &crate::material::Material) -> bool {
+    let state = &material.render_state;
+    let cutoff = material
+        .pbr_params()
+        .map(|p| p.alpha_cutoff)
+        .or_else(|| material.standard_params().map(|p| p.alpha_cutoff));
+    material.shader.is_builtin()
+        && !state.blend.is_blended()
+        && state.depth_test
+        && state.depth_write
+        && state.depth_compare == crate::material::DepthCompare::LessEqual
+        // The shaders discard only when the cutoff is above 0.
+        && cutoff.is_some_and(|c| c.is_nan() || c <= 0.0)
 }

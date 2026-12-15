@@ -1,6 +1,6 @@
 # Custom rendering
 
-The engine ships two materials (unlit and Lambert-lit). Anything else is application code built on generic plumbing, with no special support in the engine:
+The engine ships three materials (unlit, Lambert-lit and metallic-roughness PBR). Anything else is application code built on generic plumbing, with no special support in the engine:
 
 | Mechanism | What it gives you |
 |---|---|
@@ -32,9 +32,54 @@ struct FrameGlobals {
     light_direction: vec4<f32>,    // xyz = unit vector from surfaces towards the directional light
     light_color: vec4<f32>,        // rgb = directional light colour x intensity (linear)
     params: vec4<f32>,             // x = time (s, wraps every hour), y = 1 if the shader must
-                                   // sRGB-encode its output, z = frame counter, w = 0
+                                   // sRGB-encode its output, z = frame counter, w = 1 with
+                                   // the ambient occlusion map bound
+    local_light_count: vec4<u32>,  // x = number of valid local lights; with tiled
+                                   // lighting y = number of tiled lights (0 without)
+                                   // and z = light tiles per row
+    local_lights: array<LocalLight, MAX_LOCAL_LIGHTS>, // point and spot lights, nearest first
+    shadow_view_proj: array<mat4x4<f32>, MAX_SHADOW_CASCADES>, // clip-from-world per cascade
+    shadow_splits: vec4<f32>,      // view depth at which each cascade ends
+    shadow_params: vec4<f32>,      // x = cascade count (0 without shadows), y = 1/map size,
+                                   // z = fraction of each cascade blended into the next
+    shadow_normal_bias: vec4<f32>, // per cascade, world units
+    shadow_depth_bias: vec4<f32>,  // per cascade, shadow-map depth units
+    environment: vec4<f32>,        // x = 1 with an environment, y = intensity,
+                                   // z = the specular cube's roughness-1 mip level
+    environment_sh: array<vec4<f32>, 9>, // diffuse light as spherical harmonics (rgb),
+                                   // before the intensity
+    local_shadow: array<vec4<f32>, MAX_LOCAL_LIGHTS>, // per local light: x = first layer
+                                   // (-1 without shadows), y = 1 for six cube faces,
+                                   // z = texel size at distance 1
+    local_shadow_view_proj: array<mat4x4<f32>, MAX_LOCAL_SHADOW_LAYERS>, // per layer
+    local_shadow_params: vec4<f32>, // x = 1/layer size, y = depth bias, z = normal bias
+                                   // (texels), w = layers in use
 };
 @group(0) @binding(0) var<uniform> frame: FrameGlobals;
+
+// The directional light's shadow map, one layer per cascade; a 1x1
+// placeholder without shadows.
+@group(3) @binding(0) var shadow_map: texture_depth_2d_array;
+@group(3) @binding(1) var shadow_sampler: sampler_comparison;
+// The environment's GGX-prefiltered radiance, the split-sum BRDF table and
+// their sampler; black and 1x1 placeholders without an environment.
+@group(3) @binding(2) var environment_specular: texture_cube<f32>;
+@group(3) @binding(3) var environment_brdf_lut: texture_2d<f32>;
+@group(3) @binding(4) var environment_sampler: sampler;
+// The local lights' shadow map, read with `shadow_sampler`; a 1x1
+// placeholder without local shadows.
+@group(3) @binding(5) var local_shadow_map: texture_depth_2d_array;
+// Screen-space ambient occlusion per pixel (r = visibility, g = view depth of
+// the surface it belongs to); a 1x1 placeholder without it.
+@group(3) @binding(6) var ambient_occlusion_map: texture_2d<f32>;
+// Tiled lighting: five texels per 16x16-pixel tile (bits of the lights that
+// reach the tile between its nearest and farthest prepass depth, bits of
+// those that reach it at any depth, and those depths); a 1x1 placeholder
+// without tiled lighting. Read it through `light_tile` and `light_word`.
+@group(3) @binding(7) var light_tiles: texture_2d<u32>;
+// The tiled lights (up to MAX_TILED_LIGHTS, 256), nearest first; the first
+// ones are `frame.local_lights`.
+@group(3) @binding(8) var<uniform> tiled_lights: TiledLights;
 
 struct InstanceInput {             // vertex buffer 1, step mode instance
     @location(11) model_0: vec4<f32>,
@@ -54,8 +99,29 @@ and these helper functions:
 | `safe_normalize(n) -> vec3<f32>` | Normalises, falling back to +Z for degenerate vectors. |
 | `linear_to_srgb(c) -> vec3<f32>` | sRGB transfer function. |
 | `encode_output(color) -> vec4<f32>` | Leaves the colour unchanged for sRGB targets (the hardware encodes) and sRGB-encodes it otherwise. Call it on the final colour. |
+| `local_light_count() -> u32` | Number of local lights to loop over (at most `MAX_LOCAL_LIGHTS`, 16). |
+| `light_tile(frag_position) -> vec2<u32>`, `light_words() -> u32`, `light_word(tile, w) -> u32`, `shaded_light(i) -> LocalLight`, `light_sample(light, world_position) -> LightSample` | The built-in shaders' light loop, which takes [tiled lighting](rust-api.md#tiled-lighting) into account: for `w` below `light_words()`, each set bit `b` of `light_word(light_tile(frag_position), w)` is light `i = w * 32 + b`; shade it with `light_sample(shaded_light(i), world_position)` and `local_light_shadow(i, ..)`. Without tiled lighting the bits are those of the `local_light_count()` lights of `frame.local_lights`. `frag_position` is the fragment's `@builtin(position)`. |
+| `local_light_sample(i, world_position) -> LightSample` | Local light `i` seen from a surface point: `direction` (unit, towards the light) and `radiance` (colour × intensity × distance falloff × range window × spot cone). Multiply `radiance` by `max(dot(N, direction), 0)` for Lambert shading. |
+| `directional_shadow(world_position, normal) -> f32` | How much of the directional light reaches a surface point, from 0 (in shadow) to 1 (lit): a 3×3 percentage-closer filter of the cascade covering the point's view depth (blended with the next cascade near its end), looked up from the point moved along `normal` (unit, the geometric normal facing the viewer) by that cascade's normal bias. Always 1 without shadows and beyond the last cascade. Multiply the directional light by it. |
+| `shadow_cascade(c, world_position, normal) -> f32` | The same lookup in cascade `c` only; 1 outside its layer. |
+| `local_light_shadow(i, world_position, normal) -> f32` | How much of local light `i` reaches a surface point, from 0 to 1: a 3×3 percentage-closer filter of the light's layer (the cube face facing the point, for point lights), looked up from the point moved along `normal` and towards the light by the biases. Always 1 for lights without shadows. Multiply `local_light_sample(i, ..).radiance` by it. |
+| `screen_ambient_occlusion(frag_position, world_position) -> f32` | Visibility of ambient light at a fragment from the [screen-space ambient occlusion](rust-api.md#ambient-occlusion), 0 to 1: pass the fragment's `@builtin(position)` and world position. 1 without it, and for a fragment that is not the surface the occlusion was computed for (custom-shader surfaces are not in the depth prepass, so a custom surface drawn over a built-in one reads that one's occlusion only if it lies at the same depth). Multiply the ambient and environment terms by it. |
+| `environment_enabled() -> bool` | Whether an [environment](rust-api.md#environment-lighting-and-skybox) lights the scene. |
+| `environment_irradiance(n) -> vec3<f32>` | The environment's light reflected by a white Lambert surface with unit normal `n` (from its spherical harmonics, times the intensity): add `diffuse colour × this` to the ambient term. 0 without an environment. |
+| `environment_radiance(r, roughness) -> vec3<f32>` | The environment's radiance around direction `r`, filtered by the GGX lobe of perceptual `roughness` (0..1), times the intensity. 0 without an environment. |
+| `environment_split_sum(n_dot_v, roughness) -> vec2<f32>` | Scale and bias of the split-sum BRDF: the specular reflection of `environment_radiance(reflect(-v, n), roughness)` is that radiance × (F0 × x + y). |
 
-Because the prelude declares `frame` and `InstanceInput`, your shader must not declare them again.
+`LocalLight` holds `position_range` (xyz, range), `color_cone_scale` (rgb × intensity, spot scale) and `direction_cone_offset` (spot direction, spot offset); `local_light_sample` turns them into light, so a shader rarely reads them directly. A Lambert loop over every light:
+
+```wgsl
+var light = frame.ambient.rgb + frame.light_color.rgb * max(dot(n, frame.light_direction.xyz), 0.0);
+for (var i = 0u; i < local_light_count(); i++) {
+    let s = local_light_sample(i, world_position);
+    light += s.radiance * max(dot(n, s.direction), 0.0);
+}
+```
+
+Because the prelude declares `frame` and `InstanceInput`, your shader must not declare them again. A shader that declares its own, shorter copy of `FrameGlobals` (for example the 288-byte block of earlier versions, without the local lights) still validates and runs.
 
 ### A minimal material
 
@@ -131,7 +197,8 @@ The shader is validated and reflected inside `add_shader`, on the calling thread
 - uses a vertex input that is not a scalar or vector, or a location above 15, or an instance input at locations 11..=15 that is not `vec4<f32>`;
 - declares anything in `@group(0)` other than the `FrameGlobals` uniform at binding 0, or a larger block than the engine provides;
 - declares `@group(1) @binding(0)` as anything but a uniform of at most 256 bytes; odd bindings 1, 3, 5, 7 must be `texture_2d<f32>` and even bindings 2, 4, 6, 8 filtering samplers;
-- uses a bind group above 2. Group 2 is free-form from the engine's point of view.
+- declares anything in `@group(3)` other than the shadow map (`texture_depth_2d_array`) at binding 0, its `sampler_comparison` at binding 1, the environment's specular cube (`texture_cube<f32>`) at 2, its BRDF table (`texture_2d<f32>`) at 3, their filtering sampler at 4 and the local lights' shadow map (`texture_depth_2d_array`) at 5, as the prelude does;
+- uses a bind group above 3. Group 2 is free-form from the engine's point of view.
 
 At render time, `Material::params` must be at least as large as the block the shader declares; otherwise the material's nodes are skipped and the reason is available from `Renderer::take_errors`. `Scene::add_material` checks the CPU-side invariants (a multiple of 16 bytes, at most 256; at most four storage buffers; storage buffers and a raw bind group are mutually exclusive).
 
@@ -311,9 +378,10 @@ The fragment function must be called `fs_main` (`shader::MSL_FRAGMENT_ENTRY`). I
 | Material texture *i* and its sampler (`@group(1)`, bindings `1 + 2i` and `2 + 2i`) | `texture(i)`, `sampler(i)` |
 | Storage buffer *i* (`@group(2) @binding(i)`) | the next buffer slots in order, followed by wgpu's buffer-sizes buffer |
 
-Raw bind groups (`@group(2)` built by the application) take the buffer, texture and sampler slots after group 1's in binding order, each kind counted separately, counting only the bindings visible to the fragment stage.
+Raw bind groups (`@group(2)` built by the application) take the buffer, texture and sampler slots after group 1's in binding order, each kind counted separately, counting only the bindings visible to the fragment stage. The directional shadow map, the environment's two textures, the local lights' shadow map and the two samplers (`@group(3)`, bound for every material) take the next texture and sampler slots after those, in binding order (so the local shadow map's texture slot follows the BRDF table's).
 
 - `BlendMode::Programmable` turns fixed-function blending off. The material is drawn like the other blended modes: after opaque draws, back to front, without depth writes. With the default 4x MSAA the colour read is per sample.
+- With `RenderSettings::order_independent_transparency` the main pass has two more colour attachments, 1 and 2, holding the transparency sums ([rust-api.md](rust-api.md#order-independent-transparency-experimental-apple-gpus)). An MSL fragment stage must not write them; programmable materials are drawn after the sums are composited, so `[[color(0)]]` already holds the transparent surfaces.
 - `GpuCapabilities::msl_fragment_shaders` tells whether the device has passthrough shaders on Metal. Without them a shader with an MSL fragment stage is reported once as `ShaderError::Interface` naming `GpuConfig::passthrough_shaders`, and its materials are skipped. Other backends are not supported.
 - MSL that does not compile is reported as `ShaderError::Device` without Metal's diagnostic text (wgpu does not pass it on); its materials are skipped and the device stays usable. Compile the MSL with `xcrun metal` to see the compiler's messages.
 - The iOS simulator cannot read render targets in a fragment function: the pipeline is rejected ("reading from a rendertarget is not supported"), reported as a render error, and the material skipped. Programmable blending runs on Macs with Apple GPUs and on iPhones.
@@ -676,7 +744,7 @@ impl FrameHooks for Invert {
 engine.set_hooks(Box::new(Invert { pass: None, sampler: None }));
 ```
 
-**The pass owns sRGB output encoding.** The built-in material shaders call `encode_output`, which reads a frame-globals flag. A `FullscreenPass` has its own mechanism: it defines `const FULLSCREEN_ENCODE_SRGB: bool` per target format and provides `fullscreen_output(color: vec4<f32>) -> vec4<f32>` (and `fullscreen_linear_to_srgb`). The constant is `true` for `Rgba8Unorm`, `Bgra8Unorm` and `Rgb10a2Unorm` targets (the same rule as the built-in shaders, `engine_render::needs_manual_srgb`) and `false` for sRGB and float targets. A fragment shader that returns `fullscreen_output(linear_colour)` writes correct colours to every target, and the pass keeps one pipeline per output format, created the first time it draws into that format. The application generates no shader variants and does not rebuild the pass when the output format changes. A shader that returns its colour without `fullscreen_output` writes it unchanged, which is correct only for targets that need no encoding (sRGB or float formats). The scene colour read from the intermediate texture is linear.
+**The pass owns sRGB output encoding.** The built-in material shaders call `encode_output`, which reads a frame-globals flag. A `FullscreenPass` has its own mechanism: it defines `const FULLSCREEN_ENCODE_SRGB: bool` per target format and provides `fullscreen_output(color: vec4<f32>) -> vec4<f32>` (and `fullscreen_linear_to_srgb`). The constant is `true` for `Rgba8Unorm`, `Bgra8Unorm` and `Rgb10a2Unorm` targets (the same rule as the built-in shaders, `engine_render::needs_manual_srgb`) and `false` for sRGB and float targets. A fragment shader that returns `fullscreen_output(linear_colour)` writes correct colours to every target, and the pass keeps one pipeline per output format, created the first time it draws into that format. The application generates no shader variants and does not rebuild the pass when the output format changes. A shader that returns its colour without `fullscreen_output` writes it unchanged, which is correct only for targets that need no encoding (sRGB or float formats). The scene colour read from the intermediate texture is linear. When the renderer's tone mapping is on (`RenderSettings::tone_mapping`) and the hooks request no intermediate format, `ctx.scene_color` is the renderer's `Rgba16Float` scene colour and the output already holds the tone-mapped image when `after_main_pass` runs. Hooks that do request an intermediate format own the output and get no tone mapping from the renderer; `engine_render::TONE_MAPPING_WGSL` provides the renderer's curves (`tone_map(color, tone_operator)` with `ToneMapping::wgsl_operator`) for their own pass.
 
 **Bind groups.** `FullscreenPass::bind_group(key, create)` caches one bind group under a `u64` key and calls `create` (which receives the pass) only when the key differs from the cached one; `bind_groups_created()` counts the creations. `FrameContext::scene_color_generation` is the key for groups that bind `ctx.scene_color`: it changes whenever the engine re-creates the intermediate texture (first use, resize, change of intermediate format or sample count, `Renderer::trim`, device loss), and it never repeats for a different view. When `intermediate_format` returns `None` the main pass renders straight into the caller's target, whose view the renderer cannot track (a surface hands out a new texture every frame), so the generation changes on every such frame and a cached group is re-created each time. A hook that wants a stable key should use an intermediate format.
 

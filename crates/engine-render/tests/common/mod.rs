@@ -50,6 +50,19 @@ pub fn engine_with(width: u32, height: u32, render: RenderSettings) -> Option<En
     }
 }
 
+/// A headless engine made with `gpu` and `config`, or `None` (test skipped)
+/// without a GPU.
+pub fn engine_from(gpu: &GpuConfig, config: EngineConfig) -> Option<Engine> {
+    match Engine::new_headless(gpu, config) {
+        Ok(engine) => Some(engine),
+        Err(e) if is_missing_gpu(&e) => {
+            skip_or_fail(&e);
+            None
+        }
+        Err(e) => panic!("engine creation failed: {e}"),
+    }
+}
+
 /// A headless engine with default settings (4× MSAA, depth).
 pub fn engine(width: u32, height: u32) -> Option<Engine> {
     engine_with(width, height, RenderSettings::default())

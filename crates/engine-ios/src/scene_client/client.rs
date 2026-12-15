@@ -9,16 +9,16 @@ use engine_core::glam::Mat4;
 use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, MeshData};
 use engine_render::shader::{ValidatedShader, MATERIAL_BUFFER_SLOTS};
 use engine_render::{
-    FrameHooks, ImmediateData, InstanceTransform, Material, MeshUsage, ResourceRetention, Scene,
-    ShaderHandle, TextureOptions,
+    AmbientOcclusion, FrameHooks, ImmediateData, InstanceTransform, Material, MeshUsage,
+    RenderSettings, ResourceRetention, Scene, ShaderHandle, TextureOptions,
 };
 
 use super::ids::{allocate, Kind};
 use super::shared::Shared;
 use super::validate::{argument, check_camera, data, finite_color, finite_matrix};
 use super::{
-    BufferId, ClientError, MaterialId, MaterialSpec, MeshId, NodeId, SceneCommand, SceneHooks,
-    SceneInbox, SceneStats, ShaderId, TextureId, MAX_BUFFER_SIZE, MAX_TEXTURE_SIZE,
+    BufferId, ClientError, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId, SceneCommand,
+    SceneHooks, SceneInbox, SceneStats, ShaderId, TextureId, MAX_BUFFER_SIZE, MAX_TEXTURE_SIZE,
 };
 
 /// What the client knows of a mesh.
@@ -94,6 +94,7 @@ pub fn scene_channel(retention: ResourceRetention) -> (SceneInbox, SceneClient) 
         received: 0,
         backlog: Vec::new(),
         hooks: None,
+        settings: None,
     };
     (inbox, client)
 }
@@ -548,6 +549,44 @@ impl SceneClient {
         Ok(())
     }
 
+    /// Sets a node's levels of detail, or (`None`) clears them. Every level's mesh must be a live
+    /// mesh of this client; the distances must be positive, finite and strictly increasing, and
+    /// a cull distance finite and beyond the last level's. A level whose mesh is destroyed later
+    /// leaves the node skipped while that level is chosen, as a destroyed mesh of the node
+    /// itself does. See [`Lod`](engine_render::Lod) for how a level is chosen.
+    pub fn set_node_lod(&mut self, id: NodeId, lod: Option<LodSpec>) -> Result<(), ClientError> {
+        self.node(id)?;
+        if let Some(lod) = &lod {
+            for level in &lod.levels {
+                self.mesh(level.mesh)?;
+            }
+            let positive = lod
+                .levels
+                .iter()
+                .all(|level| level.distance.is_finite() && level.distance > 0.0);
+            let increasing = lod
+                .levels
+                .windows(2)
+                .all(|pair| pair[0].distance < pair[1].distance);
+            if !positive || !increasing {
+                return Err(argument(
+                    "level distances must be positive, finite and strictly increasing",
+                ));
+            }
+            let last = lod.levels.last().map_or(0.0, |level| level.distance);
+            if lod
+                .cull_distance
+                .is_some_and(|cull| !cull.is_finite() || cull <= last)
+            {
+                return Err(argument(
+                    "the cull distance must be finite and beyond the last level's",
+                ));
+            }
+        }
+        self.send(SceneCommand::SetNodeLod { id, lod });
+        Ok(())
+    }
+
     /// Removes a node.
     pub fn destroy_node(&mut self, id: NodeId) -> Result<(), ClientError> {
         self.nodes
@@ -593,6 +632,55 @@ impl SceneClient {
             return Err(argument("the colour is not finite"));
         }
         self.send(SceneCommand::SetClearColor(color));
+        Ok(())
+    }
+
+    /// Replaces the screen-space ambient occlusion; `None` turns it off. The radius must be
+    /// positive and finite, the intensity within 0..=4 (0 is off) and the bias non-negative and
+    /// finite. See [`Scene::set_ambient_occlusion`].
+    pub fn set_ambient_occlusion(
+        &mut self,
+        occlusion: Option<AmbientOcclusion>,
+    ) -> Result<(), ClientError> {
+        let valid = |o: &AmbientOcclusion| {
+            o.radius.is_finite()
+                && o.radius > 0.0
+                && (0.0..=4.0).contains(&o.intensity)
+                && o.bias.is_finite()
+                && o.bias >= 0.0
+        };
+        if occlusion.as_ref().is_some_and(|o| !valid(o)) {
+            return Err(argument(
+                "ambient occlusion: radius > 0, intensity 0..=4 and bias >= 0, all finite",
+            ));
+        }
+        self.send(SceneCommand::SetAmbientOcclusion(occlusion));
+        Ok(())
+    }
+
+    /// Replaces the scene's level-of-detail bias: the camera's distance to each node is divided
+    /// by it before levels are chosen, so 2 keeps finer levels twice as far away and 0.5 switches
+    /// to coarser ones at half the distance. It must be positive and finite; 1 is the default.
+    /// See [`Scene::set_lod_bias`].
+    pub fn set_lod_bias(&mut self, bias: f32) -> Result<(), ClientError> {
+        if !bias.is_finite() || bias <= 0.0 {
+            return Err(argument(
+                "the level-of-detail bias must be positive and finite",
+            ));
+        }
+        self.send(SceneCommand::SetLodBias(bias));
+        Ok(())
+    }
+
+    /// Replaces the settings of the renderer that draws the scene, from the next frame it
+    /// encodes on (the painter's [`ScenePainterConfig::render`](super::ScenePainterConfig) gave
+    /// the first ones). Attachments and pipelines are re-created as needed; the scene is kept.
+    /// The sample count must not be 0.
+    pub fn set_render_settings(&mut self, settings: RenderSettings) -> Result<(), ClientError> {
+        if settings.sample_count == 0 {
+            return Err(argument("the sample count must be at least 1"));
+        }
+        self.send(SceneCommand::SetRenderSettings(settings));
         Ok(())
     }
 

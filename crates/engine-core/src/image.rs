@@ -18,6 +18,10 @@ pub enum PixelFormat {
     Rgba8UnormSrgb,
     /// 8-bit single channel, linear.
     R8Unorm,
+    /// 16-bit floating-point RGBA, linear: for high dynamic range images such
+    /// as environment maps. Each channel is an IEEE 754 binary16 value, little
+    /// endian (see [`ImageData::from_rgba_f32`]).
+    Rgba16Float,
 }
 
 impl PixelFormat {
@@ -27,6 +31,7 @@ impl PixelFormat {
         match self {
             PixelFormat::Rgba8Unorm | PixelFormat::Rgba8UnormSrgb => 4,
             PixelFormat::R8Unorm => 1,
+            PixelFormat::Rgba16Float => 8,
         }
     }
 
@@ -258,6 +263,67 @@ impl ImageData {
         self.width.saturating_mul(self.format.bytes_per_pixel())
     }
 
+    /// A `width × height` [`PixelFormat::Rgba16Float`] image of linear RGBA
+    /// values, top row first (values are rounded to half precision).
+    pub fn from_rgba_f32(width: u32, height: u32, texels: &[[f32; 4]]) -> Result<Self, ImageError> {
+        let expected = byte_len(width, height, PixelFormat::Rgba16Float)?;
+        if texels.len() * 8 != expected {
+            return Err(ImageError::DataLength {
+                expected,
+                actual: texels.len() * 8,
+            });
+        }
+        let mut pixels = Vec::with_capacity(expected);
+        for texel in texels {
+            for channel in texel {
+                pixels.extend_from_slice(&crate::half::f32_to_f16_bits(*channel).to_le_bytes());
+            }
+        }
+        Ok(Self {
+            width,
+            height,
+            format: PixelFormat::Rgba16Float,
+            pixels,
+        })
+    }
+
+    /// The linear RGBA value of pixel `(x, y)` in any format: sRGB colour is
+    /// decoded, 8-bit values scaled to 0..1, and single-channel images
+    /// return grey with alpha 1. `None` if out of bounds or the pixel data
+    /// is too short.
+    pub fn linear_rgba(&self, x: u32, y: u32) -> Option<[f32; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let bpp = self.format.bytes_per_pixel() as usize;
+        let offset = (y as usize * self.width as usize + x as usize) * bpp;
+        let bytes = self.pixels.get(offset..offset + bpp)?;
+        let unorm = |b: u8| f32::from(b) / 255.0;
+        Some(match self.format {
+            PixelFormat::Rgba8Unorm => bytes_to_array(bytes, unorm),
+            PixelFormat::Rgba8UnormSrgb => {
+                let [r, g, b, a] = bytes_to_array(bytes, unorm);
+                [
+                    crate::color::srgb_to_linear(r),
+                    crate::color::srgb_to_linear(g),
+                    crate::color::srgb_to_linear(b),
+                    a,
+                ]
+            }
+            PixelFormat::R8Unorm => {
+                let v = unorm(bytes[0]);
+                [v, v, v, 1.0]
+            }
+            PixelFormat::Rgba16Float => {
+                let mut out = [0.0; 4];
+                for (c, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+                    *c = crate::half::f16_bits_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
+                }
+                out
+            }
+        })
+    }
+
     /// Byte offset of an RGBA8 pixel, or an error.
     fn rgba8_offset(&self, x: u32, y: u32) -> Result<usize, ImageError> {
         if !self.format.is_rgba8() {
@@ -298,6 +364,10 @@ impl ImageData {
     }
 }
 
+fn bytes_to_array(bytes: &[u8], f: impl Fn(u8) -> f32) -> [f32; 4] {
+    [f(bytes[0]), f(bytes[1]), f(bytes[2]), f(bytes[3])]
+}
+
 /// `width × height × bytes_per_pixel`, rejecting zero sizes and overflow.
 fn byte_len(width: u32, height: u32, format: PixelFormat) -> Result<usize, ImageError> {
     if width == 0 || height == 0 {
@@ -318,6 +388,30 @@ mod tests {
         assert_eq!(PixelFormat::Rgba8Unorm.bytes_per_pixel(), 4);
         assert_eq!(PixelFormat::Rgba8UnormSrgb.bytes_per_pixel(), 4);
         assert_eq!(PixelFormat::R8Unorm.bytes_per_pixel(), 1);
+        assert_eq!(PixelFormat::Rgba16Float.bytes_per_pixel(), 8);
+    }
+
+    #[test]
+    fn float_images_and_linear_reads() {
+        let image =
+            ImageData::from_rgba_f32(2, 1, &[[0.5, 2.0, 100.0, 1.0], [0.0, -1.0, 0.25, 0.0]])
+                .unwrap();
+        assert_eq!(image.pixels.len(), 16);
+        assert_eq!(image.linear_rgba(0, 0), Some([0.5, 2.0, 100.0, 1.0]));
+        assert_eq!(image.linear_rgba(1, 0), Some([0.0, -1.0, 0.25, 0.0]));
+        assert_eq!(image.linear_rgba(2, 0), None);
+        assert!(
+            image.get_pixel(0, 0).is_none(),
+            "RGBA8 accessors refuse floats"
+        );
+        assert!(ImageData::from_rgba_f32(2, 2, &[[0.0; 4]; 3]).is_err());
+        let srgb =
+            ImageData::new(1, 1, PixelFormat::Rgba8UnormSrgb, vec![255, 0, 188, 51]).unwrap();
+        let [r, g, b, a] = srgb.linear_rgba(0, 0).unwrap();
+        assert_eq!((r, g), (1.0, 0.0));
+        assert!((b - 0.5).abs() < 0.01 && (a - 0.2).abs() < 1e-6);
+        let grey = ImageData::new(1, 1, PixelFormat::R8Unorm, vec![51]).unwrap();
+        assert_eq!(grey.linear_rgba(0, 0), Some([0.2, 0.2, 0.2, 1.0]));
         assert!(PixelFormat::Rgba8UnormSrgb.is_srgb());
         assert!(!PixelFormat::Rgba8Unorm.is_srgb());
     }

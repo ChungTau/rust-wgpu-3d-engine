@@ -7,7 +7,8 @@ use engine_core::{
     VertexLayout, VertexSemantic,
 };
 use engine_render::{
-    ImmediateData, InstanceTransform, MeshUsage, ResourceRetention, TextureOptions,
+    AmbientOcclusion, ImmediateData, InstanceTransform, MeshUsage, RenderSettings,
+    ResourceRetention, TextureOptions,
 };
 use std::sync::atomic::Ordering;
 
@@ -392,4 +393,162 @@ fn a_dropped_inbox_takes_nothing_and_the_client_stays_usable() {
         .unwrap();
     client.destroy_mesh(mesh).unwrap();
     assert!(!client.is_idle(), "nothing will draw it");
+}
+
+#[test]
+fn levels_of_detail_map_mesh_ids_and_are_validated_first() {
+    let (mut inbox, mut client) = pair();
+    let fine = client
+        .create_mesh(primitives::uv_sphere(0.5, 32, 16), MeshUsage::Static)
+        .unwrap();
+    let coarse = client
+        .create_mesh(primitives::uv_sphere(0.5, 8, 4), MeshUsage::Static)
+        .unwrap();
+    let material = client
+        .create_material(MaterialSpec::lit(Color::WHITE))
+        .unwrap();
+    let node = client.create_node(fine, material, Mat4::IDENTITY).unwrap();
+    let sent = client.stats().requested;
+
+    // Refused on the UI thread, nothing sent.
+    let level = |distance| LodLevelSpec::new(coarse, distance);
+    let refused = [
+        LodSpec::new(vec![level(0.0)]),
+        LodSpec::new(vec![level(f32::NAN)]),
+        LodSpec::new(vec![level(5.0), level(5.0)]),
+        LodSpec::new(vec![level(5.0)]).with_cull_distance(5.0),
+        LodSpec::new(vec![]).with_cull_distance(f32::INFINITY),
+    ];
+    for lod in refused {
+        assert!(
+            matches!(
+                client.set_node_lod(node, Some(lod.clone())),
+                Err(ClientError::InvalidArgument(_))
+            ),
+            "{lod:?}"
+        );
+    }
+    let unknown = LodSpec::new(vec![LodLevelSpec::new(
+        MeshId::from_raw(fine.get() + 99),
+        1.0,
+    )]);
+    assert_eq!(
+        client.set_node_lod(node, Some(unknown)),
+        Err(ClientError::InvalidHandle("mesh"))
+    );
+    assert_eq!(
+        client.set_node_lod(NodeId::from_raw(node.get() + 99), None),
+        Err(ClientError::InvalidHandle("node"))
+    );
+    assert_eq!(client.stats().requested, sent);
+
+    // Applied in order, with the meshes' scene handles.
+    let lod = LodSpec::new(vec![level(10.0)])
+        .with_cull_distance(40.0)
+        .with_hysteresis(0.2);
+    client.set_node_lod(node, Some(lod)).unwrap();
+    inbox.apply(usize::MAX);
+    assert!(client.poll_error().is_none());
+    let handle = inbox.node_handle(node).unwrap();
+    let applied = inbox.scene().node(handle).unwrap().lod.clone().unwrap();
+    assert_eq!(applied.levels().len(), 1);
+    assert_eq!(applied.levels()[0].mesh, inbox.mesh_handle(coarse).unwrap());
+    assert_eq!(applied.levels()[0].distance, 10.0);
+    assert_eq!(applied.cull_distance(), Some(40.0));
+    assert_eq!(applied.hysteresis(), 0.2);
+
+    // A cull distance alone, then cleared.
+    client
+        .set_node_lod(node, Some(LodSpec::new(vec![]).with_cull_distance(3.0)))
+        .unwrap();
+    inbox.apply(usize::MAX);
+    let applied = inbox.scene().node(handle).unwrap().lod.clone().unwrap();
+    assert!(applied.levels().is_empty());
+    assert_eq!(applied.cull_distance(), Some(3.0));
+    client.set_node_lod(node, None).unwrap();
+    inbox.apply(usize::MAX);
+    assert!(inbox.scene().node(handle).unwrap().lod.is_none());
+    assert!(client.poll_error().is_none());
+}
+
+#[test]
+fn ambient_occlusion_lod_bias_and_render_settings_reach_the_render_thread() {
+    let (mut inbox, mut client) = pair();
+    let sent = client.stats().requested;
+    let bad = [
+        AmbientOcclusion {
+            radius: 0.0,
+            ..AmbientOcclusion::default()
+        },
+        AmbientOcclusion {
+            radius: f32::INFINITY,
+            ..AmbientOcclusion::default()
+        },
+        AmbientOcclusion {
+            intensity: 4.5,
+            ..AmbientOcclusion::default()
+        },
+        AmbientOcclusion {
+            intensity: f32::NAN,
+            ..AmbientOcclusion::default()
+        },
+        AmbientOcclusion {
+            bias: -0.1,
+            ..AmbientOcclusion::default()
+        },
+    ];
+    for occlusion in bad {
+        assert!(
+            client.set_ambient_occlusion(Some(occlusion)).is_err(),
+            "{occlusion:?}"
+        );
+    }
+    let zero = RenderSettings {
+        sample_count: 0,
+        ..RenderSettings::default()
+    };
+    assert!(client.set_render_settings(zero).is_err());
+    for bias in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert!(client.set_lod_bias(bias).is_err(), "{bias}");
+    }
+    assert_eq!(client.stats().requested, sent);
+
+    let occlusion = AmbientOcclusion {
+        radius: 0.8,
+        intensity: 1.5,
+        bias: 0.05,
+    };
+    client.set_ambient_occlusion(Some(occlusion)).unwrap();
+    let first = RenderSettings {
+        depth_prepass: true,
+        ..RenderSettings::default()
+    };
+    let second = RenderSettings {
+        occlusion_culling: true,
+        tiled_lighting: true,
+        order_independent_transparency: true,
+        ..RenderSettings::default()
+    };
+    client.set_render_settings(first).unwrap();
+    client.set_render_settings(second).unwrap();
+    assert_eq!(client.stats().requested, sent + 3);
+    assert!(
+        inbox.take_render_settings().is_none(),
+        "nothing applied yet"
+    );
+    inbox.apply(usize::MAX);
+    assert_eq!(inbox.scene().ambient_occlusion(), Some(&occlusion));
+    assert_eq!(
+        inbox.take_render_settings(),
+        Some(second),
+        "the last one wins"
+    );
+    assert!(inbox.take_render_settings().is_none(), "taken once");
+    client.set_ambient_occlusion(None).unwrap();
+    assert_eq!(inbox.scene().lod_bias(), 1.0);
+    client.set_lod_bias(2.5).unwrap();
+    inbox.apply(usize::MAX);
+    assert!(inbox.scene().ambient_occlusion().is_none());
+    assert_eq!(inbox.scene().lod_bias(), 2.5);
+    assert!(client.poll_error().is_none());
 }

@@ -6,7 +6,9 @@ import WGPU3DEngine
 /// "field" drawn by an application shader that reads an application storage buffer and a custom
 /// vertex attribute, both rewritten every frame, a row of beacons that share one mesh and
 /// one material but get their colour from per-node immediate data, and a lens whose MSL fragment
-/// stage blends with what is behind it (experimental programmable blending).
+/// stage blends with what is behind it (experimental programmable blending). For the self-test's
+/// render-feature steps it also has a coarser sphere for the blue sphere's level of detail and a
+/// translucent pane, hidden until a step shows it.
 @MainActor
 final class DemoScene {
     let engine: Engine
@@ -22,6 +24,10 @@ final class DemoScene {
     private var mutations = 0
     private var beacons: [Node] = []
     private var lens: (node: Node, material: Material)?
+    /// A coarser version of the bobber's sphere, for its level of detail.
+    private let coarseSphere: Mesh
+    /// A translucent pane drawn by the built-in lit shader with alpha blending; hidden.
+    private let glassPane: Node
 
     /// Whether the lens is built. The simulator's Metal cannot read render targets in a fragment
     /// function ("reading from a rendertarget is not supported"), so there the lens's pipeline
@@ -150,6 +156,17 @@ final class DemoScene {
                                                transform: .translation([x, 1.9, -0.8])))
         }
 
+        // For the render-feature steps of the self-test: a coarser sphere for the bobber's level
+        // of detail, and a translucent pane for order-independent transparency (hidden).
+        coarseSphere = try engine.makeMesh(.sphere(radius: 0.6, segments: 12, rings: 6))
+        var glassDescriptor = MaterialDescriptor.lit(color: [0.55, 0.8, 1, 0.45])
+        glassDescriptor.blend = .alpha
+        glassDescriptor.cull = .none
+        glassPane = try engine.makeNode(mesh: engine.makeMesh(.quad(width: 1.6, height: 1)),
+                                        material: engine.makeMaterial(glassDescriptor),
+                                        transform: .translation([1.5, 1.0, 1.4]))
+        try engine.setVisible(false, of: glassPane)
+
         // The lens: a WGSL vertex stage with an MSL fragment stage that reads the colour already
         // in the target (`[[color(0)]]`) and blends it itself.
         if Self.programmableBlending {
@@ -212,6 +229,34 @@ final class DemoScene {
         mutations += 1
         let tint: SIMD4<Float> = mutations % 2 == 1 ? [1, 0.6, 0.6, 1] : .one
         try engine.setTint(tint, of: texturedCube)
+    }
+
+    /// How the blue sphere is drawn (used by the self-test).
+    enum Detail {
+        /// Its own mesh.
+        case full
+        /// The coarser sphere, from any distance on.
+        case coarse
+        /// Not at all: hidden by its cull distance.
+        case culled
+    }
+
+    /// Sets the blue sphere's level of detail.
+    func setBobberDetail(_ detail: Detail) throws {
+        switch detail {
+        case .full:
+            try engine.clearLevelsOfDetail(of: bobber)
+        case .coarse:
+            try engine.setLevelsOfDetail([LevelOfDetail(mesh: coarseSphere, distance: 0.01)],
+                                         of: bobber)
+        case .culled:
+            try engine.setLevelsOfDetail([], cullDistance: 0.01, of: bobber)
+        }
+    }
+
+    /// Shows or hides the translucent pane.
+    func setGlassVisible(_ visible: Bool) throws {
+        try engine.setVisible(visible, of: glassPane)
     }
 
     // MARK: Geometry and data

@@ -62,6 +62,71 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(w3d_engine_stats(raw, &stats), W3D_STATUS_INVALID_HANDLE)
     }
 
+    func testRenderFeaturesAmbientOcclusionAndLevelsOfDetailAreChecked() throws {
+        XCTAssertEqual(RenderFeatures.depthPrepass.rawValue, 1)
+        XCTAssertEqual(RenderFeatures.orderIndependentTransparency.rawValue,
+                       W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY.rawValue)
+        let engine = try Engine(configuration: EngineConfiguration(renderFeatures: .depthPrepass))
+        XCTAssertEqual(engine.renderFeatures, .depthPrepass)
+        try engine.setRenderFeatures([.occlusionCulling, .tiledLighting])
+        XCTAssertEqual(engine.renderFeatures, [.occlusionCulling, .tiledLighting])
+        assertEngineError(.invalidArgument) {
+            try engine.setRenderFeatures(RenderFeatures(rawValue: 1 << 8))
+        }
+        XCTAssertEqual(engine.renderFeatures, [.occlusionCulling, .tiledLighting], "unchanged")
+        XCTAssertEqual(engine.renderStats, .zero, "no frame yet")
+
+        try engine.setAmbientOcclusion(AmbientOcclusion(radius: 0.8, intensity: 2, bias: 0.05))
+        try engine.setAmbientOcclusion(nil)
+        assertEngineError(.invalidArgument) {
+            try engine.setAmbientOcclusion(AmbientOcclusion(radius: 0))
+        }
+        assertEngineError(.invalidArgument) {
+            try engine.setAmbientOcclusion(AmbientOcclusion(intensity: 5))
+        }
+
+        let fine = try engine.makeMesh(.sphere())
+        let coarse = try engine.makeMesh(.sphere(radius: 0.5, segments: 8, rings: 4))
+        let material = try engine.makeMaterial(.lit(color: [1, 1, 1, 1]))
+        let node = try engine.makeNode(mesh: fine, material: material)
+        try engine.setLevelsOfDetail([LevelOfDetail(mesh: coarse, distance: 10)],
+                                     cullDistance: 50, of: node)
+        try engine.setLevelsOfDetail([], cullDistance: 5, of: node)
+        try engine.setLevelsOfDetail([LevelOfDetail(mesh: coarse, distance: 10)], hysteresis: 0,
+                                     of: node)
+        try engine.setLevelsOfDetail([LevelOfDetail(mesh: coarse, distance: 10)], hysteresis: 0.5,
+                                     of: node)
+        try engine.clearLevelsOfDetail(of: node)
+        for hysteresis: Float in [-0.01, 0.51, .nan] {
+            assertEngineError(.invalidArgument) {
+                try engine.setLevelsOfDetail([LevelOfDetail(mesh: coarse, distance: 10)],
+                                             hysteresis: hysteresis, of: node)
+            }
+        }
+        try engine.setLODBias(2)
+        try engine.setLODBias(1)
+        for bias: Float in [0, -1, .nan, .infinity] {
+            assertEngineError(.invalidArgument) { try engine.setLODBias(bias) }
+        }
+        assertEngineError(.invalidArgument) {
+            try engine.setLevelsOfDetail([LevelOfDetail(mesh: coarse, distance: 10),
+                                          LevelOfDetail(mesh: coarse, distance: 5)], of: node)
+        }
+        assertEngineError(.invalidArgument) {
+            try engine.setLevelsOfDetail([LevelOfDetail(mesh: coarse, distance: 10)],
+                                         cullDistance: 10, of: node)
+        }
+        assertEngineError(.invalidArgument) {
+            try engine.setLevelsOfDetail([], cullDistance: 0, of: node)
+        }
+        let other = try Engine()
+        let foreign = try other.makeMesh(.box())
+        assertEngineError(.invalidHandle) {
+            try engine.setLevelsOfDetail([LevelOfDetail(mesh: foreign, distance: 1)], of: node)
+        }
+        XCTAssertEqual(engine.drainErrors(), [])
+    }
+
     func testEveryResourceKindCanBeCreatedAndDestroyed() throws {
         let engine = try Engine()
         let primitives: [Primitive] = [

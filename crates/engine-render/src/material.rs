@@ -7,7 +7,7 @@ use engine_core::{AlphaMode, Color, MaterialDesc};
 
 use crate::handle::{BufferHandle, ShaderHandle, TextureHandle};
 use crate::shader::{MATERIAL_BUFFER_SLOTS, MATERIAL_TEXTURE_SLOTS, MAX_PARAMS_SIZE};
-use crate::uniforms::StandardParams;
+use crate::uniforms::{PbrParams, StandardParams, PBR_FLAG_NORMAL_MAP};
 
 /// Which triangle faces are discarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -190,10 +190,12 @@ pub struct Material {
     /// Fixed-function state.
     pub render_state: RenderState,
     /// Opaque uniform parameter block: a multiple of 16 bytes, at most
-    /// [`MAX_PARAMS_SIZE`] (256) bytes. The built-in shaders read a
-    /// [`StandardParams`].
+    /// [`MAX_PARAMS_SIZE`] (256) bytes. The built-in unlit and standard
+    /// shaders read a [`StandardParams`], the PBR shader a
+    /// [`PbrParams`](crate::PbrParams).
     pub params: Vec<u8>,
-    /// Texture slots 0–3 (the built-in shaders sample slot 0).
+    /// Texture slots 0–3 (the built-in unlit and standard shaders sample
+    /// slot 0, the PBR shader all four; see [`PbrMaterial`]).
     pub textures: [Option<TextureHandle>; MATERIAL_TEXTURE_SLOTS],
     /// Application storage buffers bound at `@group(2) @binding(i)`.
     pub buffers: Vec<BufferHandle>,
@@ -246,17 +248,54 @@ impl Material {
         Self::builtin(ShaderHandle::STANDARD, color, Some(texture))
     }
 
-    /// A lit material from a loader's [`MaterialDesc`]; `texture` is the
-    /// scene texture created for `desc.base_color_texture`, if any.
+    /// A metallic-roughness PBR material of `color`, a dielectric of
+    /// roughness 0.5 (see [`PbrMaterial`] for the other parameters and
+    /// textures). A colour with alpha < 1 selects [`BlendMode::AlphaBlend`].
+    pub fn pbr(color: Color) -> Self {
+        PbrMaterial::new(color).into_material()
+    }
+
+    /// A PBR material from a loader's [`MaterialDesc`] with only its base
+    /// colour texture: `texture` is the scene texture created for
+    /// `desc.base_color_texture`, if any. See
+    /// [`Material::from_desc_with_textures`].
     pub fn from_desc(desc: &MaterialDesc, texture: Option<TextureHandle>) -> Self {
-        let mut material = Self::builtin(ShaderHandle::STANDARD, desc.base_color, texture);
+        Self::from_desc_with_textures(desc, [texture, None, None, None])
+    }
+
+    /// A PBR material ([`ShaderHandle::PBR`]) from a loader's
+    /// [`MaterialDesc`]. `textures` are the scene textures created for the
+    /// description's base colour, metallic-roughness, normal and occlusion
+    /// textures, in that order (the shader's texture slots 0–3). Alpha mode
+    /// `Blend` selects [`BlendMode::AlphaBlend`], `Mask` an alpha test, and
+    /// `double_sided` turns back-face culling off.
+    pub fn from_desc_with_textures(
+        desc: &MaterialDesc,
+        textures: [Option<TextureHandle>; MATERIAL_TEXTURE_SLOTS],
+    ) -> Self {
+        let [base_color_texture, metallic_roughness_texture, normal_texture, occlusion_texture] =
+            textures;
+        let mut material = PbrMaterial {
+            base_color: desc.base_color,
+            metallic: desc.metallic,
+            roughness: desc.roughness,
+            emissive: desc.emissive,
+            normal_scale: desc.normal_scale,
+            occlusion_strength: desc.occlusion_strength,
+            alpha_cutoff: match desc.alpha_mode {
+                AlphaMode::Mask(cutoff) => cutoff,
+                AlphaMode::Opaque | AlphaMode::Blend => 0.0,
+            },
+            base_color_texture,
+            metallic_roughness_texture,
+            normal_texture,
+            occlusion_texture,
+        }
+        .into_material();
         material.render_state = match desc.alpha_mode {
             AlphaMode::Blend => RenderState::blended(BlendMode::AlphaBlend),
             AlphaMode::Opaque | AlphaMode::Mask(_) => RenderState::default(),
         };
-        if let AlphaMode::Mask(cutoff) = desc.alpha_mode {
-            material = material.with_alpha_cutoff(cutoff);
-        }
         if desc.double_sided {
             material.render_state.cull = CullMode::None;
         }
@@ -332,17 +371,20 @@ impl Material {
     }
 
     /// Sets the alpha-test threshold of a built-in material (no effect if
-    /// `params` is not a [`StandardParams`] block).
+    /// `params` is neither a [`StandardParams`] block nor, for
+    /// [`ShaderHandle::PBR`], a [`PbrParams`] block).
     #[must_use]
     pub fn with_alpha_cutoff(mut self, cutoff: f32) -> Self {
-        self.update_standard_params(|p| p.alpha_cutoff = cutoff);
+        self.update_builtin_params(|p| p.alpha_cutoff = cutoff, |p| p.alpha_cutoff = cutoff);
         self
     }
 
     /// Sets the base colour of a built-in material (no effect if `params`
-    /// is not a [`StandardParams`] block).
+    /// is neither a [`StandardParams`] block nor, for
+    /// [`ShaderHandle::PBR`], a [`PbrParams`] block).
     pub fn set_base_color(&mut self, color: Color) {
-        self.update_standard_params(|p| p.base_color = color.to_array());
+        let color = color.to_array();
+        self.update_builtin_params(|p| p.base_color = color, |p| p.base_color = color);
     }
 
     /// The parameter block read as [`StandardParams`], if it has that size.
@@ -350,9 +392,25 @@ impl Material {
         bytemuck::try_pod_read_unaligned(&self.params).ok()
     }
 
-    fn update_standard_params(&mut self, f: impl FnOnce(&mut StandardParams)) {
-        if let Some(mut p) = self.standard_params() {
-            f(&mut p);
+    /// The parameter block read as [`PbrParams`], if the material uses
+    /// [`ShaderHandle::PBR`] and the block has that size.
+    pub fn pbr_params(&self) -> Option<PbrParams> {
+        if self.shader != ShaderHandle::PBR {
+            return None;
+        }
+        bytemuck::try_pod_read_unaligned(&self.params).ok()
+    }
+
+    fn update_builtin_params(
+        &mut self,
+        standard: impl FnOnce(&mut StandardParams),
+        pbr: impl FnOnce(&mut PbrParams),
+    ) {
+        if let Some(mut p) = self.pbr_params() {
+            pbr(&mut p);
+            self.params.copy_from_slice(bytemuck::bytes_of(&p));
+        } else if let Some(mut p) = self.standard_params() {
+            standard(&mut p);
             self.params.copy_from_slice(bytemuck::bytes_of(&p));
         }
     }
@@ -382,6 +440,109 @@ impl Material {
             return Err("`buffers` and `raw_bind_group` are mutually exclusive".to_owned());
         }
         Ok(())
+    }
+}
+
+/// A material for the built-in metallic-roughness PBR shader
+/// ([`ShaderHandle::PBR`], `shaders/pbr.wgsl`), built into a [`Material`]
+/// with [`PbrMaterial::into_material`].
+///
+/// Texture slots: 0 base colour (sRGB colour), 1 metallic-roughness (linear
+/// data: green = roughness, blue = metalness), 2 tangent-space normal map
+/// (linear data), 3 ambient occlusion (linear data, red). Each factor
+/// multiplies its texture; a slot left empty reads white, which leaves its
+/// factor unchanged (and, for the normal map, means no normal map).
+///
+/// Normal maps use the mesh's tangents (`Tangent: Float32x4`, location 4;
+/// see `MeshData::compute_tangents` and `MeshData::with_tangent_attribute`);
+/// without them the shader derives a tangent frame from screen-space
+/// derivatives, which is less smooth across triangles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PbrMaterial {
+    /// Linear RGBA base colour.
+    pub base_color: Color,
+    /// Metalness, 0 (dielectric) to 1 (metal).
+    pub metallic: f32,
+    /// Perceptual roughness, 0 (mirror) to 1 (fully rough); values below
+    /// 0.045 shade as 0.045.
+    pub roughness: f32,
+    /// Linear emitted colour (alpha ignored).
+    pub emissive: Color,
+    /// Scale of the normal map's x and y.
+    pub normal_scale: f32,
+    /// How much the occlusion texture darkens ambient light, 0 to 1.
+    pub occlusion_strength: f32,
+    /// Alpha-test threshold; 0 disables the test.
+    pub alpha_cutoff: f32,
+    /// Texture slot 0.
+    pub base_color_texture: Option<TextureHandle>,
+    /// Texture slot 1.
+    pub metallic_roughness_texture: Option<TextureHandle>,
+    /// Texture slot 2.
+    pub normal_texture: Option<TextureHandle>,
+    /// Texture slot 3.
+    pub occlusion_texture: Option<TextureHandle>,
+}
+
+impl PbrMaterial {
+    /// A dielectric of `base_color` with roughness 0.5, no emission and no
+    /// textures.
+    pub fn new(base_color: Color) -> Self {
+        Self {
+            base_color,
+            metallic: 0.0,
+            roughness: 0.5,
+            emissive: Color::BLACK,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+            alpha_cutoff: 0.0,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+        }
+    }
+
+    /// The shader's parameter block.
+    pub fn params(&self) -> PbrParams {
+        PbrParams {
+            base_color: self.base_color.to_array(),
+            emissive: [self.emissive.r, self.emissive.g, self.emissive.b, 0.0],
+            metallic: self.metallic,
+            roughness: self.roughness,
+            normal_scale: self.normal_scale,
+            occlusion_strength: self.occlusion_strength,
+            alpha_cutoff: self.alpha_cutoff,
+            flags: if self.normal_texture.is_some() {
+                PBR_FLAG_NORMAL_MAP
+            } else {
+                0
+            },
+            _pad: [0.0; 2],
+        }
+    }
+
+    /// The material: [`ShaderHandle::PBR`], the parameter block and the four
+    /// texture slots. A base colour with alpha < 1 selects
+    /// [`BlendMode::AlphaBlend`].
+    pub fn into_material(self) -> Material {
+        let mut material = Material::custom(ShaderHandle::PBR).with_params_pod(&self.params());
+        material.textures = [
+            self.base_color_texture,
+            self.metallic_roughness_texture,
+            self.normal_texture,
+            self.occlusion_texture,
+        ];
+        if self.base_color.a < 1.0 {
+            material.render_state = RenderState::blended(BlendMode::AlphaBlend);
+        }
+        material
+    }
+}
+
+impl From<PbrMaterial> for Material {
+    fn from(material: PbrMaterial) -> Self {
+        material.into_material()
     }
 }
 
@@ -441,8 +602,9 @@ mod tests {
             ..MaterialDesc::default()
         };
         let m = Material::from_desc(&desc, None);
+        assert_eq!(m.shader, ShaderHandle::PBR);
         assert_eq!(m.render_state.cull, CullMode::None);
-        assert_eq!(m.standard_params().unwrap().alpha_cutoff, 0.3);
+        assert_eq!(m.pbr_params().unwrap().alpha_cutoff, 0.3);
         let blend = Material::from_desc(
             &MaterialDesc {
                 alpha_mode: AlphaMode::Blend,
@@ -451,5 +613,41 @@ mod tests {
             None,
         );
         assert!(blend.render_state.blend.is_blended());
+    }
+
+    #[test]
+    fn pbr_materials_carry_their_parameters_and_textures() {
+        let t = |i| Some(TextureHandle::from_raw_parts(i, 1));
+        let desc = MaterialDesc {
+            base_color: Color::new(0.5, 0.5, 0.5, 1.0),
+            metallic: 0.8,
+            roughness: 0.3,
+            normal_scale: 0.5,
+            occlusion_strength: 0.7,
+            emissive: Color::rgb(1.0, 0.5, 0.25),
+            ..MaterialDesc::default()
+        };
+        let m = Material::from_desc_with_textures(&desc, [t(1), t(2), t(3), t(4)]);
+        assert_eq!(m.textures, [t(1), t(2), t(3), t(4)]);
+        assert_eq!(m.params.len(), 64);
+        let p = m.pbr_params().unwrap();
+        assert_eq!((p.metallic, p.roughness), (0.8, 0.3));
+        assert_eq!((p.normal_scale, p.occlusion_strength), (0.5, 0.7));
+        assert_eq!(p.emissive, [1.0, 0.5, 0.25, 0.0]);
+        assert_eq!(p.flags, PBR_FLAG_NORMAL_MAP);
+        // Without a normal texture the flag is off.
+        let plain = Material::from_desc(&desc, t(1));
+        assert_eq!(plain.pbr_params().unwrap().flags, 0);
+        // The shared setters edit the PBR block.
+        let mut m = Material::pbr(Color::RED).with_alpha_cutoff(0.4);
+        m.set_base_color(Color::BLUE);
+        let p = m.pbr_params().unwrap();
+        assert_eq!((p.base_color, p.alpha_cutoff), ([0.0, 0.0, 1.0, 1.0], 0.4));
+        assert_eq!(p.roughness, 0.5);
+        assert!(Material::pbr(Color::new(1.0, 1.0, 1.0, 0.5))
+            .render_state
+            .blend
+            .is_blended());
+        assert!(m.validate().is_ok());
     }
 }

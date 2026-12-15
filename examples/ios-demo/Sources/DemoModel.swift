@@ -27,6 +27,7 @@ final class DemoModel: ObservableObject {
     @Published private(set) var status = EngineHost.status
     @Published private(set) var diagnostics = Diagnostics.zero
     @Published private(set) var stats = EngineStats.zero
+    @Published private(set) var renderStats = RenderStats.zero
     @Published private(set) var setupError: String?
     @Published private(set) var selfTestLine: String?
 
@@ -65,7 +66,7 @@ final class DemoModel: ObservableObject {
             "library": EngineHost.version, "abi": EngineHost.abiVersion,
             "options": [
                 "logDiagnostics": options.logDiagnostics, "selfTest": options.selfTest,
-                "releaseCPUCopies": options.releaseCPUCopies,
+                "bench": options.bench, "releaseCPUCopies": options.releaseCPUCopies,
                 "stressTextures": options.stressTextures, "stressReupload": options.stressReupload,
             ],
             "setupError": setupError ?? NSNull(),
@@ -83,6 +84,11 @@ final class DemoModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await SelfTest(model: self).run()
+            }
+        } else if options.bench {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await Bench(model: self, only: options.benchPhase).run()
             }
         }
     }
@@ -160,6 +166,7 @@ final class DemoModel: ObservableObject {
         }
         if let engine {
             stats = engine.stats
+            renderStats = engine.renderStats
             for message in engine.drainErrors() {
                 log?.write("render-error", ["message": message])
                 setupError = message

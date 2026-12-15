@@ -19,7 +19,7 @@
 //! The parts, one file each:
 //!
 //! * `ids`: the typed ids and the process-wide counter that allocates them.
-//! * `spec`: [`MaterialSpec`] and [`ScenePainterConfig`], what a caller describes.
+//! * `spec`: [`MaterialSpec`], [`LodSpec`] and [`ScenePainterConfig`], what a caller describes.
 //! * `command`: [`SceneCommand`], one change as it crosses the channel.
 //! * `validate`: [`ClientError`] and the CPU-side checks behind it.
 //! * `shared`: [`SceneStats`] and the counters and error queue that the two ends share.
@@ -48,7 +48,7 @@ pub use command::{SceneCommand, SceneHooks};
 pub use ids::{BufferId, MaterialId, MeshId, NodeId, ShaderId, TextureId};
 pub use inbox::SceneInbox;
 pub use shared::SceneStats;
-pub use spec::{MaterialSpec, ScenePainterConfig};
+pub use spec::{LodLevelSpec, LodSpec, MaterialSpec, ScenePainterConfig};
 pub use validate::ClientError;
 
 #[cfg(doc)]

@@ -190,7 +190,7 @@ fn every_function_is_defined_and_every_definition_declared() {
     assert!(missing.is_empty(), "declared, not defined: {missing:?}");
     assert!(extra.is_empty(), "defined, not declared: {extra:?}");
     println!("{} functions", declared.len());
-    assert_eq!(declared.len(), 62, "the header's function count");
+    assert_eq!(declared.len(), 67, "the header's function count");
 }
 
 #[test]

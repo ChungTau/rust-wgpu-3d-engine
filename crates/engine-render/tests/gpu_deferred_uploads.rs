@@ -7,7 +7,7 @@ mod common;
 
 use common::*;
 use engine_render::prelude::*;
-use engine_render::{NoHooks, ResourceRetention};
+use engine_render::{NoHooks, ResourceRetention, FRAME_GLOBALS_SIZE};
 
 fn scene() -> Scene {
     let mut scene = Scene::new();
@@ -73,7 +73,11 @@ fn a_dropped_frame_keeps_its_uploads_for_the_next_one() {
     uploads.defer_into(&mut deferred);
     assert!(uploads.is_empty());
     assert_eq!(deferred.pending_bytes(), staged);
-    assert!(staged > 1000, "mesh and texture bytes were staged");
+    let globals = FRAME_GLOBALS_SIZE;
+    assert!(
+        staged > globals + 1000,
+        "mesh and texture bytes were staged"
+    );
     assert!(
         scene
             .nodes()
@@ -93,8 +97,8 @@ fn a_dropped_frame_keeps_its_uploads_for_the_next_one() {
         )
         .expect("encode after a deferral");
     assert!(
-        uploads.pending_bytes() < 1000,
-        "only per-frame data is staged again: {}",
+        uploads.pending_bytes() < globals + 1000,
+        "only per-frame data (frame globals and instances) is staged again: {}",
         uploads.pending_bytes()
     );
     // Older writes first.

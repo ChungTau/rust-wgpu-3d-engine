@@ -54,6 +54,14 @@ pub struct GpuConfig {
     /// Device creation fails with [`GpuError::RequestDevice`] if the adapter
     /// lacks it. Off by default.
     pub passthrough_shaders: bool,
+    /// Requests [`wgpu::Features::TIMESTAMP_QUERY`] when the adapter offers
+    /// it, so GPU time can be measured
+    /// ([`EngineConfig::gpu_timing`](crate::EngineConfig::gpu_timing),
+    /// [`Renderer::write_main_pass_timestamps`](crate::Renderer::write_main_pass_timestamps)).
+    /// Unlike the other requests it never fails: without the feature,
+    /// [`GpuCapabilities::timestamp_queries`] is false and nothing is
+    /// timed. Off by default.
+    pub timestamp_queries: bool,
 }
 
 impl Default for GpuConfig {
@@ -69,6 +77,7 @@ impl Default for GpuConfig {
             memory_hints: wgpu::MemoryHints::Performance,
             immediate_size: 0,
             passthrough_shaders: false,
+            timestamp_queries: false,
         }
     }
 }
@@ -156,6 +165,10 @@ pub struct GpuCapabilities {
     /// Whether shaders with an MSL fragment stage can be used: the device
     /// has [`wgpu::Features::PASSTHROUGH_SHADERS`] on Metal.
     pub msl_fragment_shaders: bool,
+    /// Whether GPU time can be measured: the device has
+    /// [`wgpu::Features::TIMESTAMP_QUERY`] (requested with
+    /// [`GpuConfig::timestamp_queries`]).
+    pub timestamp_queries: bool,
 }
 
 #[derive(Default)]
@@ -282,6 +295,9 @@ async fn open_device(
         adapter.features(),
         &mut required_features,
     )?;
+    if config.timestamp_queries && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        required_features |= wgpu::Features::TIMESTAMP_QUERY;
+    }
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("engine device"),
@@ -478,6 +494,10 @@ impl GpuContext {
                     .device
                     .features()
                     .contains(wgpu::Features::PASSTHROUGH_SHADERS),
+            timestamp_queries: self
+                .device
+                .features()
+                .contains(wgpu::Features::TIMESTAMP_QUERY),
         }
     }
 

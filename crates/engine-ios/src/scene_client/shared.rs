@@ -33,6 +33,25 @@ pub struct SceneStats {
     pub nodes_drawn: u32,
     /// The MSAA sample count in use.
     pub sample_count: u32,
+    /// Draw calls of the last frame's depth prepass
+    /// ([`RenderStats::prepass_draw_calls`](engine_render::RenderStats::prepass_draw_calls)).
+    pub prepass_draw_calls: u32,
+    /// Ambient occlusion passes of the last frame (2 with ambient occlusion, otherwise 0).
+    pub ambient_occlusion_passes: u32,
+    /// Nodes the last frame drew with a coarser level of detail.
+    pub nodes_lod_reduced: u32,
+    /// Nodes the last frame hid beyond their level of detail's cull distance.
+    pub nodes_lod_culled: u32,
+    /// Draws whose instances the last frame's occlusion culling tested on the GPU.
+    pub occlusion_culled_draws: u32,
+    /// Instances of those draws.
+    pub occlusion_tested_instances: u32,
+    /// Local lights the last frame shaded with.
+    pub local_lights: u32,
+    /// Light tiles built by the last frame's tiled light culling.
+    pub light_tiles: u32,
+    /// Draw calls of the last frame that added to the order-independent transparency sums.
+    pub transparency_draw_calls: u32,
     /// Live GPU meshes.
     pub gpu_meshes: u32,
     /// Live GPU textures.
@@ -72,6 +91,9 @@ pub(crate) struct Shared {
     pub(crate) triangles: AtomicU64,
     pub(crate) nodes_drawn: AtomicU64,
     pub(crate) sample_count: AtomicU64,
+    /// The optional passes' counters of the last frame, in [`SceneStats`] order from
+    /// `prepass_draw_calls` to `transparency_draw_calls`.
+    pub(crate) passes: [AtomicU64; 9],
     pub(crate) gpu: [AtomicU64; 7],
     pub(super) errors: Mutex<VecDeque<String>>,
 }
@@ -99,6 +121,15 @@ impl Shared {
             triangles: load(&self.triangles),
             nodes_drawn: load32(&self.nodes_drawn),
             sample_count: load32(&self.sample_count),
+            prepass_draw_calls: load32(&self.passes[0]),
+            ambient_occlusion_passes: load32(&self.passes[1]),
+            nodes_lod_reduced: load32(&self.passes[2]),
+            nodes_lod_culled: load32(&self.passes[3]),
+            occlusion_culled_draws: load32(&self.passes[4]),
+            occlusion_tested_instances: load32(&self.passes[5]),
+            local_lights: load32(&self.passes[6]),
+            light_tiles: load32(&self.passes[7]),
+            transparency_draw_calls: load32(&self.passes[8]),
             gpu_meshes: load32(&self.gpu[0]),
             gpu_textures: load32(&self.gpu[1]),
             gpu_buffers: load32(&self.gpu[2]),

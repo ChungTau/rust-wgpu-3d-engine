@@ -299,6 +299,40 @@ typedef enum W3DNativeStage {
     W3D_NATIVE_STAGE_AFTER_FRAME = 4
 } W3DNativeStage;
 
+/**
+ * Optional passes of an engine's renderer: a mask of these values, for
+ * w3d_engine_set_render_features. All are off by default. Those that need what the device or the
+ * build lacks are ignored, not refused.
+ */
+typedef enum W3DRenderFeature {
+    /**
+     * Draws the depth of opaque nodes with a built-in shader in a pass of its own before the
+     * main pass, so the main pass shades each pixel's front surface only. Pays when shading is
+     * expensive and opaque surfaces overlap. Needs the depth buffer.
+     */
+    W3D_RENDER_FEATURE_DEPTH_PREPASS = 1,
+    /**
+     * Tests every instance of the prepass's nodes with static meshes against the view and a
+     * hierarchical depth buffer on the GPU and draws only the visible ones (two phases, so no
+     * pixel changes). Turns the depth prepass on. Pays when much of the scene is hidden behind
+     * other opaque geometry. Needs the depth buffer and compute shaders.
+     */
+    W3D_RENDER_FEATURE_OCCLUSION_CULLING = 2,
+    /**
+     * Tiled light culling: the built-in lit shaders loop over the local lights that reach each
+     * 16 x 16 pixel tile, up to 256 lights. Turns the depth prepass on. Needs the depth buffer
+     * and compute shaders.
+     */
+    W3D_RENDER_FEATURE_TILED_LIGHTING = 4,
+    /**
+     * Experimental. Order-independent transparency: built-in materials with
+     * W3D_BLEND_MODE_ALPHA or W3D_BLEND_MODE_PREMULTIPLIED are combined by weighted blended
+     * order-independent transparency in tile memory instead of being sorted. Needs an Apple GPU
+     * (not the simulator) and a library built with the experimental-metal feature (the default).
+     */
+    W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY = 8
+} W3DRenderFeature;
+
 /* ------------------------------------------------------------------------------------------
  * Structures
  * ---------------------------------------------------------------------------------------- */
@@ -475,6 +509,30 @@ typedef struct W3DEngineStats {
     uint32_t reserved;
 } W3DEngineStats;
 
+/** Counters of the optional passes of the most recent frame. Filled in by the library. */
+typedef struct W3DRenderStats {
+    /** Draw calls of the depth prepass. */
+    uint32_t prepass_draw_calls;
+    /** Ambient occlusion passes: 2 with ambient occlusion, otherwise 0. */
+    uint32_t ambient_occlusion_passes;
+    /** Visible nodes drawn with one of their coarser levels of detail. */
+    uint32_t nodes_lod_reduced;
+    /** Visible nodes hidden because they are beyond their cull distance. */
+    uint32_t nodes_lod_culled;
+    /** Draws whose instances occlusion culling tested on the GPU. */
+    uint32_t occlusion_culled_draws;
+    /** Instances of those draws, all tested (how many were drawn is known on the GPU only). */
+    uint32_t occlusion_tested_instances;
+    /** Local lights shaded with (the C ABI adds none yet, so 0). */
+    uint32_t local_lights;
+    /** Light tiles built by tiled light culling. */
+    uint32_t light_tiles;
+    /** Draw calls that added to the order-independent transparency sums (also in draw_calls). */
+    uint32_t transparency_draw_calls;
+    /** Zero. Later revisions may fill them. */
+    uint32_t reserved[7];
+} W3DRenderStats;
+
 /** One attribute of a vertex layout. */
 typedef struct W3DVertexAttribute {
     /** A W3DVertexSemantic. */
@@ -560,6 +618,15 @@ typedef struct W3DMaterialDesc {
     bool disable_depth_write;
     uint8_t reserved[6];
 } W3DMaterialDesc;
+
+/** One coarser level of detail of a node, for w3d_node_set_lod. */
+typedef struct W3DLodLevel {
+    /** The mesh drawn at this level: any mesh of the same engine, any vertex layout. */
+    W3DMesh mesh;
+    /** Camera distance, in world units, from which this level is used. */
+    float distance;
+    uint32_t reserved;
+} W3DLodLevel;
 
 /** One instance of an instanced node. */
 typedef struct W3DInstance {
@@ -798,6 +865,17 @@ W3DStatus w3d_surface_destroy(W3DSurface surface, W3DDestroyResult *out_result);
 W3DStatus w3d_engine_stats(W3DEngine engine, W3DEngineStats *out);
 
 /**
+ * Turns the optional passes of the engine's renderer on and off, from the next frame on:
+ * `features` is a mask of W3DRenderFeature values, 0 for none (the default). The scene is kept;
+ * attachments and pipelines are made again as needed. W3D_STATUS_INVALID_ARGUMENT for an
+ * unknown bit. A feature the device cannot run is ignored: its counter in W3DRenderStats stays 0.
+ */
+W3DStatus w3d_engine_set_render_features(W3DEngine engine, uint32_t features);
+
+/** Reads the counters of the optional passes of the engine's most recent frame. */
+W3DStatus w3d_engine_render_stats(W3DEngine engine, W3DRenderStats *out);
+
+/**
  * Removes the oldest queued render-thread error of this engine and copies its message into
  * `buf` (NUL-terminated, truncated if needed). `*out_len` receives the full length, or 0 if
  * no error is queued.
@@ -905,6 +983,21 @@ W3DStatus w3d_node_set_instances(W3DEngine engine, W3DNode node, const W3DInstan
  * W3DHostConfig.immediate_size.
  */
 W3DStatus w3d_node_set_immediates(W3DEngine engine, W3DNode node, const void *bytes, size_t len);
+/**
+ * Gives the node coarser levels of detail: `level_count` levels (at most 64) whose distances are
+ * positive, finite and strictly increasing, each drawing its mesh instead of the node's own from
+ * that camera distance on, and a distance from which the node is hidden (`cull_distance`, beyond
+ * the last level's; 0 never hides it). `level_count` 0 with `cull_distance` 0 removes them. The
+ * distance is measured from the camera to the centre of the node's bounds (its origin for
+ * instanced nodes and dynamic meshes) and divided by the scene's level-of-detail bias
+ * (w3d_scene_set_lod_bias). A node returns to a finer level only once it is closer than the
+ * boundary by the `hysteresis` fraction, 0 to 0.5 (0.05 is the renderer's default), so a camera
+ * moving around a boundary does not make the mesh flicker. The material, transform, tint and
+ * instances stay the node's. A level whose mesh is destroyed later leaves the node undrawn while
+ * that level is chosen.
+ */
+W3DStatus w3d_node_set_lod(W3DEngine engine, W3DNode node, const W3DLodLevel *levels,
+                           uint32_t level_count, float cull_distance, float hysteresis);
 W3DStatus w3d_node_destroy(W3DEngine engine, W3DNode node);
 
 /* ------------------------------------------------------------------------------------------
@@ -963,6 +1056,22 @@ W3DStatus w3d_light_set_directional(W3DEngine engine, const float direction[3],
 W3DStatus w3d_light_set_ambient(W3DEngine engine, const float color[3], float intensity);
 /** Linear RGBA. */
 W3DStatus w3d_scene_set_clear_color(W3DEngine engine, const float rgba[4]);
+/**
+ * Screen-space ambient occlusion, which darkens ambient light where surfaces are close to each
+ * other. `intensity` 0 turns it off (the default); otherwise `radius` (world units within which
+ * surfaces occlude each other) > 0, `intensity` up to 4 (1 is the reference strength) and `bias`
+ * (how far a surface must rise above the tangent plane to occlude; 0.02 is typical) >= 0, all
+ * finite. It runs the depth prepass and needs the depth buffer; the built-in lit shader applies
+ * it.
+ */
+W3DStatus w3d_scene_set_ambient_occlusion(W3DEngine engine, float radius, float intensity,
+                                          float bias);
+/**
+ * The scene's level-of-detail bias: the camera's distance to each node is divided by it before
+ * the node's level of detail is chosen, so 2 keeps finer levels twice as far away and 0.5
+ * switches to coarser ones at half the distance. Positive and finite; 1 by default.
+ */
+W3DStatus w3d_scene_set_lod_bias(W3DEngine engine, float bias);
 
 /* ------------------------------------------------------------------------------------------
  * Native Metal (experimental)

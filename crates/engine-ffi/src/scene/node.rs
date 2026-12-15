@@ -1,13 +1,13 @@
 //! Nodes: creating them, changing their transform, tint, visibility, material and instances,
 //! and removing them.
 use engine_core::glam::Mat4;
-use engine_ios::{MaterialId, MeshId, NodeId};
+use engine_ios::{LodLevelSpec, LodSpec, MaterialId, MeshId, NodeId};
 use std::ffi::c_void;
 
 use engine_render::shader::MAX_IMMEDIATE_SIZE;
 use engine_render::{ImmediateData, InstanceTransform};
 
-use super::{engine_handle, nonzero, rgba, MAX_INSTANCES};
+use super::{engine_handle, nonzero, rgba, MAX_INSTANCES, MAX_LOD_LEVELS};
 use crate::guard::{guard, invalid, ui_thread, Outcome};
 use crate::read::{bytes, flag, floats, out_ptr, values, write};
 use crate::registry::with_engine;
@@ -190,6 +190,57 @@ pub unsafe extern "C" fn w3d_node_set_instances(
         node_change(engine, node, |client, node| {
             client.set_node_instances(node, instances)
         })
+    })
+}
+
+/// Sets the node's coarser levels of detail, by strictly increasing distance, the distance from
+/// which it is hidden (0: never) and the hysteresis fraction, 0 to 0.5 (0.05 is the renderer's
+/// default). `level_count` 0 with `cull_distance` 0 clears them.
+///
+/// # Safety
+///
+/// `levels` is null or holds `level_count` levels.
+#[no_mangle]
+pub unsafe extern "C" fn w3d_node_set_lod(
+    engine: W3DEngine,
+    node: W3DNode,
+    levels: *const W3DLodLevel,
+    level_count: u32,
+    cull_distance: f32,
+    hysteresis: f32,
+) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        nonzero(node, "node")?;
+        if !(0.0..=0.5).contains(&hysteresis) {
+            return Err(invalid(format!("a hysteresis of {hysteresis} (0 to 0.5)")));
+        }
+        if level_count > MAX_LOD_LEVELS {
+            return Err(invalid(format!(
+                "{level_count} levels of detail (at most {MAX_LOD_LEVELS})"
+            )));
+        }
+        let levels = if level_count == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: null or `level_count` levels by the caller's contract.
+            unsafe { values(levels, level_count as usize, "levels") }?
+        };
+        let lod = if levels.is_empty() && cull_distance == 0.0 {
+            None
+        } else {
+            let levels = levels
+                .iter()
+                .map(|level| LodLevelSpec::new(MeshId::from_raw(level.mesh), level.distance))
+                .collect();
+            let lod = LodSpec::new(levels).with_hysteresis(hysteresis);
+            Some(if cull_distance == 0.0 {
+                lod
+            } else {
+                lod.with_cull_distance(cull_distance)
+            })
+        };
+        node_change(engine, node, |client, node| client.set_node_lod(node, lod))
     })
 }
 

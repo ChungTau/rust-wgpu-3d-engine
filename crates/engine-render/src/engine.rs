@@ -14,6 +14,7 @@ use crate::renderer::{RenderSettings, RenderStats, Renderer};
 use crate::scene::Scene;
 use crate::surface::{AcquireOutcome, RenderSurface, SurfaceConfig};
 use crate::target::FrameTarget;
+use crate::timing::GpuTimer;
 use crate::upload::UploadQueue;
 
 /// Engine configuration. Read it back with [`Engine::config`].
@@ -33,6 +34,14 @@ pub struct EngineConfig {
     pub headless_format: wgpu::TextureFormat,
     /// Surface options (surface engines only).
     pub surface: SurfaceConfig,
+    /// Measures the GPU time of each frame's main pass, reported in
+    /// [`RenderStats::gpu_main_pass_time`] a few frames late. Needs a device
+    /// with [`wgpu::Features::TIMESTAMP_QUERY`]
+    /// ([`GpuConfig::timestamp_queries`](crate::GpuConfig::timestamp_queries));
+    /// without it nothing is measured. Costs two timestamp writes, a resolve
+    /// and a 16-byte copy per frame, and a buffer mapping after each submit.
+    /// Off by default.
+    pub gpu_timing: bool,
 }
 
 impl Default for EngineConfig {
@@ -46,6 +55,7 @@ impl Default for EngineConfig {
             headless_size: (640, 480),
             headless_format: wgpu::TextureFormat::Rgba8UnormSrgb,
             surface: SurfaceConfig::default(),
+            gpu_timing: false,
         }
     }
 }
@@ -118,6 +128,8 @@ pub struct Engine {
     time: f64,
     /// The target [`Engine::render_to_image`] renders into, kept for reuse.
     image_target: Option<OffscreenTarget>,
+    /// With [`EngineConfig::gpu_timing`] on a device that can.
+    timer: Option<GpuTimer>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -175,6 +187,10 @@ impl Engine {
         let mut scheduler = FrameScheduler::new(config.mode);
         scheduler.set_pacing(config.pacing);
         let renderer = Renderer::new(context.device(), config.render);
+        let timer = config
+            .gpu_timing
+            .then(|| GpuTimer::new(context.device(), context.queue()))
+            .flatten();
         let mut engine = Self {
             context,
             renderer,
@@ -189,20 +205,21 @@ impl Engine {
             rendered_revision: None,
             time: 0.0,
             image_target: None,
+            timer,
         };
         engine.apply_sample_count();
         Ok(engine)
     }
 
     /// Clamps the requested sample count to what the adapter supports for
-    /// the main pass's colour format (the hooks' intermediate format, or
+    /// the main pass's colour format (the hooks' intermediate format, the
+    /// HDR format while tone mapping is on, or
     /// the output format) and depth format, and resolves it on the device,
     /// so [`Engine::sample_count`] is known before the first frame.
     fn apply_sample_count(&mut self) {
         let color = self
-            .hooks
-            .intermediate_format()
-            .unwrap_or_else(|| self.color_format());
+            .renderer
+            .main_pass_format(self.hooks.intermediate_format(), self.color_format());
         let mut settings = self.config.render;
         let mut formats = vec![color];
         formats.extend(settings.depth_format);
@@ -480,6 +497,10 @@ impl Engine {
                 height,
             };
             self.renderer.set_time(self.time);
+            let timing = self
+                .timer
+                .as_mut()
+                .map(|timer| timer.before_encode(device, &mut self.renderer));
             let encoded = match self.renderer.encode_frame(
                 device,
                 &mut self.scene,
@@ -490,14 +511,23 @@ impl Engine {
                 Ok(encoded) => encoded,
                 Err(e) => {
                     self.uploads.discard();
+                    if let (Some(timer), Some(timing)) = (&mut self.timer, timing) {
+                        timer.abandoned(timing);
+                    }
                     return Err(e);
                 }
             };
             let started = Instant::now();
             self.uploads.flush(queue);
-            queue.submit(encoded.commands);
+            let mut timing = timing;
+            let resolve = timing.as_mut().and_then(|timing| timing.resolve.take());
+            queue.submit(resolve.into_iter().chain(encoded.commands));
             let mut stats = encoded.stats;
             stats.submit_time = started.elapsed();
+            if let (Some(timer), Some(timing)) = (&mut self.timer, timing) {
+                timer.submitted(queue, &timing);
+                stats.gpu_main_pass_time = timer.latest();
+            }
             self.submissions += 1;
             queue.present(frame.texture);
             if frame.suboptimal {
@@ -516,13 +546,15 @@ impl Engine {
             &mut self.uploads,
             &target.frame_target(),
             self.time,
+            self.timer.as_mut(),
         )?;
         self.submissions += 1;
         Ok(FrameOutcome::Rendered(stats))
     }
 
     /// Encodes at scene time `time`, flushes, submits and polls once
-    /// without blocking.
+    /// without blocking. With `timer`, the frame's main pass is timed.
+    #[allow(clippy::too_many_arguments)]
     fn submit_headless(
         context: &GpuContext,
         renderer: &mut Renderer,
@@ -531,20 +563,34 @@ impl Engine {
         uploads: &mut UploadQueue,
         target: &FrameTarget<'_>,
         time: f64,
+        mut timer: Option<&mut GpuTimer>,
     ) -> Result<RenderStats, RenderError> {
         renderer.set_time(time);
+        let mut timing = timer
+            .as_deref_mut()
+            .map(|timer| timer.before_encode(context.device(), renderer));
         let encoded = match renderer.encode_frame(context.device(), scene, target, hooks, uploads) {
             Ok(encoded) => encoded,
             Err(e) => {
                 uploads.discard();
+                if let (Some(timer), Some(timing)) = (timer, timing) {
+                    timer.abandoned(timing);
+                }
                 return Err(e);
             }
         };
         let started = Instant::now();
         uploads.flush(context.queue());
-        context.queue().submit(encoded.commands);
+        let resolve = timing.as_mut().and_then(|timing| timing.resolve.take());
+        context
+            .queue()
+            .submit(resolve.into_iter().chain(encoded.commands));
         let mut stats = encoded.stats;
         stats.submit_time = started.elapsed();
+        if let (Some(timer), Some(timing)) = (timer, timing) {
+            timer.submitted(context.queue(), &timing);
+            stats.gpu_main_pass_time = timer.latest();
+        }
         // Lets wgpu reclaim finished submissions; nothing else would
         // without a surface. A failed poll shows up as device loss.
         let _ = context.device().poll(wgpu::PollType::Poll);
@@ -565,6 +611,7 @@ impl Engine {
             &mut self.uploads,
             &target.frame_target(),
             self.time,
+            self.timer.as_mut(),
         )?;
         self.submissions += 1;
         Ok(stats)
@@ -608,6 +655,7 @@ impl Engine {
             &mut self.uploads,
             &target.frame_target(),
             self.time,
+            self.timer.as_mut(),
         )?;
         self.submissions += 1;
         target.read_pixels(self.context.device(), self.context.queue())
@@ -691,6 +739,11 @@ impl Engine {
         self.renderer.invalidate_device();
         self.uploads.discard();
         self.image_target = None;
+        self.timer = self
+            .config
+            .gpu_timing
+            .then(|| GpuTimer::new(self.context.device(), self.context.queue()))
+            .flatten();
         if let Some(surface) = &mut self.surface {
             let (width, height) = surface.size();
             surface.resize(self.context.device(), width, height);

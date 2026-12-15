@@ -1,0 +1,830 @@
+//! Image-based lighting: baking the scene's [`Environment`] into an
+//! environment cube (skybox), a GGX-prefiltered specular cube and
+//! spherical-harmonic irradiance, the split-sum BRDF table, and the skybox
+//! draw.
+//!
+//! The specular cube, the BRDF table and their sampler are bound at
+//! `@group(3)` bindings 2 to 4 of every material pipeline (1×1
+//! placeholders without an environment); the irradiance and the
+//! environment's parameters travel in `FrameGlobals`.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use engine_core::environment::split_sum_table;
+use engine_core::half::f32_to_f16_bits;
+use engine_core::{ShIrradiance, SkyGradient};
+
+use super::mirrors::Mirrors;
+use super::shared::create_buffer;
+use crate::pipeline::TargetKey;
+use crate::scene::{Environment, EnvironmentSource, Scene};
+use crate::shader::SHADER_PRELUDE;
+use crate::upload::{TextureRegion, UploadQueue};
+
+/// Format of the environment and specular cubes.
+const CUBE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Largest face size of the specular cube.
+const SPECULAR_SIZE: u32 = 128;
+
+/// Mip levels of the specular cube (roughness 0, 0.2, ..., 1).
+const SPECULAR_MIPS: u32 = 6;
+
+/// Size and sample count of the split-sum BRDF table.
+const LUT_SIZE: u32 = 64;
+const LUT_SAMPLES: u32 = 128;
+
+/// GGX samples per texel of the specular cube.
+const PREFILTER_SAMPLES: u32 = 64;
+
+/// Stride of the bake uniform slots (the minimum dynamic offset alignment).
+const SLOT: u64 = 256;
+
+const BAKE_WGSL: &str = "
+struct Bake {
+    face: u32,
+    mode: u32,
+    source_lod: f32,
+    roughness: f32,
+    zenith: vec4<f32>,
+    horizon: vec4<f32>,
+    ground: vec4<f32>,
+    // x = source cube face size, y = samples.
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> bake: Bake;
+@group(0) @binding(1) var source_2d: texture_2d<f32>;
+@group(0) @binding(2) var source_cube: texture_cube<f32>;
+@group(0) @binding(3) var bake_sampler: sampler;
+
+const PI: f32 = 3.14159265358979;
+
+struct BakeVertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> BakeVertex {
+    let uv = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
+    var out: BakeVertex;
+    out.position = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    out.uv = uv;
+    return out;
+}
+
+// The direction through texel coordinate `uv` (0..1, v down) of cube face
+// `face` (+X, -X, +Y, -Y, +Z, -Z).
+fn face_direction(face: u32, uv: vec2<f32>) -> vec3<f32> {
+    let s = uv.x * 2.0 - 1.0;
+    let t = uv.y * 2.0 - 1.0;
+    switch face {
+        case 0u: { return normalize(vec3<f32>(1.0, -t, -s)); }
+        case 1u: { return normalize(vec3<f32>(-1.0, -t, s)); }
+        case 2u: { return normalize(vec3<f32>(s, 1.0, t)); }
+        case 3u: { return normalize(vec3<f32>(s, -1.0, -t)); }
+        case 4u: { return normalize(vec3<f32>(s, -t, 1.0)); }
+        default: { return normalize(vec3<f32>(-s, -t, -1.0)); }
+    }
+}
+
+fn gradient(d: vec3<f32>) -> vec3<f32> {
+    let elevation = asin(clamp(d.y, -1.0, 1.0)) / (0.5 * PI);
+    if elevation >= 0.0 {
+        return mix(bake.horizon.rgb, bake.zenith.rgb, elevation);
+    }
+    return mix(bake.horizon.rgb, bake.ground.rgb, -elevation);
+}
+
+// Source radiance of the environment along `d`.
+@fragment
+fn fs_convert(v: BakeVertex) -> @location(0) vec4<f32> {
+    let d = face_direction(bake.face, v.uv);
+    if bake.mode == 1u {
+        return vec4<f32>(gradient(d), 1.0);
+    }
+    let uv = vec2<f32>(atan2(d.x, -d.z) / (2.0 * PI) + 0.5, acos(clamp(d.y, -1.0, 1.0)) / PI);
+    return vec4<f32>(textureSampleLevel(source_2d, bake_sampler, uv, bake.source_lod).rgb, 1.0);
+}
+
+// One mip level of the environment cube from the level above.
+@fragment
+fn fs_downsample(v: BakeVertex) -> @location(0) vec4<f32> {
+    let d = face_direction(bake.face, v.uv);
+    return vec4<f32>(textureSampleLevel(source_cube, bake_sampler, d, 0.0).rgb, 1.0);
+}
+
+fn hammersley(i: u32, n: u32) -> vec2<f32> {
+    return vec2<f32>(f32(i) / f32(n), f32(reverseBits(i)) * 2.3283064365386963e-10);
+}
+
+// The environment's radiance filtered by the GGX lobe of `bake.roughness`
+// around `d` (with N = V = R), sampling filtered source mips to avoid
+// aliasing (Colbert and Krivanek, GPU Gems 3, chapter 20).
+@fragment
+fn fs_prefilter(v: BakeVertex) -> @location(0) vec4<f32> {
+    let n = face_direction(bake.face, v.uv);
+    if bake.roughness <= 0.0 {
+        return vec4<f32>(textureSampleLevel(source_cube, bake_sampler, n, 0.0).rgb, 1.0);
+    }
+    let a = bake.roughness * bake.roughness;
+    let a2 = a * a;
+    let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.z) < 0.999);
+    let tx = normalize(cross(up, n));
+    let ty = cross(n, tx);
+    let samples = u32(bake.params.y);
+    let texel_solid_angle = 4.0 * PI / (6.0 * bake.params.x * bake.params.x);
+    var sum = vec3<f32>(0.0);
+    var weight = 0.0;
+    for (var i = 0u; i < samples; i++) {
+        let e = hammersley(i, samples);
+        let phi = 2.0 * PI * e.x;
+        let cos_t = sqrt((1.0 - e.y) / (1.0 + (a2 - 1.0) * e.y));
+        let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+        let h = tx * (sin_t * cos(phi)) + ty * (sin_t * sin(phi)) + n * cos_t;
+        let l = 2.0 * dot(n, h) * h - n;
+        let n_dot_l = dot(n, l);
+        if n_dot_l > 0.0 {
+            let n_dot_h = max(dot(n, h), 0.0);
+            let dd = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+            let distribution = a2 / (PI * dd * dd);
+            // pdf = D NdotH / (4 VdotH) with V = N.
+            let pdf = distribution / 4.0 + 1e-4;
+            let sample_solid_angle = 1.0 / (f32(samples) * pdf);
+            let lod = max(0.5 * log2(sample_solid_angle / texel_solid_angle) + 1.0, 0.0);
+            sum += textureSampleLevel(source_cube, bake_sampler, l, lod).rgb * n_dot_l;
+            weight += n_dot_l;
+        }
+    }
+    return vec4<f32>(sum / max(weight, 1e-4), 1.0);
+}
+";
+
+const SKY_WGSL: &str = "
+@group(1) @binding(0) var sky_cube: texture_cube<f32>;
+@group(1) @binding(1) var sky_sampler: sampler;
+
+struct SkyVertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> SkyVertex {
+    let uv = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    var out: SkyVertex;
+    // Drawn first, without depth testing or writing.
+    out.position = vec4<f32>(ndc, 1.0, 1.0);
+    out.ndc = ndc;
+    return out;
+}
+
+@fragment
+fn fs_main(v: SkyVertex) -> @location(0) vec4<f32> {
+    let near = frame.inv_view_proj * vec4<f32>(v.ndc, 0.0, 1.0);
+    let far = frame.inv_view_proj * vec4<f32>(v.ndc, 1.0, 1.0);
+    let d = far.xyz / far.w - near.xyz / near.w;
+    let radiance = textureSample(sky_cube, sky_sampler, d).rgb * frame.environment.y;
+    return encode_output(vec4<f32>(radiance, 1.0));
+}
+";
+
+/// One bake pass's uniform block.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct BakeParams {
+    face: u32,
+    mode: u32,
+    source_lod: f32,
+    roughness: f32,
+    zenith: [f32; 4],
+    horizon: [f32; 4],
+    ground: [f32; 4],
+    params: [f32; 4],
+}
+
+/// What an environment was baked from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SourceKey {
+    Gradient(SkyGradient),
+    Texture {
+        index: u32,
+        generation: u32,
+        revision: u64,
+    },
+}
+
+/// A baked environment.
+pub(super) struct BakedEnvironment {
+    source: SourceKey,
+    cube_size: u32,
+    /// Unique per bake, for the `@group(3)` bind group cache.
+    pub(super) id: u64,
+    pub(super) sh: ShIrradiance,
+    /// The environment cube, all mips (the skybox's source).
+    sky_group: wgpu::BindGroup,
+    pub(super) specular_view: wgpu::TextureView,
+    _textures: [wgpu::Texture; 2],
+}
+
+/// Per-device IBL objects: the BRDF table, the bake and skybox pipelines.
+pub(super) struct IblResources {
+    pub(super) lut_view: wgpu::TextureView,
+    pub(super) sampler: wgpu::Sampler,
+    bake_layout: wgpu::BindGroupLayout,
+    convert: wgpu::RenderPipeline,
+    downsample: wgpu::RenderPipeline,
+    prefilter: wgpu::RenderPipeline,
+    sky_layout: wgpu::BindGroupLayout,
+    sky_pipeline_layout: wgpu::PipelineLayout,
+    sky_module: wgpu::ShaderModule,
+    sky_pipelines: HashMap<TargetKey, wgpu::RenderPipeline>,
+    placeholder_2d: wgpu::TextureView,
+    placeholder_cube: wgpu::TextureView,
+}
+
+/// The BRDF table as `Rgba16Float` bytes (scale, bias, 0, 1), computed once
+/// per process.
+fn lut_bytes() -> &'static [u8] {
+    static LUT: OnceLock<Vec<u8>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut bytes = Vec::with_capacity((LUT_SIZE * LUT_SIZE * 8) as usize);
+        for (a, b) in split_sum_table(LUT_SIZE, LUT_SAMPLES) {
+            for v in [a, b, 0.0, 1.0] {
+                bytes.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+            }
+        }
+        bytes
+    })
+}
+
+fn texture(
+    device: &wgpu::Device,
+    label: &str,
+    size: u32,
+    layers: u32,
+    mips: u32,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: mips,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: CUBE_FORMAT,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(if layers == 6 {
+            wgpu::TextureViewDimension::Cube
+        } else {
+            wgpu::TextureViewDimension::D2
+        }),
+    })
+}
+
+fn cube_view(texture: &wgpu::Texture, base_mip: u32, mips: Option<u32>) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("engine environment cube"),
+        dimension: Some(wgpu::TextureViewDimension::Cube),
+        base_mip_level: base_mip,
+        mip_level_count: mips,
+        ..Default::default()
+    })
+}
+
+fn face_view(texture: &wgpu::Texture, face: u32, mip: u32) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("engine environment face"),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        base_mip_level: mip,
+        mip_level_count: Some(1),
+        base_array_layer: face,
+        array_layer_count: Some(1),
+        ..Default::default()
+    })
+}
+
+/// Placeholders bound at `@group(3)` without an environment: a black cube
+/// and a 1×1 BRDF table.
+pub(super) fn placeholders(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::TextureView) {
+    let usage = wgpu::TextureUsages::TEXTURE_BINDING;
+    let cube = cube_view(
+        &texture(device, "engine environment placeholder", 1, 6, 1, usage),
+        0,
+        None,
+    );
+    let flat = texture(device, "engine environment placeholder", 1, 1, 1, usage)
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    (cube, flat)
+}
+
+/// The environment's filtering sampler (trilinear, clamped).
+pub(super) fn environment_sampler(device: &wgpu::Device) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("engine environment"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        ..Default::default()
+    })
+}
+
+impl IblResources {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        uploads: &mut UploadQueue,
+        frame_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let lut = texture(
+            device,
+            "engine split-sum BRDF",
+            LUT_SIZE,
+            1,
+            1,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        uploads.stage_texture(
+            &lut,
+            TextureRegion {
+                mip_level: 0,
+                x: 0,
+                y: 0,
+                width: LUT_SIZE,
+                height: LUT_SIZE,
+            },
+            LUT_SIZE * 8,
+            lut_bytes(),
+        );
+        let lut_view = lut.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = environment_sampler(device);
+
+        let texture_entry = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let bake_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("engine environment bake"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<BakeParams>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                texture_entry(1, wgpu::TextureViewDimension::D2),
+                texture_entry(2, wgpu::TextureViewDimension::Cube),
+                sampler_entry(3),
+            ],
+        });
+        let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("engine environment bake"),
+            source: wgpu::ShaderSource::Wgsl(BAKE_WGSL.into()),
+        });
+        let bake_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("engine environment bake"),
+            bind_group_layouts: &[Some(&bake_layout)],
+            immediate_size: 0,
+        });
+        let bake_pipeline = |entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("engine environment bake"),
+                layout: Some(&bake_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &bake_module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &bake_module,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(CUBE_FORMAT.into())],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let convert = bake_pipeline("fs_convert");
+        let downsample = bake_pipeline("fs_downsample");
+        let prefilter = bake_pipeline("fs_prefilter");
+
+        let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("engine skybox"),
+            entries: &[
+                texture_entry(0, wgpu::TextureViewDimension::Cube),
+                sampler_entry(1),
+            ],
+        });
+        let sky_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("engine skybox"),
+            bind_group_layouts: &[Some(frame_layout), Some(&sky_layout)],
+            immediate_size: 0,
+        });
+        let sky_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("engine skybox"),
+            source: wgpu::ShaderSource::Wgsl(format!("{SHADER_PRELUDE}\n{SKY_WGSL}").into()),
+        });
+        let (placeholder_cube, placeholder_2d) = placeholders(device);
+        Self {
+            lut_view,
+            sampler,
+            bake_layout,
+            convert,
+            downsample,
+            prefilter,
+            sky_layout,
+            sky_pipeline_layout,
+            sky_module,
+            sky_pipelines: HashMap::new(),
+            placeholder_2d,
+            placeholder_cube,
+        }
+    }
+
+    /// The skybox pipeline for a main-pass target.
+    fn sky_pipeline(&mut self, device: &wgpu::Device, target: &TargetKey) -> &wgpu::RenderPipeline {
+        self.sky_pipelines.entry(*target).or_insert_with(|| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("engine skybox"),
+                layout: Some(&self.sky_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.sky_module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: target.depth.map(|format| wgpu::DepthStencilState {
+                    format,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: target.samples,
+                    ..Default::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.sky_module,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &crate::pipeline::color_targets(
+                        target,
+                        Some(target.color.into()),
+                        false,
+                    ),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    /// Bakes `environment`: creates the cubes, stages the pass parameters
+    /// and records the passes into `encoder`. `None` if its texture has no
+    /// GPU copy or CPU pixels yet.
+    pub(super) fn bake(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        uploads: &mut UploadQueue,
+        scene: &Scene,
+        mirrors: &Mirrors,
+        environment: &Environment,
+    ) -> Option<BakedEnvironment> {
+        let (source, sh, source_view, source_width) = match environment.source {
+            EnvironmentSource::Gradient(sky) => (
+                SourceKey::Gradient(sky),
+                ShIrradiance::from_fn(128, 64, |d| sky.radiance(d)),
+                None,
+                0,
+            ),
+            EnvironmentSource::Equirect(handle) => {
+                let entry = scene.textures.get(handle.index(), handle.generation())?;
+                let image = scene.texture(handle)?;
+                let mirror = super::mirrors::lookup(
+                    &mirrors.textures,
+                    handle.index(),
+                    handle.generation(),
+                    |m| m.generation,
+                )?;
+                (
+                    SourceKey::Texture {
+                        index: handle.index(),
+                        generation: handle.generation(),
+                        revision: entry.revision,
+                    },
+                    ShIrradiance::from_equirect(image),
+                    Some(mirror.view.clone()),
+                    image.width,
+                )
+            }
+        };
+        let size = environment
+            .cube_size
+            .min(device.limits().max_texture_dimension_2d);
+        let env_mips = crate::texture::mip_level_count(size, size);
+        let spec_size = size.min(SPECULAR_SIZE);
+        let spec_mips = SPECULAR_MIPS.min(crate::texture::mip_level_count(spec_size, spec_size));
+        let attach = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let env = texture(device, "engine environment", size, 6, env_mips, attach);
+        let specular = texture(
+            device,
+            "engine environment specular",
+            spec_size,
+            6,
+            spec_mips,
+            attach,
+        );
+
+        // One uniform slot per pass.
+        let passes = 6 * (env_mips + spec_mips) as u64;
+        let params = create_buffer(
+            device,
+            "engine environment bake",
+            passes * SLOT,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let (mode, colors) = match environment.source {
+            EnvironmentSource::Gradient(sky) => (
+                1,
+                [sky.zenith, sky.horizon, sky.ground].map(|c| [c.r, c.g, c.b, 1.0]),
+            ),
+            EnvironmentSource::Equirect(_) => (0, [[0.0; 4]; 3]),
+        };
+        // The equirectangular image spans 2π in its width; a cube texel
+        // covers about (π/2)/size.
+        let source_lod = if source_width > 0 {
+            (source_width as f32 / (4.0 * size as f32)).log2().max(0.0)
+        } else {
+            0.0
+        };
+        let mut slot = 0u64;
+        let mut stage = |uploads: &mut UploadQueue, p: BakeParams| -> Option<u32> {
+            let offset = slot * SLOT;
+            uploads
+                .stage_buffer(&params, offset, bytemuck::bytes_of(&p))
+                .ok()?;
+            slot += 1;
+            Some(offset as u32)
+        };
+        let base = |face: u32, source_lod: f32, roughness: f32, source_size: u32| BakeParams {
+            face,
+            mode,
+            source_lod,
+            roughness,
+            zenith: colors[0],
+            horizon: colors[1],
+            ground: colors[2],
+            params: [source_size as f32, PREFILTER_SAMPLES as f32, 0.0, 0.0],
+        };
+        let group = |source_2d: &wgpu::TextureView, source_cube: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("engine environment bake"),
+                layout: &self.bake_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &params,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(std::mem::size_of::<BakeParams>() as u64),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(source_2d),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(source_cube),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            })
+        };
+        let pass = |encoder: &mut wgpu::CommandEncoder,
+                    pipeline: &wgpu::RenderPipeline,
+                    target: &wgpu::TextureView,
+                    group: &wgpu::BindGroup,
+                    offset: u32| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("engine environment bake"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, Some(group), &[offset]);
+            pass.draw(0..3, 0..1);
+        };
+
+        // Level 0 from the source, then each level from the one above.
+        let convert_group = group(
+            source_view.as_ref().unwrap_or(&self.placeholder_2d),
+            &self.placeholder_cube,
+        );
+        for face in 0..6 {
+            let offset = stage(uploads, base(face, source_lod, 0.0, size))?;
+            pass(
+                encoder,
+                &self.convert,
+                &face_view(&env, face, 0),
+                &convert_group,
+                offset,
+            );
+        }
+        for mip in 1..env_mips {
+            let above = group(&self.placeholder_2d, &cube_view(&env, mip - 1, Some(1)));
+            for face in 0..6 {
+                let offset = stage(uploads, base(face, 0.0, 0.0, size))?;
+                pass(
+                    encoder,
+                    &self.downsample,
+                    &face_view(&env, face, mip),
+                    &above,
+                    offset,
+                );
+            }
+        }
+        let env_view = cube_view(&env, 0, None);
+        let prefilter_group = group(&self.placeholder_2d, &env_view);
+        for mip in 0..spec_mips {
+            let roughness = mip as f32 / (spec_mips - 1).max(1) as f32;
+            for face in 0..6 {
+                let offset = stage(uploads, base(face, 0.0, roughness, size))?;
+                pass(
+                    encoder,
+                    &self.prefilter,
+                    &face_view(&specular, face, mip),
+                    &prefilter_group,
+                    offset,
+                );
+            }
+        }
+        let sky_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("engine skybox"),
+            layout: &self.sky_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&env_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        Some(BakedEnvironment {
+            source,
+            cube_size: environment.cube_size,
+            id: 0,
+            sh,
+            sky_group,
+            specular_view: cube_view(&specular, 0, None),
+            _textures: [env, specular],
+        })
+    }
+
+    /// The skybox pipeline for `target` and the bind group of `baked`.
+    pub(super) fn sky(
+        &mut self,
+        device: &wgpu::Device,
+        target: &TargetKey,
+        baked: &BakedEnvironment,
+    ) -> (wgpu::RenderPipeline, wgpu::BindGroup) {
+        (
+            self.sky_pipeline(device, target).clone(),
+            baked.sky_group.clone(),
+        )
+    }
+}
+
+impl super::Renderer {
+    /// Bakes the scene's environment when it changed (or the device is
+    /// new), returning the frame's command encoder with the bake recorded at
+    /// its start. Without an environment, or while its texture is not ready,
+    /// the frame has none.
+    pub(super) fn prepare_environment(
+        &mut self,
+        device: &wgpu::Device,
+        scene: &Scene,
+        uploads: &mut UploadQueue,
+        stats: &mut super::RenderStats,
+    ) -> Option<wgpu::CommandEncoder> {
+        let Some(environment) = scene.environment() else {
+            self.environment = None;
+            return None;
+        };
+        if self
+            .environment
+            .as_ref()
+            .is_some_and(|baked| baked.matches(scene, environment))
+        {
+            return None;
+        }
+        self.environment = None;
+        let core = self.core.as_ref()?;
+        let ibl = self
+            .ibl
+            .get_or_insert_with(|| IblResources::new(device, uploads, &core.frame_layout));
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("engine frame"),
+        });
+        let mut baked = ibl.bake(
+            device,
+            &mut encoder,
+            uploads,
+            scene,
+            &self.mirrors,
+            environment,
+        )?;
+        self.next_group3_id += 1;
+        baked.id = self.next_group3_id;
+        self.environment = Some(baked);
+        stats.environment_bakes += 1;
+        Some(encoder)
+    }
+}
+
+impl BakedEnvironment {
+    /// Whether this bake is still current for `environment`.
+    pub(super) fn matches(&self, scene: &Scene, environment: &Environment) -> bool {
+        if self.cube_size != environment.cube_size {
+            return false;
+        }
+        match (environment.source, self.source) {
+            (EnvironmentSource::Gradient(a), SourceKey::Gradient(b)) => a == b,
+            (
+                EnvironmentSource::Equirect(handle),
+                SourceKey::Texture {
+                    index,
+                    generation,
+                    revision,
+                },
+            ) => {
+                handle.index() == index
+                    && handle.generation() == generation
+                    && scene
+                        .textures
+                        .get(index, generation)
+                        .is_some_and(|e| e.revision == revision)
+            }
+            _ => false,
+        }
+    }
+
+    /// Mip levels of the specular cube minus 1 (the roughness-1 level).
+    pub(super) fn max_specular_lod(&self) -> f32 {
+        let size = self.cube_size.min(SPECULAR_SIZE);
+        (SPECULAR_MIPS.min(crate::texture::mip_level_count(size, size)) - 1) as f32
+    }
+}

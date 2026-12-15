@@ -23,10 +23,75 @@ pub struct RenderStats {
     pub triangles: u64,
     /// Visible nodes drawn.
     pub nodes_drawn: u32,
+    /// Visible nodes not drawn because their bounds are outside the
+    /// camera's view ([`RenderSettings::frustum_culling`](super::RenderSettings::frustum_culling)).
+    pub nodes_culled: u32,
+    /// Visible nodes drawn with one of their coarser levels of detail
+    /// ([`Node::lod`](crate::Node::lod)).
+    pub nodes_lod_reduced: u32,
+    /// Visible nodes not drawn because they are beyond their level of
+    /// detail's cull distance ([`Lod::with_cull_distance`](crate::Lod::with_cull_distance)).
+    pub nodes_lod_culled: u32,
     /// Visible nodes skipped because their mesh, material, shader or
     /// pipeline was unavailable, or their immediate data is larger than
     /// their shader's immediate block.
     pub nodes_skipped: u32,
+    /// Local lights the frame shades with (at most
+    /// [`MAX_LOCAL_LIGHTS`](crate::MAX_LOCAL_LIGHTS)).
+    pub local_lights: u32,
+    /// Local lights left out because more than
+    /// [`MAX_LOCAL_LIGHTS`](crate::MAX_LOCAL_LIGHTS) could reach the view;
+    /// the nearest are kept. Lights whose range ends outside the view
+    /// (with [`RenderSettings::frustum_culling`](super::RenderSettings::frustum_culling))
+    /// are not counted.
+    pub local_lights_dropped: u32,
+    /// Draw calls recorded in the shadow passes of all cascades (0 without
+    /// shadows).
+    pub shadow_draw_calls: u32,
+    /// Times the environment was baked into its cube maps this frame (1
+    /// after it or its texture changed, or on a new device; otherwise 0).
+    pub environment_bakes: u32,
+    /// Local lights whose shadows were drawn (see
+    /// [`RenderSettings::local_shadow_map_size`](crate::RenderSettings::local_shadow_map_size)).
+    pub local_shadow_lights: u32,
+    /// Layers of the local shadow map drawn: 1 per spot light, 6 per point
+    /// light.
+    pub local_shadow_layers: u32,
+    /// Nodes drawn into the local shadow map, each counted once.
+    pub local_shadow_casters: u32,
+    /// Draw calls of all local shadow layers.
+    pub local_shadow_draw_calls: u32,
+    /// Levels of the bloom chain rendered this frame (0 without bloom, see
+    /// [`Scene::set_bloom`](crate::Scene::set_bloom); at most
+    /// [`MAX_BLOOM_LEVELS`](crate::MAX_BLOOM_LEVELS)).
+    pub bloom_levels: u32,
+    /// Nodes drawn into the shadow map, each counted once however many
+    /// cascades it is drawn into.
+    pub shadow_casters: u32,
+    /// Draw calls of the depth prepass (0 without it, see
+    /// [`RenderSettings::depth_prepass`](crate::RenderSettings::depth_prepass)).
+    pub prepass_draw_calls: u32,
+    /// Screen-space ambient occlusion passes recorded (2 with
+    /// [`Scene::set_ambient_occlusion`](crate::Scene::set_ambient_occlusion),
+    /// otherwise 0).
+    pub ambient_occlusion_passes: u32,
+    /// Light tiles built by the tiled light culling pass (0 without it, see
+    /// [`RenderSettings::tiled_lighting`](crate::RenderSettings::tiled_lighting)).
+    pub light_tiles: u32,
+    /// Draw calls that added to the order-independent transparency sums
+    /// (see
+    /// [`RenderSettings::order_independent_transparency`](crate::RenderSettings::order_independent_transparency)),
+    /// also counted in `draw_calls`. The composite draw is counted in
+    /// `draw_calls` only.
+    pub transparency_draw_calls: u32,
+    /// Draws whose instances occlusion culling tested on the GPU (see
+    /// [`RenderSettings::occlusion_culling`](crate::RenderSettings::occlusion_culling)),
+    /// each drawn indirectly with the visible instances only.
+    pub occlusion_culled_draws: u32,
+    /// Instances of those draws, all tested. How many were drawn is known
+    /// on the GPU only (see
+    /// [`Renderer::write_occlusion_culling_counts`](crate::Renderer::write_occlusion_culling_counts)).
+    pub occlusion_tested_instances: u32,
     /// Pipeline changes in the main pass.
     pub pipeline_switches: u32,
     /// Immediate data writes (`set_immediates` calls). A draw that needs
@@ -51,6 +116,17 @@ pub struct RenderStats {
     /// acquisition or presentation. Zero when the caller drives
     /// [`Renderer::encode`] directly (it flushes and submits itself).
     pub submit_time: Duration,
+    /// GPU time of the main pass, from its start and end timestamps, of the
+    /// most recent frame whose timestamps have been read back: usually one
+    /// to three frames before this one. Set by the [`Engine`](crate::Engine)
+    /// with [`EngineConfig::gpu_timing`](crate::EngineConfig::gpu_timing) on
+    /// a device with [`wgpu::Features::TIMESTAMP_QUERY`], once a reading has
+    /// arrived; `None` otherwise, and always from [`Renderer::encode`] (see
+    /// [`Renderer::write_main_pass_timestamps`]). The main pass is the
+    /// scene's draws, from the start of the depth prepass and the ambient
+    /// occlusion passes when they run; frame hooks and stages are not part
+    /// of it.
+    pub gpu_main_pass_time: Option<Duration>,
 }
 
 /// Number of live GPU objects held by a renderer.

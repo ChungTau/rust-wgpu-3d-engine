@@ -7,14 +7,14 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 
 use engine_render::{
-    BufferHandle, Material, MaterialHandle, MeshHandle, Node, NodeHandle, Scene, ShaderHandle,
-    TextureHandle,
+    BufferHandle, Lod, LodLevel, Material, MaterialHandle, MeshHandle, Node, NodeHandle,
+    RenderSettings, Scene, ShaderHandle, TextureHandle,
 };
 
 use super::shared::Shared;
 use super::{
-    BufferId, MaterialId, MaterialSpec, MeshId, NodeId, SceneCommand, SceneHooks, ShaderId,
-    TextureId, MAX_QUEUED_ERRORS,
+    BufferId, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId, SceneCommand, SceneHooks,
+    ShaderId, TextureId, MAX_QUEUED_ERRORS,
 };
 
 /// A placeholder handle that no scene ever issues (generation 0): every lookup misses.
@@ -41,6 +41,8 @@ pub struct SceneInbox {
     pub(super) backlog: Vec<String>,
     /// Frame hooks applied but not yet taken by the painter (`Some(None)`: removed).
     pub(super) hooks: Option<Option<SceneHooks>>,
+    /// Render settings applied but not yet taken by the painter.
+    pub(super) settings: Option<RenderSettings>,
 }
 
 impl SceneInbox {
@@ -71,6 +73,12 @@ impl SceneInbox {
     /// removed them, `None` if they changed nothing.
     pub fn take_frame_hooks(&mut self) -> Option<Option<SceneHooks>> {
         self.hooks.take()
+    }
+
+    /// The render settings that the commands applied since the last call set, if any (the
+    /// last of them).
+    pub fn take_render_settings(&mut self) -> Option<RenderSettings> {
+        self.settings.take()
     }
 
     /// The scene, as the commands applied so far made it.
@@ -163,6 +171,29 @@ impl SceneInbox {
             })
             .collect();
         material
+    }
+
+    /// The scene's level of detail for `spec`: mesh ids become handles (a stale handle for an
+    /// id that is gone, so that level is skipped like a missing mesh).
+    fn lod(&self, spec: &LodSpec) -> Result<Lod, String> {
+        let levels = spec
+            .levels
+            .iter()
+            .map(|level| {
+                let mesh = self
+                    .meshes
+                    .get(&level.mesh)
+                    .copied()
+                    .unwrap_or(stale(MeshHandle::from_raw_parts));
+                LodLevel::new(mesh, level.distance)
+            })
+            .collect();
+        let invalid = || "setting levels of detail: invalid distances".to_owned();
+        let mut lod = Lod::new(levels).ok_or_else(invalid)?;
+        if let Some(cull) = spec.cull_distance {
+            lod = lod.with_cull_distance(cull).ok_or_else(invalid)?;
+        }
+        Ok(lod.with_hysteresis(spec.hysteresis))
     }
 
     fn apply_one(&mut self, command: SceneCommand) {
@@ -337,6 +368,11 @@ impl SceneInbox {
             SceneCommand::SetNodeImmediates { id, immediates } => {
                 self.edit_node(node(self, id), |node| node.immediates = immediates)
             }
+            SceneCommand::SetNodeLod { id, lod } => match lod.map(|spec| self.lod(&spec)) {
+                Some(Err(message)) => Err(message),
+                Some(Ok(lod)) => self.edit_node(node(self, id), |node| node.lod = Some(lod)),
+                None => self.edit_node(node(self, id), |node| node.lod = None),
+            },
             SceneCommand::DestroyNode(id) => {
                 let handle = self.nodes.remove(&id);
                 self.scene
@@ -357,6 +393,18 @@ impl SceneInbox {
             }
             SceneCommand::SetClearColor(color) => {
                 self.scene.set_clear_color(color);
+                Ok(())
+            }
+            SceneCommand::SetAmbientOcclusion(occlusion) => {
+                self.scene.set_ambient_occlusion(occlusion);
+                Ok(())
+            }
+            SceneCommand::SetLodBias(bias) => {
+                self.scene.set_lod_bias(bias);
+                Ok(())
+            }
+            SceneCommand::SetRenderSettings(settings) => {
+                self.settings = Some(settings);
                 Ok(())
             }
             SceneCommand::RequestFrame => Ok(()),

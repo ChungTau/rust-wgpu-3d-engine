@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use engine_core::ImageData;
 use engine_render::{
     wgpu, Engine, EngineConfig, FrameOutcome, GpuConfig, RenderMode, RenderSettings, RenderStats,
-    ResourceCounts, Scene, TextureOptions,
+    ResourceCounts, Scene, TextureOptions, ToneMapping,
 };
 use examples_common::mem::{format_mib, resident_set_size};
 use examples_common::{Args, ExampleError, Size};
@@ -106,8 +106,14 @@ impl Bench {
     /// Instance + adapter + device + engine (renderer and offscreen
     /// target); returns the time of all of it.
     fn new(config: &Config) -> Result<(Self, Duration), ExampleError> {
+        Self::with_timing(config, false)
+    }
+
+    /// As [`Bench::new`]; with `gpu_timing`, frames also report their main
+    /// pass's GPU time.
+    fn with_timing(config: &Config, gpu_timing: bool) -> Result<(Self, Duration), ExampleError> {
         let started = Instant::now();
-        let engine = headless_engine(config, RenderMode::Continuous)?;
+        let engine = headless_engine_timed(config, RenderMode::Continuous, gpu_timing)?;
         let init = started.elapsed();
         Ok((
             Self {
@@ -158,7 +164,22 @@ fn steady_state(
     animate: bool,
     rows: &mut Vec<Row>,
 ) -> Result<RenderStats, ExampleError> {
-    let (mut bench, _) = Bench::new(config)?;
+    steady_state_with(config, label, build, animate, |_| {}, rows)
+}
+
+/// As [`steady_state`], with the render settings changed by `adjust`.
+fn steady_state_with(
+    config: &Config,
+    label: &str,
+    build: fn(&mut Scene) -> Result<(), ExampleError>,
+    animate: bool,
+    adjust: fn(&mut RenderSettings),
+    rows: &mut Vec<Row>,
+) -> Result<RenderStats, ExampleError> {
+    let (mut bench, _) = Bench::with_timing(config, true)?;
+    let mut settings = bench.engine.renderer().settings();
+    adjust(&mut settings);
+    bench.engine.renderer_mut().set_settings(settings);
     build(bench.scene())?;
     let nodes: Vec<_> = bench.scene().nodes().map(|(h, _)| h).collect();
     let mut timings = Vec::new();
@@ -181,8 +202,8 @@ fn steady_state(
     let encode: Vec<Duration> = timings.iter().map(|t| t.encode).collect();
     let submit: Vec<Duration> = timings.iter().map(|t| t.submit).collect();
     let note = format!(
-        "{} draw calls, {} instances, {} triangles",
-        stats.draw_calls, stats.instances, stats.triangles
+        "{} draw calls, {} instances, {} triangles, {} nodes culled",
+        stats.draw_calls, stats.instances, stats.triangles, stats.nodes_culled
     );
     rows.push(Row::ms(
         &format!("Steady-state frame encode, {label}"),
@@ -194,6 +215,18 @@ fn steady_state(
         &submit,
         "`flush` + `submit` + `poll(Wait)`: GPU execution time as seen by the CPU",
     ));
+    let gpu: Vec<Duration> = timings
+        .iter()
+        .filter_map(|t| t.stats.gpu_main_pass_time)
+        .collect();
+    if !gpu.is_empty() {
+        rows.push(Row::ms(
+            &format!("Main pass GPU time, {label}"),
+            &gpu,
+            "GPU timestamps at the start and end of the main pass \
+             (`RenderStats::gpu_main_pass_time`, read back a few frames late)",
+        ));
+    }
     Ok(stats)
 }
 
@@ -336,6 +369,16 @@ fn resize(config: &Config, rows: &mut Vec<Row>) -> Result<(), ExampleError> {
 }
 
 fn headless_engine(config: &Config, mode: RenderMode) -> Result<Engine, ExampleError> {
+    headless_engine_timed(config, mode, false)
+}
+
+/// A headless engine; with `gpu_timing`, it also measures its main pass on the GPU (where the
+/// device has timestamp queries).
+fn headless_engine_timed(
+    config: &Config,
+    mode: RenderMode,
+    gpu_timing: bool,
+) -> Result<Engine, ExampleError> {
     let engine_config = EngineConfig {
         mode,
         headless_size: (config.size.width, config.size.height),
@@ -343,9 +386,16 @@ fn headless_engine(config: &Config, mode: RenderMode) -> Result<Engine, ExampleE
             sample_count: config.msaa,
             ..RenderSettings::default()
         },
+        gpu_timing,
         ..EngineConfig::default()
     };
-    Ok(Engine::new_headless(&GpuConfig::default(), engine_config)?)
+    let gpu = GpuConfig {
+        timestamp_queries: gpu_timing,
+        // Order-independent transparency needs passthrough shaders.
+        passthrough_shaders: cfg!(feature = "experimental-metal"),
+        ..GpuConfig::default()
+    };
+    Ok(Engine::new_headless(&gpu, engine_config)?)
 }
 
 fn throughput(
@@ -593,6 +643,169 @@ fn run() -> Result<(), ExampleError> {
         false,
         &mut rows,
     )?;
+    steady_state(
+        &config,
+        "4 096 nodes, 512 materials",
+        scenes::materials,
+        false,
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
+        "8 192-node field, culling on",
+        scenes::field,
+        false,
+        |_| {},
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
+        "8 192-node field, culling off",
+        scenes::field,
+        false,
+        |s| s.frustum_culling = false,
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
+        "1 000 static nodes, HDR + ACES",
+        scenes::nodes,
+        false,
+        |s| s.tone_mapping = ToneMapping::Aces,
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
+        "1 000 static nodes, HDR + ACES + bloom",
+        scenes::bloom_nodes,
+        false,
+        |s| s.tone_mapping = ToneMapping::Aces,
+        &mut rows,
+    )?;
+    steady_state(
+        &config,
+        "1 000 static nodes, PBR",
+        scenes::pbr_nodes,
+        false,
+        &mut rows,
+    )?;
+    steady_state(
+        &config,
+        "1 000 static nodes, PBR, 16 point lights",
+        scenes::pbr_lit_nodes,
+        false,
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
+        "1 000 static nodes, PBR, 16 point lights, depth prepass",
+        scenes::pbr_lit_nodes,
+        false,
+        |s| s.depth_prepass = true,
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
+        "1 000 static nodes, PBR, 16 point lights, tiled lighting",
+        scenes::pbr_lit_nodes,
+        false,
+        |s| s.tiled_lighting = true,
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
+        "1 000 static nodes, PBR, 256 point lights, tiled lighting",
+        scenes::pbr_many_lit_nodes,
+        false,
+        |s| s.tiled_lighting = true,
+        &mut rows,
+    )?;
+    steady_state(
+        &config,
+        "1 000 static translucent nodes, PBR, sorted",
+        scenes::pbr_translucent_nodes,
+        false,
+        &mut rows,
+    )?;
+    #[cfg(feature = "experimental-metal")]
+    steady_state_with(
+        &config,
+        "1 000 static translucent nodes, PBR, order-independent transparency",
+        scenes::pbr_translucent_nodes,
+        false,
+        |s| s.order_independent_transparency = true,
+        &mut rows,
+    )?;
+    steady_state(
+        &config,
+        "1 000 static nodes, PBR, ambient occlusion",
+        scenes::pbr_occluded_nodes,
+        false,
+        &mut rows,
+    )?;
+    steady_state(
+        &config,
+        "1 000 static spheres of 9 024 triangles, PBR",
+        scenes::pbr_dense_spheres,
+        false,
+        &mut rows,
+    )?;
+    steady_state(
+        &config,
+        "1 000 static spheres of 9 024 triangles, PBR, 3 levels of detail",
+        scenes::pbr_lod_spheres,
+        false,
+        &mut rows,
+    )?;
+    steady_state(
+        &config,
+        "1 000 static spheres of 9 024 triangles behind a wall, PBR",
+        scenes::pbr_walled_spheres,
+        false,
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
+        "1 000 static spheres of 9 024 triangles behind a wall, PBR, occlusion culling",
+        scenes::pbr_walled_spheres,
+        false,
+        |s| s.occlusion_culling = true,
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
+        "1 000 static nodes, PBR, occlusion culling",
+        scenes::pbr_nodes,
+        false,
+        |s| s.occlusion_culling = true,
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
+        "1 000 static nodes, PBR, 2048 shadow map, 3 cascades",
+        scenes::pbr_nodes,
+        false,
+        |s| s.shadow_map_size = 2048,
+        &mut rows,
+    )?;
+    steady_state_with(
+        &config,
+        "1 000 static nodes, PBR, 6 shadowed local lights (16 layers of 1024)",
+        scenes::pbr_shadowed_lights_nodes,
+        false,
+        |s| s.local_shadow_map_size = 1024,
+        &mut rows,
+    )?;
+    steady_state(
+        &config,
+        "1 000 static nodes, PBR, image-based lighting and skybox",
+        scenes::pbr_sky_nodes,
+        false,
+        &mut rows,
+    )?;
+    let gpu_timed = rows
+        .iter()
+        .any(|row| row.name.starts_with("Main pass GPU time"));
     eprintln!("[benchmark] uploads…");
     uploads(&config, &mut rows)?;
     eprintln!("[benchmark] resize…");
@@ -620,6 +833,15 @@ fn run() -> Result<(), ExampleError> {
     let _ = writeln!(md, "| Resolution | {} |", config.size);
     let _ = writeln!(md, "| MSAA sample count | {samples_in_use} |");
     let _ = writeln!(md, "| Build profile | {profile} |");
+    let _ = writeln!(
+        md,
+        "| GPU timestamps | {} |",
+        if gpu_timed {
+            "available"
+        } else {
+            "unavailable (no `TIMESTAMP_QUERY`): no GPU time rows"
+        }
+    );
     let _ = writeln!(
         md,
         "| Sampling | median of {} samples after {} warm-up frames ({} for cold-start rows) |\n",

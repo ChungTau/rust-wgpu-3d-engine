@@ -57,10 +57,13 @@ pub(super) struct MaterialGpu {
     pub(super) group1: wgpu::BindGroup,
     pub(super) group2: Group2Bind,
     pub(super) group2_key: Group2Key,
-    /// `(mesh layout, target, pipeline index or failure)`, valid for
-    /// `pipelines_epoch`.
-    pub(super) pipelines: Vec<(u32, TargetKey, Option<u32>)>,
+    /// `(mesh layout, target, depth only, pipeline index or failure)`,
+    /// valid for `pipelines_epoch`.
+    pub(super) pipelines: Vec<(u32, TargetKey, bool, Option<u32>)>,
     pub(super) pipelines_epoch: u64,
+    /// Whether the depth prepass may draw this material (see
+    /// `prepass_eligible`).
+    pub(super) prepass: bool,
 }
 
 pub(super) struct MaterialMirror {

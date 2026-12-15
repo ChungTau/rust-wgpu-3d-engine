@@ -246,6 +246,560 @@ Three changes on the same branch:
   - a look at blended colours on the device with the sRGB drawable;
   - a drawable that stays unavailable on the device (`drawable_unavailable` true);
   - lock/unlock with the power button;
+
+### GPU timing (branch `feat/gpu-timing`, not released)
+
+GPU time of the main pass from timestamp queries (`GpuConfig::timestamp_queries`, `EngineConfig::gpu_timing`, `RenderStats::gpu_main_pass_time`, `Renderer::write_main_pass_timestamps`), and a fourth benchmark scene.
+
+- **Metal end timestamps:** a first version resolved the queries in the frame's own command buffer, right after the main pass. On the M5 Pro every resolved end timestamp then held the previous frame's value (the first frame's was 0), so the readings were negative or rejected. The engine now resolves a frame's queries only once that frame has completed (`Queue::on_submitted_work_done`), in a later frame's submit. The GPU test `gpu_timing.rs` checks that readings arrive, are positive and below one second, start again after device recovery, and that the renderer writes into the caller's queries only for the frame that asked.
+- **Source rules:** buffer mapping and the completion callback stay in engine-render files allowed to use them (`timing.rs` joins `engine.rs`, `offscreen.rs`, `context.rs` and `upload.rs`). The renderer only adds timestamp writes to its render pass. The Apple host does not request `TIMESTAMP_QUERY`, and its source scans (which ban `map_async` and `on_submitted_work_done` everywhere) pass unchanged.
+- **Checks:** `cargo fmt --check`; `cargo clippy --workspace --all-targets -- -D warnings` (and the examples with `gltf`); rustdoc with `-D warnings`; `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 484 tests, 0 failures, on Rust 1.98.1 and on 1.87.0. The `experimental-metal` off checks of the previous entry were repeated: `engine-render` 122 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the `engine-ios` and `engine-ffi` runs also on 1.87.0), with clippy, rustdoc and 1.87.0 `check --all-targets`. `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed; `cargo deny check` passed; `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator (iOS 27.2) passed 20 tests, 0 failures each. The demo, built for that simulator, passed its self-test (14 steps; `commitsOutsideSections`, `unseen`, `missingReason` and `buffersErrored` all 0).
+- **Measurements:** the benchmark ran twice in full on the M5 Pro (macOS 27.3, release, 1920x1080, MSAA 4, 200 samples after 30 warm-up frames); the results are in [performance.md](performance.md#gpu-time-of-the-main-pass). Main-pass medians agreed within 0.01 ms between the runs.
+- **Physical iPhone:** run later with the branches on top of it; see [Metallic-roughness PBR](#metallic-roughness-pbr-branch-featpbr-on-top-of-feathdr-tonemap-not-released).
+- **Not run:** a headless benchmark run on the device; GPU timing on iOS (the Apple host does not request timestamp queries); GPU timing on Vulkan, DirectX 12 or other GPUs; the cost of timing itself, measured against runs without it; GitHub Actions.
+
+### Frustum culling (branch `feat/frustum-culling`, on top of `feat/gpu-timing`, not released)
+
+Nodes drawn with a built-in shader, not instanced and with a static mesh are culled against the camera's frustum (`RenderSettings::frustum_culling`, `Node::cull`, `RenderStats::nodes_culled`, `engine_core::Frustum`); blended nodes sort by the centre of their bounds.
+
+- **Tests:** unit tests of `Frustum` (points, boxes, spheres; perspective, orthographic and an infinite far plane). The GPU test `gpu_culling.rs` renders a 625-node grid around and behind the camera with culling on and off: 430 nodes were culled, triangles fell from 7 500 to 2 340, and the two images were byte-identical. It also checks which nodes are culled at the edges of the view, that custom-shader, `cull`-off, instanced and dynamic-mesh nodes are drawn, and that two blended quads draw in the order of their bounds' centres. That last test was run once against the former origin-based sort and failed there, as intended. An existing test (`gpu_programmable.rs`) placed its control quad at the default camera's position, outside the view; it now stands in front of the camera.
+- **Checks:** `cargo fmt --check`; clippy with `-D warnings` (workspace, examples with `gltf`); rustdoc with `-D warnings`; `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 493 tests, 0 failures, on Rust 1.98.1 and on 1.87.0. The `experimental-metal` off checks were repeated: `engine-render` 126 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0), with clippy, rustdoc and 1.87.0 `check --all-targets`. `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed. `cargo deny check` failed once to fetch the advisory database (a TLS error) and passed on the next run. `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator (iOS 27.2) passed 20 tests, 0 failures each. The demo, which now culls with the default settings, built for that simulator and passed its self-test (14 steps; `commitsOutsideSections`, `unseen`, `missingReason` and `buffersErrored` all 0).
+- **Measurements:** two full benchmark runs on the M5 Pro; the field scene's results are in [performance.md](performance.md#frustum-culling).
+- **Physical iPhone:** run later with the branches on top of it; see [Metallic-roughness PBR](#metallic-roughness-pbr-branch-featpbr-on-top-of-feathdr-tonemap-not-released). The iOS host culls with the default settings.
+- **Not run:** culling of scenes with custom shaders, instances or dynamic meshes (by design not culled); GitHub Actions.
+
+### HDR and tone mapping (branch `feat/hdr-tonemap`, on top of `feat/frustum-culling`, not released)
+
+`RenderSettings::tone_mapping` renders the main pass into an `Rgba16Float` scene colour and maps it into the output with a built-in pass (`Clamp`, `Reinhard`, `Aces`, `Neutral`); `Scene::exposure` scales it. Off by default.
+
+- **Tests:** unit tests validate the pass's WGSL (and check it for module-scope `var<private>`), the size of its parameter block, the operator numbering and the scene's exposure revision rules. The GPU test `gpu_tone_mapping.rs` checks that the clamp mapping reproduces direct rendering on `Rgba8UnormSrgb` and `Rgba8Unorm` outputs within 1 step; that every curve, at exposure 1.5, matches a CPU reference of the same curve within 2 steps on both outputs; that a colour of (4, 2, 1) clips to white without tone mapping and keeps its ordering with Reinhard; that hooks see the `Rgba16Float` scene colour with MSAA on, while hooks with their own intermediate format keep it; and that the pass is rebuilt after `recover_device`. The curve test was run once with a wrong ACES constant and failed, as intended.
+- **Checks:** `cargo fmt --check`; clippy with `-D warnings` (workspace, examples with `gltf`); rustdoc with `-D warnings`; `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 501 tests, 0 failures, on Rust 1.98.1 and on 1.87.0. With `experimental-metal` off: `engine-render` 134 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0), with clippy, rustdoc and 1.87.0 `check --all-targets`. `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed; `cargo deny check` passed. `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator (iOS 27.2) passed 20 tests, 0 failures each. The demo (which does not tone map: the C ABI does not expose it yet) built for that simulator and passed its self-test (14 steps; `commitsOutsideSections`, `unseen`, `missingReason` and `buffersErrored` all 0).
+- **Measurements:** two full benchmark runs on the M5 Pro; see [performance.md](performance.md#hdr-and-tone-mapping).
+- **Physical iPhone:** run later with the branches on top of it; see [Metallic-roughness PBR](#metallic-roughness-pbr-branch-featpbr-on-top-of-feathdr-tonemap-not-released).
+- **Not run:** tone mapping on iOS at all (not reachable through the C ABI or Swift); HDR or wide-gamut display output (the pass writes SDR outputs only); GitHub Actions.
+
+### Metallic-roughness PBR (branch `feat/pbr`, on top of `feat/hdr-tonemap`, not released)
+
+The built-in shader `ShaderHandle::PBR`, `PbrMaterial`, and glTF material mapping (factors, metallic-roughness, normal and occlusion textures, emission, tangents). `Material::from_desc` returns a PBR material.
+
+- **Tests:** the GPU test `gpu_pbr.rs` checks dielectric and metal shading at roughness 0.05 to 1 against a CPU reference of the same model within 2 steps; that a fully rough dielectric matches the Lambert shader within 6 steps; that the metallic-roughness texture gives the same result as the equivalent factors; that a normal map tilts the normal as expected, under a light off both quad axes, with mesh tangents and with the derivative frame; that occlusion darkens only ambient light; that emission adds; and that PBR nodes are frustum culled. Three mutations (the specular scale, the derivative frame's orientation and the bitangent sign) each made a test fail; the derivative-frame bug was found this way and fixed. Unit tests check the WGSL and Rust layouts of `PbrParams`, the shared interface block, the material builder and the glTF mapping (linear decoding of data textures, an image used as colour and data, tangents read and computed).
+- **Checks:** `cargo fmt --check`; clippy with `-D warnings` (workspace, examples with `gltf`); rustdoc with `-D warnings`; `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 511 tests, 0 failures, on Rust 1.98.1 and on 1.87.0. With `experimental-metal` off: `engine-render` 143 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures. `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed; `cargo deny check` passed. `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test (14 steps; safety counters 0). The demo does not use PBR: the C ABI does not expose it yet.
+- **Measurements:** the benchmark has a "1 000 static nodes, PBR" row. It was run twice, but both runs overlapped other builds on the same machine (the second slowed every row, the unchanged ones too), so no numbers are recorded; measure on a quiet machine.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1; the demo at this commit, so with GPU timing, frustum culling and HDR underneath): the self-test passed (14 steps, 10.5 s, `errorsQueued` 0; `commitsOutsideSections`, `unseen`, `missingReason`, `buffersErrored`, `commitsAfterClose` and `createdAfterClose` all 0). A continuous run of about 68 s presented about 120 frames per second, with one background/foreground cycle (another app brought to the front for 10 s): the surface closed on resign and reopened, one frame was dropped across the cycle, and every safety counter stayed 0. This shows the branches break nothing on the device; it does not exercise GPU timing, tone mapping or PBR there, which the iOS host does not use.
+- **Not run:** PBR on iOS at all; a glTF sample model with real normal maps viewed by eye; GitHub Actions.
+
+### Point and spot lights (branch `feat/multi-lights`, on top of `feat/pbr`, not released)
+
+`engine_core::LocalLight` (point and spot, range window), `Scene::add_light` and friends, and up to 16 local lights per frame in the standard and PBR shaders, appended to `FrameGlobals`.
+
+- **Tests:** the GPU test `gpu_lights.rs` compares every other pixel of a quad lit by two point lights (one ranged) and, separately, by one spot light against a CPU reference (`LocalLight::radiance_at` and Lambert) within 2 steps; checks that the PBR shader shades a point light at distance 2 with intensity 4 like a directional light of intensity 1 at the point straight under it; that with 21 lights in front of the quad and 3 ranged lights behind the camera, 16 are used, 5 are counted as dropped, and the frame matches a reference of the 16 nearest; and that a custom shader declaring the 288-byte frame block of earlier versions still validates and renders. Four mutations (the cone's square, the range window's exponent, the distance clamp and the selection order) each made a test fail. Unit tests cover the falloff, window and cone on the CPU, the record layout, the WGSL/Rust `FrameGlobals` layout, the scene's light revision rules and the light selection (nearest kept, ranged lights culled, non-finite lights ignored).
+- **Checks:** `cargo fmt --check`; clippy with `-D warnings` (workspace, examples with `gltf`); rustdoc with `-D warnings`; `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 521 tests, 0 failures, on Rust 1.98.1 and on 1.87.0 (527 with `--all-features`). With `experimental-metal` off: `engine-render` 151 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0). `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed; `cargo deny check` passed. `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test (safety counters 0); it adds no local lights.
+- **Measurements:** the benchmark has a "1 000 static nodes, PBR, 16 point lights" row. The run overlapped other builds on the same machine (medians far above their minimums), so no numbers are recorded; measure on a quiet machine.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1): the demo at this commit passed its self-test (14 steps, 10.5 s, `errorsQueued` 0; `commitsOutsideSections`, `unseen`, `missingReason`, `buffersErrored`, `commitsAfterClose` and `createdAfterClose` all 0), so the larger frame block works on the device's Metal driver.
+- **Not run:** local lights on iOS at all (the C ABI does not expose them yet); a continuous or background/foreground run of this commit on the device; scenes with many more lights than 16 (there is no clustering); GitHub Actions.
+
+### Directional shadows (branch `feat/shadows`, on top of `feat/multi-lights`, not released)
+
+A single shadow map for the directional light (`RenderSettings::shadow_map_size`, `ShadowSettings`, `Node::cast_shadows`), rendered depth-only before the main pass and filtered 3×3 in the standard and PBR shaders and in the prelude's `directional_shadow`, bound at `@group(3)`.
+
+- **Tests:** the GPU test `gpu_shadows.rs` renders a ground plane under a cube with the light at 45° and checks, for every pixel the camera sees away from the edges, that the ground is shadowed (ambient only, within 2 steps) exactly where a ray towards the light meets the cube and lit (ambient + N·L) elsewhere; that a plane without occluders keeps its unshadowed value within 1 step at 45° and at a grazing 80° (no acne); that shadows are off by default; that a cube outside the camera's view, culled from the main pass, still casts; that `cast_shadows = false` and blended materials leave no shadow; that a 256 map gives a monotonic penumbra with intermediate values; that a custom prelude shader reads 0 in the shadow and 1 in the light; that PBR materials receive shadows; that an instanced node casts every instance after another caster's records; and that shadows survive device recovery and changes of the map size, including off. Three mutations (zero biases, no shadow term in the standard shader, shadow instances always starting at 0) each made tests fail. Unit tests cover the fit (the view up to the distance is inside the map, casters towards the light are inside, far points are not) and the texel snapping.
+- **Checks:** `cargo fmt --check`; clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds); rustdoc with `-D warnings`; `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 532 tests, 0 failures, on Rust 1.98.1 and on 1.87.0. With `experimental-metal` off: `engine-render` 162 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures. `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed; `cargo deny check` passed. `Cargo.lock` and the C header are unchanged. The instanced-caster test was added after this run; with it the workspace has 533 tests, 0 failures (Rust 1.98.1), and clippy is clean.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test (safety counters 0).
+- **Measurements:** the benchmark has a "1 000 static nodes, PBR, 2048 shadow map" row. The machine was not idle during the run, so no numbers are recorded; measure on a quiet machine.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1): the demo at this commit passed its self-test (14 steps, 10.8 s, `errorsQueued` 0; `commitsOutsideSections`, `unseen`, `missingReason`, `buffersErrored`, `commitsAfterClose`, `createdAfterClose`, `handlerFailures` and `handlersAfterLetGo` all 0). A continuous run of about 53 s presented a median of 120 frames per second, with one background/foreground cycle that closed and reopened the surface; one frame was dropped and every safety counter stayed 0. The demo keeps shadows off (the C ABI does not expose them yet), so this covers the `@group(3)` placeholder bound in every Metal pipeline and the larger frame block on the device's Metal driver, not the shadow pass, which is covered on macOS Metal (Apple M5 Pro).
+- **Not run:** shadows on iOS (not exposed through the C ABI); cascades (not implemented); large scenes with many casters; GitHub Actions.
+
+### Cascaded shadow maps (branch `feat/shadow-cascades`, on top of `feat/shadows`, not released)
+
+The shadow map becomes a 2D array with one layer per cascade (`ShadowSettings::cascades`, 1 to 4, default 3; `split_lambda`; `cascade_blend`). Each layer is fitted around its slice of the view, padded by two texels and snapped to whole texels. The prelude picks the cascade by view depth and blends into the next near its end.
+
+- **Tests:** two new GPU tests in `gpu_shadows.rs` use a perspective camera:
+  - A 0.25-wide bar 5 units from the camera, with shadows out to 200 units: with four cascades its shadow is fully dark, and with one 512 map it is washed out (more than 20 steps lighter).
+  - A strip shadow running from near the camera out past a 50-unit distance: it stays shadowed (within 3 steps) at every depth up to 48 units, across all cascade boundaries, and is lit beyond 52 units; the ground beside it stays lit at every depth.
+
+  The ten earlier tests now run with the default three cascades and pass.
+
+  Unit tests cover:
+  - the split depths (even, geometric, mixed, orthographic from 0);
+  - each cascade holding its whole slice and the casters towards the light;
+  - the blend band before each cascade lying inside it, on a thin orthographic view where only fitting from the band's start achieves that;
+  - per-cascade snapping;
+  - the unused cascades;
+  - the settings validation.
+
+  Four mutations each made tests fail:
+  - the shader always using the last cascade;
+  - no blend-band extension;
+  - every layer drawn with the first cascade's matrix;
+  - the earlier instance-offset mutation, which still fails.
+- **Checks:** `cargo fmt --check`; clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds); rustdoc with `-D warnings`; `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 538 tests, 0 failures, on Rust 1.98.1 and on 1.87.0. With `experimental-metal` off: `engine-render` 168 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0). `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed; `cargo deny check` passed. `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test (safety counters 0).
+- **Measurements:** the benchmark row is now "1 000 static nodes, PBR, 2048 shadow map, 3 cascades". The machine was not idle during the run, so no numbers are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.7 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 53 s presented a median of 120 frames per second, with one background/foreground cycle. Both closed and reopened the surface; one frame was dropped, and every counter stayed 0.
+  - As before, shadows are off in the demo. This run covers the array-texture placeholder at `@group(3)` and the 1 392-byte frame block on the device, not the cascades themselves.
+- **Not run:** shadows on iOS (not exposed through the C ABI); very large scenes with many casters per cascade; GitHub Actions.
+
+### Image-based lighting and skybox (branch `feat/skybox-ibl`, on top of `feat/shadow-cascades`, not released)
+
+`Scene::set_environment` takes an equirectangular texture or a sky gradient. When it changes, the next frame bakes it into an `Rgba16Float` environment cube (the skybox), a GGX-prefiltered specular cube and nine spherical-harmonic coefficients. A split-sum BRDF table completes the specular term. The standard shader adds the diffuse light; the PBR shader adds diffuse and specular.
+
+- **Tests:**
+  - `engine-core` unit tests cover:
+    - the half-float conversion, with a round trip of all 65 536 values;
+    - float images and their linear reads;
+    - the equirectangular mapping;
+    - the gradient;
+    - spherical harmonics of uniform light, and of a hemisphere against the analytic result;
+    - the split-sum BRDF against a brute-force hemisphere integral.
+
+    A render unit test covers float mipmaps averaged in linear space, and a scene test covers environment validation.
+  - 15 GPU tests in `gpu_environment.rs`:
+    - Lambert and PBR surfaces under a uniform environment match the CPU references: four PBR cases, dielectric and metal, within 3 steps.
+    - The skybox matches `SkyGradient::radiance` with 4× MSAA and an intensity of 0.5.
+    - An HDR equirectangular image (values of 4, intensity 0.25) appears along all six axes as `equirect_direction` documents.
+    - Surfaces facing up and down get the CPU spherical-harmonic irradiance.
+    - A tilted mirror reflects the sky 45° above the horizon.
+    - Reflections grow redder (blurrier) with roughness.
+    - Opaque and blended draws cover the sky, with and without a depth buffer.
+    - With `skybox` off, the clear colour stays.
+    - Custom shaders read the environment.
+    - Baking happens only on changes to the source, its pixels or `cube_size`.
+    - Device recovery gives identical pixels.
+    - Removing the source texture removes the light.
+    - `Renderer::encode` bakes into its single command buffer and bakes again after `Renderer::frame_dropped`.
+
+  Twelve mutations each made tests fail:
+  - spherical-harmonic x and y swapped;
+  - no specular radiance;
+  - the +X and −X cube faces swapped;
+  - prefiltering ignoring roughness;
+  - the BRDF table ignored;
+  - texture revisions not checked;
+  - the sky ignoring intensity;
+  - no sky;
+  - the sky drawn after the scene;
+  - the standard shader ignoring the environment;
+  - `frame_dropped` doing nothing;
+  - the bake in a separate command buffer.
+
+  The last two were real defects found while writing these tests, and are fixed.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 564 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 185 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test (safety counters 0).
+- **Measurements:** a new benchmark row is "1 000 static nodes, PBR, image-based lighting and skybox". It was run only as a short smoke test on a loaded machine, so no numbers are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.7 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 65 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - The environment is not exposed through the C ABI, so the demo has none. This run covers the placeholder cube, table and sampler at `@group(3)` and the 1 552-byte frame block on the device, not the bake or the skybox.
+- **Not run:** image-based lighting on iOS (not exposed through the C ABI); equirectangular images larger than 128 × 64 in tests; GitHub Actions.
+
+### Bloom (branch `feat/bloom`, on top of `feat/skybox-ibl`, not released)
+
+`Scene::set_bloom` adds a glow before tone mapping. The part of the HDR scene colour above a threshold is filtered into a chain of half-resolution levels: a 13-tap downsample, Karis-weighted on the first level, then a summing tent upsample. The tone-mapping pass adds `intensity` × the result divided by the level count.
+
+- **Tests:** 9 GPU tests in `gpu_bloom.rs`, plus unit tests of the shader and the level count:
+  - Bloom is off by default, is ignored without tone mapping and turns on when tone mapping does.
+  - On a uniform field, the output gains exactly intensity × the excess, within 2 steps at the centre and at both corners. Four cases: hard threshold, hue kept, exposure applied first, the soft knee.
+  - The glow around a bright spot is symmetric left, right and down (within 2 steps) and fades with distance. Without bloom those pixels are black, and turning bloom on after frames without it brings the glow in.
+  - A larger radius makes the glow dimmer next to the spot and brighter far from it.
+  - Nothing below the threshold glows.
+  - The same light in one pixel glows less than spread over 4 × 4 (the Karis weights); without them both measured about the same (192 and 185).
+  - The chain follows the target size (4, 4, 7 and 1 levels), works with 4× MSAA and gives identical pixels after device recovery.
+  - Invalid settings are refused.
+
+  Ten mutations each made tests fail:
+  - no threshold;
+  - no exposure in the first level;
+  - no Karis weights;
+  - no division by the level count;
+  - an upsample that replaces instead of adding;
+  - the radius ignored;
+  - a linear knee;
+  - the downsample taps collapsed;
+  - the tone-mapping bind group not keyed on the chain;
+  - no upsample.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 575 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 196 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test (safety counters 0).
+- **Measurements:** a new benchmark row is "1 000 static nodes, HDR + ACES + bloom". It was run only as a short smoke test on a loaded machine, so no numbers are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.5 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 64 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - The demo does not tone-map, and bloom is not exposed through the C ABI, so this run does not exercise bloom on the device.
+- **Not run:** bloom on iOS; GitHub Actions.
+
+### Point and spot light shadows (branch `feat/local-shadows`, on top of `feat/bloom`, not released)
+
+Local lights with `LocalLight::shadows` cast when `RenderSettings::local_shadow_map_size` is not 0. Their layers come from one `Depth32Float` array of at most 16 layers: one per spot light up to 60°, and six cube faces per point light or wider spot. The standard and PBR shaders apply a 3×3 percentage-closer filter per light.
+
+- **Tests:** 12 GPU tests in `gpu_local_shadows.rs` and 5 unit tests of the layer planner:
+  - Four cubes around a point light shadow the ground behind them on every side (the ±X and ±Z faces), as a ray towards the light says. Beside and in front of them the ground keeps its analytic unshadowed colour, within 2 steps.
+  - A cube above a point light and one below it (the +Y and −Y faces, read through the prelude's lookup in a custom shader) shadow exactly the expected square.
+  - Ground without occluders, under a low point light, an offset point light and a tilted spot light, matches the same frame without shadows within 1 step on every pixel, including the seams between cube faces (no acne).
+  - A spot light's occluder shadows inside the cone, with one layer.
+  - A light and its occluder both outside the camera's view still shadow the visible ground.
+  - Shadows need both the renderer setting and the light's flag, and both are off by default.
+  - The layer budget keeps the nearest lights (6 + 1 + 6 = 13 layers, the next point light left out). The planner fills exactly 16 layers and skips lights that do not fit for later ones that do. Every direction lands inside its cube face with two texels to spare for the filter.
+  - The scene's depth bias moves the lookup (100 texels detach a contact shadow), and without biases the open ground shadows itself.
+  - PBR materials receive the shadows.
+  - Directional and local shadows work in the same frame, with different casters in each map.
+  - Device recovery gives identical pixels. Map size changes (256, 0, 1024, 64) take effect while the occluder moves, so a stale map would show.
+
+  Fifteen mutations each made tests fail:
+  - the lookup always lit;
+  - the ±X faces swapped;
+  - the ±Y and ±Z faces swapped;
+  - no normal bias;
+  - no depth bias;
+  - a wider filter step;
+  - the standard shader without shadows;
+  - the PBR shader without shadows;
+  - no field-of-view padding;
+  - the budget off by one;
+  - the budget stopping at the first light that does not fit;
+  - wide spot lights with one layer;
+  - the local casters' instances read from the directional casters' offset;
+  - the `@group(3)` cache not keyed on the local map;
+  - a short far plane.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 592 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 213 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test (safety counters 0).
+- **Measurements:** a new benchmark row is "1 000 static nodes, PBR, 6 shadowed local lights (16 layers of 1024)". It ran in the verification run on a machine shared with other work, so no numbers are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.9 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 63 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - Local lights are not exposed through the C ABI. This run covers the placeholder at `@group(3)` binding 5 and the 2 848-byte frame block on the device, not local shadows themselves.
+- **Not run:** local light shadows on iOS (not exposed through the C ABI); GitHub Actions.
+
+### Depth prepass and ambient occlusion (branch `feat/depth-prepass-ssao`, on top of `feat/local-shadows`, not released)
+
+`RenderSettings::depth_prepass` draws the depth of eligible opaque nodes before the main pass, which loads it. `Scene::set_ambient_occlusion` turns the prepass on, estimates screen-space occlusion from its depth (16 samples, then a depth-aware 4×4 blur) and lets the standard and PBR shaders darken ambient and environment light with it.
+
+- **Tests:** 4 GPU tests in `gpu_depth_prepass.rs`, 13 in `gpu_ambient_occlusion.rs`, a timing test in `gpu_timing.rs` and unit tests of the setting, the shaders and the frame block:
+  - With 1 and 4 samples, a scene of overlapping lit, PBR and unlit nodes renders to identical pixels with and without the prepass. The scene also holds a blended material with depth writes requested, a cut-out, a non-writing, a `<`-compared and a custom-shader material, none of which may take part. Exactly the 4 eligible draws are in the prepass.
+  - The prepass needs the setting and a depth buffer. Materials leave it when they gain a cutoff or blending and return without them. Toggling it and device recovery keep the pixels identical.
+  - GPU timing still measures with the prepass.
+  - Ambient occlusion darkens the floor at a cube's base by at least 8%, while open floor and the cube's top keep their pixels. This holds with 1 and 4 samples, perspective and orthographic cameras, and the standard and PBR shaders.
+  - A flat floor (also seen far away at a grazing angle) and the cube's convex top edges are unchanged.
+  - Direct light is not occluded. Intensity 0 and no depth buffer run no passes.
+  - Occlusion runs the prepass without the setting.
+  - A surface in front of a crease, whether left out of the prepass or in it, is not darkened by the crease, at its edges either.
+  - A large bias removes the occlusion of a shallow valley that bias 0 shows.
+  - Custom shaders read the result through `screen_ambient_occlusion`.
+  - Size changes and device recovery work.
+
+  Mutations that made tests fail:
+  - prepass eligibility without the blending, cutoff, depth-compare, depth-write or built-in-shader condition;
+  - no depth-buffer check;
+  - batches losing their prepass pipeline;
+  - the standard or PBR shader without occlusion;
+  - occlusion applied to direct light;
+  - no depth match in the shader;
+  - no radius limit;
+  - no bias;
+  - a reversed normal;
+  - the orthographic flag lost;
+  - a blur that ignores depth;
+  - a stale depth bind group;
+  - the `@group(3)` cache not keyed on the occlusion map;
+  - the frame flag never set.
+
+  Survivors with no visible effect in these scenes:
+  - the main pass clearing depth instead of loading it (it redraws every surface, so only GPU time shows it);
+  - skipping pixels without a surface;
+  - ignoring samples outside the image;
+  - always taking the forward neighbour for the normal (it matters only at silhouettes, which these scenes do not stress).
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 612 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 233 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test.
+- **Measurements:** two new benchmark rows are "1 000 static nodes, PBR, 16 point lights, depth prepass" and "1 000 static nodes, PBR, ambient occlusion". They ran in the verification run on a machine shared with other work, so no numbers are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.6 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 65 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - Neither feature is exposed through the C ABI. This run covers the built-in shaders with `@invariant` positions and the placeholder at `@group(3)` binding 6 on the device, not the prepass or the occlusion themselves.
+- **Not run:**
+  - the depth prepass and ambient occlusion on iOS (not exposed through the C ABI);
+  - a look at the occlusion at a phone's resolution;
+  - GitHub Actions.
+
+### Levels of detail (branch `feat/lod`, on top of `feat/depth-prepass-ssao`, not released)
+
+`Node::lod` gives a node coarser meshes from camera distances on, and an optional cull distance. Each frame the renderer picks every such node's level from its distance to the centre of its bounds, divided by `Scene::lod_bias`, with a hysteresis band on the way back. The main pass, frustum culling and both shadow passes use that level.
+
+- **Tests:** 9 GPU tests in `gpu_lod.rs` and 3 unit tests of the selection rule. Spheres with different triangle counts show which level was drawn.
+  - A camera moving out and back in passes through every level and the cull distance, and keeps a level inside the hysteresis band.
+  - The bias divides the distance both ways.
+  - The distance is measured to the bounds' centre, not the node's origin.
+  - Nodes without levels always draw their own mesh.
+  - Instances switch together.
+  - A new node in a reused slot, and levels removed and given back, start without the previous level.
+  - A removed level mesh skips the node while the other levels still draw.
+  - Frustum culling uses the level's bounds.
+  - A cube's directional shadow shrinks with its smaller level and disappears with the cull distance.
+
+  Mutations that made tests fail:
+  - shadow casters using the node's own mesh and ignoring the cull distance;
+  - frustum culling with the own mesh's bounds;
+  - no hysteresis;
+  - the previous level kept across a slot's reuse;
+  - no bias;
+  - the distance measured to the origin;
+  - no `nodes_lod_reduced` count;
+  - no selection;
+  - a stale level kept for a node whose levels were removed.
+
+  No mutation survived.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 624 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 245 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test.
+- **Measurements:** two new benchmark rows are "1 000 static spheres of 9 024 triangles, PBR" and the same "with 3 levels of detail". They ran in the verification run on a machine shared with other work, so no numbers are recorded. (The run showed the labels' triangle count was wrong; it was corrected afterwards.)
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.9 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 65 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - Levels of detail are not exposed through the C ABI. This run shows the renderer change does not disturb the iOS host; it does not exercise levels of detail.
+- **Not run:**
+  - levels of detail on iOS (not exposed through the C ABI);
+  - GitHub Actions.
+
+### GPU occlusion culling (branch `feat/hiz-gpu-driven`, on top of `feat/lod`, not released)
+
+`RenderSettings::occlusion_culling` turns the depth prepass on and culls its eligible instances on the GPU in two phases:
+- a compute pass compacts last frame's visible instances for indirect prepass draws;
+- a depth pyramid is built from their depth;
+- a second compute pass tests every instance against the view and the pyramid, feeding the main pass's indirect draws and adding newly visible instances to the depth first.
+
+- **Tests:** 16 GPU tests in `gpu_occlusion_culling.rs` and a unit test of the shaders. Every frame of every test is compared pixel for pixel with the same frame rendered without culling, and the GPU counters are read back.
+  - Behind a wall, 25 of 30 instances are culled, with 1 and 4 samples, in perspective and orthographic views. The first frame draws everything in its first phase; later frames draw only the 5 visible instances.
+  - When the wall moves away, the 25 cubes are drawn in the same frame by the second phase; when it returns, they are culled from the next frame on.
+  - Objects visible only through gaps are found:
+    - a slit opened at a new place every other frame, about a pixel wide, at 67 × 45 with 1 and 4 samples;
+    - a fence of slats with one-pixel gaps in front of 60 small cubes;
+    - pixel-exact probes beside occluders, in the pixels where pyramid ranges rounded down would map to the wrong texel.
+  - Objects crossing the camera's plane, including a long box whose corners in front of the camera are all far away, are drawn.
+  - Instances of an instanced node are culled one by one.
+  - Blended, opted-out, dynamic-mesh and custom-shader nodes are not tested.
+  - Batches that are not culled keep their own instance records between culled ones, in both passes.
+  - Ambient occlusion sees the depth of both prepass phases.
+  - Adding and removing nodes restarts the history; resizes and device recovery work; the setting and a depth buffer are needed.
+
+  Mutations that made tests fail:
+  - the screen rectangle's y not flipped;
+  - a looser depth test;
+  - no guard for corners behind the camera;
+  - a pyramid level too fine for a 2 × 2 read;
+  - the pyramid from sample 0 only;
+  - a wrong frustum plane;
+  - no second-phase list;
+  - the history never updated;
+  - a batch layout change ignored;
+  - the scene's instance buffer not re-bound after a culled batch, in the prepass and in the main pass;
+  - the main pass reading the wrong part of the compacted buffer;
+  - the second prepass phase clearing the depth;
+  - culling nodes with `Node::cull` off;
+  - culling nodes with dynamic meshes.
+
+  Three mutations survived each on its own: dropping the pixel margin on either side of the screen rectangle, and rounding the pyramid's texel ranges down. Each is covered by the other: the margin absorbs a range rounded down, and the rounded-up ranges cover a rectangle without margin. Dropping the margins and rounding down together made the pixel-exact probe test fail.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 641 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 262 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework exports 62 `_w3d_` symbols in each of its three slices, with no local home-path strings. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test.
+- **Measurements:** three new benchmark rows:
+  - "1 000 static spheres of 9 024 triangles behind a wall, PBR";
+  - the same with occlusion culling;
+  - "1 000 static nodes, PBR, occlusion culling".
+
+  They ran in the verification run on a machine shared with other work, so no numbers are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.4 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 65 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - Occlusion culling is not exposed through the C ABI. This run shows the change (the instance buffer's storage usage) does not disturb the iOS host; it does not run the culling passes on the phone.
+- **Not run:**
+  - occlusion culling on iOS (not exposed through the C ABI), so the compute and indirect paths have run on the Mac's GPU only;
+  - bindless materials and multi-draw indirect (not implemented);
+  - GitHub Actions.
+
+### Tiled lighting (branch `feat/metal-oit-tile-lights`, on top of `feat/hiz-gpu-driven`, not released)
+
+`RenderSettings::tiled_lighting` shades with up to 256 local lights. After the depth prepass, a compute pass lists per 16 × 16 pixel tile the lights that reach the tile between its nearest and farthest prepass depth, and those that reach it at any depth; the built-in lit shaders loop over the list that fits the fragment.
+
+- **Tests:** 5 GPU tests in `gpu_tiled_lighting.rs` and a unit test of the shaders.
+  - With 11 lights (ranged and unbounded points, spots, two shadowed lights, Lambert and PBR surfaces, a blended pane lit by a light that reaches nothing else), every frame matches the forward loop pixel for pixel:
+    - in perspective and orthographic views, with 1 and 4 samples;
+    - after a resize to 67 × 45 in the same frame as a light moves, after device recovery, after lights are moved and removed.
+  - 48 lights in three strips of 16 are all shaded: each strip matches the forward loop's frame with only its 16 lights, pixel for pixel, with 1 and 4 samples.
+  - A custom shader reads the tiles through the prelude interface: the tile under a light on a wall lists it at both depths; tiles in front of a light that stops short of the wall, or behind one beyond the wall, list it only at any depth; other tiles list only the unbounded light. Tile depth ranges include samples that only the fourth sample of a pixel covers.
+  - The setting is ignored without a depth buffer, and nothing is tiled when it is off.
+
+  Mutations that made tests fail:
+  - every fragment using the tile's bounded list;
+  - one word of light bits only, or the wrong word;
+  - a wrong near bound, or no far bound;
+  - flipped tile planes;
+  - the depth range from sample 0 only;
+  - unbounded lights culled;
+  - the light count capped at 16;
+  - `@group(3)` not re-created for a new tile texture.
+
+  Four survived and change no pixel:
+  - every fragment using the whole-tile list (less culling only);
+  - no rounding margin on the light spheres;
+  - partial tiles not clamped to the target (their planes reach past its edge);
+  - no guard on the shadow index of lights past the 16th (out-of-range uniform reads are clamped, and those lights have no shadows).
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 647 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 268 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework built. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test.
+- **Measurements:** two new benchmark rows: "1 000 static nodes, PBR, 16 point lights, tiled lighting" and "1 000 static nodes, PBR, 256 point lights, tiled lighting". They ran in the verification run on a machine shared with other work, so no numbers are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 11.0 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 65 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - The demo's built-in shaders run the new light loop (without tiles), so this run covers the changed shaders on the phone.
+  - Tiled lighting is not exposed through the C ABI and did not run there.
+- **Not run:**
+  - tiled lighting on iOS;
+  - Metal tile shaders: the tiles come from a compute pass, which wgpu can record, rather than from a tile shader inside the main pass, which it cannot;
+  - GitHub Actions.
+
+### Order-independent transparency (branch `feat/metal-oit-tile-lights`, after tiled lighting, not released)
+
+`RenderSettings::order_independent_transparency` (experimental, Apple GPUs) uses weighted blended order-independent transparency for blended draws of the built-in shaders. The sums are in two memoryless targets of the main pass, and a full-screen draw in the same pass composites them with framebuffer fetch (an MSL stage).
+
+- **Tests:** 7 GPU tests in `gpu_oit.rs` (Metal on a Mac with an Apple GPU), plus unit tests of the composite's vertex stage and of the state-grouped draw keys.
+  - Three crossing translucent quads (unlit, Lambert, premultiplied) over an opaque one, added in opposite orders, give identical pixels with 1 and 4 samples. Sorted blending of the same scenes differs.
+  - One layer of each built-in shader and blend mode matches sorted blending within 2 levels per channel:
+    - on an sRGB target with 1 and 4 samples;
+    - on a linear target, where the premultiplied quad stays sorted;
+    - with ACES tone mapping.
+  - Two overlapping layers with different alphas and depths give the colour computed from the weights within 2 levels, the nearer layer weighing more.
+  - Opaque, additive and other blended draws give the same pixels as without the setting; an opaque scene is identical and has no composite.
+  - Eight translucent quads of two materials, alternating with distance, are 2 instanced draws and a composite instead of 8 sorted draws.
+  - The setting follows changes and device recovery, works without depth or MSAA, and is ignored (sorted blending, identical pixels) without passthrough shaders.
+
+  Of 21 mutations, 19 made tests fail:
+  - sums or revealage overwritten instead of blended;
+  - targets cleared to the wrong values;
+  - coverage inverted;
+  - no division by the weight sum;
+  - no sRGB encoding in the composite;
+  - weights without alpha, or without depth;
+  - straight instead of premultiplied colour (each built-in shader);
+  - the composite before the sums, or sorted draws before them;
+  - premultiplied draws always summed, or summed as straight alpha;
+  - the setting ignored;
+  - no passthrough check;
+  - summed draws sorted by distance.
+
+  Two survived:
+  - flipping y when unprojecting the fragment: the view depth does not depend on x and y;
+  - dropping the Apple GPU check: every Metal GPU tested is an Apple GPU.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace, examples with `gltf` and with `experimental-metal`, feature-off builds);
+  - rustdoc with `-D warnings`;
+  - `cargo test --workspace --locked` (which builds `experimental-metal` through `engine-ffi`'s defaults): 656 tests, 0 failures, on Rust 1.98.1 and on 1.87.0;
+  - with `experimental-metal` off: `engine-render` 270 tests, `engine-ios` 183, `engine-ffi --no-default-features` 10, each 0 failures (the last two also on 1.87.0);
+  - `cargo check` for Linux, wasm (`engine-core`) and `aarch64-apple-ios` (1.87.0) passed;
+  - `cargo deny check` passed.
+
+  `Cargo.lock` and the C header are unchanged.
+- **C ABI and Swift:** the release XCFramework built. `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator passed 20 tests, 0 failures each. The demo built for that simulator and passed its self-test.
+- **Measurements:** two new benchmark rows: "1 000 static translucent nodes, PBR, sorted" and the same with order-independent transparency (built with the examples' `experimental-metal` feature). The second encodes 25 draw calls instead of 983. Timings come from a machine shared with other work, so none are recorded.
+- **Physical iPhone** (iPhone 18 Pro, iOS 27.2.1):
+  - The self-test passed: 14 steps, 10.7 s, `errorsQueued` 0, and every safety counter 0.
+  - A continuous run of about 65 s presented a median of 120 frames per second, with one background/foreground cycle. One frame was dropped, and every counter stayed 0.
+  - This covers the restructured built-in shaders on the phone. The setting is not exposed through the C ABI and did not run there.
+- **Not run:**
+  - order-independent transparency on iOS;
+  - Metal GPUs that are not Apple GPUs;
+  - imageblocks: the sums are ordinary memoryless colour attachments read with framebuffer fetch. wgpu cannot declare an imageblock layout for its render passes, and on Apple GPUs memoryless attachments also stay in tile memory;
+  - GitHub Actions.
+
+### The optional passes through the Apple host, the C ABI and Swift (branch `feat/ios-render-features`, on top of `feat/metal-oit-tile-lights`, not released)
+
+The depth prepass, occlusion culling, tiled lighting and order-independent transparency (`RenderSettings`), ambient occlusion (`Scene::set_ambient_occlusion`) and levels of detail (`Node::lod`) are reachable from the iOS host (`SceneClient::set_render_settings`, `set_ambient_occlusion`, `set_node_lod`), the C ABI (`w3d_engine_set_render_features`, `w3d_scene_set_ambient_occlusion`, `w3d_node_set_lod`, `w3d_engine_render_stats`) and Swift, with their nine counters.
+
+- **Tests:**
+  - `engine-ios`: 2 new unit tests (levels of detail mapped from mesh ids and refused before sending; ambient occlusion and render settings checked, applied in order, the last settings winning). `metal_lifecycle` switches every pass on through a `SceneClient` while the host presents on Metal, checks each counter (prepass 2 draw calls, ambient occlusion 2 passes, 1 node reduced, then 1 culled by distance, 1 draw and 1 instance tested by occlusion culling, 260 light tiles, and with `experimental-metal` 1 summed transparency draw), then switches them off: every counter 0 again, the scene drawn as before (1 draw call, 12 triangles), no render error. Run with and without `experimental-metal`.
+  - `engine-ffi`: the C entry points refuse unknown feature bits, out-of-range ambient occlusion, unordered or non-positive distances, a cull distance not beyond the last level, more than 64 levels, a null array with a count, and a mesh of another engine. `metal_e2e` does the same switch on and off through the C ABI on Metal (7 prepass draws, 2 ambient occlusion passes, 1 node reduced, 3 draws and 6 instances tested, 300 tiles, 1 summed transparency draw; all 0 afterwards).
+  - Swift: a unit test of the new calls and their errors, and the windowless host test switches the passes on and off while it ticks. On macOS (Apple GPU) it requires a summed transparency draw; on the simulator it requires none.
+- **Checks:**
+  - `cargo fmt --check`;
+  - clippy with `-D warnings` (workspace; `engine-ffi` without default features; `engine-ios` with `experimental-metal`);
+  - rustdoc with `-D warnings`;
+  - `W3D_REQUIRE_GPU=1 cargo test --workspace --locked`: 658 tests, 0 failures;
+  - `cargo check --workspace --all-targets` for Linux, and on Rust 1.87.0, passed.
+
+  Header conformance passed with 66 functions. The C structures are unchanged; `W3DRenderStats` and `W3DLodLevel` are new, and `W3D_ABI_VERSION` stays 1. `Cargo.lock` is unchanged.
+- **C ABI and Swift:** the XCFramework built and exports 66 `_w3d_` symbols in each of its three slices. `swift test` (macOS) and `xcodebuild test` on the iPhone 18 Pro simulator (iOS 27.2) passed 21 tests, 0 failures each.
+- **iOS simulator** (iPhone 18 Pro, iOS 27.2): the demo built and passed its self-test, 21 steps in 18.0 s. Each feature step saw its counter non-zero with the feature on and after 30 more frames, then 0 with it off, with no render error. Figures with each feature on: depth prepass 7 draw calls; ambient occlusion 2 passes; level of detail 1 node reduced, then 1 culled; occlusion culling 7 draws and 78 instances tested (14 prepass draw calls); tiled lighting 12 464 tiles. Order-independent transparency was skipped (the simulator has no framebuffer fetch). `errorsQueued` and `framesDropped` were 0, and every safety counter was 0.
+- **Physical iPhone 18 Pro** (iOS 27.2.1, Release build of the demo at this commit): the self-test passed, 21 steps in 14.2 s, every feature step included. Each feature step saw its counter non-zero with the feature on and after 30 more frames, then 0 with it off, with `errorsQueued` 0. Figures with each feature on: depth prepass 7 draw calls; ambient occlusion 2 passes; level of detail 1 node reduced, then 1 culled; occlusion culling 7 draws and 78 instances tested (14 prepass draw calls); tiled lighting 12 464 tiles; order-independent transparency 1 summed transparency draw, so it ran on the device's Apple GPU rather than falling back. The renderer's `framesDropped` was 0. The host diagnostics counted 13 773 command buffers committed, 0 errored, 5 surfaces released (none with an error), 5 epochs closed out and 3 frames dropped by the host; `commitsAfterClose`, `commitsOutsideSections`, `createdAfterClose`, `unseen`, `missingReason`, `forwarded`, `handlerFailures`, `handlersAfterLetGo`, `admissionsRefused` and `deviceLosses` were all 0, and the host did not halt.
+- **Level-of-detail bias and hysteresis (a later commit on the same branch):** `SceneClient::set_lod_bias`, `w3d_scene_set_lod_bias` and `Engine.setLODBias(_:)` set `Scene::set_lod_bias`, and `w3d_node_set_lod` and `setLevelsOfDetail(_:cullDistance:hysteresis:of:)` take the hysteresis fraction (the C ABI refuses one outside 0 to 0.5 rather than clamping it). 67 functions; ABI revision 1, unchanged. `engine-ios` checks that the client refuses a bias that is not positive and finite and that the bias reaches the scene; `engine-ffi` checks the hysteresis and bias ranges, and `metal_e2e` and the Swift host test set a bias of 10^6 on Metal and require the reduced level to disappear (`nodes_lod_reduced` 0) and come back at bias 1. The same checks as above passed again: fmt, the three clippy runs, rustdoc, `W3D_REQUIRE_GPU=1 cargo test --workspace --locked` (658 tests, 0 failures), `metal_lifecycle` with `experimental-metal`, the Linux and Rust 1.87.0 type-checks, header conformance with 67 functions, 67 `_w3d_` symbols in each XCFramework slice, `swift test` and `xcodebuild test` on the iPhone 18 Pro simulator (21 tests, 0 failures each). The demo's self-test gains a `lod-bias` step (the blue sphere's coarse level set, bias 10^6: `nodesLODReduced` 0 after 30 frames, then 1 at bias 1); on the simulator it passed, 22 steps in 14.0 s, `errorsQueued` 0, the renderer's `framesDropped` 0 (the host dropped 4 frames across the surface releases), every safety counter 0. On the physical iPhone 18 Pro (iOS 27.2.1, Release build at this commit) it passed too: 22 steps in 13.4 s, `errorsQueued` 0 in every step. `lod-bias` kept `nodesLODReduced` at 0 with bias 10^6 and after 30 more frames, and it returned to 1 at bias 1. The other feature steps repeated the earlier device figures: prepass 7, ambient occlusion 2, 1 reduced, 1 culled, occlusion culling 7 draws and 78 instances tested (14 prepass), 12 464 tiles and 1 summed transparency draw, all 0 when off. The renderer's `framesDropped` was 1. The host committed 14 170 command buffers with none errored, released 5 surfaces (none with an error), closed out 5 epochs and dropped 3 frames. Every safety counter was 0 and the host did not halt.
+- **GPU time of the optional passes on the iPhone 18 Pro:** the demo's `--bench-phase` launches under Metal System Trace, two runs; the method and the figures are in [performance.md](performance.md#gpu-time-of-the-optional-passes-iphone-18-pro). The demo's `--bench` sequence was also run on the simulator to check that every phase applies and shows its counters with no render error; no simulator timing was recorded.
+- **Not run:**
+  - the iPhone 13 (it was not connected), and a steady continuous run with the passes on;
+  - local lights through the host: it adds none, so `local_lights` was 0 everywhere and tiled lighting shaded no local light;
+  - performance of any of these passes on iOS;
   - GitHub Actions.
 
 ## Continuous integration

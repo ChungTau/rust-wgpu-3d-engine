@@ -1,9 +1,13 @@
 // Built-in "standard" shader: Lambert diffuse lighting from one
-// directional light plus ambient light.
+// directional light, up to MAX_LOCAL_LIGHTS point and spot lights, ambient
+// light and the environment's diffuse light.
 //
 //   colour = base_color x texture(uv0) x vertex colour x instance tint
-//   lit    = colour.rgb x (ambient + light_color x max(dot(N, L), 0))
+//   lit    = colour.rgb x ((ambient + environment irradiance(N)) x occlusion
+//                          + light_color x max(dot(N, L), 0)
+//                          + sum of local radiance x max(dot(N, L_i), 0))
 //
+// `occlusion` is the screen-space ambient occlusion (1 without it).
 // Back faces of double-sided materials are lit with the flipped normal.
 // Fragments with alpha below `alpha_cutoff` are discarded when the cutoff
 // is greater than zero.
@@ -41,6 +45,24 @@
 
 // ---- begin engine interface (keep identical in every built-in shader) ----
 
+// Most local lights a frame shades with.
+const MAX_LOCAL_LIGHTS: u32 = 16u;
+const MAX_SHADOW_CASCADES: u32 = 4u;
+const MAX_LOCAL_SHADOW_LAYERS: u32 = 16u;
+// Most lights of tiled lighting, and the size of its tiles in pixels.
+const MAX_TILED_LIGHTS: u32 = 256u;
+const LIGHT_TILE_SIZE: u32 = 16u;
+
+// A point or spot light (all in world space, colours linear).
+struct LocalLight {
+    // xyz = position, w = range (0 = unbounded).
+    position_range: vec4<f32>,
+    // rgb = colour x intensity, w = spot cone scale (0 for point lights).
+    color_cone_scale: vec4<f32>,
+    // xyz = spot direction, w = spot cone offset (1 for point lights).
+    direction_cone_offset: vec4<f32>,
+};
+
 struct FrameGlobals {
     // Clip-from-world.
     view_proj: mat4x4<f32>,
@@ -59,11 +81,79 @@ struct FrameGlobals {
     // rgb = directional light colour x intensity (linear).
     light_color: vec4<f32>,
     // x = time in seconds (wraps every hour), y = 1 when the shader must
-    // encode sRGB itself (non-sRGB target), z = frame counter, w = 0.
+    // encode sRGB itself (non-sRGB target), z = frame counter, w = 1 when
+    // the screen-space ambient occlusion map is bound.
     params: vec4<f32>,
+    // x = number of valid entries in `local_lights`; y = number of entries
+    // in `tiled_lights` with tiled lighting, 0 without; z = light tiles per
+    // row; w = 0.
+    local_light_count: vec4<u32>,
+    // The frame's point and spot lights, nearest to the camera first.
+    local_lights: array<LocalLight, MAX_LOCAL_LIGHTS>,
+    // Clip-from-world matrix of each shadow cascade.
+    shadow_view_proj: array<mat4x4<f32>, MAX_SHADOW_CASCADES>,
+    // View depth at which each cascade ends.
+    shadow_splits: vec4<f32>,
+    // x = number of cascades (0 without shadows), y = 1 / shadow map size,
+    // z = fraction of each cascade blended into the next, w = 0.
+    shadow_params: vec4<f32>,
+    // Normal offset of each cascade's lookup (world units).
+    shadow_normal_bias: vec4<f32>,
+    // Depth bias of each cascade (shadow-map depth units).
+    shadow_depth_bias: vec4<f32>,
+    // x = 1 when an environment lights the scene, y = its intensity, z = the
+    // specular cube's roughness-1 mip level, w = 0.
+    environment: vec4<f32>,
+    // The environment's diffuse light as spherical harmonics (rgb), before
+    // the intensity.
+    environment_sh: array<vec4<f32>, 9>,
+    // Per local light (same order as `local_lights`): x = its first layer
+    // in `local_shadow_map`, or -1 without shadows; y = 1 for six cube faces
+    // (+X, -X, +Y, -Y, +Z, -Z), 0 for one layer along the spot direction;
+    // z = the size of a texel at distance 1 (world units); w = 0.
+    local_shadow: array<vec4<f32>, MAX_LOCAL_LIGHTS>,
+    // Clip-from-world of each layer of `local_shadow_map`.
+    local_shadow_view_proj: array<mat4x4<f32>, MAX_LOCAL_SHADOW_LAYERS>,
+    // x = 1 / layer size, y = depth bias, z = normal bias (both in texels),
+    // w = number of layers in use.
+    local_shadow_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameGlobals;
+
+// The directional light's shadow map, one layer per cascade (a 1x1
+// placeholder without shadows).
+@group(3) @binding(0) var shadow_map: texture_depth_2d_array;
+@group(3) @binding(1) var shadow_sampler: sampler_comparison;
+// The environment's GGX-prefiltered radiance (mip = roughness x
+// frame.environment.z), the split-sum BRDF table and their sampler; black
+// and 1x1 placeholders without an environment.
+@group(3) @binding(2) var environment_specular: texture_cube<f32>;
+@group(3) @binding(3) var environment_brdf_lut: texture_2d<f32>;
+@group(3) @binding(4) var environment_sampler: sampler;
+// The local lights' shadow map (a 1x1 placeholder without local shadows),
+// read with `shadow_sampler`.
+@group(3) @binding(5) var local_shadow_map: texture_depth_2d_array;
+// Screen-space ambient occlusion per pixel: r = visibility of ambient
+// light, g = view depth of the surface it was computed for (-1 for none). A
+// placeholder when `frame.params.w` is 0.
+@group(3) @binding(6) var ambient_occlusion_map: texture_2d<f32>;
+// Tiled lighting: five texels per LIGHT_TILE_SIZE-pixel square tile, in
+// rows of `frame.local_light_count.z` tiles. Texels 0-1 hold one bit per
+// light of `tiled_lights` (light i: word i / 32, bit i % 32) for the lights
+// that reach the tile between its nearest and farthest depth in the depth
+// prepass, texels 2-3 those that reach it at any depth, and texel 4 those
+// depths (x = nearest, y = farthest, as f32 bits). A placeholder without
+// tiled lighting; use `light_tile` and `light_word`.
+@group(3) @binding(7) var light_tiles: texture_2d<u32>;
+
+// The lights of tiled lighting, nearest first; the first ones are
+// `frame.local_lights`, in the same order.
+struct TiledLights {
+    lights: array<LocalLight, MAX_TILED_LIGHTS>,
+};
+
+@group(3) @binding(8) var<uniform> tiled_lights: TiledLights;
 
 struct InstanceInput {
     @location(11) model_0: vec4<f32>,
@@ -92,6 +182,261 @@ fn normal_matrix(model: mat4x4<f32>) -> mat3x3<f32> {
 fn safe_normalize(n: vec3<f32>) -> vec3<f32> {
     let len = length(n);
     return select(vec3<f32>(0.0, 0.0, 1.0), n / len, len > 1e-8);
+}
+
+// The light from one local light reaching a surface point.
+struct LightSample {
+    // Unit vector from the surface towards the light.
+    direction: vec3<f32>,
+    // Colour x intensity x distance falloff x cone factor (multiply by
+    // N.L for Lambert shading).
+    radiance: vec3<f32>,
+};
+
+// 3x3 percentage-closer filter of cascade `c` at `world_position` moved
+// along `normal` by the cascade's normal bias; 1 outside the cascade.
+fn shadow_cascade(c: u32, world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
+    let offset = world_position + normal * frame.shadow_normal_bias[c];
+    let clip = frame.shadow_view_proj[c] * vec4<f32>(offset, 1.0);
+    let ndc = clip.xyz / clip.w;
+    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || ndc.z > 1.0 {
+        return 1.0;
+    }
+    let depth = ndc.z - frame.shadow_depth_bias[c];
+    let texel = frame.shadow_params.y;
+    var lit = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let at = uv + vec2<f32>(f32(x), f32(y)) * texel;
+            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, at, i32(c), depth);
+        }
+    }
+    return lit / 9.0;
+}
+
+// How much of the directional light reaches `world_position` (0 = fully
+// shadowed, 1 = lit), from the cascade covering its view depth, blended
+// into the next cascade near the boundary. `normal` is the unit geometric
+// normal facing the viewer. 1 without shadows and beyond the last cascade.
+fn directional_shadow(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
+    let count = min(u32(frame.shadow_params.x), MAX_SHADOW_CASCADES);
+    let depth = -(frame.view * vec4<f32>(world_position, 1.0)).z;
+    var start = 0.0;
+    for (var c = 0u; c < count; c++) {
+        let end = frame.shadow_splits[c];
+        if depth <= end {
+            let lit = shadow_cascade(c, world_position, normal);
+            let band = frame.shadow_params.z * (end - start);
+            if c + 1u < count && band > 0.0 && depth > end - band {
+                let t = (depth - (end - band)) / band;
+                return mix(lit, shadow_cascade(c + 1u, world_position, normal), t);
+            }
+            return lit;
+        }
+        start = end;
+    }
+    return 1.0;
+}
+
+// Whether an environment lights the scene.
+fn environment_enabled() -> bool {
+    return frame.environment.x != 0.0;
+}
+
+// The environment's light reflected by a white Lambert surface with unit
+// normal `n`, times the intensity: add `diffuse colour x this` to the
+// ambient term. 0 without an environment.
+fn environment_irradiance(n: vec3<f32>) -> vec3<f32> {
+    if !environment_enabled() {
+        return vec3<f32>(0.0);
+    }
+    let sh = frame.environment_sh;
+    let e = sh[0].rgb * 0.282095
+        + sh[1].rgb * (0.488603 * n.y)
+        + sh[2].rgb * (0.488603 * n.z)
+        + sh[3].rgb * (0.488603 * n.x)
+        + sh[4].rgb * (1.092548 * n.x * n.y)
+        + sh[5].rgb * (1.092548 * n.y * n.z)
+        + sh[6].rgb * (0.315392 * (3.0 * n.z * n.z - 1.0))
+        + sh[7].rgb * (1.092548 * n.x * n.z)
+        + sh[8].rgb * (0.546274 * (n.x * n.x - n.y * n.y));
+    return max(e, vec3<f32>(0.0)) * frame.environment.y;
+}
+
+// The environment's radiance around direction `r`, filtered by the GGX lobe
+// of perceptual `roughness`, times the intensity. 0 without an environment.
+fn environment_radiance(r: vec3<f32>, roughness: f32) -> vec3<f32> {
+    if !environment_enabled() {
+        return vec3<f32>(0.0);
+    }
+    let lod = clamp(roughness, 0.0, 1.0) * frame.environment.z;
+    return textureSampleLevel(environment_specular, environment_sampler, r, lod).rgb
+        * frame.environment.y;
+}
+
+// Scale and bias (x, y) of the split-sum environment BRDF: the specular
+// reflection of environment_radiance(reflect(-v, n), roughness) is
+// radiance x (F0 x scale + bias).
+fn environment_split_sum(n_dot_v: f32, roughness: f32) -> vec2<f32> {
+    let uv = vec2<f32>(clamp(n_dot_v, 0.0, 1.0), clamp(roughness, 0.0, 1.0));
+    return textureSampleLevel(environment_brdf_lut, environment_sampler, uv, 0.0).rg;
+}
+
+// Number of local lights to loop over.
+fn local_light_count() -> u32 {
+    return min(frame.local_light_count.x, MAX_LOCAL_LIGHTS);
+}
+
+// Local light `i` as seen from `world_position` (see `light_sample`).
+fn local_light_sample(i: u32, world_position: vec3<f32>) -> LightSample {
+    return light_sample(frame.local_lights[i], world_position);
+}
+
+// Where the lights that may reach a fragment are listed, for `light_word`:
+// x = the first texel of its tile's bits in `light_tiles` (0xffffffff
+// without tiled lighting), y = the tile's row. `frag_position` is the
+// fragment's @builtin(position). A fragment between the tile's nearest and
+// farthest prepass depth gets the tile's bits for that range, any other
+// fragment those for the whole tile.
+fn light_tile(frag_position: vec4<f32>) -> vec2<u32> {
+    if frame.local_light_count.y == 0u {
+        return vec2<u32>(0xffffffffu, 0u);
+    }
+    let tiles = textureDimensions(light_tiles) / vec2<u32>(5u, 1u);
+    let tile = min(vec2<u32>(frag_position.xy) / LIGHT_TILE_SIZE, tiles - vec2<u32>(1u));
+    let column = tile.x * 5u;
+    let range = textureLoad(light_tiles, vec2<u32>(column + 4u, tile.y), 0);
+    let z = frag_position.z;
+    let inside = z >= bitcast<f32>(range.x) && z <= bitcast<f32>(range.y);
+    return vec2<u32>(column + select(2u, 0u, inside), tile.y);
+}
+
+// Number of 32-bit words of light bits to loop over.
+fn light_words() -> u32 {
+    let tiled = frame.local_light_count.y;
+    if tiled > 0u {
+        return (min(tiled, MAX_TILED_LIGHTS) + 31u) / 32u;
+    }
+    return 1u;
+}
+
+// Word `w` of the light bits at `tile` (from `light_tile`): bit b is light
+// w * 32 + b (`shaded_light`). Without tiled lighting, the bits of every
+// light in `frame.local_lights`.
+fn light_word(tile: vec2<u32>, w: u32) -> u32 {
+    if tile.x == 0xffffffffu {
+        return select(0u, (1u << local_light_count()) - 1u, w == 0u);
+    }
+    let texel = textureLoad(light_tiles, vec2<u32>(tile.x + w / 4u, tile.y), 0);
+    return texel[w % 4u];
+}
+
+// Light `i` of the light bits.
+fn shaded_light(i: u32) -> LocalLight {
+    if frame.local_light_count.y > 0u {
+        return tiled_lights.lights[i];
+    }
+    return frame.local_lights[i];
+}
+
+// `light` as seen from `world_position`: inverse-square falloff (clamped at
+// 1 cm), the range window clamp(1 - (d / range)^4, 0, 1)^2 and the spot
+// cone clamp(cos * scale + offset, 0, 1)^2. Nothing beyond the range.
+fn light_sample(light: LocalLight, world_position: vec3<f32>) -> LightSample {
+    let to_light = light.position_range.xyz - world_position;
+    let distance = length(to_light);
+    let direction = select(vec3<f32>(0.0, 0.0, 1.0), to_light / distance, distance > 1e-8);
+    let range = light.position_range.w;
+    var window = 1.0;
+    if range > 0.0 {
+        let x = distance / range;
+        let w = clamp(1.0 - x * x * x * x, 0.0, 1.0);
+        window = w * w;
+    }
+    let d = max(distance, 0.01);
+    let cone = clamp(
+        dot(light.direction_cone_offset.xyz, -direction) * light.color_cone_scale.w
+            + light.direction_cone_offset.w,
+        0.0,
+        1.0,
+    );
+    var out: LightSample;
+    out.direction = direction;
+    out.radiance = light.color_cone_scale.rgb * (window / (d * d)) * (cone * cone);
+    return out;
+}
+
+// How much of local light `i` reaches `world_position` (0 = fully
+// shadowed, 1 = lit): a 3x3 percentage-closer filter of the light's layer
+// (its cube face for point lights) at the point moved along `normal` (the
+// unit geometric normal facing the viewer) and towards the light by the
+// biases. 1 for lights without shadows and outside the layer.
+fn local_light_shadow(i: u32, world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
+    if i >= MAX_LOCAL_LIGHTS {
+        return 1.0;
+    }
+    let info = frame.local_shadow[i];
+    if info.x < 0.0 {
+        return 1.0;
+    }
+    let from_light = world_position - frame.local_lights[i].position_range.xyz;
+    let distance = length(from_light);
+    if distance < 1e-6 {
+        return 1.0;
+    }
+    // World size of one texel at this distance.
+    let texel_world = distance * info.z;
+    let params = frame.local_shadow_params;
+    let offset = world_position + normal * (params.z * texel_world)
+        - from_light * (params.y * texel_world / distance);
+    var layer = u32(info.x);
+    if info.y > 0.5 {
+        let v = offset - frame.local_lights[i].position_range.xyz;
+        let a = abs(v);
+        if a.x >= a.y && a.x >= a.z {
+            layer += select(1u, 0u, v.x > 0.0);
+        } else if a.y >= a.z {
+            layer += select(3u, 2u, v.y > 0.0);
+        } else {
+            layer += select(5u, 4u, v.z > 0.0);
+        }
+    }
+    layer = min(layer, MAX_LOCAL_SHADOW_LAYERS - 1u);
+    let clip = frame.local_shadow_view_proj[layer] * vec4<f32>(offset, 1.0);
+    if clip.w <= 0.0 {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || ndc.z > 1.0 {
+        return 1.0;
+    }
+    var lit = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let at = uv + vec2<f32>(f32(x), f32(y)) * params.x;
+            lit += textureSampleCompareLevel(local_shadow_map, shadow_sampler, at, i32(layer), ndc.z);
+        }
+    }
+    return lit / 9.0;
+}
+
+// Visibility of ambient and environment light at a fragment, from the
+// screen-space ambient occlusion: 1 (unoccluded) without it, and for a
+// fragment in front of the surface the occlusion was computed for (blended,
+// cut-out or custom surfaces, which the depth prepass does not draw).
+// `frag_position` is the fragment's @builtin(position).
+fn screen_ambient_occlusion(frag_position: vec4<f32>, world_position: vec3<f32>) -> f32 {
+    if frame.params.w < 0.5 {
+        return 1.0;
+    }
+    let texel = textureLoad(ambient_occlusion_map, vec2<i32>(frag_position.xy), 0);
+    let depth = -(frame.view * vec4<f32>(world_position, 1.0)).z;
+    if abs(texel.g - depth) > 0.03 * depth + 0.001 {
+        return 1.0;
+    }
+    return texel.r;
 }
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
@@ -133,10 +478,12 @@ struct VertexInput {
 };
 
 struct VertexOutput {
-    @builtin(position) clip_position: vec4<f32>,
+    // Invariant, so the depth prepass and the main pass compute the same depth.
+    @invariant @builtin(position) clip_position: vec4<f32>,
     @location(0) world_normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
+    @location(3) world_position: vec3<f32>,
 };
 
 @vertex
@@ -145,14 +492,15 @@ fn vs_main(vertex: VertexInput, instance: InstanceInput) -> VertexOutput {
     let world = model * vec4<f32>(vertex.position, 1.0);
     var out: VertexOutput;
     out.clip_position = frame.view_proj * world;
+    out.world_position = world.xyz;
     out.world_normal = normal_matrix(model) * vertex.normal;
     out.uv = vertex.uv;
     out.color = vertex.color * instance.tint;
     return out;
 }
 
-@fragment
-fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+// The fragment's linear colour (straight alpha).
+fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     let texel = textureSample(base_texture, base_sampler, in.uv);
     let base = material.base_color * texel * in.color;
     if material.alpha_cutoff > 0.0 && base.a < material.alpha_cutoff {
@@ -163,6 +511,64 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         n = -n;
     }
     let n_dot_l = max(dot(n, frame.light_direction.xyz), 0.0);
-    let light = frame.ambient.rgb + frame.light_color.rgb * n_dot_l;
-    return encode_output(vec4<f32>(base.rgb * light, base.a));
+    let shadow = directional_shadow(in.world_position, n);
+    let ambient = (frame.ambient.rgb + environment_irradiance(n))
+        * screen_ambient_occlusion(in.clip_position, in.world_position);
+    var light = ambient + frame.light_color.rgb * (n_dot_l * shadow);
+    let tile = light_tile(in.clip_position);
+    for (var w = 0u; w < light_words(); w++) {
+        var bits = light_word(tile, w);
+        while bits != 0u {
+            let i = w * 32u + countTrailingZeros(bits);
+            bits &= bits - 1u;
+            let sample = light_sample(shaded_light(i), in.world_position);
+            light += sample.radiance
+                * (max(dot(n, sample.direction), 0.0) * local_light_shadow(i, in.world_position, n));
+        }
+    }
+    return vec4<f32>(base.rgb * light, base.a);
+}
+
+@fragment
+fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    return encode_output(shade(in, front_facing));
+}
+
+// Order-independent transparency (`RenderSettings::order_independent_transparency`):
+// what a blended fragment adds to the main pass's weighted sums, colour
+// premultiplied by alpha (target 1, summed) and alpha (target 2, which
+// keeps the product of 1 - alpha). The weight falls with view depth, so
+// nearer surfaces count more where layers overlap.
+struct OitOutput {
+    @location(1) accum: vec4<f32>,
+    @location(2) reveal: f32,
+};
+
+fn oit_output(premultiplied: vec4<f32>, frag_position: vec4<f32>) -> OitOutput {
+    let ndc = vec4<f32>(
+        frag_position.x * frame.viewport.z * 2.0 - 1.0,
+        1.0 - frag_position.y * frame.viewport.w * 2.0,
+        frag_position.z,
+        1.0,
+    );
+    let world = frame.inv_view_proj * ndc;
+    let z = abs((frame.view * vec4<f32>(world.xyz / world.w, 1.0)).z);
+    let a = premultiplied.a;
+    let w = a * clamp(10.0 / (1e-5 + pow(z / 5.0, 2.0) + pow(z / 200.0, 6.0)), 1e-2, 3e2);
+    var out: OitOutput;
+    out.accum = vec4<f32>(premultiplied.rgb, a) * w;
+    out.reveal = a;
+    return out;
+}
+
+@fragment
+fn fs_oit(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> OitOutput {
+    let c = shade(in, front_facing);
+    return oit_output(vec4<f32>(c.rgb * c.a, c.a), in.clip_position);
+}
+
+// For materials whose colour is premultiplied by alpha already.
+@fragment
+fn fs_oit_premultiplied(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> OitOutput {
+    return oit_output(shade(in, front_facing), in.clip_position);
 }

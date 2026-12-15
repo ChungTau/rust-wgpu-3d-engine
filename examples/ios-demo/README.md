@@ -9,9 +9,11 @@ A SwiftUI app that shows the engine through the `WGPU3DEngine` Swift package:
 * a row of five beacons that share one mesh and one material, each coloured by its own
   per-node immediate data (`var<immediate>`, set with `setImmediates(_:of:)` every frame; the
   app configures the host with `HostConfiguration(immediateSize: 16)`);
+* for the self-test's render-feature steps, a coarser version of the blue sphere (its level of
+  detail) and a translucent pane drawn by the built-in lit shader, hidden until a step shows it;
 * orbit (one finger), pan (two fingers) and zoom (pinch);
-* an overlay with the surface state, presented frames, draw statistics and the host's lifecycle
-  counters, and buttons for the render mode (continuous / on demand), the animation and
+* an overlay with the surface state, presented frames, draw statistics, the counters of the
+  renderer's optional passes (`RenderStats`) and the host's lifecycle counters, and buttons for the render mode (continuous / on demand), the animation and
   detaching / re-attaching the engine view.
 
 <img src="../../docs/images/ios-demo-simulator.png" width="240" alt="iOS demo in the simulator">
@@ -71,6 +73,8 @@ xcrun devicectl device process launch --console --device <device id> <your.bundl
 | `--log-diagnostics` | Append one JSON record per line to `Documents/w3d-diagnostics.jsonl` and print it to stdout prefixed with `W3D-DIAG `. On by default in Debug builds. |
 | `--no-log-diagnostics` | Turn the log off. |
 | `--self-test` | Run the automated self-test (below) after launch. |
+| `--bench` | Run every benchmark phase (the scene rendered continuously with one optional pass configuration at a time, each marked with an `os_signpost` interval named `bench-phase`) and print `W3D-BENCH DONE {...}`. Ignored with `--self-test`. |
+| `--bench-phase NAME` | Run one benchmark phase: `baseline`, `depth-prepass`, `ambient-occlusion`, `lod-coarse`, `occlusion-culling`, `tiled-lighting`, `glass-sorted`, `glass-oit`, `all`. For a Metal System Trace per phase; see [GPU time of the optional passes](../../docs/performance.md#gpu-time-of-the-optional-passes-iphone-18-pro). |
 
 The log records every lifecycle notification (with diagnostics and host status before and after
 the handler's host calls), every state or halt change, every surface opened, detached and
@@ -99,7 +103,18 @@ nothing may run before the close, so their `before` snapshot is the latest one t
 6. shrink and restore the view (drawable resizes) and check that frames continue on the same
    surface;
 7. send a memory warning through `EngineHost.memoryWarning()` and check that frames continue;
-8. check the invariants: `commitsAfterClose`, `commitsOutsideSections`, `unseen`, `forwarded`
+8. one at a time, turn on a render feature, wait until its counter in `engine.renderStats` is
+   non-zero and 30 more frames are presented, turn it off and wait until the counter is 0 again,
+   with no render error queued meanwhile: the depth prepass (`prepassDrawCalls`), ambient
+   occlusion (`ambientOcclusionPasses` = 2), a coarser level of detail for the blue sphere
+   (`nodesLODReduced`), a cull distance that hides it (`nodesLODCulled`), a level-of-detail bias
+   of 10^6 that keeps the coarse level away (`nodesLODReduced` 0, then non-zero again at bias
+   1), occlusion culling
+   (`occlusionCulledDraws` and `occlusionTestedInstances`), tiled lighting (`lightTiles`) and
+   order-independent transparency with the translucent pane shown (`transparencyDrawCalls`).
+   The last needs an Apple GPU's framebuffer fetch and is skipped on the simulator
+   (`"skipped": "simulator"`);
+9. check the invariants: `commitsAfterClose`, `commitsOutsideSections`, `unseen`, `forwarded`
    and `surfacesRetained` are 0 and the host is not halted.
 
 Each step is logged as a `selftest-step` record. The run ends with a single line,

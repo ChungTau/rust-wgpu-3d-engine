@@ -27,6 +27,10 @@ public final class Engine {
     /// The settings the engine was created with.
     public let configuration: EngineConfiguration
 
+    /// The optional passes in use: ``EngineConfiguration/renderFeatures`` at first, then the last
+    /// set with ``setRenderFeatures(_:)``.
+    public internal(set) var renderFeatures: RenderFeatures
+
     /// Hosting views to wake when the scene changes. Weak.
     private let tickTargets = NSHashTable<AnyObject>.weakObjects()
 
@@ -42,6 +46,10 @@ public final class Engine {
         try check(w3d_engine_create(&config, &handle))
         self.rawHandle = handle
         self.configuration = configuration
+        self.renderFeatures = []
+        if !configuration.renderFeatures.isEmpty {
+            try setRenderFeatures(configuration.renderFeatures)
+        }
     }
 
     deinit {

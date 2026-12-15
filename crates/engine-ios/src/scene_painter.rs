@@ -131,6 +131,20 @@ impl ScenePainter {
         store(&shared.triangles, stats.triangles);
         store(&shared.nodes_drawn, u64::from(stats.nodes_drawn));
         store(&shared.sample_count, u64::from(stats.sample_count));
+        let passes = [
+            stats.prepass_draw_calls,
+            stats.ambient_occlusion_passes,
+            stats.nodes_lod_reduced,
+            stats.nodes_lod_culled,
+            stats.occlusion_culled_draws,
+            stats.occlusion_tested_instances,
+            stats.local_lights,
+            stats.light_tiles,
+            stats.transparency_draw_calls,
+        ];
+        for (slot, value) in shared.passes.iter().zip(passes) {
+            store(slot, u64::from(value));
+        }
         if let Some(renderer) = &self.renderer {
             let counts = renderer.resource_counts();
             let values = [
@@ -148,9 +162,15 @@ impl ScenePainter {
         }
     }
 
-    /// Applies waiting commands, and takes the frame hooks they set.
+    /// Applies waiting commands, and takes the frame hooks and render settings they set.
     fn apply(&mut self) {
         self.inbox.apply(COMMANDS_PER_CALL);
+        if let Some(settings) = self.inbox.take_render_settings() {
+            self.settings = settings;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_settings(settings);
+            }
+        }
         if let Some(hooks) = self.inbox.take_frame_hooks() {
             // The hooks replaced are dropped here, on the render thread.
             self.hooks = hooks;
@@ -290,6 +310,9 @@ impl Painter for ScenePainter {
 
     fn frame_dropped(&mut self) {
         self.encoded = None;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.frame_dropped();
+        }
         if let Some(SceneHooks(hooks)) = &mut self.hooks {
             hooks.frame_dropped();
         }

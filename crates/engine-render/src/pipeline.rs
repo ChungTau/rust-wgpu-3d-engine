@@ -23,6 +23,64 @@ pub struct TargetKey {
     pub depth: Option<wgpu::TextureFormat>,
     /// MSAA sample count.
     pub samples: u32,
+    /// The main pass also has the two accumulation targets of
+    /// order-independent transparency (`Rgba16Float` and `R16Float`, at
+    /// colour attachments 1 and 2), see
+    /// [`RenderSettings::order_independent_transparency`](crate::RenderSettings::order_independent_transparency).
+    pub oit: bool,
+}
+
+/// Format of the main pass's colour sum target under order-independent
+/// transparency.
+pub(crate) const OIT_ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Format of the main pass's revealage target under order-independent
+/// transparency.
+pub(crate) const OIT_REVEAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
+
+/// The colour targets of a pipeline drawing into `target`: `main`, then,
+/// under order-independent transparency, the accumulation targets, written
+/// only when `accumulate` is set.
+pub(crate) fn color_targets(
+    target: &TargetKey,
+    main: Option<wgpu::ColorTargetState>,
+    accumulate: bool,
+) -> Vec<Option<wgpu::ColorTargetState>> {
+    let mut targets = vec![main];
+    if target.oit {
+        let write = if accumulate {
+            wgpu::ColorWrites::ALL
+        } else {
+            wgpu::ColorWrites::empty()
+        };
+        let sum = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        // dst × (1 − src): the product of the layers' 1 − alpha.
+        let product = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::OneMinusSrc,
+            operation: wgpu::BlendOperation::Add,
+        };
+        targets.push(Some(wgpu::ColorTargetState {
+            format: OIT_ACCUM_FORMAT,
+            blend: accumulate.then_some(wgpu::BlendState {
+                color: sum,
+                alpha: sum,
+            }),
+            write_mask: write,
+        }));
+        targets.push(Some(wgpu::ColorTargetState {
+            format: OIT_REVEAL_FORMAT,
+            blend: accumulate.then_some(wgpu::BlendState {
+                color: product,
+                alpha: product,
+            }),
+            write_mask: write,
+        }));
+    }
+    targets
 }
 
 /// What occupies `@group(2)`.
@@ -53,6 +111,8 @@ pub(crate) struct PipelineKey {
     pub state: RenderState,
     pub group2: Group2Key,
     pub target: TargetKey,
+    /// The depth prepass variant: the vertex stage only, no colour target.
+    pub depth_only: bool,
 }
 
 /// Bytes of the constant-attribute buffer bound at vertex slot 2:
@@ -214,6 +274,12 @@ pub(crate) struct PipelineDesc<'a> {
     pub plan: &'a VertexPlan,
     pub state: &'a RenderState,
     pub target: &'a TargetKey,
+    /// Leave out the fragment stage and the colour target (depth prepass).
+    pub depth_only: bool,
+    /// The fragment entry point that adds to the order-independent
+    /// transparency sums, when the pipeline draws into them instead of the
+    /// main colour target.
+    pub oit_entry: Option<&'a str>,
 }
 
 /// Creates a material render pipeline (callers wrap this in an error
@@ -241,15 +307,24 @@ pub(crate) fn create_render_pipeline(
             attributes: &desc.plan.defaults,
         }));
     }
-    let targets = [Some(wgpu::ColorTargetState {
-        format: desc.target.color,
-        blend: blend_state(desc.state.blend),
-        write_mask: if desc.state.color_write {
-            wgpu::ColorWrites::ALL
-        } else {
-            wgpu::ColorWrites::empty()
-        },
-    })];
+    let accumulate = desc.oit_entry.is_some() && desc.target.oit;
+    let targets = color_targets(
+        desc.target,
+        Some(wgpu::ColorTargetState {
+            format: desc.target.color,
+            blend: if accumulate {
+                None
+            } else {
+                blend_state(desc.state.blend)
+            },
+            write_mask: if desc.state.color_write && !accumulate {
+                wgpu::ColorWrites::ALL
+            } else {
+                wgpu::ColorWrites::empty()
+            },
+        }),
+        accumulate,
+    );
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(desc.label),
         layout: Some(desc.layout),
@@ -266,20 +341,25 @@ pub(crate) fn create_render_pipeline(
             mask: !0,
             alpha_to_coverage_enabled: false,
         },
-        fragment: match desc.msl_fragment {
-            Some(module) => Some((module, crate::shader::MSL_FRAGMENT_ENTRY)),
-            None => desc
-                .info
-                .fragment_entry
-                .as_deref()
-                .map(|entry| (desc.module, entry)),
-        }
-        .map(|(module, entry)| wgpu::FragmentState {
-            module,
-            entry_point: Some(entry),
-            compilation_options: Default::default(),
-            targets: &targets,
-        }),
+        fragment: if desc.depth_only {
+            None
+        } else {
+            match (desc.msl_fragment, desc.oit_entry.filter(|_| accumulate)) {
+                (_, Some(entry)) => Some((desc.module, entry)),
+                (Some(module), None) => Some((module, crate::shader::MSL_FRAGMENT_ENTRY)),
+                (None, None) => desc
+                    .info
+                    .fragment_entry
+                    .as_deref()
+                    .map(|entry| (desc.module, entry)),
+            }
+            .map(|(module, entry)| wgpu::FragmentState {
+                module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets: &targets,
+            })
+        },
         multiview_mask: None,
         cache: None,
     })
@@ -385,7 +465,9 @@ mod tests {
                 color: wgpu::TextureFormat::Rgba8UnormSrgb,
                 depth: Some(wgpu::TextureFormat::Depth32Float),
                 samples,
+                oit: false,
             },
+            depth_only: false,
         }
     }
 
@@ -418,6 +500,10 @@ mod tests {
                 group2: Group2Key::Buffers(2),
                 ..a.clone()
             },
+            PipelineKey {
+                depth_only: true,
+                ..a.clone()
+            },
         ];
         let mut set = std::collections::HashSet::new();
         set.insert(a);
@@ -428,7 +514,7 @@ mod tests {
 
     #[test]
     fn standard_layout_feeds_standard_shader_without_defaults() {
-        let info = builtin_info(false).unwrap();
+        let info = builtin_info(crate::shader::Builtin::Standard).unwrap();
         let plan = plan_vertex_inputs(&VertexLayout::standard(), info).unwrap();
         let locs: Vec<u32> = plan.mesh.iter().map(|a| a.shader_location).collect();
         assert_eq!(locs, vec![0, 1, 2, 3]);
@@ -437,7 +523,7 @@ mod tests {
 
     #[test]
     fn missing_attributes_get_constant_defaults() {
-        let info = builtin_info(false).unwrap();
+        let info = builtin_info(crate::shader::Builtin::Standard).unwrap();
         let position_only = VertexLayout::builder()
             .attribute(VertexSemantic::Position, VertexFormat::Float32x3)
             .build()
@@ -465,7 +551,7 @@ mod tests {
 
     #[test]
     fn unused_mesh_attributes_are_dropped_and_kinds_checked() {
-        let info = builtin_info(true).unwrap();
+        let info = builtin_info(crate::shader::Builtin::Unlit).unwrap();
         let plan = plan_vertex_inputs(&VertexLayout::standard(), info).unwrap();
         let locs: Vec<u32> = plan.mesh.iter().map(|a| a.shader_location).collect();
         assert_eq!(locs, vec![0, 2, 3], "unlit does not read normals");

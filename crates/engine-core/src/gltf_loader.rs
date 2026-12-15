@@ -9,15 +9,22 @@
 //!   with [`MeshBuilder::build_standard`] (missing normals are computed);
 //! * node transforms of the default scene (or the first scene), flattened
 //!   into each [`ModelPrimitive::transform`];
-//! * materials: base colour factor, base colour texture (decoded to
-//!   `Rgba8UnormSrgb`), `doubleSided` and alpha mode;
+//! * per primitive also `TANGENT`; when the primitive's material has a
+//!   normal texture and the file has no tangents, they are computed
+//!   ([`MeshData::compute_tangents`](crate::MeshData::compute_tangents));
+//! * materials (metallic-roughness): base colour factor and texture
+//!   (decoded to `Rgba8UnormSrgb`), metallic and roughness factors and
+//!   texture, normal texture and scale, occlusion texture and strength
+//!   (decoded to `Rgba8Unorm`), emissive factor, `doubleSided` and alpha
+//!   mode;
 //! * topologies: points, lines, line strips, triangles and triangle strips
 //!   map directly; line loops become line strips and triangle fans become
 //!   triangle lists.
 //!
 //! Deliberately **ignored**: skins, joints and weights, animations, morph
 //! targets, cameras, lights, texture coordinate sets other than 0, texture
-//! samplers and transforms, and all other material properties. The engine is
+//! samplers and transforms, the emissive texture, material extensions and
+//! all other material properties. The engine is
 //! rendering-only and has no animation system by design.
 //!
 //! External resources (URIs that are not `data:` URIs) are rejected with
@@ -30,7 +37,7 @@ use gltf::mesh::Mode;
 use crate::asset::{AlphaMode, AssetError, MaterialDesc, ModelData, ModelLoader, ModelPrimitive};
 use crate::color::{linear_to_srgb, unorm_to_u8, Color};
 use crate::image::{ImageData, PixelFormat};
-use crate::mesh::{Indices, MeshBuilder, PrimitiveTopology};
+use crate::mesh::{Indices, MeshBuilder, PrimitiveTopology, VertexSemantic};
 
 /// Loads static glTF 2.0 models (`.glb` and embedded `.gltf`). See the
 /// [module docs](self) for what is and is not imported.
@@ -184,46 +191,70 @@ fn check_range(
     Ok(())
 }
 
-/// Decodes the images used as base colour textures. Returns the decoded
-/// images and a map from glTF image index to index in the returned list.
+/// Where each glTF image ended up in [`ModelData::images`]: `[srgb, linear]`
+/// (an image used both as colour and as data is decoded twice).
+type ImageRemap = Vec<[Option<usize>; 2]>;
+
+/// The textures of a material and whether each holds colour (sRGB).
+fn material_textures<'a>(
+    material: &gltf::Material<'a>,
+) -> [(Option<gltf::texture::Texture<'a>>, bool); 4] {
+    let pbr = material.pbr_metallic_roughness();
+    [
+        (pbr.base_color_texture().map(|i| i.texture()), true),
+        (pbr.metallic_roughness_texture().map(|i| i.texture()), false),
+        (material.normal_texture().map(|i| i.texture()), false),
+        (material.occlusion_texture().map(|i| i.texture()), false),
+    ]
+}
+
+/// Decodes the images used by materials: colour textures to
+/// `Rgba8UnormSrgb`, data textures (metallic-roughness, normal, occlusion)
+/// to `Rgba8Unorm`.
 fn load_images(
     document: &gltf::Document,
     buffers: &[gltf::buffer::Data],
-) -> Result<(Vec<ImageData>, Vec<Option<usize>>), AssetError> {
-    let mut remap = vec![None; document.images().len()];
+) -> Result<(Vec<ImageData>, ImageRemap), AssetError> {
+    let mut remap = vec![[None; 2]; document.images().len()];
     let mut images = Vec::new();
     for material in document.materials() {
-        let Some(info) = material.pbr_metallic_roughness().base_color_texture() else {
-            continue;
-        };
-        let image = info.texture().source();
-        let Some(slot) = remap.get_mut(image.index()) else {
-            continue;
-        };
-        if slot.is_some() {
-            continue;
+        for (texture, srgb) in material_textures(&material) {
+            let Some(texture) = texture else {
+                continue;
+            };
+            let image = texture.source();
+            let Some(slot) = remap
+                .get_mut(image.index())
+                .map(|slots| &mut slots[usize::from(!srgb)])
+            else {
+                continue;
+            };
+            if slot.is_some() {
+                continue;
+            }
+            let base = match image.source() {
+                gltf::image::Source::View { .. } => None,
+                gltf::image::Source::Uri { uri, .. } if is_data_uri(uri) => {
+                    // A base path is required by the decoder for URI sources; a
+                    // data URI is decoded in memory and never touches it.
+                    Some(std::path::Path::new("."))
+                }
+                gltf::image::Source::Uri { uri, .. } => {
+                    return Err(AssetError::ExternalReference(uri.to_owned()));
+                }
+            };
+            let decoded = gltf::image::Data::from_source(image.source(), base, buffers)
+                .map_err(|e| AssetError::Parse(format!("image {}: {e}", image.index())))?;
+            *slot = Some(images.len());
+            images.push(convert_image(decoded, srgb)?);
         }
-        let base = match image.source() {
-            gltf::image::Source::View { .. } => None,
-            gltf::image::Source::Uri { uri, .. } if is_data_uri(uri) => {
-                // A base path is required by the decoder for URI sources; a
-                // data URI is decoded in memory and never touches it.
-                Some(std::path::Path::new("."))
-            }
-            gltf::image::Source::Uri { uri, .. } => {
-                return Err(AssetError::ExternalReference(uri.to_owned()));
-            }
-        };
-        let decoded = gltf::image::Data::from_source(image.source(), base, buffers)
-            .map_err(|e| AssetError::Parse(format!("image {}: {e}", image.index())))?;
-        *slot = Some(images.len());
-        images.push(convert_image(decoded)?);
     }
     Ok((images, remap))
 }
 
-/// Converts a decoded glTF image to `Rgba8UnormSrgb`.
-fn convert_image(data: gltf::image::Data) -> Result<ImageData, AssetError> {
+/// Converts a decoded glTF image to `Rgba8UnormSrgb` (`srgb`, colour) or
+/// `Rgba8Unorm` (data).
+fn convert_image(data: gltf::image::Data, srgb: bool) -> Result<ImageData, AssetError> {
     use gltf::image::Format;
 
     #[derive(Clone, Copy)]
@@ -261,9 +292,11 @@ fn convert_image(data: gltf::image::Data) -> Result<ImageData, AssetError> {
 
     let mut pixels = Vec::with_capacity(pixel_count * 4);
     for px in data.pixels.chunks_exact(pixel_size) {
-        // `is_color` selects sRGB encoding for float data; 8/16-bit data is
-        // already sRGB-encoded as stored in PNG/JPEG.
+        // `is_color` selects sRGB encoding for float colour data; 8/16-bit
+        // data is stored as it is meant to be read (sRGB-encoded colour in
+        // PNG/JPEG, raw values for data textures).
         let read = |i: usize, is_color: bool| -> u8 {
+            let is_color = is_color && srgb;
             let at = i * component_size;
             match component {
                 Component::U8 => px[at],
@@ -288,34 +321,45 @@ fn convert_image(data: gltf::image::Data) -> Result<ImageData, AssetError> {
         };
         pixels.extend_from_slice(&rgba);
     }
-    Ok(ImageData::new(
-        data.width,
-        data.height,
-        PixelFormat::Rgba8UnormSrgb,
-        pixels,
-    )?)
+    let format = if srgb {
+        PixelFormat::Rgba8UnormSrgb
+    } else {
+        PixelFormat::Rgba8Unorm
+    };
+    Ok(ImageData::new(data.width, data.height, format, pixels)?)
 }
 
-fn convert_material(material: &gltf::Material<'_>, image_remap: &[Option<usize>]) -> MaterialDesc {
+fn convert_material(material: &gltf::Material<'_>, image_remap: &ImageRemap) -> MaterialDesc {
     let pbr = material.pbr_metallic_roughness();
-    let base_color_texture = pbr.base_color_texture().and_then(|info| {
-        image_remap
-            .get(info.texture().source().index())
-            .copied()
-            .flatten()
-    });
+    let [base_color_texture, metallic_roughness_texture, normal_texture, occlusion_texture] =
+        material_textures(material).map(|(texture, srgb)| {
+            texture.and_then(|t| {
+                image_remap
+                    .get(t.source().index())
+                    .and_then(|slots| slots[usize::from(!srgb)])
+            })
+        });
     let alpha_mode = match material.alpha_mode() {
         gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
         gltf::material::AlphaMode::Mask => AlphaMode::Mask(material.alpha_cutoff().unwrap_or(0.5)),
         gltf::material::AlphaMode::Blend => AlphaMode::Blend,
     };
+    let [er, eg, eb] = material.emissive_factor();
     MaterialDesc {
         name: material.name().map(str::to_owned),
-        // glTF base colour factors are linear.
+        // glTF base colour and emissive factors are linear.
         base_color: Color::from_array(pbr.base_color_factor()),
         base_color_texture,
         double_sided: material.double_sided(),
         alpha_mode,
+        metallic: pbr.metallic_factor(),
+        roughness: pbr.roughness_factor(),
+        metallic_roughness_texture,
+        normal_texture,
+        normal_scale: material.normal_texture().map_or(1.0, |n| n.scale()),
+        occlusion_texture,
+        occlusion_strength: material.occlusion_texture().map_or(1.0, |o| o.strength()),
+        emissive: Color::rgb(er, eg, eb),
     }
 }
 
@@ -437,7 +481,29 @@ fn convert_primitive(
     if let Some(indices) = indices {
         builder = builder.indices(Indices::compact(indices, topology));
     }
-    Ok(Some(builder.build_standard()?))
+    let mesh = builder.build_standard()?;
+    // Tangents from the file; otherwise computed where a normal map needs
+    // them.
+    let tangents = reader
+        .read_tangents()
+        .map(|t| t.collect::<Vec<[f32; 4]>>())
+        .filter(|t| t.len() == positions.len());
+    let normal_mapped =
+        primitive.material().normal_texture().is_some() && mesh.topology.is_triangles();
+    let mesh = match tangents {
+        Some(tangents) => {
+            let mut mesh = mesh.with_tangent_attribute()?;
+            mesh.write_attribute(VertexSemantic::Tangent, 0, &tangents)?;
+            mesh
+        }
+        None if normal_mapped => {
+            let mut mesh = mesh.with_tangent_attribute()?;
+            mesh.compute_tangents()?;
+            mesh
+        }
+        None => mesh,
+    };
+    Ok(Some(mesh))
 }
 
 fn sequence(n: usize) -> Vec<u32> {
@@ -676,6 +742,99 @@ mod tests {
         assert_eq!(image.get_pixel(0, 0), Some([255, 0, 0, 255]));
         assert_eq!(image.get_pixel(1, 0), Some([0, 0, 255, 128]));
         assert!(model.validate().is_ok());
+    }
+
+    #[test]
+    fn loads_pbr_materials_and_tangents() {
+        let uvs: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        let tangents: [[f32; 4]; 4] = [[0.0, 1.0, 0.0, -1.0]; 4];
+        let mut bin: Vec<u8> = bytemuck::cast_slice(&QUAD_POSITIONS).to_vec(); // 0..48
+        bin.extend_from_slice(bytemuck::cast_slice(&uvs)); // 48..80
+        bin.extend_from_slice(bytemuck::cast_slice(&tangents)); // 80..144
+        bin.extend_from_slice(bytemuck::cast_slice(&[0u16, 1, 2, 0, 2, 3])); // 144..156
+        bin.extend_from_slice(&[0; 4]); // 156..160
+        let png = png_rgba(1, 1, &[128, 64, 32, 255]);
+        let png_len = png.len();
+        bin.extend_from_slice(&png);
+        let json = format!(
+            r#"{{
+  "asset": {{"version": "2.0"}},
+  "nodes": [{{"mesh": 0}}, {{"mesh": 1}}],
+  "meshes": [
+    {{"primitives": [{{"attributes": {{"POSITION": 0, "TEXCOORD_0": 1}}, "indices": 3, "material": 0}}]}},
+    {{"primitives": [{{"attributes": {{"POSITION": 0, "TEXCOORD_0": 1, "TANGENT": 2}}, "indices": 3, "material": 0}}]}}
+  ],
+  "materials": [{{
+    "pbrMetallicRoughness": {{
+      "baseColorTexture": {{"index": 0}},
+      "metallicFactor": 0.25,
+      "roughnessFactor": 0.75,
+      "metallicRoughnessTexture": {{"index": 0}}
+    }},
+    "normalTexture": {{"index": 0, "scale": 0.5}},
+    "occlusionTexture": {{"index": 0, "strength": 0.3}},
+    "emissiveFactor": [1.0, 0.5, 0.0]
+  }}],
+  "textures": [{{"source": 0}}],
+  "images": [{{"bufferView": 4, "mimeType": "image/png"}}],
+  "buffers": [{{"byteLength": {total}}}],
+  "bufferViews": [
+    {{"buffer": 0, "byteOffset": 0, "byteLength": 48}},
+    {{"buffer": 0, "byteOffset": 48, "byteLength": 32}},
+    {{"buffer": 0, "byteOffset": 80, "byteLength": 64}},
+    {{"buffer": 0, "byteOffset": 144, "byteLength": 12}},
+    {{"buffer": 0, "byteOffset": 160, "byteLength": {png_len}}}
+  ],
+  "accessors": [
+    {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}},
+    {{"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2"}},
+    {{"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC4"}},
+    {{"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"}}
+  ]
+}}"#,
+            total = bin.len()
+        );
+        let model = GltfLoader::new().load(&glb(&json, &bin)).unwrap();
+
+        let material = &model.materials[0];
+        assert_eq!((material.metallic, material.roughness), (0.25, 0.75));
+        assert_eq!(material.normal_scale, 0.5);
+        assert_eq!(material.occlusion_strength, 0.3);
+        assert_eq!(material.emissive, Color::rgb(1.0, 0.5, 0.0));
+        // One image, used as colour and as data: decoded once each way.
+        assert_eq!(model.images.len(), 2);
+        let colour = &model.images[material.base_color_texture.unwrap()];
+        assert_eq!(colour.format, PixelFormat::Rgba8UnormSrgb);
+        for data in [
+            material.metallic_roughness_texture,
+            material.normal_texture,
+            material.occlusion_texture,
+        ] {
+            let image = &model.images[data.unwrap()];
+            assert_eq!(image.format, PixelFormat::Rgba8Unorm);
+            assert_eq!(image.get_pixel(0, 0), Some([128, 64, 32, 255]));
+        }
+        assert_eq!(material.metallic_roughness_texture, material.normal_texture);
+        assert!(model.validate().is_ok());
+
+        // Normal-mapped without TANGENT: computed (u grows along +X).
+        let computed: Vec<[f32; 4]> = model.primitives[0]
+            .mesh
+            .read_attribute::<[f32; 4]>(VertexSemantic::Tangent)
+            .unwrap()
+            .collect();
+        for [x, y, z, w] in computed {
+            assert_f32(x, 1.0, EPS);
+            assert_f32(y.abs() + z.abs(), 0.0, EPS);
+            assert_eq!(w.abs(), 1.0);
+        }
+        // With TANGENT: the file's values.
+        let read: Vec<[f32; 4]> = model.primitives[1]
+            .mesh
+            .read_attribute::<[f32; 4]>(VertexSemantic::Tangent)
+            .unwrap()
+            .collect();
+        assert_eq!(read, tangents.to_vec());
     }
 
     #[test]

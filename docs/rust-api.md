@@ -21,7 +21,7 @@ let mut engine = Engine::new_headless(&GpuConfig::default(), EngineConfig::defau
 let mut engine = Engine::with_surface(window, (width, height), &GpuConfig::default(), EngineConfig::default())?;
 ```
 
-`EngineConfig` holds `RenderSettings` (MSAA sample count, default 4; depth format, default `Depth32Float`), the `RenderMode`, `FramePacing`, the headless target size and format (default 640x480 `Rgba8UnormSrgb`) and `SurfaceConfig` (present mode, sRGB preference, frame latency). `GpuConfig` selects backends, power preference, limits and required features. The defaults use the primary backends and downlevel limits (portable across mobile and desktop GPUs).
+`EngineConfig` holds `RenderSettings` (MSAA sample count, default 4; depth format, default `Depth32Float`; frustum culling, default on; tone mapping, default off), the `RenderMode`, `FramePacing`, the headless target size and format (default 640x480 `Rgba8UnormSrgb`) and `SurfaceConfig` (present mode, sRGB preference, frame latency). `GpuConfig` selects backends, power preference, limits and required features. The defaults use the primary backends and downlevel limits (portable across mobile and desktop GPUs).
 
 The main loop methods are `resize(w, h)`, `render_frame(now)`, `needs_frame()`, `request_frame()`, `pause()`/`resume()`, `scene()`/`scene_mut()`, `take_errors()`, `recover_device()` and `replace_surface(surface)`. `now` is a monotonic `Duration`; when `render_frame` actually renders, it also becomes the scene time that shaders see.
 
@@ -93,7 +93,8 @@ A `Material` is a shader, `RenderState`, a parameter block, up to four texture s
 |---|---|
 | `Material::unlit(color)`, `unlit_textured(color, texture)` | colour x texture x vertex colour x tint |
 | `Material::lit(color)`, `lit_textured(color, texture)` | Lambert: one directional light plus ambient |
-| `Material::from_desc(&MaterialDesc, texture)` | lit, from a loader's description (alpha mode, double-sided) |
+| `Material::pbr(color)`, `PbrMaterial { .. }.into_material()` | metallic-roughness PBR: one directional light plus ambient, normal, occlusion and emission ([below](#pbr-materials)) |
+| `Material::from_desc(&MaterialDesc, texture)`, `from_desc_with_textures(&MaterialDesc, [textures; 4])` | PBR, from a loader's description (factors, textures, alpha mode, double-sided) |
 | `Material::custom(shader)` | your own shader ([custom-rendering.md](custom-rendering.md)) |
 
 A colour with alpha below 1 selects `BlendMode::AlphaBlend` automatically. Builder methods adjust the state:
@@ -116,6 +117,35 @@ assert!(changed);
 ```
 
 Opaque materials create pipelines without a blend state. Blended materials (`AlphaBlend`, `Premultiplied`, `Additive`, and the experimental `Programmable`, whose shader blends itself) are drawn after all opaque draws, sorted back to front, with depth writes off. `Programmable` goes with a shader whose fragment stage is MSL that reads the target's colour; see [MSL fragment stages and programmable blending](custom-rendering.md#experimental-msl-fragment-stages-and-programmable-blending). `with_alpha_cutoff(c)` enables alpha testing on the built-in shaders. Colours are linear; `Color::from_srgb` converts from sRGB ([coordinate-systems.md](coordinate-systems.md#colour)).
+
+### PBR materials
+
+`ShaderHandle::PBR` (`shaders/pbr.wgsl`) is a metallic-roughness shader in the glTF model: a GGX specular term with a height-correlated Smith visibility term and Schlick's Fresnel plus Lambert diffuse for the directional light, and an analytic fit of the split-sum environment BRDF (Brian Karis, "Physically Based Shading on Mobile") for ambient light. Its intensity scale matches the Lambert shader: a fully rough white dielectric lit head-on looks about the same in both. `PbrMaterial` fills its parameter block (`PbrParams`, 64 bytes) and texture slots:
+
+| Slot | Texture | Read as |
+|---|---|---|
+| 0 | base colour | sRGB colour, multiplies `base_color` |
+| 1 | metallic-roughness | linear data: green multiplies `roughness`, blue `metallic` |
+| 2 | normal map | linear data, tangent space, xy scaled by `normal_scale` |
+| 3 | occlusion | linear data: red, blended in by `occlusion_strength`; darkens ambient light only |
+
+`emissive` is added after lighting (there is no emissive texture). Data textures must be uploaded as `PixelFormat::Rgba8Unorm`; the glTF loader does that for them.
+
+```rust
+use engine_render::PbrMaterial;
+
+let gold = scene.add_material(
+    PbrMaterial {
+        metallic: 1.0,
+        roughness: 0.3,
+        normal_texture: Some(normal_map),
+        ..PbrMaterial::new(Color::rgb(1.0, 0.77, 0.34))
+    }
+    .into_material(),
+)?;
+```
+
+Normal maps use the mesh's tangents (`VertexSemantic::Tangent`, `Float32x4`, handedness in `w`): `MeshData::with_tangent_attribute` adds the attribute and `MeshData::compute_tangents` fills it. Without tangents the shader derives a frame from screen-space derivatives, which is less smooth across triangles. The glTF loader reads `TANGENT` and otherwise computes tangents for primitives whose material has a normal texture. `set_material_color` and `with_alpha_cutoff` work on PBR materials too. PBR nodes are frustum culled like the other built-in shaders.
 
 `Scene::add_material` validates the material (parameter block size, slot counts, buffers vs raw bind group). References to resources are resolved at render time: a node whose material, mesh or shader is gone is skipped, and a missing texture binds the default white texture.
 
@@ -204,7 +234,7 @@ orbit.apply(scene.camera_mut());
 
 ## Lights and clear colour
 
-The shading model has one directional light and one ambient light, both stored in the scene:
+The shading model has one directional light, one ambient light and any number of local lights, all stored in the scene:
 
 ```rust
 use engine_core::{AmbientLight, DirectionalLight};
@@ -215,7 +245,208 @@ scene.set_ambient(AmbientLight::new(Color::WHITE, 0.15));
 scene.set_clear_color(Color::from_srgb(0.05, 0.05, 0.07, 1.0));
 ```
 
-Custom shaders read the same values from the frame globals (`frame.ambient`, `frame.light_direction`, `frame.light_color`).
+Local lights are point lights and spot lights (`engine_core::LocalLight`), added like other scene objects:
+
+```rust
+use engine_core::LocalLight;
+
+let lamp = scene.add_light(LocalLight::point(Vec3::new(0.0, 2.0, 1.0), Color::rgb(1.0, 0.8, 0.6), 3.0));
+let torch = scene.add_light(
+    LocalLight::spot(Vec3::new(0.0, 3.0, 0.0), Vec3::NEG_Y, Color::WHITE, 8.0, 0.3, 0.5)
+        .with_range(10.0),
+);
+scene.set_light(lamp, LocalLight::point(Vec3::new(0.0, 2.5, 1.0), Color::WHITE, 3.0))?;
+scene.remove_light(torch)?;
+```
+
+A local light falls off with the inverse square of the distance (clamped at 1 cm), so its `intensity` is its strength at distance 1 in the units of the directional light's. A positive `range` fades it smoothly to zero at that distance; `range` 0 means unbounded. A spot light is at full strength inside `inner_angle` and dark outside `outer_angle` (half-angles in radians). `LocalLight::radiance_at` computes the same light on the CPU.
+
+The standard and PBR shaders shade each frame with up to `MAX_LOCAL_LIGHTS` (16) local lights, in a loop in the fragment shader ([tiled lighting](#tiled-lighting) raises that to 256). With frustum culling on, lights whose range ends outside the view are left out; of the rest the 16 nearest to the camera are kept (for ranged lights, the nearest point of their range). `RenderStats::local_lights` and `local_lights_dropped` count the lights used and those left out over the limit. Lights with a non-finite field are ignored. Every light costs every lit pixel, so prefer few, ranged lights.
+
+Custom shaders read the same values from the frame globals (`frame.ambient`, `frame.light_direction`, `frame.light_color`, and the local lights through `local_light_sample`; see [custom-rendering.md](custom-rendering.md#the-prelude)).
+
+### Tiled lighting
+
+`RenderSettings::tiled_lighting` (off by default) raises the limit to `MAX_TILED_LIGHTS` (256) lights and has each pixel loop over the lights that can reach it only:
+
+```rust
+let settings = RenderSettings { tiled_lighting: true, ..RenderSettings::default() };
+```
+
+It turns the depth prepass on. After it, a compute pass divides the target into 16 × 16 pixel tiles and tests every light's range against each tile twice: between the tile's nearest and farthest prepass depth, and at any depth. A fragment between those depths (any surface the prepass drew) loops over the first list; any other fragment (blended, cut-out or custom surfaces in front of or behind them) over the second. The tests only leave out lights whose range cannot reach the tile, and a light shades nothing beyond its range, so a frame with 16 lights or fewer looks the same as without tiling, pixel for pixel; unbounded lights (range 0) are in every tile. Ranged lights are what makes it pay.
+
+The 256 nearest lights are kept as before (`RenderStats::local_lights` and `local_lights_dropped` count them); shadows stay with the 16 nearest, which are also those in `FrameGlobals::local_lights`. `RenderStats::light_tiles` counts the tiles built. Custom shaders see the 16 nearest lights unless they use the tile helpers of the prelude. The tiles need a depth buffer and compute shaders with 256-invocation workgroups and a storage texture; without them the setting is ignored.
+
+The tiles are built by a compute pass rather than by Metal tile shaders, which run inside a render pass: wgpu cannot add them to its passes. The lists are the same, and the pass runs on every backend.
+
+### Order-independent transparency (experimental, Apple GPUs)
+
+Blended surfaces are normally drawn back to front, sorted by the distance of each node's centre. That cannot be right for surfaces that intersect or overlap in depth, and it stops draws of the same mesh and material from being merged. `RenderSettings::order_independent_transparency` (off by default) combines blended surfaces of the built-in shaders with weighted blended order-independent transparency instead:
+
+```rust
+let gpu = GpuConfig { passthrough_shaders: true, ..GpuConfig::default() };
+let settings = RenderSettings { order_independent_transparency: true, ..RenderSettings::default() };
+```
+
+The main pass gets two more colour targets, memoryless, so they live in tile memory only. Each blended fragment adds its premultiplied colour and its alpha, both weighted by view depth (nearer counts more), to the first, and multiplies the second by 1 − alpha. After the last such draw, one full-screen draw in the same pass reads both back with framebuffer fetch and blends the weighted average colour over the scene, with coverage 1 − the product. The sums never reach memory.
+
+- **What it gives.** One layer looks as it does sorted, to within rounding. Where layers overlap, the result is an average weighted towards the nearer layer rather than exact layering, and it does not depend on drawing order. As the order does not matter, these draws are grouped by state like opaque ones, and equal ones merge: in the benchmark's 1 000 translucent nodes, 983 draw calls become 25.
+- **Which draws.** Draws with `BlendMode::AlphaBlend` or `BlendMode::Premultiplied` and a built-in shader are summed, and `RenderStats::transparency_draw_calls` counts them. On targets whose format is not sRGB and not tone mapped, where the shaders encode sRGB themselves, premultiplied draws stay sorted: sorted blending adds their encoded colour, which an average cannot reproduce. Additive, programmable and custom-shader draws stay sorted too, after the composite.
+- **Requirements.** The composite reads colour attachments, which WGSL cannot, so it is a Metal Shading Language stage. The setting needs the `experimental-metal` feature, `GpuConfig::passthrough_shaders`, the Metal backend and an Apple GPU (not the iOS simulator); elsewhere it is ignored and blending stays sorted.
+- **Custom MSL fragment stages.** Under this setting, colour attachments 1 and 2 of the main pass hold the sums, so custom MSL fragment stages must not write them.
+
+`TargetKey::oit` tells pipelines made for the main pass that it has these targets.
+
+### Shadows
+
+The directional light casts shadows when `RenderSettings::shadow_map_size` is not 0 (it is 0, off, by default):
+
+```rust
+use engine_render::{RenderSettings, ShadowSettings};
+
+let settings = RenderSettings { shadow_map_size: 2048, ..RenderSettings::default() };
+scene.set_shadows(ShadowSettings { distance: 60.0, cascades: 4, ..ShadowSettings::default() });
+let ground = scene.add_node(Node::new(plane, concrete));
+let glass = scene.add_node(Node::new(pane, window).with_cast_shadows(false));
+```
+
+The part of the view nearer to the camera than `ShadowSettings::distance` (20 by default, measured along the view direction) is cut by depth into `cascades` slices (3 by default, at most `MAX_SHADOW_CASCADES`, 4). Near slices are shorter than far ones: `split_lambda` mixes geometric lengths (1) with even ones (0), 0.75 by default. Each frame the engine renders the scene's depth from the light into one layer of a square `Depth32Float` shadow map per cascade, of that size (clamped to 16..=8192 and to the device's texture limits). Each layer covers a square around its slice, and casters up to twice the radius of the whole distance further towards the light. Near surfaces thus get much finer texels than far ones. Layers are snapped to whole texels so that shadows do not shimmer as the camera moves. Beyond `distance` everything is lit. A larger map, more cascades or a shorter distance give sharper shadows. Memory is `size² × 4` bytes per cascade (48 MiB for three 2048 layers), and every cascade draws its casters again.
+
+The standard and PBR shaders pick the cascade by view depth and multiply the directional light by a 3×3 percentage-closer filter of its layer, so shadow edges are about two texels soft. Over the last `cascade_blend` (0.1) of each cascade the result is blended with the next one's, hiding the change of resolution. Ambient light is not shadowed; point and spot lights have [their own shadows](#point-and-spot-light-shadows). Two biases keep lit surfaces free of self-shadowing ("acne"), both in texels of each cascade: `normal_bias` (1.5) moves the lookup off the surface along its normal, and `depth_bias` (1.0) moves the compared depth towards the light. Raise them if acne appears; lower them if shadows detach from their casters ("peter-panning").
+
+Nodes cast shadows when they are visible, `Node::cast_shadows` is true (the default; `Node::with_cast_shadows`), their material uses a built-in shader and is not blended, and their mesh is a triangle mesh. Alpha-tested materials cast as solid. Casters outside the camera's view still cast; static, non-instanced nodes are drawn only into the cascades whose box they reach. `RenderStats::shadow_casters` counts the nodes drawn into the map (once each) and `shadow_draw_calls` the draw calls of all cascades.
+
+### Point and spot light shadows
+
+Point and spot lights cast shadows when `RenderSettings::local_shadow_map_size` is not 0 (it is 0, off, by default) and the light opts in with `LocalLight::shadows` (false by default):
+
+```rust
+let settings = RenderSettings { local_shadow_map_size: 1024, ..RenderSettings::default() };
+let lamp = scene.add_light(LocalLight::point(Vec3::new(0.0, 2.0, 1.0), Color::WHITE, 3.0).with_shadows(true));
+let torch = scene.add_light(
+    LocalLight::spot(Vec3::new(0.0, 3.0, 0.0), Vec3::NEG_Y, Color::WHITE, 8.0, 0.3, 0.5)
+        .with_range(10.0)
+        .with_shadows(true),
+);
+```
+
+The shadowed lights among those the frame shades get layers of one square `Depth32Float` array of that size (clamped like `shadow_map_size`), at most `MAX_LOCAL_SHADOW_LAYERS` (16) per frame. A spot light whose `outer_angle` is at most 60° takes one perspective layer around its cone; a point light, or a wider spot, takes six, one per cube face. Layers go to the shadowed lights nearest to the camera first; a light whose layers no longer fit stays unshadowed (two point lights and four spot lights fill the budget). The layers reach to the light's `range`, or 1 000 units for unbounded lights, so a range also sharpens depth precision. Memory is `size² × 4` bytes per layer in use, rounded up to a power of two of layers (64 MiB for 16 layers of 1024), and every layer draws its casters again.
+
+The standard and PBR shaders multiply each local light by a 3×3 percentage-closer filter of its layer, picking the cube face by the direction from the light. Faces are rendered slightly wider than 90° so that the filter never reads across an edge. The scene's `ShadowSettings::depth_bias` and `normal_bias` apply here too, in texels of the layer at the receiver's distance: the lookup moves along the normal and towards the light. Casters are chosen as for the directional light (visible, `cast_shadows`, built-in unblended material, triangle mesh); static, non-instanced nodes are drawn only into the layers they reach, whether or not the camera sees them. `RenderStats::local_shadow_lights`, `local_shadow_layers`, `local_shadow_casters` and `local_shadow_draw_calls` count the pass.
+
+### Environment lighting and skybox
+
+An `Environment` lights the scene from every direction and can be drawn behind it, from one source: an equirectangular image or a procedural gradient.
+
+```rust
+use engine_core::{Color, ImageData, SkyGradient};
+use engine_render::{Environment, EnvironmentSource};
+
+// High dynamic range: linear RGBA floats, stored as Rgba16Float.
+let image = ImageData::from_rgba_f32(2048, 1024, &radiance)?;
+let sky = scene.add_texture(image, TextureOptions::default())?;
+scene.set_environment(Some(Environment { intensity: 0.8, ..Environment::new(EnvironmentSource::Equirect(sky)) }));
+
+// Or a gradient from the zenith through the horizon to the ground.
+let gradient = SkyGradient { zenith: Color::rgb(0.2, 0.4, 0.9), horizon: Color::rgb(0.8, 0.8, 0.7), ground: Color::rgb(0.2, 0.15, 0.1) };
+scene.set_environment(Some(Environment::new(EnvironmentSource::Gradient(gradient))));
+```
+
+The image's centre column faces −Z, a quarter to its right +X, and its top row +Y (`engine_core::environment::equirect_direction` and `equirect_uv` give the mapping). Its pixels are linear radiance: use `PixelFormat::Rgba16Float` (`ImageData::from_rgba_f32`) for values above 1, or an sRGB image, which is decoded. Add it with mipmaps, the default: they filter it into the cube.
+
+When the environment, its texture's pixels or `cube_size` change (or on a new device), the next frame first bakes the source into three things:
+
+- an environment cube of `cube_size` (256 by default, 16..=2048) with all mips, `Rgba16Float`, which is the skybox;
+- a specular cube of at most 128 with six mips, each filtered by the GGX lobe of roughness 0, 0.2, …, 1 (64 importance samples, reading filtered mips of the environment cube against aliasing);
+- the environment's diffuse light as nine spherical-harmonic coefficients (`engine_core::ShIrradiance`), computed on the CPU from the image's pixels or the gradient.
+
+`RenderStats::environment_bakes` is 1 on frames that bake. The bake is recorded at the start of that frame's commands; code that drives a `Renderer` itself and drops a frame's commands while keeping its uploads (`UploadQueue::defer_into`) calls `Renderer::frame_dropped`, so the next frame bakes again. `intensity` (a multiplier for lighting and sky alike) and `skybox` apply without baking. A split-sum BRDF table (64 × 64, computed once per process) completes the specular term. The standard shader adds the diffuse light to the ambient light. The PBR shader adds diffuse light × diffuse colour, plus the prefiltered radiance along the reflected view direction × (F0 × scale + bias), both × occlusion. With `skybox` on (the default), the environment cube is drawn first in the main pass, without depth testing or writing, so the scene covers it; otherwise the clear colour stays. Without an environment (the default), frames are unchanged. Memory is about `cube_size² × 64` bytes for the environment cube plus 1.3 MiB for the specular cube at 128. If the source texture is removed, the scene is drawn as without an environment until `set_environment` gives it a new one. `set_environment` refuses environments with a negative or non-finite intensity, a cube size outside 16..=2048, an invalid gradient or a texture the scene does not hold.
+
+### Ambient occlusion
+
+`Scene::set_ambient_occlusion` darkens the ambient and environment light where nearby surfaces block it: creases, the ground under and around objects, the inside of corners.
+
+```rust
+use engine_render::AmbientOcclusion;
+
+scene.set_ambient_occlusion(Some(AmbientOcclusion { radius: 0.5, intensity: 1.0, ..AmbientOcclusion::default() }));
+```
+
+It is screen-space: each frame, after the [depth prepass](#depth-prepass) (which runs for it whether or not `RenderSettings::depth_prepass` is set), a full-resolution pass rebuilds each pixel's position and normal from the depth buffer (sample 0 of a multisampled one) and takes 16 depth samples on a spiral of `radius` world units. A sample occludes by how far it rises above the surface's tangent plane, less `bias`, over its distance, fading out at the radius (the normal-oriented estimator of the Alchemy algorithm, McGuire et al. 2011). A 4×4 blur that skips neighbours at another depth removes the per-pixel rotation pattern. `intensity` (0 to 4, default 1) scales the result; 0 turns the passes off.
+
+The standard and PBR shaders multiply their ambient and environment light by the result (in PBR, together with the material's occlusion texture); direct light from the directional and local lights is not affected. Only nodes in the prepass (built-in shader, opaque, depth tested and written with `<=`, no alpha cutoff) cast occlusion, and the result is applied only to a fragment at the depth it was computed for, so a blended, cut-out or custom-shader surface in front of a crease is not darkened by it. Custom shaders read it with `screen_ambient_occlusion` from the [prelude](custom-rendering.md#the-prelude). Only what is on screen occludes, so occlusion fades near the image's edges and behind objects that leave the view.
+
+It needs a depth buffer. The depth buffer is then stored and sampled rather than memoryless, and two `Rg16Float` textures of the target's size are added (8 bytes per pixel). `RenderStats::ambient_occlusion_passes` is 2 on frames that compute it. `set_ambient_occlusion` refuses a radius that is not positive and finite, an intensity outside 0..=4 and a negative or non-finite bias. On the Apple host it is set with `SceneClient::set_ambient_occlusion` (see [the optional passes on the Apple host](#the-optional-passes-on-the-apple-host)), and from C and Swift with `w3d_scene_set_ambient_occlusion` and `Engine.setAmbientOcclusion(_:)`.
+
+## Depth prepass
+
+`RenderSettings::depth_prepass` (off by default) draws the depth of opaque nodes in a pass of its own before the main pass:
+
+```rust
+let settings = RenderSettings { depth_prepass: true, ..RenderSettings::default() };
+```
+
+The main pass then loads that depth, so each pixel is shaded once, by the surface in front, however the opaque draws are ordered. It pays when fragments are expensive (many lights, shadows, PBR) and opaque surfaces overlap on screen; otherwise it adds a second geometry pass for nothing, so measure (see [performance.md](performance.md)). Nodes take part when they use a built-in shader and their material is opaque, depth tested and written with `<=` (the default) and has no alpha cutoff, since then the vertex stage alone gives their depth; the built-in shaders mark their position `@invariant` so both passes compute the same depth. Every other node is drawn by the main pass alone, as without the prepass. The prepass uses the main pass's batches and depth-only variants of their pipelines; `RenderStats::prepass_draw_calls` counts its draw calls. The depth buffer is stored between the passes instead of being memoryless. GPU timing then measures from the start of the prepass to the end of the main pass. The setting needs a depth buffer and does not change any pixel.
+
+## Occlusion culling
+
+`RenderSettings::occlusion_culling` (off by default) skips instances hidden behind other opaque geometry, on the GPU:
+
+```rust
+let settings = RenderSettings { occlusion_culling: true, ..RenderSettings::default() };
+```
+
+It turns the depth prepass on and tests every instance of the prepass's nodes whose mesh is `MeshUsage::Static` and whose `Node::cull` is set (instanced nodes included, each instance on its own). Each frame, a compute pass copies the instances that were visible in the previous frame, and are in the view, into a compacted instance buffer and the prepass draws them with indirect draws. A hierarchical depth buffer (each level the farthest depth of the texels below it) is then built from their depth. A second compute pass tests every instance's bounds against the view and that pyramid: the visible ones go to the main pass's list, and those the first phase did not draw are added to the depth buffer before the main pass. So an object that comes into view is drawn in the same frame, and no pixel changes: an instance is skipped only when the nearest point of its bounds lies behind every depth the pyramid holds over its screen rectangle (widened by a pixel). Material shaders need no change, since they read the compacted records through the usual instance attributes; custom shaders are not culled.
+
+`RenderStats::occlusion_culled_draws` and `occlusion_tested_instances` count the draws and instances tested; `draw_calls`, `instances` and `triangles` count every tested instance, since how many were drawn is known on the GPU only. `Renderer::write_occlusion_culling_counts` copies a frame's GPU counters (tested, drawn by each prepass phase, drawn by the main pass) into a buffer of yours. Culling needs a depth buffer and compute shaders (four storage buffers per stage); without them the setting is ignored. The history is kept per batch layout, so adding, removing or re-ordering nodes starts it afresh (the next frame's first phase draws everything in view). Instances of one draw are written in the order the GPU finds them, so coplanar surfaces of instances of one draw may swap which is in front.
+
+## Levels of detail
+
+A node can switch to coarser meshes as the camera moves away, and disappear beyond a distance:
+
+```rust
+let lod = Lod::new(vec![
+    LodLevel::new(medium_mesh, 20.0), // from 20 units on
+    LodLevel::new(low_mesh, 50.0),    // from 50 units on
+])
+.expect("positive, increasing distances")
+.with_cull_distance(120.0) // hidden from 120 units on
+.expect("beyond the last level");
+scene.add_node(Node::new(high_mesh, material).with_lod(lod));
+```
+
+The node's own mesh is level 0. Each frame the renderer measures the distance from the camera to the centre of the node's bounds (the node's origin for instanced nodes and dynamic meshes), divides it by `Scene::lod_bias` (1 by default; 2 keeps the finer levels twice as far, 0.5 switches twice as soon) and picks the level. To avoid flicker at a boundary, a node returns to a finer level only once it is closer than the boundary by `Lod::hysteresis` (5% by default, `Lod::with_hysteresis`). The chosen mesh replaces `Node::mesh` for that frame everywhere: drawing, frustum culling (with that mesh's bounds) and the directional and local shadow passes. The material, transform, tint, instances and immediate data stay the node's; levels can use any vertex layout. A level whose mesh was removed skips the node like a removed mesh. `RenderStats::nodes_lod_reduced` counts the nodes drawn with a coarser level and `nodes_lod_culled` those hidden by their cull distance. The distances are in world units, so they do not follow the camera's field of view or the target's size: scale `lod_bias` for those if needed.
+
+## The optional passes on the Apple host
+
+On iOS the scene lives on the host's render thread and the UI thread edits it through an `engine_ios::SceneClient`. The passes above are reached from there:
+
+```rust
+use engine_ios::{LodLevelSpec, LodSpec, ScenePainter, ScenePainterConfig};
+use engine_render::{AmbientOcclusion, RenderSettings};
+
+// The settings of the first frame...
+let config = ScenePainterConfig {
+    render: RenderSettings { depth_prepass: true, ..RenderSettings::default() },
+    ..ScenePainterConfig::default()
+};
+let (painter, mut client) = ScenePainter::new(config);
+// ...and later ones: applied from the next frame the render thread encodes, the scene kept.
+client.set_render_settings(RenderSettings {
+    occlusion_culling: true,
+    tiled_lighting: true,
+    order_independent_transparency: true, // needs the `experimental-metal` feature and an Apple GPU
+    ..RenderSettings::default()
+})?;
+client.set_ambient_occlusion(Some(AmbientOcclusion::default()))?;
+let lod = LodSpec::new(vec![LodLevelSpec::new(low_mesh, 30.0)])
+    .with_cull_distance(120.0)
+    .with_hysteresis(0.1);
+client.set_node_lod(node, Some(lod))?;
+client.set_lod_bias(0.5)?; // coarser levels at half the distance, for a slower device
+```
+
+`set_render_settings` replaces the whole `RenderSettings` (the client does not keep them), so pass every field you want, sample count and depth format included. `LodSpec` describes a `Lod` with the client's `MeshId`s; the client checks the meshes and the distances before it sends anything and refuses them with `ClientError::InvalidArgument` or `InvalidHandle`, as `set_ambient_occlusion` does for an out-of-range value and `set_lod_bias` for a bias that is not positive and finite. `SceneStats` (from `client.stats()`) has the counters of the most recent frame: `prepass_draw_calls`, `ambient_occlusion_passes`, `nodes_lod_reduced`, `nodes_lod_culled`, `occlusion_culled_draws`, `occlusion_tested_instances`, `local_lights`, `light_tiles` and `transparency_draw_calls`. The host has no local lights yet, so `local_lights` is 0 and tiled lighting has only the directional and ambient light to shade with; `light_tiles` still counts its tiles. The C ABI and Swift wrap the same calls: see [Swift and C integration](swift-integration.md#scene-api-tour).
 
 ## Render modes and frame scheduling
 
@@ -230,9 +461,38 @@ match engine.render_frame(now)? {
 }
 ```
 
-In `OnDemand` mode, any scene mutation, `resize`, `request_frame`, `resume`, `set_hooks`, `take_hooks` or a successful `hooks_mut` causes a frame; with none pending, `render_frame` returns `Skipped(SkipReason::Idle)` without touching the GPU. `Continuous` draws on every call. `Engine::submissions()` counts command-buffer submissions, which makes "idle means idle" testable. `FrameOutcome::Rendered` carries `RenderStats`: draw calls, instances, triangles, nodes drawn and skipped, pipeline switches and creations, bytes staged, the MSAA sample count in use, and two CPU timings: `encode_time` (inside `Renderer::encode`, up to and including `CommandEncoder::finish`) and `submit_time` (the engine flushing the upload queue and calling `Queue::submit`). `submit_time` does not include waiting for the GPU, surface acquisition or presentation, and is zero when you call `Renderer::encode` yourself. `engine_render::RenderStats` is distinct from `engine_core::FrameStats`, the scheduler's statistics.
+In `OnDemand` mode, any scene mutation, `resize`, `request_frame`, `resume`, `set_hooks`, `take_hooks` or a successful `hooks_mut` causes a frame; with none pending, `render_frame` returns `Skipped(SkipReason::Idle)` without touching the GPU. `Continuous` draws on every call. `Engine::submissions()` counts command-buffer submissions, which makes "idle means idle" testable. `FrameOutcome::Rendered` carries `RenderStats`: draw calls, instances, triangles, nodes drawn and skipped, pipeline switches and creations, bytes staged, the MSAA sample count in use, and two CPU timings: `encode_time` (inside `Renderer::encode`, up to and including `CommandEncoder::finish`) and `submit_time` (the engine flushing the upload queue and calling `Queue::submit`). `submit_time` does not include waiting for the GPU, surface acquisition or presentation, and is zero when you call `Renderer::encode` yourself. Nodes whose bounds are entirely outside the camera's view are not drawn and are counted in `nodes_culled` (`RenderSettings::frustum_culling`, on by default; `Node::cull` per node). Only nodes drawn with a built-in shader, not instanced, with a `MeshUsage::Static` mesh are culled, because only for those do the mesh's bounds show where the geometry ends up; `engine_core::Frustum` does the same test for application code. With `EngineConfig::gpu_timing` on a device created with `GpuConfig::timestamp_queries` (where the adapter offers `TIMESTAMP_QUERY`; `GpuCapabilities::timestamp_queries` says whether it did), `gpu_main_pass_time` is the GPU time of the main pass of a recent frame, read back a few frames late without waiting. Code that drives a `Renderer` itself can have a frame write the two timestamps into its own query set with `Renderer::write_main_pass_timestamps` and resolve them once the frame has completed. `engine_render::RenderStats` is distinct from `engine_core::FrameStats`, the scheduler's statistics.
 
 `FrameScheduler` (in `engine-core`) is available on its own for hosts that drive their own loop; `Engine::scheduler()` exposes its statistics (idle, paused, paced and dropped ticks).
+
+## HDR and tone mapping
+
+By default the main pass renders straight into the output, so colours above 1 clip. Set `RenderSettings::tone_mapping` to keep them: the main pass then renders into an `Rgba16Float` texture (`engine_render::HDR_FORMAT`; MSAA resolves into it), and a built-in pass maps it into the output.
+
+```rust
+use engine_render::{RenderSettings, ToneMapping};
+
+let config = EngineConfig {
+    render: RenderSettings { tone_mapping: ToneMapping::Neutral, ..RenderSettings::default() },
+    ..EngineConfig::default()
+};
+// Later, per scene: one stop brighter.
+engine.scene_mut().set_exposure(2.0);
+```
+
+The curves are `Clamp` (exposure only, then clipped), `Reinhard`, `Aces` (Krzysztof Narkowicz's fit of the ACES filmic curve) and `Neutral` (the Khronos PBR Neutral curve, which keeps base colours recognisable). `Scene::exposure` multiplies the scene colour before the curve; it is part of the scene, so changing it renders a new frame in on-demand mode. Hooks see the `Rgba16Float` scene colour as `FrameContext::scene_color` and find the output already tone-mapped, so overlays drawn into `ctx.output_view` stay untouched. Hooks that request an intermediate format of their own keep it and write the output themselves; the renderer does not tone map for them, and their passes can use the same curves from `engine_render::TONE_MAPPING_WGSL`. The cost is one fullscreen pass and twice the colour bandwidth of an 8-bit target; see [performance.md](performance.md#hdr-and-tone-mapping). Tone mapping is not yet configurable through the C ABI or Swift.
+
+### Bloom
+
+With tone mapping on, `Scene::set_bloom` adds a glow around bright parts of the image:
+
+```rust
+use engine_render::Bloom;
+
+scene.set_bloom(Some(Bloom { intensity: 0.15, threshold: 1.0, ..Bloom::default() }));
+```
+
+Before the curve, the part of each pixel above `threshold` (its largest channel, after exposure; with a quadratic `knee` below it, 0.5 by default) is blurred at several scales and `intensity` times the result is added. On a uniform area the added light is exactly `intensity` × the excess, so 1 adds as much as was above the threshold. The blur is a chain of half-resolution levels, down to about 4 texels and at most `MAX_BLOOM_LEVELS` (7): a 13-tap downsample (Jimenez, SIGGRAPH 2014), weighted on the first level by 1 / (1 + luminance) per 2 × 2 box so single very bright pixels do not flare, then a 3 × 3 tent upsample summed back up. `radius` (0.25 to 4, default 1) scales the tent: larger moves the glow outwards. `RenderStats::bloom_levels` reports the levels drawn (0 without bloom). Bloom is off by default and ignored while `tone_mapping` is `ToneMapping::None` or hooks request their own intermediate format. Memory is about a third of an `Rgba16Float` frame. `set_bloom` refuses negative or non-finite values and a radius outside 0.25..=4.
 
 ## Offscreen rendering
 

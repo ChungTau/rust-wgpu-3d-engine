@@ -55,7 +55,9 @@
 //!   is Metal Shading Language, passed to Metal unchecked
 //!   (`ValidatedShader::with_msl_fragment`,
 //!   `Scene::add_shader_with_msl_fragment`), for programmable blending on
-//!   Apple GPUs. Experimental APIs are outside the semver guarantees: they
+//!   Apple GPUs, and order-independent transparency on Apple GPUs
+//!   (`RenderSettings::order_independent_transparency`, which needs the
+//!   feature to take effect). Experimental APIs are outside the semver guarantees: they
 //!   may change or go away in any release. Without the feature the rest of
 //!   the API is unchanged ([`BlendMode::Programmable`],
 //!   [`GpuConfig::passthrough_shaders`] and frame stages stay available).
@@ -84,6 +86,7 @@ pub mod shader;
 mod surface;
 mod target;
 mod texture;
+mod timing;
 mod uniforms;
 mod upload;
 
@@ -96,11 +99,11 @@ pub use engine::{Engine, EngineConfig, FrameOutcome, SkipReason};
 pub use engine_core::{FramePacing, FrameScheduler, RenderMode};
 pub use error::{GpuError, RenderError, SceneError, ShaderError};
 pub use handle::{
-    BufferHandle, MaterialHandle, MeshHandle, NodeHandle, ShaderHandle, TextureHandle,
+    BufferHandle, LightHandle, MaterialHandle, MeshHandle, NodeHandle, ShaderHandle, TextureHandle,
 };
 pub use hooks::{FrameContext, FrameHooks, FrameStage, FrameStages, NoHooks};
 pub use material::{
-    BlendMode, CullMode, DepthCompare, FrontFace, Material, RawBindGroup, RenderState,
+    BlendMode, CullMode, DepthCompare, FrontFace, Material, PbrMaterial, RawBindGroup, RenderState,
 };
 pub use offscreen::{padded_bytes_per_row, OffscreenTarget};
 pub use pipeline::TargetKey;
@@ -109,11 +112,12 @@ pub use postfx::{
 };
 pub use renderer::{
     needs_manual_srgb, EncodedFrame, EncodedFrames, RenderSettings, RenderStats, Renderer,
-    ResourceCounts,
+    ResourceCounts, ToneMapping, HDR_FORMAT, MAX_BLOOM_LEVELS, TONE_MAPPING_WGSL,
 };
 pub use scene::{
-    ImmediateData, InstanceTransform, MeshInfo, MeshUsage, Node, ResourceRetention, Scene,
-    TextureInfo,
+    AmbientOcclusion, Bloom, Environment, EnvironmentSource, ImmediateData, InstanceTransform, Lod,
+    LodLevel, MeshInfo, MeshUsage, Node, ResourceRetention, Scene, ShadowSettings, TextureInfo,
+    DEFAULT_LOD_HYSTERESIS,
 };
 pub use surface::{
     acquire_action, AcquireAction, AcquireOutcome, AcquireStatus, RenderSurface, SurfaceConfig,
@@ -124,7 +128,9 @@ pub use texture::{
     mip_level_count, texture_format, AddressMode, FilterMode, SamplerDesc, TextureOptions,
 };
 pub use uniforms::{
-    FrameGlobals, InstanceRecord, StandardParams, FRAME_GLOBALS_SIZE, INSTANCE_STRIDE,
+    FrameGlobals, InstanceRecord, LocalLightRecord, PbrParams, StandardParams, FRAME_GLOBALS_SIZE,
+    INSTANCE_STRIDE, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_LAYERS, MAX_SHADOW_CASCADES,
+    MAX_TILED_LIGHTS, PBR_FLAG_NORMAL_MAP,
 };
 pub use upload::{TextureRegion, UploadQueue, UploadStats};
 
@@ -133,9 +139,10 @@ pub mod prelude {
     pub use crate::{
         BlendMode, BufferHandle, CullMode, Engine, EngineConfig, FrameContext, FrameHooks,
         FrameOutcome, FrameTarget, GpuConfig, GpuContext, ImmediateData, InstanceTransform,
-        Material, MaterialHandle, MeshHandle, MeshUsage, Node, NodeHandle, OffscreenTarget,
-        RenderError, RenderSettings, RenderStats, Renderer, Scene, ShaderHandle, SkipReason,
-        TextureHandle, TextureOptions, UploadQueue,
+        LightHandle, Lod, LodLevel, Material, MaterialHandle, MeshHandle, MeshUsage, Node,
+        NodeHandle, OffscreenTarget, PbrMaterial, RenderError, RenderSettings, RenderStats,
+        Renderer, Scene, ShaderHandle, SkipReason, TextureHandle, TextureOptions, ToneMapping,
+        UploadQueue,
     };
     pub use engine_core::prelude::*;
 }
@@ -160,7 +167,13 @@ mod source_rules {
     ];
 
     /// Files allowed to contain them.
-    const ALLOWED: &[&str] = &["upload.rs", "engine.rs", "offscreen.rs", "context.rs"];
+    const ALLOWED: &[&str] = &[
+        "upload.rs",
+        "engine.rs",
+        "offscreen.rs",
+        "context.rs",
+        "timing.rs",
+    ];
 
     /// Every `.rs` file under `src`, recursively, named by its path relative
     /// to `src` with `/` separators (`scene.rs`, `renderer/mod.rs`, …).

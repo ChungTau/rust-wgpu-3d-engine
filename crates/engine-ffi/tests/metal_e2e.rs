@@ -215,6 +215,13 @@ impl App {
         stats
     }
 
+    fn render_stats(&self) -> W3DRenderStats {
+        let mut stats = W3DRenderStats::default();
+        // SAFETY: a valid output.
+        ok(unsafe { w3d_engine_render_stats(self.engine, &mut stats) });
+        stats
+    }
+
     fn poll_error(&self) -> Option<String> {
         let mut buf = [0 as c_char; 512];
         let mut len = 0;
@@ -407,6 +414,77 @@ fn native_step(_: &mut App, engine: W3DEngine) {
     };
     assert_eq!(status, W3D_STATUS_UNSUPPORTED);
     assert_eq!(shader, 0);
+}
+
+/// The optional passes through the C ABI: render features, ambient occlusion and a level of
+/// detail switched on while frames run, their counters read back, then all switched off again.
+fn passes_step(app: &mut App, engine: W3DEngine, target: W3DNode, coarse: W3DMesh) {
+    let mut glass_desc = base_material(W3D_MATERIAL_KIND_LIT, [0.2, 0.6, 1.0, 0.5]);
+    glass_desc.blend = W3D_BLEND_MODE_ALPHA;
+    let glass = material(engine, &glass_desc);
+    let pane = node(engine, coarse, glass, translation(0.3, 0.2, 1.0));
+    let levels = [W3DLodLevel {
+        mesh: coarse,
+        distance: 0.01,
+        reserved: 0,
+    }];
+    // SAFETY: one level.
+    ok(unsafe { w3d_node_set_lod(engine, target, levels.as_ptr(), 1, 0.0, 0.05) });
+    ok(w3d_scene_set_ambient_occlusion(engine, 0.5, 1.0, 0.02));
+    ok(w3d_engine_set_render_features(
+        engine,
+        W3D_RENDER_FEATURE_DEPTH_PREPASS
+            | W3D_RENDER_FEATURE_OCCLUSION_CULLING
+            | W3D_RENDER_FEATURE_TILED_LIGHTING
+            | W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY,
+    ));
+    let before = status().presented;
+    app.until("the optional passes", |_, s| s.presented >= before + 5);
+    let on = app.render_stats();
+    println!("render stats: {on:?}");
+    assert!(on.prepass_draw_calls >= 1, "{on:?}");
+    assert_eq!(on.ambient_occlusion_passes, 2, "{on:?}");
+    assert_eq!(on.nodes_lod_reduced, 1, "{on:?}");
+    assert!(on.occlusion_culled_draws >= 1, "{on:?}");
+    assert!(
+        on.occlusion_tested_instances >= on.occlusion_culled_draws,
+        "{on:?}"
+    );
+    assert!(on.light_tiles > 0, "{on:?}");
+    assert_eq!(on.local_lights, 0, "{on:?}");
+    // Order-independent transparency needs an Apple GPU, which every Apple-silicon Mac has.
+    if cfg!(all(feature = "experimental-metal", target_arch = "aarch64")) {
+        assert!(on.transparency_draw_calls >= 1, "{on:?}");
+    }
+    assert_eq!(app.poll_error(), None);
+
+    // A large level-of-detail bias divides the camera's distance below the level's 0.01, so the
+    // node draws its own mesh again; bias 1 brings the coarser level back.
+    ok(w3d_scene_set_lod_bias(engine, 1.0e6));
+    let before = status().presented;
+    app.until("the biased level", |_, s| s.presented >= before + 5);
+    let biased = app.render_stats();
+    assert_eq!(biased.nodes_lod_reduced, 0, "{biased:?}");
+    ok(w3d_scene_set_lod_bias(engine, 1.0));
+    let before = status().presented;
+    app.until("the unbiased level", |_, s| s.presented >= before + 5);
+    assert_eq!(app.render_stats().nodes_lod_reduced, 1);
+
+    // SAFETY: no levels.
+    ok(unsafe { w3d_node_set_lod(engine, target, std::ptr::null(), 0, 0.0, 0.05) });
+    ok(w3d_scene_set_ambient_occlusion(engine, 0.0, 0.0, 0.0));
+    ok(w3d_engine_set_render_features(engine, 0));
+    ok(w3d_node_destroy(engine, pane));
+    ok(w3d_material_destroy(engine, glass));
+    let before = status().presented;
+    app.until("the passes off", |_, s| s.presented >= before + 5);
+    let off = app.render_stats();
+    assert_eq!(
+        off,
+        W3DRenderStats::default(),
+        "every counter back to 0: {off:?}"
+    );
+    assert_eq!(app.poll_error(), None);
 }
 
 fn status() -> W3DHostStatus {
@@ -746,6 +824,7 @@ fn an_application_drives_the_engine_through_the_c_abi_on_metal() {
     assert_eq!(app.poll_error(), None);
 
     native_step(&mut app, engine);
+    passes_step(&mut app, engine, moving, sphere);
 
     // Screen-space calls use the tick's view size, and follow it when it changes (a rotation):
     // the ray through the centre is the camera's forward direction, the rays through the

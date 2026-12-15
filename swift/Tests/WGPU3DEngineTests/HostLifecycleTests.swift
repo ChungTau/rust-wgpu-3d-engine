@@ -62,7 +62,7 @@ final class HostLifecycleTests: XCTestCase {
         let engine = try Engine(configuration: EngineConfiguration(sampleCount: 1))
         let mesh = try engine.makeMesh(.box())
         let material = try engine.makeMaterial(.lit(color: [0.8, 0.3, 0.2, 1]))
-        _ = try engine.makeNode(mesh: mesh, material: material)
+        let node = try engine.makeNode(mesh: mesh, material: material)
         try engine.setPerspective(fovY: .pi / 3, near: 0.1, far: 100)
         try engine.setOrbit(target: .zero, distance: 5, yaw: 0, pitch: 0)
         try engine.setClearColor([0.1, 0.1, 0.1, 1])
@@ -110,6 +110,64 @@ final class HostLifecycleTests: XCTestCase {
             return released
         }
         XCTAssertTrue(gone, "the hooks were never released")
+        XCTAssertEqual(engine.drainErrors(), [])
+
+        // The optional passes, switched on while frames run and off again: their counters follow.
+        let coarse = try engine.makeMesh(.sphere(radius: 0.5, segments: 8, rings: 4))
+        var glassDescriptor = MaterialDescriptor.lit(color: [0.2, 0.6, 1, 0.5])
+        glassDescriptor.blend = .alpha
+        let glass = try engine.makeMaterial(glassDescriptor)
+        let pane = try engine.makeNode(
+            mesh: coarse, material: glass,
+            transform: simd_float4x4(columns: ([1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0],
+                                               [0.3, 0.2, 1, 1])))
+        try engine.setLevelsOfDetail([LevelOfDetail(mesh: coarse, distance: 0.01)], of: node)
+        try engine.setAmbientOcclusion(AmbientOcclusion())
+        let all: RenderFeatures = [.depthPrepass, .occlusionCulling, .tiledLighting,
+                                   .orderIndependentTransparency]
+        try engine.setRenderFeatures(all)
+        XCTAssertEqual(engine.renderFeatures, all)
+        let passesOn = try pump(timeout: 5) {
+            _ = try engine.tick(layer: layer, view: shown)
+            let r = engine.renderStats
+            return r.prepassDrawCalls > 0 && r.ambientOcclusionPasses == 2
+                && r.nodesLODReduced == 1 && r.occlusionCulledDraws > 0 && r.lightTiles > 0
+        }
+        let on = engine.renderStats
+        XCTAssertTrue(passesOn, "optional passes: \(on)")
+        XCTAssertGreaterThanOrEqual(on.occlusionTestedInstances, on.occlusionCulledDraws)
+        XCTAssertEqual(on.localLights, 0)
+        #if targetEnvironment(simulator)
+        // The simulator's GPU has no framebuffer fetch: the feature is ignored.
+        XCTAssertEqual(on.transparencyDrawCalls, 0)
+        #elseif os(macOS) && arch(arm64)
+        XCTAssertGreaterThan(on.transparencyDrawCalls, 0, "\(on)")
+        #endif
+        // A huge bias divides the camera's distance below the level's: full detail again.
+        try engine.setLODBias(1e6)
+        let unbiased = try pump(timeout: 5) {
+            _ = try engine.tick(layer: layer, view: shown)
+            return engine.renderStats.nodesLODReduced == 0
+        }
+        XCTAssertTrue(unbiased, "\(engine.renderStats)")
+        try engine.setLODBias(1)
+        try engine.setLevelsOfDetail([], cullDistance: 0.01, of: node)
+        let culled = try pump(timeout: 5) {
+            _ = try engine.tick(layer: layer, view: shown)
+            return engine.renderStats.nodesLODCulled == 1
+        }
+        XCTAssertTrue(culled, "\(engine.renderStats)")
+        try engine.clearLevelsOfDetail(of: node)
+        try engine.setAmbientOcclusion(nil)
+        try engine.setRenderFeatures([])
+        try engine.destroy(pane)
+        try engine.destroy(glass)
+        try engine.destroy(coarse)
+        let passesOff = try pump(timeout: 5) {
+            _ = try engine.tick(layer: layer, view: shown)
+            return engine.renderStats == .zero
+        }
+        XCTAssertTrue(passesOff, "\(engine.renderStats)")
         XCTAssertEqual(engine.drainErrors(), [])
 
         try engine.frameSphere(center: .zero, radius: 1)

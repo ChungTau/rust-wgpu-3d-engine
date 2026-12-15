@@ -101,7 +101,7 @@ fn every_constant_is_listed_once() {
     let count = names.len();
     names.dedup();
     assert_eq!(names.len(), count);
-    assert_eq!(ALL_LAYOUTS.len(), 16);
+    assert_eq!(ALL_LAYOUTS.len(), 18);
 }
 
 /// The functions of a source file: `(name, is extern "C", body)`, the body running from the
