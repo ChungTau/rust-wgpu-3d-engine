@@ -97,14 +97,23 @@ pub enum NoDrawable {
     RetryAfter(u64),
     /// Admission is closed: what the layer does now is unknown, so do nothing more in this epoch.
     NextEpoch,
-    /// Open and out of retries: a fault. Report it and stop until the next epoch.
+    /// Open and out of fast retries: a fault. Report it, and try again no sooner than
+    /// [`NoDrawablePolicy::SLOW_BACKOFF_NS`] from now; every later failure while open is a
+    /// `RetryAfter` of that pause.
     Report,
 }
 
 /// Counts attempts without a drawable in a row. Never asks for a reconfigure or a rebuild.
+///
+/// While submission is open: [`RETRIES`](Self::RETRIES) retries
+/// [`BACKOFF_NS`](Self::BACKOFF_NS) apart, then one [`Report`](NoDrawable::Report), then a retry
+/// every [`SLOW_BACKOFF_NS`](Self::SLOW_BACKOFF_NS) for as long as it stays open, until a
+/// drawable is acquired. A failure while closed waits for the next epoch. Either starts the count
+/// again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NoDrawablePolicy {
     streak: u32,
+    reported: bool,
 }
 
 impl NoDrawablePolicy {
@@ -112,15 +121,21 @@ impl NoDrawablePolicy {
     pub const RETRIES: u32 = 3;
     /// The pause before each retry: 100 ms.
     pub const BACKOFF_NS: u64 = 100_000_000;
+    /// The pause before each retry after the report: 1 s.
+    pub const SLOW_BACKOFF_NS: u64 = 1_000_000_000;
 
     /// An attempt produced no drawable; `open` is whether the epoch still admits work.
     pub fn failed(&mut self, open: bool) -> NoDrawable {
         if !open {
-            self.streak = 0;
+            *self = Self::default();
             return NoDrawable::NextEpoch;
+        }
+        if self.reported {
+            return NoDrawable::RetryAfter(Self::SLOW_BACKOFF_NS);
         }
         if self.streak == Self::RETRIES {
             self.streak = 0;
+            self.reported = true;
             return NoDrawable::Report;
         }
         self.streak += 1;
@@ -129,7 +144,7 @@ impl NoDrawablePolicy {
 
     /// An attempt produced a drawable.
     pub fn acquired(&mut self) {
-        self.streak = 0;
+        *self = Self::default();
     }
 }
 
@@ -138,17 +153,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_missing_drawable_is_retried_a_bounded_number_of_times_while_open() {
+    fn a_missing_drawable_is_retried_fast_reported_once_then_retried_slowly_while_open() {
         let mut policy = NoDrawablePolicy::default();
-        for _ in 0..2 {
-            for _ in 0..NoDrawablePolicy::RETRIES {
-                assert_eq!(
-                    policy.failed(true),
-                    NoDrawable::RetryAfter(NoDrawablePolicy::BACKOFF_NS)
-                );
-            }
-            assert_eq!(policy.failed(true), NoDrawable::Report);
+        for _ in 0..NoDrawablePolicy::RETRIES {
+            assert_eq!(
+                policy.failed(true),
+                NoDrawable::RetryAfter(NoDrawablePolicy::BACKOFF_NS)
+            );
         }
+        assert_eq!(policy.failed(true), NoDrawable::Report);
+        for _ in 0..10 {
+            assert_eq!(
+                policy.failed(true),
+                NoDrawable::RetryAfter(NoDrawablePolicy::SLOW_BACKOFF_NS)
+            );
+        }
+        // A drawable starts the count again, report included.
+        policy.acquired();
+        for _ in 0..NoDrawablePolicy::RETRIES {
+            assert_eq!(
+                policy.failed(true),
+                NoDrawable::RetryAfter(NoDrawablePolicy::BACKOFF_NS)
+            );
+        }
+        assert_eq!(policy.failed(true), NoDrawable::Report);
     }
 
     #[test]
@@ -162,12 +190,27 @@ mod tests {
         }
         assert_eq!(policy.failed(false), NoDrawable::NextEpoch);
         assert!(matches!(policy.failed(true), NoDrawable::RetryAfter(_)));
+        // After the report too.
+        policy.acquired();
+        for _ in 0..NoDrawablePolicy::RETRIES {
+            policy.failed(true);
+        }
+        assert_eq!(policy.failed(true), NoDrawable::Report);
+        assert_eq!(policy.failed(false), NoDrawable::NextEpoch);
+        assert_eq!(
+            policy.failed(true),
+            NoDrawable::RetryAfter(NoDrawablePolicy::BACKOFF_NS)
+        );
     }
 
     #[test]
-    fn the_policy_is_three_retries_a_hundred_milliseconds_apart() {
+    fn the_policy_is_three_retries_a_hundred_milliseconds_apart_then_one_a_second() {
         assert_eq!(NoDrawablePolicy::RETRIES, 3);
         assert_eq!(NoDrawablePolicy::BACKOFF_NS, 100 * crate::time::MILLISECOND);
+        assert_eq!(
+            NoDrawablePolicy::SLOW_BACKOFF_NS,
+            1_000 * crate::time::MILLISECOND
+        );
     }
 
     #[test]
