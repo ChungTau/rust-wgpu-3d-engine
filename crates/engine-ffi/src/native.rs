@@ -10,7 +10,14 @@
 //!
 //! Without the `experimental-metal` feature (on by default), or off Apple platforms, the functions
 //! exist but install nothing: `w3d_engine_set_native_hooks` answers `W3D_STATUS_UNSUPPORTED` and
-//! the encoder accessors null.
+//! the encoder accessors null; `w3d_library_capabilities` then lacks
+//! `W3D_CAPABILITY_NATIVE_METAL`.
+//!
+//! The accessors return no status and do not go through `guard`: the cookie lookup, the
+//! descriptor check and the encoder all run inside `with_pass`'s fallback guard, which answers
+//! null if anything panics. The pass is lent with a scoped loan (`lease::with_loan`), ended when
+//! the encode callback returns or unwinds; `engine_ios::NativePass` ends its open encoder when it
+//! is dropped, so also on that unwind.
 use std::ffi::c_void;
 
 use crate::guard::{guard, invalid, ui_thread};
@@ -21,7 +28,8 @@ use crate::types::*;
 /// Installs `hooks` as the native Metal work of `engine` (a copy of the structure is kept);
 /// null removes them. Hooks replaced or removed get `release` on the render thread, after their
 /// last other call. A call that fails installs nothing and never calls `release`.
-/// `W3D_STATUS_UNSUPPORTED` off Apple platforms and without the `experimental-metal` feature.
+/// `W3D_STATUS_UNSUPPORTED` off Apple platforms and without the `experimental-metal` feature
+/// (without `W3D_CAPABILITY_NATIVE_METAL`).
 ///
 /// # Safety
 ///
@@ -192,11 +200,14 @@ mod apple {
                 scene_color: pointer(pass.scene_color()),
                 output: pointer(pass.output()),
             };
-            // The pass is lent for the call; the guard ends the loan when it returns (or unwinds).
-            let (cookie, _loan) = lease::lend(pass);
-            // SAFETY: as above; `frame` lives across the call. The pass is reached only through
-            // the cookie, which is not a pointer.
-            let encoded = unsafe { encode(self.0.context, &frame, cookie as *mut c_void) };
+            let context = self.0.context;
+            // The pass is lent for the call only: the loan ends when the closure returns (or
+            // unwinds), and the pass stays exclusively borrowed until then.
+            let encoded = lease::with_loan(pass, |cookie| {
+                // SAFETY: as above; `frame` lives across the call. The pass is reached only
+                // through the cookie, which is not a pointer.
+                unsafe { encode(context, &frame, cookie as *mut c_void) }
+            });
             if encoded {
                 Ok(())
             } else {
@@ -225,7 +236,8 @@ mod apple {
     }
 
     /// Runs `body` with the pass of the call in progress, if `token` is its cookie. The token
-    /// is compared, never dereferenced.
+    /// is compared, never dereferenced. All of it, the lookup and `body`, runs inside the
+    /// fallback guard: a panic answers null instead of crossing the C boundary.
     fn with_pass(
         token: *mut c_void,
         body: impl FnOnce(&mut NativePass<'_>) -> *mut c_void,
@@ -239,16 +251,21 @@ mod apple {
         .unwrap_or(std::ptr::null_mut())
     }
 
+    /// # Safety
+    ///
+    /// `descriptor` is null or a live Objective-C object.
     pub(super) unsafe fn render(token: *mut c_void, descriptor: *mut c_void) -> *mut c_void {
         if descriptor.is_null() {
             return std::ptr::null_mut();
         }
-        // SAFETY: a live Objective-C object, by the caller's contract.
-        let object = unsafe { &*descriptor.cast::<AnyObject>() };
-        let Some(descriptor) = object.downcast_ref::<MTLRenderPassDescriptor>() else {
-            return std::ptr::null_mut();
-        };
+        // The descriptor is looked at only for the pass of the call in progress, and inside the
+        // fallback guard of `with_pass`.
         with_pass(token, |pass| {
+            // SAFETY: a live Objective-C object, by the caller's contract.
+            let object = unsafe { &*descriptor.cast::<AnyObject>() };
+            let Some(descriptor) = object.downcast_ref::<MTLRenderPassDescriptor>() else {
+                return std::ptr::null_mut();
+            };
             pass.render(descriptor)
                 .map_or(std::ptr::null_mut(), |encoder| {
                     pointer::<ProtocolObject<_>>(encoder)

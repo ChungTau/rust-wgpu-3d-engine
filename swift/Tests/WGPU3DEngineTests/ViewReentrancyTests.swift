@@ -33,6 +33,152 @@ final class ViewReentrancyTests: XCTestCase {
         return view
     }
 
+    /// Shows a view of a new engine and waits until it holds a surface.
+    private func showRunning() throws -> (EngineUIView, SurfaceHandle) {
+        EngineHost.renderMode = .continuous
+        let engine = try Engine()
+        let view = show(engine)
+        XCTAssertTrue(pump(timeout: 15) { view.state.surface != nil }, "no surface: \(view.state)")
+        let surface = try XCTUnwrap(view.state.surface)
+        return (view, surface)
+    }
+
+    // A `.detached` callback runs after the view has given up its surface: tearing the view down
+    // again inside it detaches nothing more and enqueues no second retirement (review M1).
+    func testTearDownInsideDetachedEventDetachesOnce() throws {
+        let (view, _) = try showRunning()
+        var detached = 0
+        EngineHost.onSurfaceEvent = { event in
+            if case .detached = event.kind {
+                detached += 1
+                if detached == 1 { view.tearDown() }
+            }
+        }
+        view.tearDown()
+        XCTAssertEqual(detached, 1, "detached events")
+        XCTAssertEqual(SurfaceArbiter.shared.retiringCount, 1, "retirements")
+        EngineHost.onSurfaceEvent = nil
+        view.removeFromSuperview()
+    }
+
+    /// Counts the surface events of `surface` until the test ends.
+    private final class Events {
+        var kinds: [SurfaceEvent.Kind] = []
+        func count(_ kind: SurfaceEvent.Kind) -> Int { kinds.filter { $0 == kind }.count }
+        var retirements: Int { count(.retired) + count(.retiredWithError) + count(.retiredByHost) }
+    }
+
+    /// Waits until no surface is retiring, then checks that `surface` was detached and retired
+    /// exactly once and that nothing owns a surface.
+    private func assertRetiredOnce(_ events: Events, _ surface: SurfaceHandle,
+                                   file: StaticString = #filePath, line: UInt = #line) {
+        let done = pump(timeout: 10) { SurfaceArbiter.shared.retiringCount == 0 }
+        XCTAssertTrue(done, "the surface never retired", file: file, line: line)
+        XCTAssertEqual(events.count(.detached), 1, "detached events of \(surface): \(events.kinds)",
+                       file: file, line: line)
+        XCTAssertEqual(events.retirements, 1, "retirements of \(surface): \(events.kinds)",
+                       file: file, line: line)
+        XCTAssertFalse(SurfaceArbiter.shared.isRetiring(surface), file: file, line: line)
+        XCTAssertNil(SurfaceArbiter.shared.owner, "a surface is still owned",
+                     file: file, line: line)
+    }
+
+    /// Records the events of `surface`, running `onEvent` for each.
+    private func record(_ surface: SurfaceHandle,
+                        _ onEvent: @escaping (SurfaceEvent.Kind) -> Void = { _ in }) -> Events {
+        let events = Events()
+        EngineHost.onSurfaceEvent = { event in
+            guard event.surface == surface else { return }
+            events.kinds.append(event.kind)
+            onEvent(event.kind)
+        }
+        return events
+    }
+
+    // A callback that tears the view down on every `.detached` event must not recurse.
+    func testUnconditionalTearDownInsideDetachedEventTerminates() throws {
+        let (view, surface) = try showRunning()
+        let events = record(surface) { kind in
+            if kind == .detached { view.tearDown() }
+        }
+        view.tearDown()
+        XCTAssertEqual(events.count(.detached), 1)
+        XCTAssertEqual(SurfaceArbiter.shared.retiringCount, 1, "retirements")
+        XCTAssertNil(view.state.surface)
+        assertRetiredOnce(events, surface)
+        view.removeFromSuperview()
+    }
+
+    // Removing the view from its window inside the `.detached` event of a tear-down.
+    func testRemovingTheViewInsideDetachedEventRetiresOnce() throws {
+        let (view, surface) = try showRunning()
+        let events = record(surface) { kind in
+            if kind == .detached { view.removeFromSuperview() }
+        }
+        view.tearDown()
+        XCTAssertNil(view.superview)
+        XCTAssertEqual(events.count(.detached), 1)
+        XCTAssertEqual(SurfaceArbiter.shared.retiringCount, 1, "retirements")
+        assertRetiredOnce(events, surface)
+    }
+
+    // Tearing the view down inside the `.detached` event of its removal from the window.
+    func testTearDownInsideDetachedEventOfARemovalRetiresOnce() throws {
+        let (view, surface) = try showRunning()
+        let events = record(surface) { kind in
+            if kind == .detached {
+                view.tearDown()
+                view.removeFromSuperview()
+            }
+        }
+        view.removeFromSuperview()
+        XCTAssertEqual(events.count(.detached), 1)
+        XCTAssertEqual(SurfaceArbiter.shared.retiringCount, 1, "retirements")
+        assertRetiredOnce(events, surface)
+    }
+
+    // Tearing the view down while its surface retires (inside the arbiter's pass) changes
+    // nothing: the surface is already given up.
+    func testTearDownInsideRetiredEventIsANoOp() throws {
+        let (view, surface) = try showRunning()
+        var tornInside = false
+        let events = record(surface) { kind in
+            if kind == .retired || kind == .retiredWithError {
+                view.tearDown()
+                view.tearDown()
+                tornInside = true
+            }
+        }
+        view.removeFromSuperview()
+        assertRetiredOnce(events, surface)
+        XCTAssertTrue(tornInside, "no retirement event: \(events.kinds)")
+        XCTAssertNil(view.state.surface)
+        // A torn view does not open another surface when it is shown again.
+        window?.addSubview(view)
+        pump(timeout: 0.5) { false }
+        XCTAssertNil(view.state.surface, "a torn view opened a surface")
+        XCTAssertEqual(events.count(.detached), 1)
+        view.removeFromSuperview()
+    }
+
+    // A custom host detaching a surface twice gets one `.detached` event, and the view that owns
+    // the surface retires it once afterwards.
+    func testCustomHostDetachTwiceReportsOnce() throws {
+        let (view, surface) = try showRunning()
+        let events = record(surface)
+        EngineHost.detach(surface)
+        EngineHost.detach(surface)
+        XCTAssertEqual(events.count(.detached), 1)
+        view.tearDown()
+        XCTAssertEqual(events.count(.detached), 1, "the view reported the detach again")
+        XCTAssertEqual(SurfaceArbiter.shared.retiringCount, 1, "retirements")
+        assertRetiredOnce(events, surface)
+        // A retired surface is stale: detaching it again reports nothing.
+        EngineHost.detach(surface)
+        XCTAssertEqual(events.count(.detached), 1)
+        view.removeFromSuperview()
+    }
+
     func testTearDownInsideOpenedRetiresTheSurface() throws {
         EngineHost.renderMode = .continuous
         let engine = try Engine()

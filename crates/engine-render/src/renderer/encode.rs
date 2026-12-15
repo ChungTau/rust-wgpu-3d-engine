@@ -8,7 +8,7 @@ use engine_core::{Color, Frustum};
 
 use super::bloom::Bloomer;
 use super::light_tiles::{self, LightTiles};
-use super::mirrors::{Group2Bind, MeshMirror, Mirrors};
+use super::mirrors::{Group2Bind, MeshMirror};
 use super::occlusion::{self, List, Occlusion};
 use super::oit;
 use super::pipeline_cache::DrawStage;
@@ -19,10 +19,11 @@ use super::tone_map::{BloomInput, ToneMapper};
 use super::{lights, shadows};
 use super::{RenderStats, Renderer, ToneMapping};
 use crate::draw_list;
-use crate::error::RenderError;
+use crate::error::{RenderError, SceneError};
 use crate::hooks::{FrameContext, FrameHooks, FrameStage};
 use crate::pipeline::TargetKey;
 use crate::scene::Scene;
+use crate::scope;
 use crate::target::{AttachmentKey, FrameTarget};
 use crate::uniforms::{
     EnvironmentGlobals, FrameGlobals, FrameGlobalsInput, InstanceRecord, INSTANCE_STRIDE,
@@ -86,6 +87,20 @@ fn mul_color(a: Color, b: Color) -> Color {
     Color::new(a.r * b.r, a.g * b.g, a.b * b.b, a.a * b.a)
 }
 
+/// Finishes `encoder`, unless the commands it recorded fail validation: a
+/// command buffer that does would make the whole submission invalid (and
+/// reach the device's uncaptured-error handler), so the error is returned
+/// instead.
+fn finish(
+    device: &wgpu::Device,
+    encoder: wgpu::CommandEncoder,
+) -> Result<wgpu::CommandBuffer, RenderError> {
+    match scope::capture(device, || encoder.finish()) {
+        (commands, None) => Ok(commands),
+        (_, Some(message)) => Err(RenderError::Validation(message)),
+    }
+}
+
 /// Draws `mesh`: `instances` of the bound instance buffer, or as the
 /// indirect arguments at `indirect` say.
 fn draw_mesh(
@@ -110,15 +125,35 @@ impl Renderer {
     /// instance data. `hooks` run before and after the main pass. Nothing
     /// is submitted: flush `uploads` with
     /// [`UploadQueue::flush`] and then submit
-    /// [`EncodedFrame::commands`]. Calling `encode` again with the same
-    /// queue before flushing it is an error ([`RenderError::PendingUploads`]).
-    /// If a frame is abandoned (or `encode` fails), call
-    /// [`UploadQueue::discard`]; the next encode then re-creates every GPU
-    /// resource so nothing references unwritten data.
+    /// [`EncodedFrame::commands`].
+    ///
+    /// Each frame's writes are a batch that must be resolved before the next
+    /// `encode`, with this queue or any other: flushed
+    /// ([`UploadQueue::flush`]), handed on to a later queue
+    /// ([`UploadQueue::defer_into`]) or discarded ([`UploadQueue::discard`],
+    /// or dropping the queue). Otherwise the next `encode` fails with
+    /// [`RenderError::PendingUploads`]. If a frame is abandoned (or `encode`
+    /// fails), discard its uploads: the next encode re-creates the resources
+    /// whose writes were lost — and only those — so nothing references
+    /// unwritten data. CPU copies the scene released after that upload
+    /// ([`ResourceRetention::ReleaseAfterUpload`](crate::ResourceRetention))
+    /// are given back to the scene for it and released again once uploaded.
     ///
     /// Nodes whose mesh, material, shader or pipeline is unavailable are
     /// skipped (counted in [`RenderStats::nodes_skipped`], details via
-    /// [`Renderer::take_errors`]); the frame is still produced.
+    /// [`Renderer::take_errors`]); the frame is still produced. That
+    /// includes a material whose storage buffers are smaller than its
+    /// shader's bindings need (see
+    /// [`ShaderInfo::storage_bindings`](crate::shader::ShaderInfo::storage_bindings)).
+    ///
+    /// If the recorded commands fail validation anyway (a raw bind group
+    /// that does not fit its shader or belongs to another device, or hooks
+    /// that record invalid commands), no command buffer is returned:
+    /// the result is [`RenderError::Validation`], and the frame must be
+    /// abandoned like any failed encode. The materials with a raw bind group
+    /// that the frame drew are reported
+    /// ([`SceneError::InvalidMaterial`](crate::SceneError::InvalidMaterial))
+    /// and skipped until they change, so the next frame draws the rest.
     ///
     /// `hooks` must record no [`FrameStage`]s ([`FrameHooks::stages`]):
     /// a frame with stages is several command buffers, which only
@@ -160,7 +195,57 @@ impl Renderer {
         self.encode_frames(device, scene, target, hooks, uploads, true)
     }
 
+    /// Records the frame; if its commands fail validation, nothing of it is
+    /// returned, and the materials with a raw bind group it drew are
+    /// skipped from then on until they change (wgpu cannot tell which draw
+    /// was invalid; the renderer checks everything else it binds itself).
     fn encode_frames(
+        &mut self,
+        device: &wgpu::Device,
+        scene: &mut Scene,
+        target: &FrameTarget<'_>,
+        hooks: &mut dyn FrameHooks,
+        uploads: &mut UploadQueue,
+        allow_stages: bool,
+    ) -> Result<EncodedFrames, RenderError> {
+        let frames = self.record_frames(device, scene, target, hooks, uploads, allow_stages);
+        if let Err(RenderError::Validation(message)) = &frames {
+            self.quarantine_raw_materials(message);
+        }
+        frames
+    }
+
+    /// Skips the materials with a raw bind group that this frame drew,
+    /// reporting each once, after the frame failed validation with
+    /// `message`.
+    fn quarantine_raw_materials(&mut self, message: &str) {
+        let mut quarantined: Vec<u32> = Vec::new();
+        for draw in &self.draws {
+            let index = draw.material;
+            let Some(Some(material)) = self.mirrors.materials.get_mut(index as usize) else {
+                continue;
+            };
+            let raw = material
+                .gpu
+                .as_ref()
+                .is_some_and(|gpu| matches!(gpu.group2, Group2Bind::Raw(_)));
+            if !raw {
+                continue;
+            }
+            material.gpu = None;
+            self.quarantine
+                .push((index, material.generation, material.revision));
+            quarantined.push(index);
+        }
+        for index in quarantined {
+            self.record(RenderError::Scene(SceneError::InvalidMaterial(format!(
+                "material {index}: its raw bind group was in a frame that failed validation \
+                 (skipped until the material changes): {message}"
+            ))));
+        }
+    }
+
+    fn record_frames(
         &mut self,
         device: &wgpu::Device,
         scene: &mut Scene,
@@ -177,10 +262,9 @@ impl Renderer {
             )));
         }
         let started = Instant::now();
-        let mark = (uploads.id(), uploads.flush_count());
-        if self.last_upload_mark == Some(mark) && !uploads.is_empty() {
-            return Err(RenderError::PendingUploads);
-        }
+        // What became of the earlier frames' uploads: a discarded batch is
+        // rolled back, a pending one refuses this frame.
+        self.resolve_batches(scene)?;
         if self.device.as_ref() != Some(device) {
             self.invalidate_device();
             self.device = Some(device.clone());
@@ -190,27 +274,11 @@ impl Renderer {
         let capacities_before = (self.draws.capacity(), uploads.capacities());
         let staged_before = uploads.pending_bytes();
 
-        if self.last_upload_mark == Some(mark) {
-            // The previous frame's uploads were discarded rather than
-            // flushed: re-create everything so no mirror references
-            // unwritten data.
-            self.core = None;
-            self.ibl = None;
-            self.environment = None;
-            self.group3 = None;
-            self.mirrors = Mirrors::default();
-            self.synced_revision = 0;
-            self.synced_removal_epoch = 0;
-            // The culling state written with those uploads never arrived.
-            if let Some(culler) = &mut self.occlusion {
-                culler.reset();
-            }
-        }
+        // From here on this frame's writes are a batch: if this encode fails
+        // below and the caller discards them, the next encode rolls back.
+        self.open_batch(uploads);
         self.ensure_core(device, uploads);
         self.sync_resources(device, scene, uploads);
-        // Mark the queue now: if this encode fails below and the caller
-        // discards the queue, the next encode re-uploads everything.
-        self.last_upload_mark = Some((uploads.id(), uploads.flush_count()));
 
         let hook_intermediate = hooks.intermediate_format();
         // Tone mapping is the renderer's only when the hooks leave the
@@ -542,12 +610,12 @@ impl Renderer {
             ($stage:expr) => {
                 if stages.contains($stage) {
                     let before = std::mem::replace(&mut encoder, new_encoder("engine frame"));
-                    commands.push(before.finish());
+                    commands.push(finish(device, before)?);
                     let mut own = new_encoder("engine frame stage");
                     hooks
                         .encode_stage($stage, &mut context!(&mut own))
                         .map_err(RenderError::Hook)?;
-                    commands.push(own.finish());
+                    commands.push(finish(device, own)?);
                 }
             };
         }
@@ -1086,7 +1154,7 @@ impl Renderer {
         hooks.after_main_pass(&mut context!(&mut encoder));
         stage!(FrameStage::AfterFrame);
         if !stages.contains(FrameStage::AfterFrame) {
-            commands.push(encoder.finish());
+            commands.push(finish(device, encoder)?);
         }
 
         stats.upload_bytes = uploads.pending_bytes().saturating_sub(staged_before);
@@ -1094,7 +1162,6 @@ impl Renderer {
             self.scratch_growth += 1;
         }
         self.frame_index += 1;
-        self.last_upload_mark = Some((uploads.id(), uploads.flush_count()));
         stats.encode_time = started.elapsed();
         Ok(EncodedFrames { commands, stats })
     }

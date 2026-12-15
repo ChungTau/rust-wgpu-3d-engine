@@ -13,6 +13,10 @@ pub(super) struct MeshMirror {
     pub(super) generation: u32,
     pub(super) revision: u64,
     pub(super) vertex_revision: u64,
+    /// Serial of the upload batch that created the buffers, and of the last
+    /// one that updated them (0: none).
+    pub(super) created_batch: u64,
+    pub(super) patched_batch: u64,
     pub(super) vertex: wgpu::Buffer,
     pub(super) index: Option<(wgpu::Buffer, wgpu::IndexFormat)>,
     pub(super) element_count: u32,
@@ -24,6 +28,8 @@ pub(super) struct TextureMirror {
     pub(super) generation: u32,
     pub(super) revision: u64,
     pub(super) epoch: u64,
+    /// Serial of the upload batch that created the texture.
+    pub(super) created_batch: u64,
     pub(super) view: wgpu::TextureView,
     pub(super) sampler: wgpu::Sampler,
 }
@@ -33,6 +39,10 @@ pub(super) struct BufferMirror {
     pub(super) revision: u64,
     pub(super) write_revision: u64,
     pub(super) epoch: u64,
+    /// Serial of the upload batch that created the buffer, and of the last
+    /// one that updated it (0: none).
+    pub(super) created_batch: u64,
+    pub(super) patched_batch: u64,
     pub(super) buffer: wgpu::Buffer,
 }
 

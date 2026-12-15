@@ -314,9 +314,26 @@ pub fn destroy(handle: u64) -> Destroyed {
     destroyed
 }
 
-/// Asks for one frame (in either mode).
+/// Asks for one frame (in either mode), from whatever painter is attached, whether or not it
+/// wants one: a request of the host as a whole, for something the painters cannot see (the
+/// application's own state, for example). To have a change of one painter drawn, change it
+/// (a [`SceneClient`](crate::SceneClient) command, for example) and [`wake`] the render thread:
+/// the painter then asks for its own frame if it is attached, and no other view draws.
 pub fn request_frame() {
     with_ui((), |ui| ui.request_frame());
+}
+
+/// Wakes the render thread after a change of what a painter draws, made from outside the render
+/// thread. Its next pass lets every painter apply what was sent to it ([`Painter::service`]).
+///
+/// In [`RenderMode::OnDemand`] no frame is requested: the attached painter decides
+/// ([`Painter::wants_frame`]), so changing a painter that is not attached, or changing nothing,
+/// draws nothing. In [`RenderMode::Continuous`], where painters are not asked, a frame is
+/// requested as by [`request_frame`]: the attached view draws at every tick anyway, and this
+/// keeps a change of its painter drawn when its ticks are refused. Off the UI thread it does
+/// nothing.
+pub fn wake() {
+    with_ui((), |ui| ui.changed());
 }
 
 /// The system is low on memory: every painter trims, on the render thread, and one frame follows.

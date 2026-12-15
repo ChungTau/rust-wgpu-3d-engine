@@ -24,8 +24,8 @@ The images are output of the examples (960x640).
 - **Geometry**: meshes with arbitrary interleaved vertex layouts, application-defined vertex attributes, procedural primitives (triangle, quad, plane, cube, cuboid, UV sphere, cylinder, torus), normal and tangent generation, instanced nodes. Static glTF 2.0 geometry and metallic-roughness materials through the optional `gltf` feature.
 - **Materials**: built-in unlit, Lambert-lit and metallic-roughness PBR shaders (one directional light with optional filtered shadows, up to 16 point and spot lights per frame with optional shadows, or 256 with tiled light culling, ambient, and image-based lighting from an equirectangular image or a sky gradient; PBR adds normal maps, occlusion and emission, and glTF materials map to it), four texture slots per material, blend modes (blended surfaces sorted back to front, or experimental order-independent transparency on Apple GPUs), cull and depth state, alpha test. Custom WGSL materials are validated on the CPU with naga before they reach a device. Application storage buffers or a raw bind group can be bound per material.
 - **Rendering**: MSAA and depth, HDR rendering with tone mapping (Reinhard, an ACES fit, Khronos PBR Neutral), exposure and bloom, a skybox, screen-space ambient occlusion, an optional depth prepass, frustum culling of nodes with built-in shaders, optional GPU occlusion culling (two-phase, against a depth pyramid, with indirect draws), distance-based levels of detail, draw-list sorting and batching, offscreen targets with pixel readback, surface presentation.
-- **Extension points**: frame hooks that run inside the frame's command encoder, a fullscreen-pass helper for post-processing, a compute-task helper.
-- **Scheduling**: continuous or on-demand rendering with optional frame-rate pacing. An unchanged scene in on-demand mode submits no GPU work.
+- **Extension points**: frame hooks that run inside the frame's command encoder, a fullscreen-pass helper for post-processing, a compute-task helper. Hooks, custom painters and native Metal stages are trusted code: they get the device, and with it the queue (see [Trusted extensions](docs/architecture.md#trusted-extensions)).
+- **Scheduling**: continuous or on-demand rendering with optional frame-rate pacing. An unchanged scene in on-demand mode submits no GPU work. On the Apple host this holds per engine: a change that leaves a scene as it was draws nothing, and editing one engine (attached or not) never makes another engine's idle view draw.
 - **Resilience**: device-loss recovery from the scene's CPU copies, surface-loss handling, errors reported as values instead of panics.
 - **Math and camera**: transforms, bounds, rays, a perspective/orthographic camera with unprojection and picking rays, an orbit controller driven by plain deltas, coordinate-system conversion, linear colours with sRGB conversion.
 - **Apple host** (`engine-ios`): a threaded `CAMetalLayer` host with an admission gate for all GPU submission and an observed Metal command queue that proves GPU work completed before a surface is released.
@@ -58,7 +58,7 @@ The crates are not published on crates.io; use them as git or path dependencies 
 | `engine-core` | `gltf` | off | `GltfLoader` for static glTF 2.0 geometry. |
 | `engine-render` | `experimental-metal` | off | Shaders with a Metal Shading Language fragment stage (programmable blending). |
 | `engine-ios` | `experimental-metal` | off | The above, plus native Metal frame stages (`NativeMetal`), including tile shaders and imageblocks. |
-| `engine-ffi` | `experimental-metal` | **on** | Both of the above behind the C ABI. Off, the same functions exist and return `W3D_STATUS_UNSUPPORTED`, so the header never changes. |
+| `engine-ffi` | `experimental-metal` | **on** | Both of the above behind the C ABI. The header never changes: what a build has compiled in is `w3d_library_capabilities()` (Swift `EngineHost.capabilities`), and an entry point whose capability is missing answers as the [capability table](docs/getting-started.md#capabilities-of-a-build) says (for MSL fragment stages, also in the iOS simulator). |
 
 Experimental features are outside the semver guarantees: their APIs may change or go away in any release. Everything else, including per-node immediate data, frame stages and `BlendMode::Programmable`, is available without them. See [Experimental features](docs/getting-started.md#experimental-features).
 
@@ -104,6 +104,8 @@ The engine is available to Swift apps through the `WGPU3DEngine` package, which 
 ```sh
 tools/build/build-xcframework.sh     # needs Xcode and the Rust iOS targets
 ```
+
+The archives are not stripped by default (stripped ones failed to link with Xcode 27.2), and the script ends by linking a minimal C, C++ and Swift client against every slice (`tools/build/link-matrix.sh`); see [Building the XCFramework](docs/swift-integration.md#building-the-xcframework).
 
 Then show a scene:
 

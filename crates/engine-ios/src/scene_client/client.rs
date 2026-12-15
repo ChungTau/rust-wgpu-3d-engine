@@ -13,13 +13,14 @@ use engine_render::{
     RenderSettings, ResourceRetention, Scene, ShaderHandle, TextureOptions,
 };
 
+use super::command::{instance_bytes, mesh_bytes, queued, shader_bytes};
 use super::ids::{allocate, Kind};
-use super::shared::Shared;
+use super::shared::{Queued, Shared};
 use super::validate::{argument, check_camera, check_light, data, finite_color, finite_matrix};
 use super::{
     BufferId, ClientError, LightId, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId,
-    SceneCommand, SceneHooks, SceneInbox, SceneStats, ShaderId, TextureId, MAX_BUFFER_SIZE,
-    MAX_TEXTURE_SIZE,
+    SceneCommand, SceneHooks, SceneInbox, SceneStats, ShaderId, TextureId, DEFAULT_QUEUE_LIMIT,
+    MAX_BUFFER_SIZE, MAX_TEXTURE_SIZE,
 };
 
 /// What the client knows of a mesh.
@@ -40,10 +41,29 @@ struct ShaderMeta {
 /// The UI thread's end of a scene: allocates ids, validates, and sends commands. `Send`, so it
 /// can be created anywhere and moved to the UI thread; its methods take `&mut self` and never
 /// block.
+///
+/// # The queue limit
+///
+/// Commands wait in a channel until the render thread applies them: every pass of the render
+/// thread does, for every scene painter, attached or not (and a frame does too). The client
+/// counts the bytes waiting ([`SceneStats::queued_bytes`]). A change that carries data (a mesh,
+/// vertices, a texture, a storage buffer or a write to one, a shader source, instances or
+/// immediate data) is refused with [`ClientError::Busy`] if it would take the bytes waiting
+/// beyond the limit, [`DEFAULT_QUEUE_LIMIT`] unless [`set_queue_limit`](Self::set_queue_limit)
+/// changed it; it is checked before anything changes, so nothing is sent, no id allocated and
+/// the call can simply be made again later. A change larger than the limit by itself is
+/// accepted when nothing waits, so it is never refused for good. Removals, small changes,
+/// frame requests and frame hooks are never refused, so resources can always be released.
+///
+/// The render thread starts with the first view attached: until then nothing is applied, and
+/// a scene loaded before that larger than the limit is refused with `Busy`. Raise the limit
+/// for that (or `u64::MAX` for none).
 #[derive(Debug)]
 pub struct SceneClient {
-    sender: Sender<SceneCommand>,
+    sender: Sender<Queued>,
     pub(super) shared: Arc<Shared>,
+    /// Bytes of waiting commands beyond which a change with data is refused.
+    queue_limit: u64,
     pub(super) meshes: HashMap<MeshId, MeshMeta>,
     textures: HashMap<TextureId, ()>,
     buffers: HashMap<BufferId, usize>,
@@ -73,6 +93,7 @@ pub fn scene_channel(retention: ResourceRetention) -> (SceneInbox, SceneClient) 
     let client = SceneClient {
         sender,
         shared: Arc::clone(&shared),
+        queue_limit: DEFAULT_QUEUE_LIMIT,
         meshes: HashMap::new(),
         textures: HashMap::new(),
         buffers: HashMap::new(),
@@ -96,6 +117,7 @@ pub fn scene_channel(retention: ResourceRetention) -> (SceneInbox, SceneClient) 
         nodes: HashMap::new(),
         lights: HashMap::new(),
         received: 0,
+        frame_requested: false,
         backlog: Vec::new(),
         hooks: None,
         settings: None,
@@ -104,11 +126,44 @@ pub fn scene_channel(retention: ResourceRetention) -> (SceneInbox, SceneClient) 
 }
 
 impl SceneClient {
-    /// Raises the request count, then sends. A disconnected inbox (its painter was dropped)
-    /// takes nothing; the change is lost with the scene.
+    /// Counts the command as waiting and raises the request count, then sends. A disconnected
+    /// inbox (its painter was dropped) takes nothing; the change is lost with the scene, and is
+    /// not counted as waiting. The count is undone when the command is taken out or dropped,
+    /// whichever end drops it ([`Queued`]).
     pub(super) fn send(&mut self, command: SceneCommand) {
+        let queued = Queued::new(command, &self.shared);
         self.shared.requested.fetch_add(1, Ordering::AcqRel);
-        let _ = self.sender.send(command);
+        // A refused envelope is dropped here, which undoes its count.
+        let _ = self.sender.send(queued);
+    }
+
+    /// Whether a command with `payload` bytes of data fits under the queue limit (see the
+    /// type's documentation); checked before anything changes.
+    fn room(&self, payload: usize) -> Result<(), ClientError> {
+        let queued_now = self.shared.queued_bytes.load(Ordering::Acquire);
+        let fits = queued_now
+            .checked_add(queued(payload))
+            .is_some_and(|total| total <= self.queue_limit);
+        if queued_now == 0 || fits {
+            Ok(())
+        } else {
+            Err(ClientError::Busy {
+                queued: queued_now,
+                limit: self.queue_limit,
+            })
+        }
+    }
+
+    /// Bytes of waiting commands beyond which a change that carries data is refused with
+    /// [`ClientError::Busy`]; [`DEFAULT_QUEUE_LIMIT`] unless set, `u64::MAX` for no limit. See
+    /// the type's documentation.
+    pub fn set_queue_limit(&mut self, bytes: u64) {
+        self.queue_limit = bytes;
+    }
+
+    /// The queue limit, in bytes.
+    pub fn queue_limit(&self) -> u64 {
+        self.queue_limit
     }
 
     /// Replaces the frame hooks of the painter that draws the scene; `None` removes them. They
@@ -198,6 +253,7 @@ impl SceneClient {
     /// Adds a mesh. Its layout and data are validated here.
     pub fn create_mesh(&mut self, mesh: MeshData, usage: MeshUsage) -> Result<MeshId, ClientError> {
         Scene::validate_mesh(&mesh).map_err(data)?;
+        self.room(mesh_bytes(&mesh))?;
         let id = MeshId(allocate(Kind::Mesh));
         let meta = MeshMeta {
             stride: mesh.layout.stride,
@@ -236,6 +292,7 @@ impl SceneClient {
             )));
         }
         if !bytes.is_empty() {
+            self.room(bytes.len())?;
             self.send(SceneCommand::UpdateMeshVertices {
                 id,
                 first_vertex,
@@ -267,6 +324,7 @@ impl SceneClient {
                 image.width, image.height
             )));
         }
+        self.room(image.pixels.len())?;
         let id = TextureId(allocate(Kind::Texture));
         self.textures.insert(id, ());
         self.send(SceneCommand::CreateTexture { id, image, options });
@@ -291,6 +349,7 @@ impl SceneClient {
                 "a buffer of {len} bytes: a non-zero multiple of 4, at most {MAX_BUFFER_SIZE}"
             )));
         }
+        self.room(len)?;
         let id = BufferId(allocate(Kind::Buffer));
         self.buffers.insert(id, len);
         self.send(SceneCommand::CreateBuffer { id, bytes });
@@ -315,6 +374,7 @@ impl SceneClient {
             )));
         }
         if !bytes.is_empty() {
+            self.room(bytes.len())?;
             self.send(SceneCommand::UpdateBuffer { id, offset, bytes });
         }
         Ok(())
@@ -333,16 +393,29 @@ impl SceneClient {
     /// [`Scene::add_shader`], and registers it.
     pub fn create_shader(&mut self, name: &str, wgsl: &str) -> Result<ShaderId, ClientError> {
         let shader = ValidatedShader::new(name, wgsl).map_err(ClientError::Shader)?;
+        self.room(shader_bytes(&shader))?;
         Ok(self.register_shader(shader))
     }
 
     /// **Experimental.** Validates the WGSL here and registers a shader whose fragment stage is
     /// the MSL `msl` (see [`ValidatedShader::with_msl_fragment`]). The host's device enables
-    /// passthrough shaders whenever Metal offers them.
+    /// passthrough shaders, when Metal offers them, only in builds with this feature. Where it
+    /// does not (the iOS simulator), the shader is registered here, and the render thread
+    /// reports it once and skips its materials; the C ABI and Swift refuse it up front there
+    /// (`W3D_STATUS_UNSUPPORTED`, `w3d_library_capabilities`). Like every change that carries
+    /// data it can be refused with [`ClientError::Busy`].
     ///
     /// # Safety
     ///
-    /// As for [`ValidatedShader::with_msl_fragment`]: nothing checks the MSL.
+    /// Nothing checks the MSL. A fragment stage that does not compile is **not** a safety
+    /// violation: the render thread reports the failure through [`poll_error`](Self::poll_error)
+    /// and skips the materials that use the shader. The caller must guarantee the rest, as for
+    /// [`ValidatedShader::with_msl_fragment`]:
+    ///
+    /// * the fragment entry point matches the WGSL vertex stage's output and the engine's
+    ///   resource slots;
+    /// * every resource access stays within the range bound to it;
+    /// * the source is trusted: it runs on the GPU as native code.
     ///
     /// Requires the `experimental-metal` feature; outside the semver guarantees.
     #[cfg(feature = "experimental-metal")]
@@ -355,6 +428,7 @@ impl SceneClient {
         // SAFETY: the caller's guarantee about `msl` is passed on unchanged.
         let shader = unsafe { ValidatedShader::with_msl_fragment(name, wgsl, msl) }
             .map_err(ClientError::Shader)?;
+        self.room(shader_bytes(&shader))?;
         Ok(self.register_shader(shader))
     }
 
@@ -542,6 +616,9 @@ impl SceneClient {
         {
             return Err(argument("an instance is not finite"));
         }
+        if let Some(all) = &instances {
+            self.room(instance_bytes(all.len()))?;
+        }
         self.send(SceneCommand::SetNodeInstances { id, instances });
         Ok(())
     }
@@ -554,6 +631,9 @@ impl SceneClient {
         immediates: Option<ImmediateData>,
     ) -> Result<(), ClientError> {
         self.node(id)?;
+        if let Some(bytes) = &immediates {
+            self.room(bytes.len())?;
+        }
         self.send(SceneCommand::SetNodeImmediates { id, immediates });
         Ok(())
     }
@@ -728,12 +808,14 @@ impl SceneClient {
         Ok(())
     }
 
-    /// Asks for one more frame without changing anything.
+    /// Asks for one more frame without changing anything. Unlike a change that leaves the scene
+    /// as it was, a request is always drawn.
     pub fn request_frame(&mut self) {
         self.send(SceneCommand::RequestFrame);
     }
 
-    /// Whether an admitted frame has drawn every change and request sent so far.
+    /// Whether every change and request sent so far was drawn by an admitted frame, or (for a
+    /// change that left the scene as the last admitted frame drew it) needs no frame.
     pub fn is_idle(&self) -> bool {
         let requested = self.shared.requested.load(Ordering::Acquire);
         self.shared.satisfied.load(Ordering::Acquire) >= requested

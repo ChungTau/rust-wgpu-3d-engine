@@ -41,6 +41,9 @@ pub struct Lod {
     levels: Vec<LodLevel>,
     cull_distance: Option<f32>,
     hysteresis: f32,
+    /// A digest of the fields above, so the renderer can tell in O(1) that a
+    /// node's levels changed and its previous level no longer applies.
+    stamp: u64,
 }
 
 /// The default [`Lod::hysteresis`].
@@ -57,10 +60,14 @@ impl Lod {
         let valid = levels
             .iter()
             .all(|l| l.distance.is_finite() && l.distance > 0.0);
-        (increasing && valid).then_some(Self {
-            levels,
-            cull_distance: None,
-            hysteresis: DEFAULT_LOD_HYSTERESIS,
+        (increasing && valid).then(|| {
+            Self {
+                levels,
+                cull_distance: None,
+                hysteresis: DEFAULT_LOD_HYSTERESIS,
+                stamp: 0,
+            }
+            .stamped()
         })
     }
 
@@ -73,7 +80,7 @@ impl Lod {
             return None;
         }
         self.cull_distance = Some(distance);
-        Some(self)
+        Some(self.stamped())
     }
 
     /// Sets the hysteresis fraction, 0 to 0.5 (clamped; NaN is 0).
@@ -84,7 +91,37 @@ impl Lod {
         } else {
             hysteresis.clamp(0.0, 0.5)
         };
+        self.stamped()
+    }
+
+    /// `self` with its stamp computed from its fields.
+    fn stamped(mut self) -> Self {
+        // FNV-1a over the bits of every field.
+        let mut stamp: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |value: u64| {
+            for byte in value.to_le_bytes() {
+                stamp ^= u64::from(byte);
+                stamp = stamp.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(self.levels.len() as u64);
+        for level in &self.levels {
+            mix(level.mesh.to_bits());
+            mix(u64::from(level.distance.to_bits()));
+        }
+        mix(self
+            .cull_distance
+            .map_or(u64::MAX, |d| u64::from(d.to_bits())));
+        mix(u64::from(self.hysteresis.to_bits()));
+        self.stamp = stamp;
         self
+    }
+
+    /// A digest of the levels, cull distance and hysteresis: two `Lod`s with
+    /// the same stamp pick the same level for the same distance.
+    #[inline]
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp
     }
 
     /// The levels after the node's own mesh.
@@ -232,5 +269,46 @@ mod tests {
         assert_eq!(lod.select(15.0, Some(9)), 1);
         let none = Lod::new(vec![]).unwrap();
         assert_eq!(none.select(1e6, Some(4)), 0);
+    }
+
+    #[test]
+    fn the_stamp_follows_every_field() {
+        let base = lod();
+        assert_eq!(base.stamp(), lod().stamp(), "deterministic");
+        let others = [
+            Lod::new(vec![
+                LodLevel::new(mesh(1), 10.0),
+                LodLevel::new(mesh(2), 20.0),
+            ])
+            .unwrap()
+            .with_cull_distance(40.0)
+            .unwrap(),
+            lod().with_hysteresis(0.2),
+            Lod::new(vec![
+                LodLevel::new(mesh(1), 10.0),
+                LodLevel::new(mesh(3), 20.0),
+            ])
+            .unwrap()
+            .with_cull_distance(40.0)
+            .unwrap()
+            .with_hysteresis(0.1),
+            Lod::new(vec![
+                LodLevel::new(mesh(1), 10.0),
+                LodLevel::new(mesh(2), 21.0),
+            ])
+            .unwrap()
+            .with_cull_distance(40.0)
+            .unwrap()
+            .with_hysteresis(0.1),
+            Lod::new(vec![
+                LodLevel::new(mesh(1), 10.0),
+                LodLevel::new(mesh(2), 20.0),
+            ])
+            .unwrap()
+            .with_hysteresis(0.1),
+        ];
+        for other in others {
+            assert_ne!(base.stamp(), other.stamp(), "{other:?}");
+        }
     }
 }

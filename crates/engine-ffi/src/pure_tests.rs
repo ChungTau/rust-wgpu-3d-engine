@@ -95,6 +95,57 @@ fn diagnostics_map_field_for_field() {
 }
 
 #[test]
+fn capabilities_follow_the_build() {
+    let capabilities = w3d_library_capabilities();
+    let all = W3D_CAPABILITY_NATIVE_METAL
+        | W3D_CAPABILITY_MSL_FRAGMENT
+        | W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY;
+    assert_eq!(capabilities & !all, 0, "only known bits: {capabilities:#x}");
+    let native = cfg!(all(target_vendor = "apple", feature = "experimental-metal"));
+    let gpu_only = native && !cfg!(target_abi = "sim");
+    assert_eq!(capabilities & W3D_CAPABILITY_NATIVE_METAL != 0, native);
+    assert_eq!(capabilities & W3D_CAPABILITY_MSL_FRAGMENT != 0, gpu_only);
+    assert_eq!(
+        capabilities & W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY != 0,
+        gpu_only
+    );
+    // A constant of the build: the same on every call and on every thread, and independent of
+    // the ABI revision.
+    assert_eq!(w3d_library_capabilities(), capabilities);
+    let elsewhere = std::thread::spawn(|| w3d_library_capabilities()).join();
+    assert_eq!(elsewhere.ok(), Some(capabilities));
+    assert_eq!(w3d_abi_version(), 1);
+}
+
+#[test]
+fn the_getters_without_a_status_answer_without_a_host() {
+    let mut buf = [0x7f as c_char; 64];
+    // SAFETY: a writable buffer of its length.
+    let len = unsafe { w3d_version_string(buf.as_mut_ptr(), buf.len()) };
+    assert_eq!(len, env!("CARGO_PKG_VERSION").len());
+    // SAFETY: null with a zero capacity.
+    let prelude = unsafe { w3d_shader_prelude(std::ptr::null_mut(), 0) };
+    assert!(prelude > 0);
+    assert!(w3d_host_now_ns() > 0);
+}
+
+#[test]
+fn a_panic_in_a_getter_answers_its_fallback() {
+    assert_eq!(crate::library::or_fallback(7, || 1), 1);
+    assert_eq!(
+        crate::library::or_fallback(7, || -> u32 { panic!("inside a getter") }),
+        7
+    );
+    let null: *mut std::ffi::c_void = std::ptr::null_mut();
+    assert!(
+        crate::library::or_fallback(null, || -> *mut std::ffi::c_void {
+            panic!("inside an accessor")
+        })
+        .is_null()
+    );
+}
+
+#[test]
 fn every_constant_is_listed_once() {
     let mut names: Vec<_> = ALL_CONSTANTS.iter().map(|(name, _)| *name).collect();
     names.sort_unstable();

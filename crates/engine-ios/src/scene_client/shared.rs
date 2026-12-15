@@ -2,9 +2,9 @@
 //! the bounded error queue that the render thread only ever `try_lock`s.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use super::MAX_QUEUED_ERRORS;
+use super::{SceneCommand, MAX_QUEUED_ERRORS};
 
 /// Counters of a scene drawn through the host, as last published by the render thread.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,8 +68,16 @@ pub struct SceneStats {
     pub gpu_mirror_slots: u32,
     /// Commands sent, plus frame requests.
     pub requested: u64,
-    /// Of those, the ones that an admitted frame drew.
+    /// Of those, the ones that an admitted frame drew, or that changed nothing it drew.
     pub satisfied: u64,
+    /// Commands sent and not yet applied by the render thread.
+    pub queued_commands: u64,
+    /// Bytes those commands take up: each command's own size and the data it owns
+    /// ([`SceneCommand::payload_bytes`](super::SceneCommand::payload_bytes)). Counted against
+    /// the client's queue limit ([`SceneClient::set_queue_limit`](super::SceneClient::set_queue_limit)).
+    pub queued_bytes: u64,
+    /// The most [`queued_bytes`](Self::queued_bytes) ever reached.
+    pub peak_queued_bytes: u64,
 }
 
 /// Shared between a client and its inbox (or painter): atomics, and the error queue.
@@ -95,6 +103,11 @@ pub(crate) struct Shared {
     /// `prepass_draw_calls` to `transparency_draw_calls`.
     pub(crate) passes: [AtomicU64; 9],
     pub(crate) gpu: [AtomicU64; 7],
+    /// Commands sent and not yet applied, and the bytes they take up (raised by the client
+    /// before each send, lowered by the inbox as it takes each one), and the most bytes ever.
+    pub(super) queued_commands: AtomicU64,
+    pub(super) queued_bytes: AtomicU64,
+    pub(super) peak_queued_bytes: AtomicU64,
     pub(super) errors: Mutex<VecDeque<String>>,
 }
 
@@ -139,7 +152,23 @@ impl Shared {
             gpu_mirror_slots: load32(&self.gpu[6]),
             requested: self.requested.load(Ordering::Acquire),
             satisfied: self.satisfied.load(Ordering::Acquire),
+            queued_commands: load(&self.queued_commands),
+            queued_bytes: self.queued_bytes.load(Ordering::Acquire),
+            peak_queued_bytes: load(&self.peak_queued_bytes),
         }
+    }
+
+    /// Client: a command of `bytes` is about to be sent (see [`Queued`]).
+    fn enqueue(&self, bytes: u64) {
+        self.queued_commands.fetch_add(1, Ordering::Relaxed);
+        let queued = self.queued_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        self.peak_queued_bytes.fetch_max(queued, Ordering::Relaxed);
+    }
+
+    /// A command of `bytes` no longer waits (see [`Queued`]).
+    fn dequeue(&self, bytes: u64) {
+        self.queued_commands.fetch_sub(1, Ordering::Relaxed);
+        self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
     }
 
     /// Render thread: hands `backlog` over if the UI thread is not reading the queue just now.
@@ -166,5 +195,49 @@ impl Shared {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pop_front()
+    }
+}
+
+/// A command on its way from the client to the inbox, counted as waiting from the moment it is
+/// made until it is taken out ([`Queued::open`]) or dropped: by a send to a disconnected inbox,
+/// by the inbox as it drops, or with the channel itself. The count is undone by `Drop`, so it is
+/// exact on every path, including a send that races the inbox's drop.
+pub(super) struct Queued {
+    command: Option<SceneCommand>,
+    bytes: u64,
+    shared: Arc<Shared>,
+}
+
+impl Queued {
+    /// Counts `command` as waiting.
+    pub(super) fn new(command: SceneCommand, shared: &Arc<Shared>) -> Self {
+        let bytes = command.queued_bytes();
+        shared.enqueue(bytes);
+        Self {
+            command: Some(command),
+            bytes,
+            shared: Arc::clone(shared),
+        }
+    }
+
+    /// The command, no longer counted as waiting.
+    pub(super) fn open(mut self) -> SceneCommand {
+        // Always `Some`: only `open`, which consumes the envelope, takes it.
+        self.command.take().expect("an envelope is opened once")
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.shared.dequeue(self.bytes);
+    }
+}
+
+impl std::fmt::Debug for Queued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Queued")
+            .field("command", &self.command)
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
     }
 }

@@ -1,6 +1,7 @@
 //! Draw-list sorting and batching (pure CPU logic).
 //!
-//! Opaque draws come first, sorted by pipeline → material → mesh so state
+//! Opaque draws come first: depth masks (depth written, no colour) before
+//! every other opaque draw, then by pipeline → material → mesh so state
 //! changes are minimised; blended draws follow, sorted back to front.
 //! After sorting, neighbours with the same pipeline, material and mesh are
 //! merged into one instanced draw (their instance records are written
@@ -55,13 +56,29 @@ pub(crate) struct Batch {
 
 const FIELD_BITS: u32 = 21;
 const FIELD_MAX: u64 = (1 << FIELD_BITS) - 1;
+/// The pipeline field of a state key: one bit less than the others, for
+/// [`NOT_MASK_BIT`].
+const PIPELINE_BITS: u32 = 20;
+const PIPELINE_MAX: u64 = (1 << PIPELINE_BITS) - 1;
 const BLENDED_BIT: u64 = 1 << 63;
+/// Set for every opaque draw that is not a depth mask, so masks come first.
+const NOT_MASK_BIT: u64 = 1 << 62;
 
-/// Key of an opaque draw: `0 | pipeline | material | mesh` (21 bits each,
-/// saturating).
-pub(crate) fn opaque_key(pipeline: u32, material: u32, mesh: u32) -> u64 {
+/// `pipeline (20 bits) | material (21) | mesh (21)`, each saturating.
+fn state_bits(pipeline: u32, material: u32, mesh: u32) -> u64 {
     let f = |v: u32| u64::from(v).min(FIELD_MAX);
-    (f(pipeline) << (2 * FIELD_BITS)) | (f(material) << FIELD_BITS) | f(mesh)
+    (u64::from(pipeline).min(PIPELINE_MAX) << (2 * FIELD_BITS))
+        | (f(material) << FIELD_BITS)
+        | f(mesh)
+}
+
+/// Key of an opaque draw: `0 | not a mask | pipeline | material | mesh`.
+/// A depth mask (`mask`: depth written, no colour) sorts before every other
+/// opaque draw, so it occludes them whatever the insertion order and
+/// whether or not the depth prepass runs.
+pub(crate) fn opaque_key(pipeline: u32, material: u32, mesh: u32, mask: bool) -> u64 {
+    let not_mask = if mask { 0 } else { NOT_MASK_BIT };
+    not_mask | state_bits(pipeline, material, mesh)
 }
 
 /// Maps an `f32` to a `u32` with the same ordering.
@@ -85,7 +102,7 @@ pub(crate) fn blended_key(distance: f32, pipeline: u32) -> u64 {
 /// transparency): `1 | pipeline | material | mesh`, after every opaque draw
 /// and grouped by state like them, so equal draws merge.
 pub(crate) fn unordered_blended_key(pipeline: u32, material: u32, mesh: u32) -> u64 {
-    BLENDED_BIT | opaque_key(pipeline, material, mesh)
+    BLENDED_BIT | state_bits(pipeline, material, mesh)
 }
 
 /// Sorts in place (no allocation). Among draws with equal keys, nodes
@@ -138,7 +155,7 @@ mod tests {
 
     fn opaque(seq: u32, pipeline: u32, material: u32, mesh: u32) -> DrawItem {
         DrawItem {
-            key: opaque_key(pipeline, material, mesh),
+            key: opaque_key(pipeline, material, mesh, false),
             seq,
             pipeline,
             material,
@@ -279,7 +296,7 @@ mod tests {
     #[test]
     fn blended_and_opaque_never_merge() {
         let mut a = opaque(0, 0, 9, 9);
-        a.key = opaque_key(0, 9, 9);
+        a.key = opaque_key(0, 9, 9, false);
         let b = blended(1, 1.0);
         let items = vec![a, b];
         assert_eq!(batches(&items).count(), 2);
@@ -288,8 +305,48 @@ mod tests {
 
     #[test]
     fn keys_saturate_instead_of_overflowing() {
-        assert_eq!(opaque_key(u32::MAX, 0, 0) >> 42, FIELD_MAX);
-        assert!(opaque_key(u32::MAX, u32::MAX, u32::MAX) < BLENDED_BIT);
+        assert_eq!(
+            (opaque_key(u32::MAX, 0, 0, false) >> 42) & PIPELINE_MAX,
+            PIPELINE_MAX
+        );
+        assert_eq!(
+            opaque_key(0, u32::MAX, 0, false) >> 21 & FIELD_MAX,
+            FIELD_MAX
+        );
+        for mask in [false, true] {
+            let key = opaque_key(u32::MAX, u32::MAX, u32::MAX, mask);
+            assert!(key < BLENDED_BIT);
+            assert_eq!(key & NOT_MASK_BIT != 0, !mask);
+        }
         assert!(blended_key(f32::NAN, 0) & BLENDED_BIT != 0);
+        let unordered = unordered_blended_key(u32::MAX, u32::MAX, u32::MAX);
+        assert!(unordered & BLENDED_BIT != 0);
+        assert!(unordered > opaque_key(u32::MAX, u32::MAX, u32::MAX, false));
+    }
+
+    #[test]
+    fn depth_masks_sort_before_other_opaque_draws() {
+        let mask = |seq: u32, pipeline: u32, material: u32| DrawItem {
+            key: opaque_key(pipeline, material, 0, true),
+            ..opaque(seq, pipeline, material, 0)
+        };
+        // Masks of a later pipeline and material than every other opaque
+        // draw, added last.
+        let mut items = vec![
+            blended(0, 1.0),
+            opaque(1, 0, 0, 0),
+            opaque(2, 3, 1, 0),
+            mask(3, 9, 7),
+            mask(4, 8, 6),
+        ];
+        sort(&mut items);
+        let order: Vec<u32> = items.iter().map(|d| d.seq).collect();
+        assert_eq!(order, [4, 3, 1, 2, 0], "masks, other opaque draws, blended");
+        // Equal masks still merge.
+        let mut masks = vec![mask(0, 2, 2), opaque(1, 0, 0, 0), mask(2, 2, 2)];
+        sort(&mut masks);
+        let batches: Vec<Batch> = batches(&masks).collect();
+        assert_eq!(batches.len(), 2);
+        assert_eq!((batches[0].material, batches[0].instance_count), (2, 2));
     }
 }

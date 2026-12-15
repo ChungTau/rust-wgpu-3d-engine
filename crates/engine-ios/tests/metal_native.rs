@@ -1,9 +1,11 @@
 //! Native Metal stages ([`NativeMetal`] through [`NativeMetalHooks`]) on this machine's GPU,
 //! through `engine-render`'s headless engine: what native encoders record reaches the image, in
 //! frame order, and a failing stage fails the frame. The host's side (the observer, the ledger
-//! and the gate) is tested with the same hooks in `metal_lifecycle.rs`.
+//! and the gate) is tested with the same hooks in `metal_lifecycle.rs`; a panicking stage, in
+//! `metal_native_panic.rs`.
 #![cfg(target_vendor = "apple")]
 
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use engine_core::Color;
@@ -149,4 +151,84 @@ fn a_failing_native_stage_fails_the_frame() {
         "{failed:?}"
     );
     assert_eq!(seen.lock().unwrap().stages, [FrameStage::AfterMainPass]);
+}
+
+/// Opens a render encoder on the scene colour, then fails the stage with it still open.
+struct FailsWithAnOpenEncoder {
+    opened: Arc<Mutex<u32>>,
+}
+
+// SAFETY: it encodes only into the encoders it is given and keeps nothing.
+unsafe impl NativeMetal for FailsWithAnOpenEncoder {
+    fn stages(&mut self) -> FrameStages {
+        FrameStages::NONE.with(FrameStage::AfterMainPass)
+    }
+
+    fn device_ready(&mut self, _: &NativeDevice<'_>) {}
+
+    fn device_lost(&mut self) {}
+
+    fn encode(&mut self, _: FrameStage, pass: &mut NativePass<'_>) -> Result<(), String> {
+        let descriptor = MTLRenderPassDescriptor::new();
+        // SAFETY: index 0 is a colour attachment of every render pass descriptor.
+        let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+        attachment.setTexture(Some(pass.scene_color()));
+        attachment.setLoadAction(MTLLoadAction::Load);
+        attachment.setStoreAction(MTLStoreAction::Store);
+        pass.render(&descriptor).ok_or("no render encoder")?;
+        *self.opened.lock().unwrap() += 1;
+        Err("failed on purpose with an open encoder".into())
+    }
+}
+
+/// Set in the child process that [`under_metal_validation`] starts.
+const VALIDATED_CHILD: &str = "W3D_METAL_NATIVE_VALIDATED_CHILD";
+
+/// Runs `body` in a child process of this test binary with Metal's API validation on
+/// (`MTL_DEBUG_LAYER`, read when the process starts), in which an encoder released while still
+/// encoding aborts the process. `name` is the calling test's name.
+fn under_metal_validation(name: &str, body: impl FnOnce()) {
+    if std::env::var_os(VALIDATED_CHILD).is_some() {
+        body();
+        return;
+    }
+    let exe = std::env::current_exe().expect("the test binary");
+    let output = Command::new(exe)
+        .args([name, "--exact", "--nocapture", "--test-threads", "1"])
+        .env(VALIDATED_CHILD, "1")
+        .env("MTL_DEBUG_LAYER", "1")
+        .output()
+        .expect("the child runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "under Metal validation ({:?}; an abort is an encoder that was never ended):\n{stdout}\n{stderr}",
+        output.status
+    );
+}
+
+#[test]
+fn an_encode_that_fails_with_an_open_encoder_ends_it() {
+    under_metal_validation("an_encode_that_fails_with_an_open_encoder_ends_it", || {
+        let config = EngineConfig {
+            mode: RenderMode::OnDemand,
+            headless_size: (SIZE, SIZE),
+            ..EngineConfig::default()
+        };
+        let mut engine =
+            Engine::new_headless(&GpuConfig::default(), config).expect("a Metal device");
+        let opened = Arc::new(Mutex::new(0));
+        engine.set_hooks(Box::new(NativeMetalHooks::new(FailsWithAnOpenEncoder {
+            opened: Arc::clone(&opened),
+        })));
+        let failed = engine.render_to_image(SIZE, SIZE);
+        assert!(
+            matches!(failed, Err(RenderError::Hook(ref message)) if message.contains("open encoder")),
+            "{failed:?}"
+        );
+        assert_eq!(*opened.lock().unwrap(), 1);
+        // The failed frame's command buffers are gone by now: the encoder was ended before them.
+        drop(engine);
+    });
 }

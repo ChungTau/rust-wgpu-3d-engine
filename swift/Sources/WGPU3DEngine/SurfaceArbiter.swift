@@ -80,14 +80,19 @@ final class SurfaceArbiter {
     }
 
     /// `surface` was detached (`w3d_surface_detach` already called): keep `engine` and
-    /// `keepAlive` until it retires.
+    /// `keepAlive` until it retires. A surface already retiring (or kept for the process) is not
+    /// enqueued again: every surface retires exactly once.
     func retire(_ surface: SurfaceHandle, engine: Engine, keepAlive: AnyObject?) {
         if ownerSurface == surface {
             owner = nil
             ownerSurface = nil
         }
-        retiring.append(Retiring(surface: surface, engine: engine, keepAlive: keepAlive))
-        schedule()
+        let known = retiring.contains { $0.surface == surface }
+            || keptForProcess.contains { $0.surface == surface }
+        if !known {
+            retiring.append(Retiring(surface: surface, engine: engine, keepAlive: keepAlive))
+            schedule()
+        }
         wakeAll()
     }
 

@@ -89,15 +89,39 @@
 //!   `Ticked::wants_tick` or `Status::live` says so;
 //! * `detach(handle)` when the view goes away for good, then `destroy(handle)` on later ticks until
 //!   it answers `Retired` or `RetiredWithError`;
-//! * `request_frame()`, `memory_warning()`, `set_render_mode(RenderMode)`, `status()` and
+//! * `wake()` after changing what a painter draws, `request_frame()` for a frame whatever the
+//!   painters say, and `memory_warning()`, `set_render_mode(RenderMode)`, `status()` and
 //!   `diagnostics()` as it needs.
 //!
 //! What it draws comes from painters (`Painter`), registered from any thread with
 //! `register_painter`. Every call to a painter is made on the render thread. A painter's encode
 //! returns the frame's command buffers (usually one), which the render thread submits with one
-//! submit; the painter's writes go through
-//! the `UploadSink` that it is given inside the frame's admitted section. It never sees the
-//! queue's submit, present or poll.
+//! submit; the painter's writes go through the `UploadSink` that it is given inside the frame's
+//! admitted section. The host itself never hands a painter the queue.
+//!
+//! ## Trusted extensions
+//!
+//! The guarantees above (one word admits all GPU work, nothing committed after a close, release
+//! only on proof) hold for the work the host submits. Two kinds of code reach the GPU:
+//!
+//! * **Restricted**: an application that only edits scenes, through [`SceneClient`], the C ABI
+//!   of `engine-ffi` or the Swift package's scene API, and installs no frame hooks, no painter of
+//!   its own and no native Metal stages. Everything it causes is submitted by the host, inside
+//!   admitted sections.
+//! * **Trusted**: a custom `Painter`, frame hooks (`engine_render::FrameHooks`, installed with
+//!   [`SceneClient::set_frame_hooks`]) and native Metal stages (`NativeMetal`, with the
+//!   `experimental-metal` feature). These are given the `wgpu::Device` (or the Metal device),
+//!   and with it the queue: wgpu 31 returns it from `Device::queue`. Such code must keep to the
+//!   painter's contract (encode and stage writes only; never submit, present, poll, wait, map or
+//!   keep the device beyond a call). The host does not and cannot enforce that contract: work
+//!   that trusted code submits by itself is outside the gate, can happen during or after a close,
+//!   and is not reliably told apart by the observer's counters, so none of the guarantees above
+//!   covers it.
+//!
+//! The `UploadSink` gives out no queue, and a sink cannot be built outside this crate, so a
+//! painter that keeps to the sink cannot reach a queue through it (its documentation has the
+//! compile-fail examples). A restricted extension path, one that never exposes a device, is
+//! planned for a later breaking release.
 //!
 //! ## The host application's contract
 //!
@@ -179,7 +203,8 @@ pub use records::{Buffer, Counters, Outcome, Records};
 pub use scene_client::{
     scene_channel, BufferId, ClientError, LightId, LodLevelSpec, LodSpec, MaterialId, MaterialSpec,
     MeshId, NodeId, SceneClient, SceneCommand, SceneHooks, SceneInbox, ScenePainterConfig,
-    SceneStats, ShaderId, TextureId, MAX_BUFFER_SIZE, MAX_QUEUED_ERRORS, MAX_TEXTURE_SIZE,
+    SceneStats, ShaderId, TextureId, DEFAULT_QUEUE_LIMIT, MAX_BUFFER_SIZE, MAX_QUEUED_ERRORS,
+    MAX_TEXTURE_SIZE,
 };
 pub use time::{AtomicNanos, Clock, ManualClock, MonotonicClock, Nanos};
 
@@ -187,7 +212,7 @@ pub use time::{AtomicNanos, Clock, ManualClock, MonotonicClock, Nanos};
 pub use api::{
     app_phase, close, configure, contained, destroy, detach, diagnostics, is_ui_thread,
     memory_warning, now, register_painter, request_frame, set_render_mode, simulate_device_loss,
-    status, tick, unregister_painter,
+    status, tick, unregister_painter, wake,
 };
 #[cfg(all(target_vendor = "apple", feature = "experimental-metal"))]
 pub use native::{

@@ -31,6 +31,21 @@ final class EngineTests: XCTestCase {
             using namespace metal;
             fragment float4 fs_main(float4 dst [[color(0)]]) { return float4(1.0 - dst.rgb, 1.0); }
             """
+        #if targetEnvironment(simulator)
+        // The simulator's GPU runs no MSL fragment stage: the library lacks
+        // `LibraryCapabilities.mslFragment` there, and registration is refused before the WGSL
+        // is validated.
+        XCTAssertFalse(EngineHost.capabilities.contains(.mslFragment))
+        assertEngineError(.unsupported) {
+            try engine.makeShader(wgsl: testShaderSource, mslFragment: msl, name: "invert")
+        }
+        assertEngineError(.unsupported) {
+            try engine.makeShader(wgsl: "fn broken( -> {", mslFragment: msl)
+        }
+        assertEngineError(.unsupported) {
+            try engine.makeShader(wgsl: testShaderSource, mslFragment: "fragment void f() {}")
+        }
+        #else
         let shader = try engine.makeShader(wgsl: testShaderSource, mslFragment: msl, name: "invert")
         // The test shader reads one storage buffer in group 2.
         let buffer = try engine.makeStorageBuffer([SIMD4<Float>(1, 1, 1, 1)])
@@ -48,6 +63,7 @@ final class EngineTests: XCTestCase {
         assertEngineError(.shaderError) {
             try engine.makeShader(wgsl: testShaderSource, mslFragment: "fragment void f() {}")
         }
+        #endif
         XCTAssertEqual(BlendMode.programmable.rawValue, UInt32(W3D_BLEND_MODE_PROGRAMMABLE.rawValue))
     }
 

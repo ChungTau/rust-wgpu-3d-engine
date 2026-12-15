@@ -76,5 +76,9 @@ required-features = ["experimental-metal"]
 name = "metal_tile"
 required-features = ["experimental-metal"]
 
+[[test]]
+name = "metal_native_panic"
+required-features = ["experimental-metal"]
+
 [lints]
 workspace = true

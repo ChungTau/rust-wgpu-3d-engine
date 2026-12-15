@@ -1,7 +1,11 @@
 //! [`SceneCommand`]: one change to a scene, as it crosses the channel from the client to the
 //! inbox.
+use std::mem::size_of;
+
 use engine_core::glam::Mat4;
-use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, LocalLight, MeshData};
+use engine_core::{
+    AmbientLight, Camera, Color, DirectionalLight, ImageData, Indices, LocalLight, MeshData,
+};
 use engine_render::shader::ValidatedShader;
 use engine_render::{
     AmbientOcclusion, FrameHooks, ImmediateData, InstanceTransform, MeshUsage, RenderSettings,
@@ -9,7 +13,8 @@ use engine_render::{
 };
 
 use super::{
-    BufferId, LightId, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId, ShaderId, TextureId,
+    BufferId, LightId, LodLevelSpec, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId, ShaderId,
+    TextureId,
 };
 #[cfg(doc)]
 use super::{SceneClient, SceneInbox};
@@ -196,6 +201,67 @@ pub enum SceneCommand {
     /// Replaces the frame hooks of the painter that draws the scene; `None` removes them. The
     /// hooks replaced are dropped on the render thread.
     SetFrameHooks(Option<SceneHooks>),
+}
+
+impl SceneCommand {
+    /// Bytes of data the command owns besides itself: vertices and indices, pixels, buffer
+    /// contents, shader sources, parameter blocks, instances, immediate data and levels of
+    /// detail. What a client counts against its queue limit
+    /// ([`SceneClient::set_queue_limit`]), with the command's own size.
+    pub fn payload_bytes(&self) -> u64 {
+        let bytes = match self {
+            Self::CreateMesh { mesh, .. } => mesh_bytes(mesh),
+            Self::UpdateMeshVertices { bytes, .. }
+            | Self::CreateBuffer { bytes, .. }
+            | Self::UpdateBuffer { bytes, .. } => bytes.len(),
+            Self::CreateTexture { image, .. } => image.pixels.len(),
+            Self::CreateShader { shader, .. } => shader_bytes(shader),
+            Self::CreateMaterial { spec, .. } => material_bytes(spec),
+            Self::SetMaterialParams { params, .. } => params.len(),
+            Self::SetNodeInstances { instances, .. } => instances
+                .as_ref()
+                .map_or(0, |all| instance_bytes(all.len())),
+            Self::SetNodeImmediates { immediates, .. } => {
+                immediates.as_ref().map_or(0, ImmediateData::len)
+            }
+            Self::SetNodeLod { lod, .. } => lod
+                .as_ref()
+                .map_or(0, |lod| lod.levels.len() * size_of::<LodLevelSpec>()),
+            _ => 0,
+        };
+        bytes as u64
+    }
+
+    /// What the command takes up while it waits: its own size and its payload.
+    pub(super) fn queued_bytes(&self) -> u64 {
+        queued(self.payload_bytes() as usize)
+    }
+}
+
+/// The queued size of a command with `payload` bytes of payload.
+pub(super) fn queued(payload: usize) -> u64 {
+    (size_of::<SceneCommand>() + payload) as u64
+}
+
+pub(super) fn mesh_bytes(mesh: &MeshData) -> usize {
+    let indices = match &mesh.indices {
+        Some(Indices::U16(indices)) => indices.len() * 2,
+        Some(Indices::U32(indices)) => indices.len() * 4,
+        None => 0,
+    };
+    mesh.vertex_data.len() + indices
+}
+
+pub(super) fn shader_bytes(shader: &ValidatedShader) -> usize {
+    shader.source().len() + shader.msl_fragment().map_or(0, str::len)
+}
+
+fn material_bytes(spec: &MaterialSpec) -> usize {
+    spec.params.len() + spec.buffers.len() * size_of::<BufferId>()
+}
+
+pub(super) fn instance_bytes(count: usize) -> usize {
+    count * size_of::<InstanceTransform>()
 }
 
 /// Frame hooks on their way to the render thread, where every call to them is made.

@@ -1,6 +1,6 @@
 //! GPU tests of the extension points: custom shaders and vertex attributes,
-//! storage buffers, compute hooks, post-processing, dynamic meshes and
-//! error handling.
+//! storage buffers (and their sizes), compute hooks, post-processing, dynamic
+//! meshes and error handling.
 
 mod common;
 
@@ -10,7 +10,8 @@ use std::sync::Arc;
 use common::*;
 use engine_render::prelude::*;
 use engine_render::{
-    ComputeTask, FullscreenPass, FullscreenPassDesc, RenderSettings, SceneError, ShaderError,
+    ComputeTask, FullscreenPass, FullscreenPassDesc, RawBindGroup, RenderSettings, SceneError,
+    ShaderError,
 };
 
 /// Reads a palette colour from a storage buffer, indexed by a custom `u32`
@@ -433,8 +434,8 @@ fn invalid_wgsl_is_reported_not_panicked() {
     assert!(context.errors().take().is_empty());
 }
 
-/// Declares `@group(2)` as a uniform while the material binds a storage
-/// buffer: naga accepts it, pipeline creation does not.
+/// Declares `@group(2)` as a uniform while the material's raw bind group
+/// has a storage buffer there: naga accepts it, pipeline creation does not.
 const MISMATCHED_WGSL: &str = r#"
 struct Frame { view_proj: mat4x4<f32> };
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -462,12 +463,13 @@ fn device_validation_errors_are_captured() {
     let shader = scene
         .add_shader("mismatched", MISMATCHED_WGSL)
         .expect("naga accepts it");
-    let buffer = scene.add_buffer(vec![0; 16]);
     let mesh = scene
         .add_mesh(primitives::quad(Vec2::splat(1.0)))
         .expect("mesh");
+    let raw = storage_bind_group(engine.device(), 16);
+    let scene = engine.scene_mut();
     let bad = scene
-        .add_material(Material::custom(shader).with_buffer(buffer))
+        .add_material(Material::custom(shader).with_raw_bind_group(raw))
         .expect("material");
     let good = scene
         .add_material(Material::unlit(Color::GREEN))
@@ -560,4 +562,248 @@ fn msaa_requests_are_clamped_and_reported() {
     };
     let samples = engine.renderer().settings().sample_count;
     assert!(samples.is_power_of_two() && samples <= 16, "{samples}");
+}
+
+/// A `@group(2)` bind group of one read-only storage buffer of `size` bytes.
+fn storage_bind_group(device: &wgpu::Device, size: u64) -> RawBindGroup {
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("raw storage"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("raw storage"),
+        size,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("raw storage"),
+        layout: &layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        }],
+    });
+    RawBindGroup {
+        layout: Arc::new(layout),
+        group: Arc::new(group),
+    }
+}
+
+/// Reads `tint[0]` from a storage array of four `vec4<f32>` (64 bytes) at
+/// `@group(2) @binding(0)`; the vertex position is the clip position.
+const TINT_WGSL: &str = r#"
+@group(2) @binding(0) var<storage, read> tint: array<vec4<f32>, 4>;
+
+@vertex
+fn vs_main(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(position, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return tint[0];
+}
+"#;
+
+/// Green, as the first `vec4<f32>` of `len` bytes.
+fn green_bytes(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    let green: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+    let n = len.min(16);
+    bytes[..n].copy_from_slice(&bytemuck::cast_slice::<f32, u8>(&green)[..n]);
+    bytes
+}
+
+/// A scene of two quads over the centre: one of the `TINT_WGSL` shader
+/// reading a storage buffer of `bytes`, one unlit green. Returns the buffer.
+fn tint_scene(engine: &mut Engine, bytes: Vec<u8>) -> BufferHandle {
+    let scene = engine.scene_mut();
+    scene.set_camera(ortho_camera());
+    scene.set_clear_color(Color::BLACK);
+    let shader = scene.add_shader("tint", TINT_WGSL).expect("shader");
+    let buffer = scene.add_buffer(bytes);
+    let mesh = scene
+        .add_mesh(primitives::quad(Vec2::splat(1.0)))
+        .expect("mesh");
+    let tinted = scene
+        .add_material(Material::custom(shader).with_buffer(buffer))
+        .expect("material");
+    let green = scene
+        .add_material(Material::unlit(Color::GREEN))
+        .expect("material");
+    scene.add_node(Node::new(mesh, tinted));
+    scene.add_node(Node::new(mesh, green));
+    buffer
+}
+
+fn tint_target(engine: &Engine) -> OffscreenTarget {
+    OffscreenTarget::new(engine.device(), 32, 32, wgpu::TextureFormat::Rgba8UnormSrgb)
+        .expect("target")
+}
+
+/// The one `InvalidMaterial` error of `errors`, which holds no validation
+/// error.
+fn invalid_material(errors: &[RenderError]) -> String {
+    assert!(
+        !errors
+            .iter()
+            .any(|e| matches!(e, RenderError::Validation(_))),
+        "nothing reached the device: {errors:?}"
+    );
+    match errors {
+        [RenderError::Scene(SceneError::InvalidMaterial(message))] => message.clone(),
+        _ => panic!("one invalid material: {errors:?}"),
+    }
+}
+
+#[test]
+fn an_undersized_storage_buffer_skips_only_its_material() {
+    for size in [16usize, 60] {
+        let Some(mut engine) = engine(32, 32) else {
+            return;
+        };
+        tint_scene(&mut engine, green_bytes(size));
+        let target = tint_target(&engine);
+        let stats = engine.render_to(&target).expect("the frame is produced");
+        assert_eq!((stats.nodes_drawn, stats.nodes_skipped), (1, 1), "{size}");
+        let message = invalid_material(&engine.take_errors());
+        assert!(
+            message.contains("`tint`")
+                && message.contains("64")
+                && message.contains(&size.to_string()),
+            "{message}"
+        );
+        let image = target
+            .read_pixels(engine.device(), engine.queue())
+            .expect("readback");
+        assert_px(&image, 16, 16, [0, 255, 0], 1);
+        // The next frame is fine too, and does not report again.
+        let stats = engine.render_to(&target).expect("the next frame");
+        assert_eq!((stats.nodes_drawn, stats.nodes_skipped), (1, 1));
+        assert!(engine.take_errors().is_empty());
+        assert!(engine.context().errors().take().is_empty());
+    }
+}
+
+#[test]
+fn a_large_enough_storage_buffer_draws() {
+    for size in [64usize, 80] {
+        let Some(mut engine) = engine(32, 32) else {
+            return;
+        };
+        tint_scene(&mut engine, green_bytes(size));
+        let target = tint_target(&engine);
+        let stats = engine.render_to(&target).expect("render");
+        assert_eq!((stats.nodes_drawn, stats.nodes_skipped), (2, 0), "{size}");
+        assert!(engine.take_errors().is_empty());
+        let image = target
+            .read_pixels(engine.device(), engine.queue())
+            .expect("readback");
+        assert_px(&image, 16, 16, [0, 255, 0], 1);
+    }
+}
+
+#[test]
+fn shrinking_a_storage_buffer_invalidates_its_material() {
+    let Some(mut engine) = engine(32, 32) else {
+        return;
+    };
+    let buffer = tint_scene(&mut engine, green_bytes(64));
+    let target = tint_target(&engine);
+    let stats = engine.render_to(&target).expect("render");
+    assert_eq!((stats.nodes_drawn, stats.nodes_skipped), (2, 0));
+    assert!(engine.take_errors().is_empty());
+
+    engine
+        .scene_mut()
+        .replace_buffer(buffer, green_bytes(16))
+        .expect("replace");
+    let stats = engine.render_to(&target).expect("render");
+    assert_eq!((stats.nodes_drawn, stats.nodes_skipped), (1, 1));
+    let message = invalid_material(&engine.take_errors());
+    assert!(
+        message.contains("64") && message.contains("16"),
+        "{message}"
+    );
+
+    engine
+        .scene_mut()
+        .replace_buffer(buffer, green_bytes(64))
+        .expect("replace");
+    let stats = engine.render_to(&target).expect("render");
+    assert_eq!((stats.nodes_drawn, stats.nodes_skipped), (2, 0));
+    assert!(engine.take_errors().is_empty());
+    assert!(engine.context().errors().take().is_empty());
+}
+
+#[test]
+fn a_frame_that_fails_validation_is_not_submitted_and_its_raw_material_is_quarantined() {
+    let Some(mut engine) = engine(32, 32) else {
+        return;
+    };
+    // The raw bind group's buffer is 16 bytes; the shader reads 64. Nothing
+    // the renderer can see says so before the commands are finished.
+    let small = storage_bind_group(engine.device(), 16);
+    let scene = engine.scene_mut();
+    scene.set_camera(ortho_camera());
+    scene.set_clear_color(Color::BLACK);
+    let shader = scene.add_shader("tint", TINT_WGSL).expect("shader");
+    let mesh = scene
+        .add_mesh(primitives::quad(Vec2::splat(1.0)))
+        .expect("mesh");
+    let raw = scene
+        .add_material(Material::custom(shader).with_raw_bind_group(small))
+        .expect("material");
+    let green = scene
+        .add_material(Material::unlit(Color::GREEN))
+        .expect("material");
+    scene.add_node(Node::new(mesh, raw));
+    scene.add_node(Node::new(mesh, green));
+    let target = tint_target(&engine);
+
+    let submissions = engine.submissions();
+    let failed = engine.render_to(&target);
+    assert!(
+        matches!(&failed, Err(RenderError::Validation(m)) if m.contains("64")),
+        "{failed:?}"
+    );
+    assert_eq!(engine.submissions(), submissions, "nothing submitted");
+    let message = invalid_material(&engine.take_errors());
+    assert!(message.contains("raw bind group"), "{message}");
+    assert!(
+        engine.context().errors().take().is_empty(),
+        "nothing uncaptured"
+    );
+
+    // The next frames draw the rest.
+    for _ in 0..2 {
+        let stats = engine.render_to(&target).expect("the next frame");
+        assert_eq!((stats.nodes_drawn, stats.nodes_skipped), (1, 1));
+        assert!(engine.take_errors().is_empty(), "reported once");
+    }
+    let image = target
+        .read_pixels(engine.device(), engine.queue())
+        .expect("readback");
+    assert_px(&image, 16, 16, [0, 255, 0], 1);
+
+    // A changed material is tried again.
+    let large = storage_bind_group(engine.device(), 64);
+    let scene = engine.scene_mut();
+    scene
+        .set_material(raw, Material::custom(shader).with_raw_bind_group(large))
+        .expect("set");
+    let stats = engine.render_to(&target).expect("render");
+    assert_eq!((stats.nodes_drawn, stats.nodes_skipped), (2, 0));
+    assert!(engine.take_errors().is_empty());
+    assert!(engine.context().errors().take().is_empty());
 }

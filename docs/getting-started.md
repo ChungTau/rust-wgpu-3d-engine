@@ -18,6 +18,8 @@ cargo test --workspace
 
 Release builds (`cargo build --workspace --release`) are what the [performance numbers](performance.md) were measured with.
 
+The XCFramework for the Swift package and C/C++ apps is built with `tools/build/build-xcframework.sh` (see [Building the XCFramework](swift-integration.md#building-the-xcframework)). Its archives are not stripped by default: with Xcode 27.2, stripped archives failed to link into C, C++ and Swift apps (duplicate symbols). `--strip` opts in and must still pass the link matrix that ends every build, `tools/build/link-matrix.sh`, which links a minimal C, C++ and Swift client against every architecture of every slice with default flags and checks the slice's header and exports. `--skip-link-check` skips the matrix for quick local iterations (not with `--strip` or `--zip`).
+
 ## Running the examples
 
 ```sh
@@ -244,8 +246,21 @@ What the feature does not change:
 
 - **Semver.** Experimental APIs are outside the semver guarantees: they may change or go away in any release, including a patch release.
 - **Everything else stays.** Features only add: the types those APIs use (`BlendMode::Programmable`, `GpuConfig::passthrough_shaders`, `GpuCapabilities::msl_fragment_shaders`, `RenderError::Hook`) and frame stages (`FrameHooks::stages`, `encode_stage`, `Renderer::encode_frame`, `SceneClient::set_frame_hooks`) exist with or without it, so turning it on in one dependency never breaks another. Per-node immediate data is not experimental and needs no feature; it is enabled at run time with `GpuConfig::immediate_size`.
-- **The C ABI and Swift.** `engine-ffi` turns the feature on by default, so the XCFramework, the header and the Swift package always have the experimental functions. Built with `--no-default-features`, `w3d_engine_set_native_hooks` and `w3d_shader_create_with_msl_fragment` return `W3D_STATUS_UNSUPPORTED` and the `w3d_native_pass_*` accessors return null.
-- **Run-time capabilities.** The feature makes the APIs available; whether they work depends on the device (Metal, passthrough shaders, an Apple GPU family for tile shaders). The iOS host still asks for passthrough shaders whenever Metal offers them.
+- **The C ABI and Swift.** `engine-ffi` turns the feature on by default, so the XCFramework, the header and the Swift package always have the experimental functions. What a build can run is reported by `w3d_library_capabilities()` (below).
+- **Run-time capabilities.** The feature makes the APIs available; whether they work depends on the device (Metal, passthrough shaders, an Apple GPU family for tile shaders). The iOS host asks for passthrough shaders whenever Metal offers them, in builds with the feature.
+
+### Capabilities of a build
+
+`w3d_library_capabilities()` (Swift `EngineHost.capabilities`, a `LibraryCapabilities` set) returns the `W3DCapability` bits the linked library has compiled in. It is a fact of the build (its features and target), constant for the process, readable from any thread, and independent of the ABI revision. Every function and constant of the header exists in every build; without a bit, the matching entry point answers as follows ("build" means the bit is missing; "device" means the build has it but the GPU cannot run it):
+
+| Entry point (capability) | Bit present when | Build lacks it | Device lacks it |
+|---|---|---|---|
+| `w3d_engine_set_native_hooks`, Swift `setNativeHooks(_:)` (`W3D_CAPABILITY_NATIVE_METAL`, `.nativeMetal`) | `experimental-metal` on, Apple platform (the simulator included) | `W3D_STATUS_UNSUPPORTED` / `.unsupported`; nothing installed | installed; the stages run, and the device info says what the GPU offers |
+| `w3d_native_pass_*_encoder` (`W3D_CAPABILITY_NATIVE_METAL`) | as above | null | null if Metal refuses one |
+| `w3d_shader_create_with_msl_fragment`, Swift `makeShader(wgsl:mslFragment:name:)` (`W3D_CAPABILITY_MSL_FRAGMENT`, `.mslFragment`) | as above, but not in the iOS simulator | `W3D_STATUS_UNSUPPORTED` / `.unsupported`, after the arguments are checked and before the WGSL is validated; nothing registered | registered; the failure is queued for `w3d_engine_poll_error` / `drainErrors()` and its materials are not drawn |
+| `W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY`, Swift `.orderIndependentTransparency` (`W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY`) | as MSL fragment stages | accepted and ignored: blended materials are sorted and `transparency_draw_calls` stays 0 | accepted and ignored (a GPU other than an Apple GPU) |
+
+The default XCFramework (`experimental-metal` on) has all three bits on devices and Macs, and only `W3D_CAPABILITY_NATIVE_METAL` in the iOS simulator. The Rust crates have no such function: there the feature decides at compile time, and `GpuCapabilities` (for example `msl_fragment_shaders`) what the device can run.
 
 ## Next steps
 

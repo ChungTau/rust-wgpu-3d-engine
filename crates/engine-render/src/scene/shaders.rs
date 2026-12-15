@@ -64,7 +64,11 @@ impl Scene {
     /// # Safety
     ///
     /// As for [`ValidatedShader::with_msl_fragment`](shader::ValidatedShader::with_msl_fragment):
-    /// nothing checks the MSL.
+    /// nothing checks the MSL. Compile failure is not a safety violation
+    /// (it is reported and the shader's materials are skipped); the caller
+    /// guarantees that the fragment matches the WGSL vertex outputs and the
+    /// engine's resource slots, that every resource access stays within what
+    /// is bound, and that the source is trusted.
     ///
     /// Requires the `experimental-metal` feature; outside the semver
     /// guarantees.

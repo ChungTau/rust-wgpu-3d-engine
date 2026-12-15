@@ -18,6 +18,20 @@
 //! 4. returns a status, and on failure records a message for the calling thread
 //!    (`w3d_last_error_message`).
 //!
+//! The nine functions without a status (`w3d_abi_version`, `w3d_library_capabilities`,
+//! `w3d_version_string`, `w3d_last_error_message`, `w3d_shader_prelude`, `w3d_host_now_ns` and
+//! the three `w3d_native_pass_*` accessors) run on any thread (the accessors only inside the
+//! encode callback) and do not go through that guard: they answer a fixed value (0 or null) for
+//! a refusal, and run whatever more than a constant they do inside a fallback guard of their own,
+//! so a panic does not cross the boundary from them either, and does not fail the host.
+//!
+//! # Build capabilities
+//!
+//! Every function exists in every build. What a build has compiled in (native Metal, MSL
+//! fragment stages, order-independent transparency) is `w3d_library_capabilities`, independent
+//! of `W3D_ABI_VERSION`; an experimental entry point without its capability answers
+//! `W3D_STATUS_UNSUPPORTED` or null (the header's "Experimental features" table).
+//!
 //! # State
 //!
 //! The engines live in a registry owned by the UI thread (a thread-local of that thread: every

@@ -14,9 +14,11 @@ name = "engine_ffi"
 crate-type = ["staticlib", "rlib"]
 
 [features]
-# On by default, so the static library and the header always have the same functions. Without
-# it the experimental functions (`w3d_engine_set_native_hooks`, `w3d_native_pass_*`,
-# `w3d_shader_create_with_msl_fragment`) still exist and return `W3D_STATUS_UNSUPPORTED` or null.
+# On by default. The static library and the header always have the same functions: without it
+# the experimental functions (`w3d_engine_set_native_hooks`, `w3d_native_pass_*`,
+# `w3d_shader_create_with_msl_fragment`) still exist and return `W3D_STATUS_UNSUPPORTED` or null,
+# and `w3d_library_capabilities` reports none of the `W3D_CAPABILITY_*` bits (in the iOS
+# simulator, even with it, only `W3D_CAPABILITY_NATIVE_METAL`).
 default = ["experimental-metal"]
 experimental-metal = [
     "engine-render/experimental-metal",

@@ -308,8 +308,11 @@ fn a_panic_in_the_completed_handler_stays_in_it_and_never_finishes() {
     let mut rig = rig();
     let buffer = rig.committed();
     buffer.schedule();
+    assert_eq!(rig.observer.missing(), None);
     buffer.run(&buffer.ivars().completed, PANICS);
     buffer.ivars().status.set(4);
+    // Admission and close-out learn it at once.
+    assert_eq!(rig.observer.missing(), Some(MissingReason::Handler));
     assert!(!rig.observer.resolved(1));
     assert_eq!(
         rig.observer.finished(1),
@@ -323,6 +326,7 @@ fn a_panic_in_the_scheduled_handler_leaves_the_completed_one() {
     let buffer = rig.committed();
     buffer.run(&buffer.ivars().scheduled, PANICS);
     buffer.ivars().status.set(3);
+    assert_eq!(rig.observer.missing(), None);
     assert_eq!(rig.observer.finished(1), Finished::Waiting);
     buffer.complete();
     assert_eq!(rig.observer.finished(1), Finished::Completed);
@@ -334,6 +338,7 @@ fn a_buffer_made_without_records_is_counted_as_unseen() {
     let records = RECORDS.with(|records| records.borrow_mut().take());
     assert!(rig.queue.commandBuffer().is_some());
     RECORDS.with(|slot| *slot.borrow_mut() = records);
+    assert_eq!(rig.observer.missing(), Some(MissingReason::Unseen));
     assert_eq!(rig.counted(), (1, 0));
     assert_eq!(rig.observer.snapshot(1).created_total, 0);
 }
@@ -367,6 +372,7 @@ fn the_runtime_forwards_other_selectors_to_the_real_queue_and_counts_them() {
         send(Retained::as_ptr(&rig.queue), selector, 41)
     };
     assert_eq!(answer, 42);
+    assert_eq!(rig.observer.missing(), Some(MissingReason::Forwarded));
     assert_eq!(rig.counted(), (0, 1));
     rig.observer.section_end(Present::NotApplicable);
     assert_eq!(
@@ -525,6 +531,7 @@ mod metal {
         assert!(swept.committed >= 2, "{swept:?}");
         assert_eq!(swept.presents_seen, 0);
         assert_eq!(gpu.finished(), Finished::Completed);
+        assert_eq!(gpu.observer.missing(), None);
         let snapshot = gpu.observer.snapshot(1);
         assert_eq!((snapshot.uncommitted, snapshot.complete), (0, true));
         assert_eq!((snapshot.unseen, snapshot.forwarded), (0, 0));
@@ -546,6 +553,7 @@ mod metal {
             });
         });
         assert_eq!(gpu.finished(), Finished::Missing(MissingReason::Unseen));
+        assert_eq!(gpu.observer.missing(), Some(MissingReason::Unseen));
         assert!(!gpu.observer.snapshot(1).complete);
     }
 }

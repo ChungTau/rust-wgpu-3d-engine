@@ -104,6 +104,12 @@ pub struct RenderState {
     /// Colour blending.
     pub blend: BlendMode,
     /// Write colour (off for depth-only materials).
+    ///
+    /// An opaque material that writes depth but no colour is a depth mask:
+    /// an occluder, drawn before every other opaque draw whatever the order
+    /// the nodes were added in and whether the depth prepass
+    /// ([`RenderSettings::depth_prepass`](crate::RenderSettings::depth_prepass))
+    /// runs, so it hides the opaque surfaces behind it in both cases.
     pub color_write: bool,
 }
 
@@ -149,8 +155,19 @@ impl RenderState {
 /// An application-built bind group for `@group(2)` together with its
 /// layout (the pipeline layout needs the layout).
 ///
-/// Raw bind groups belong to the device they were created on: after a
-/// device loss the application must build and assign new ones.
+/// A raw bind group is an exception to the scene being CPU-only: the scene
+/// holds these two GPU objects, which belong to the device they were
+/// created on and stay alive (with that device) until the material is
+/// changed or removed. After [`Engine::recover_device`](crate::Engine::recover_device)
+/// the application must build new ones and assign them
+/// ([`Engine::device_generation`](crate::Engine::device_generation) says
+/// when); the renderer re-creates everything else.
+///
+/// The renderer cannot check a raw bind group against its shader (sizes,
+/// binding types, device) before drawing. If a frame that draws it fails
+/// validation, the frame is not submitted and the material is reported and
+/// skipped until it changes (see
+/// [`Renderer::encode`](crate::Renderer::encode)).
 ///
 /// Two raw bind groups are equal when they share the same layout and bind
 /// group objects (`Arc` identity).
@@ -326,14 +343,22 @@ impl Material {
     }
 
     /// Appends an application storage buffer (bound at the next `@group(2)`
-    /// binding).
+    /// binding). The shader must declare that binding `var<storage, read>`,
+    /// and the buffer must be at least as large as the binding's minimum
+    /// size ([`StorageBinding::min_size`](crate::shader::StorageBinding::min_size);
+    /// a runtime-sized array counts one element). Otherwise the material is
+    /// not drawn and the renderer reports
+    /// [`SceneError::InvalidMaterial`](crate::SceneError::InvalidMaterial),
+    /// again whenever the buffer is resized.
     #[must_use]
     pub fn with_buffer(mut self, buffer: BufferHandle) -> Self {
         self.buffers.push(buffer);
         self
     }
 
-    /// Uses an application-built `@group(2)` bind group.
+    /// Uses an application-built `@group(2)` bind group (see
+    /// [`RawBindGroup`] for who owns it and what happens after a device
+    /// loss).
     #[must_use]
     pub fn with_raw_bind_group(mut self, group: RawBindGroup) -> Self {
         self.raw_bind_group = Some(group);

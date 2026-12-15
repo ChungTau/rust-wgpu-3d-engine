@@ -3,7 +3,9 @@
 # Builds build/WGPU3DEngineFFI.xcframework: the engine-ffi static library for iOS devices, the
 # iOS simulator (arm64 + x86_64) and, unless --ios-only, macOS (arm64), with the C header and
 # its module map. The Swift package (Package.swift) uses it as a binary target. The licences
-# of the library and of every crate it links go into its LICENSES/ directory.
+# of the library and of every crate it links go into its LICENSES/ directory. The finished
+# XCFramework is checked by tools/build/link-matrix.sh: every slice must link into a minimal C,
+# C++ and Swift client with default flags.
 #
 # Run from anywhere; paths are resolved from this script's location.
 
@@ -15,12 +17,18 @@ Usage: tools/build/build-xcframework.sh [options]
 
 Options:
   --release                 Optimised build (default).
-  --debug                   Debug build (no stripping).
+  --debug                   Debug build.
   --ios-only                Skip the macOS slice. Without it, `swift build` and `swift test`
                             cannot run on the Mac.
   --deployment-target X.Y   Minimum iOS version of the Rust code (default 15.0, or the value of
                             IPHONEOS_DEPLOYMENT_TARGET).
-  --no-strip                Keep debug symbols in release builds.
+  --strip                   Strip debug symbols from the archives of a release build
+                            (strip -S). Opt-in: with Xcode 27.2 a stripped archive no longer
+                            links into an app (duplicate symbols). The link matrix decides; it
+                            cannot be skipped with --strip.
+  --no-strip                Keep debug symbols (the default; kept for compatibility).
+  --skip-link-check         Do not run tools/build/link-matrix.sh on the result. For quick
+                            local iterations only; not with --strip or --zip.
   --zip                     Also write build/WGPU3DEngineFFI.xcframework.zip and print its
                             SwiftPM checksum. The archive holds the one .xcframework
                             directory, with fixed file order, times and permissions.
@@ -50,7 +58,8 @@ EOF
 profile="release"
 ios_only=0
 zip=0
-strip_symbols=1
+strip_symbols=0
+link_check=1
 ios_deployment="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
 macos_deployment="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
 
@@ -60,7 +69,9 @@ while [[ $# -gt 0 ]]; do
         --debug) profile="debug" ;;
         --ios-only) ios_only=1 ;;
         --zip) zip=1 ;;
+        --strip) strip_symbols=1 ;;
         --no-strip) strip_symbols=0 ;;
+        --skip-link-check) link_check=0 ;;
         --deployment-target)
             [[ $# -ge 2 ]] || { echo "error: --deployment-target needs a value" >&2; exit 2; }
             ios_deployment="$2"
@@ -75,6 +86,15 @@ done
 
 if ! [[ "$ios_deployment" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
     echo "error: invalid deployment target: $ios_deployment" >&2
+    exit 2
+fi
+if [[ $strip_symbols -eq 1 && "$profile" != "release" ]]; then
+    echo "error: --strip applies to release builds only" >&2
+    exit 2
+fi
+if [[ $link_check -eq 0 && ($strip_symbols -eq 1 || $zip -eq 1) ]]; then
+    echo "error: --skip-link-check cannot be combined with --strip or --zip: a stripped or" \
+        "archived XCFramework must pass the link matrix" >&2
     exit 2
 fi
 
@@ -221,7 +241,7 @@ human() {
 }
 
 if [[ "$profile" == "release" && $strip_symbols -eq 1 ]]; then
-    echo "==> Stripping debug symbols (copies only; cargo's outputs are untouched)"
+    echo "==> Stripping debug symbols (--strip; copies only; cargo's outputs are untouched)"
     for lib in "${staged[@]}"; do
         before="$(size_of "$lib")"
         strip -S "$lib" 2>/dev/null || xcrun strip -S "$lib"
@@ -230,11 +250,31 @@ if [[ "$profile" == "release" && $strip_symbols -eq 1 ]]; then
     done
 fi
 
+# Release archives keep their debug information, so it must not name this machine: the
+# --remap-path-prefix options above replace these prefixes. (The Rust toolchain's own
+# prebuilt objects carry paths of the machines that built it; those are not checked.)
+if [[ "$profile" == "release" ]]; then
+    local_prefixes=("$root" "$target_dir" "$cargo_home")
+    if [[ -n "${HOME:-}" && "$HOME" != "/" ]]; then
+        local_prefixes+=("$HOME")
+    fi
+    for lib in "${staged[@]}"; do
+        for prefix in "${local_prefixes[@]}"; do
+            if LC_ALL=C grep -q -a -F "$prefix" "$lib"; then
+                echo "error: ${lib#"$stage/"} contains the local path $prefix" >&2
+                exit 1
+            fi
+        done
+    done
+fi
+
 # ---------------------------------------------------------------------------------------------
 # XCFramework
 
 echo "==> Creating $name.xcframework"
 rm -rf "$xcframework"
+# An archive of an earlier build no longer matches what is built now.
+rm -f "$out_dir/${name}.xcframework.zip"
 create_args=()
 for lib in "${staged[@]}"; do
     create_args+=(-library "$lib" -headers "$stage/headers")
@@ -272,6 +312,24 @@ for slice in "$xcframework"/*/; do
         "$(human "$(size_of "$slice_lib")")" "${minos:-?}"
 done
 echo "    total: $(du -sh "$xcframework" | awk '{ print $1 }')"
+
+# The finished XCFramework, as an app links it: before anything is archived or published.
+if [[ $link_check -eq 1 ]]; then
+    matrix_args=(--xcframework "$xcframework" --deployment-target "$ios_deployment"
+        --macos-deployment-target "$macos_deployment")
+    if [[ $ios_only -eq 1 ]]; then
+        matrix_args+=(--ios-only)
+    fi
+    if ! "$root/tools/build/link-matrix.sh" "${matrix_args[@]}"; then
+        echo "error: ${xcframework#"$root/"} failed the link matrix; do not use or publish it" >&2
+        if [[ $strip_symbols -eq 1 ]]; then
+            echo "       It was built with --strip; build without it." >&2
+        fi
+        exit 1
+    fi
+else
+    echo "warning: --skip-link-check: ${xcframework#"$root/"} was not link-checked" >&2
+fi
 
 if [[ $zip -eq 1 ]]; then
     archive="$out_dir/${name}.xcframework.zip"

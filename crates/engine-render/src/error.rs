@@ -114,9 +114,15 @@ impl std::error::Error for ShaderError {}
 /// Errors raised by [`Scene`](crate::Scene) mutations.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SceneError {
-    /// The handle does not refer to a live resource (it was removed, or
-    /// belongs to another scene).
+    /// The handle does not refer to a live resource of this scene: it was
+    /// removed, or was never issued for that slot. A handle of another scene
+    /// is reported only when it happens not to match a live resource here;
+    /// it can just as well refer to a different resource of this scene (see
+    /// [Handles are scene-local](crate::Scoped#handles-are-scene-local)).
     StaleHandle,
+    /// A [`Scoped`](crate::Scoped) handle of another scene was given to
+    /// [`Scene::resolve`](crate::Scene::resolve).
+    ForeignHandle,
     /// The mesh data is inconsistent.
     InvalidMesh(MeshError),
     /// The image data is inconsistent.
@@ -163,6 +169,7 @@ impl fmt::Display for SceneError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SceneError::StaleHandle => f.write_str("the handle does not refer to a live resource"),
+            SceneError::ForeignHandle => f.write_str("the handle belongs to another scene"),
             SceneError::InvalidMesh(e) => write!(f, "invalid mesh: {e}"),
             SceneError::InvalidImage(e) => write!(f, "invalid image: {e}"),
             SceneError::ReservedLocation { location } => write!(

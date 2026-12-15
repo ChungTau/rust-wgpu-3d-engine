@@ -48,7 +48,22 @@ assert!(scene.remove_mesh(mesh).is_err()); // SceneError::StaleHandle
 assert!(scene.node(node).is_some());
 ```
 
-A stale handle never panics and never aliases a different resource. Handles can be converted to and from `u64` (`to_bits`, `from_bits`, never 0 for a live handle) for foreign interfaces. Details: [resource-lifecycle.md](resource-lifecycle.md).
+Within its scene, a stale handle never panics and never aliases a different resource. Handles can be converted to and from `u64` (`to_bits`, `from_bits`, never 0 for a live handle) for foreign interfaces. Details: [resource-lifecycle.md](resource-lifecycle.md).
+
+Handles are scene-local. Every scene numbers its slots from the same start, so a handle of one scene used with another is not detected: it can name a different, live resource there rather than fail with `StaleHandle`. With several scenes, keep each handle with its scene, or carry it as a `Scoped<H>`, which remembers the scene that issued it:
+
+```rust
+use engine_render::{Material, Scene, SceneError};
+use engine_render::engine_core::Color;
+
+let (mut a, b) = (Scene::new(), Scene::new());
+let red = a.add_material(Material::unlit(Color::RED))?;
+let scoped = a.scoped(red);
+assert_eq!(a.resolve(scoped), Ok(red));
+assert_eq!(b.resolve(scoped), Err(SceneError::ForeignHandle));
+```
+
+`Scene::resolve` checks only the scene; whether the handle is still live is checked by the call it is then given to.
 
 Mutations bump `Scene::revision()`, which drives on-demand rendering. The setters compare the new value with the current one: an equal value changes nothing and does not bump the revision, and they return whether anything changed. This holds for `set_camera`, `set_ambient`, `set_directional`, `set_clear_color`, `set_retention`, `set_node`, `set_node_transform`, `set_node_tint`, `set_node_visible`, `set_node_mesh`, `set_node_material`, `set_node_instances`, `set_material`, `set_material_color`, `set_material_params`, `set_material_texture`, `set_material_render_state`, `update_buffer` and `update_mesh_vertices`, so code that runs every tick can call them without defeating on-demand mode. The `*_mut` accessors (`camera_mut`, `node_mut`, `material_mut`) assume you changed something and always bump the revision. `mark_changed()` bumps it without changing anything.
 
@@ -115,6 +130,8 @@ let custom_state = scene.add_material(Material::lit(Color::WHITE).with_render_st
 let changed = scene.set_material_color(glass, Color::rgb(1.0, 0.0, 0.0))?;
 assert!(changed);
 ```
+
+A material's storage buffers are checked against its shader before each draw: every `@group(2)` binding the shader's entry points use must be a `var<storage, read>` buffer that the material binds, at least as large as the declared type (`ShaderInfo::storage_bindings` lists them with `StorageBinding::min_size`; a runtime-sized array counts one element). A material that fails the check is skipped and reported (`SceneError::InvalidMaterial` from `Renderer::take_errors`); the rest of the frame is drawn. Raw bind groups cannot be checked this way ([custom-rendering.md](custom-rendering.md#raw-bind-groups)).
 
 Opaque materials create pipelines without a blend state. Blended materials (`AlphaBlend`, `Premultiplied`, `Additive`, and the experimental `Programmable`, whose shader blends itself) are drawn after all opaque draws, sorted back to front, with depth writes off. `Programmable` goes with a shader whose fragment stage is MSL that reads the target's colour; see [MSL fragment stages and programmable blending](custom-rendering.md#experimental-msl-fragment-stages-and-programmable-blending). `with_alpha_cutoff(c)` enables alpha testing on the built-in shaders. Colours are linear; `Color::from_srgb` converts from sRGB ([coordinate-systems.md](coordinate-systems.md#colour)).
 
@@ -390,6 +407,8 @@ let settings = RenderSettings { depth_prepass: true, ..RenderSettings::default()
 
 The main pass then loads that depth, so each pixel is shaded once, by the surface in front, however the opaque draws are ordered. It pays when fragments are expensive (many lights, shadows, PBR) and opaque surfaces overlap on screen; otherwise it adds a second geometry pass for nothing, so measure (see [performance.md](performance.md)). Nodes take part when they use a built-in shader and their material is opaque, depth tested and written with `<=` (the default) and has no alpha cutoff, since then the vertex stage alone gives their depth; the built-in shaders mark their position `@invariant` so both passes compute the same depth. Every other node is drawn by the main pass alone, as without the prepass. The prepass uses the main pass's batches and depth-only variants of their pipelines; `RenderStats::prepass_draw_calls` counts its draw calls. The depth buffer is stored between the passes instead of being memoryless. GPU timing then measures from the start of the prepass to the end of the main pass. The setting needs a depth buffer and does not change any pixel.
 
+Depth masks (opaque materials that write depth but no colour, `RenderState::color_write == false`) are drawn before every other opaque draw, with or without the prepass and whatever order the nodes were added in, so a mask hides the opaque surfaces behind it in both cases. Beyond that, the order of opaque draws is undefined: what a mask or any opaque draw with a depth compare other than `Less` or `LessEqual` (for example `Greater` or `Equal`) shows can depend on it.
+
 ## Occlusion culling
 
 `RenderSettings::occlusion_culling` (off by default) skips instances hidden behind other opaque geometry, on the GPU:
@@ -546,6 +565,8 @@ context.queue().submit([encoded.commands]);
 
 `FrameTarget` describes the colour view. `Renderer::set_time` sets the time that shaders see. `Renderer::take_errors` returns per-frame problems that did not stop the frame (pipeline creation failures, unavailable resources, invalid materials); a failing node is skipped and counted in `RenderStats::nodes_skipped`.
 
+Each frame's writes are a batch that must be completed before the next `encode`, with this queue or another: flushed, handed on with `UploadQueue::defer_into`, or discarded (`UploadQueue::discard`, or dropping the queue); otherwise `encode` returns `RenderError::PendingUploads`. Discard the uploads of a frame you do not submit, including one whose `encode` failed: the next encode re-creates only what those writes created or updated (see [deferred uploads](resource-lifecycle.md#deferred-uploads)). A frame whose commands fail validation (a raw bind group that does not fit its shader, or hooks that record invalid commands) returns `RenderError::Validation` and no command buffer; the raw-bind-group materials it drew are then reported and skipped until they change, so the next frame draws the rest.
+
 `Renderer::sample_count()` returns the MSAA count of the last encoded frame, or the one found by `resolve_sample_count`, and `None` if neither is known yet. `Renderer::resolve_sample_count(&mut self, &Device, TextureFormat) -> u32` finds the count for a target format without rendering (the requested count stepped down while the device rejects the format). `Engine` calls it for you when it is created.
 
 ## Errors
@@ -553,7 +574,7 @@ context.queue().submit([encoded.commands]);
 | Type | Raised by |
 |---|---|
 | `GpuError` | Adapter, device and surface creation (`NoAdapter`, `RequestDevice`, `CreateSurface`, `SurfaceUnsupported`). |
-| `SceneError` | Scene mutations: `StaleHandle`, `InvalidMesh`, `InvalidImage`, `ReservedLocation`, `NotDynamic`, `OutOfRange`, `Unaligned`, `InvalidMaterial`, `BuiltinShader`. |
+| `SceneError` | Scene mutations: `StaleHandle`, `ForeignHandle` (a `Scoped` handle of another scene), `InvalidMesh`, `InvalidImage`, `ReservedLocation`, `NotDynamic`, `OutOfRange`, `Unaligned`, `InvalidMaterial`, `BuiltinShader`. |
 | `ShaderError` | WGSL validation: `Parse`, `Validation`, `MissingEntryPoint`, `Interface`, `Device`. |
 | `RenderError` | Encoding, submission and readback; wraps the three above (`Gpu`, `Scene`, `Shader`) and adds `InvalidTarget`, `PendingUploads`, `Unaligned`, `DeviceLost`, `SurfaceLost`, `SurfaceFatal`, `Validation`, `ResourceUnavailable`, `Readback`, `Hook` (a frame stage failed, or `encode` was given hooks with stages). |
 | `MeshError`, `ImageError`, `AssetError` | `engine-core`: invalid geometry, images and model data. |
@@ -576,4 +597,4 @@ match engine.render_frame(now) {
 }
 ```
 
-`recover_device` requests a new adapter and device, drops every GPU object of the renderer (re-created from the scene's CPU copies on the next frame), reconfigures the surface and requests a frame. GPU objects that your hooks or raw bind groups own must be re-created by the application. With `ResourceRetention::ReleaseAfterUpload` (`scene.set_retention(...)`, which frees CPU copies after their first upload), released resources cannot be re-realised and are reported as `ResourceUnavailable` until you replace them. See [resource-lifecycle.md](resource-lifecycle.md#device-loss).
+`recover_device` requests a new adapter and device, drops every GPU object of the renderer (re-created from the scene's CPU copies on the next frame), reconfigures the surface and requests a frame. GPU objects that your hooks or raw bind groups own must be re-created by the application: `Engine::device_generation()` counts the recoveries (0 for the first device), so compare it with the generation you built them in. A raw bind group left from the old device is refused when its pipeline is made (`ShaderError::Device`) or, at the latest, when the frame is finished (`RenderError::Validation`, that frame not submitted): either way its material is reported once and skipped until you replace it with `Scene::set_material`, and the rest is drawn. With `ResourceRetention::ReleaseAfterUpload` (`scene.set_retention(...)`, which frees CPU copies after their first upload), released resources cannot be re-realised and are reported as `ResourceUnavailable` until you replace them. See [resource-lifecycle.md](resource-lifecycle.md#device-loss).

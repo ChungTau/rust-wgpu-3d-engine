@@ -17,15 +17,41 @@
  * Ownership. The library copies every buffer it is given (vertices, indices, pixels, shader
  * source, parameter blocks) exactly once, before the call returns; the caller may free its
  * memory immediately. Output parameters are written only when the call returns
- * W3D_STATUS_OK, unless stated otherwise.
+ * W3D_STATUS_OK, unless stated otherwise. Every byte of a buffer given as raw bytes (`const
+ * void *` with a length, and the pixels, vertices and parameter blocks of descriptions) must be
+ * initialized, padding included: a structure copied into such a buffer must have its padding
+ * set, for example by zero-filling the buffer first. The memory must stay live and unchanged for
+ * the duration of the call. The library checks pointers for null and sizes for consistency; it
+ * cannot check any of this.
  *
- * Errors. Functions return a W3DStatus. After a failure, w3d_last_error_message() returns a
- * description for the calling thread. A Rust panic never crosses this boundary: it is
- * reported as W3D_STATUS_PANIC.
+ * Errors. Functions that return a W3DStatus run inside a panic guard: a Rust panic is caught
+ * and reported as W3D_STATUS_PANIC. After a failure, w3d_last_error_message() returns a
+ * description for the calling thread. The nine functions that return no status do not go
+ * through that guard and do not fail the host: w3d_abi_version, w3d_library_capabilities,
+ * w3d_version_string, w3d_last_error_message, w3d_shader_prelude and w3d_host_now_ns (constants,
+ * copies and a clock, which would answer 0 if they ever panicked) and the three
+ * w3d_native_pass_* encoder accessors (which answer null). None of them lets a panic cross the
+ * boundary either. What no Rust guard can contain is outside this promise: invalid memory, a
+ * Swift trap, an Objective-C or C++ exception, an allocation failure (which aborts). Callbacks
+ * given to the library (W3DNativeHooks) are called from Rust and must not throw or unwind: an
+ * exception or a Swift error escaping one is undefined behaviour.
  *
  * Scene changes are applied asynchronously, in order, by the render thread before it encodes
  * the next frame. Problems found there (for example a device rejecting a shader) are queued
  * and read with w3d_engine_poll_error().
+ *
+ * Queue budget. Changes wait for the render thread, which applies them for every engine, with
+ * or without a surface, once it has started (with the first surface the host opens). The
+ * functions that send a payload (w3d_mesh_create, w3d_mesh_create_standard,
+ * w3d_mesh_create_primitive, w3d_mesh_update_vertices, w3d_texture_create, w3d_buffer_create,
+ * w3d_buffer_update, w3d_shader_create, w3d_shader_create_with_msl_fragment,
+ * w3d_node_set_instances and w3d_node_set_immediates) return W3D_STATUS_REFUSED, with the
+ * waiting and limit byte counts in w3d_last_error_message(), when the payload would take the
+ * engine's waiting changes past 512 MiB. Nothing is changed and no handle is allocated: retry
+ * later, once the render thread has applied what waits. A single payload larger than the
+ * budget is accepted when nothing waits, so no call is refused for good; but before the first
+ * surface opens, nothing is applied, so a scene of more than 512 MiB cannot be loaded then.
+ * No other function (removals included) is refused for this reason.
  *
  * Mathematics. Matrices are column-major float[16] (the layout of simd_float4x4 and of GLSL).
  * The world is right-handed with +Y up; the camera looks down -Z; angles are radians; colours
@@ -34,7 +60,36 @@
  *
  * Versioning. w3d_abi_version() returns W3D_ABI_VERSION of the library that was linked.
  * Compare it with the header's value before calling anything else; a mismatch means the
- * header and the library do not belong together.
+ * header and the library do not belong together. The ABI revision describes the layout and
+ * the functions only: what a given build has compiled in (the experimental Metal features) is
+ * w3d_library_capabilities(), which does not change the revision.
+ *
+ * Experimental features. Every function and constant of this header exists in every build;
+ * the experimental ones answer as follows when the build or the device lacks what they need.
+ * "Build" is a W3DCapability bit missing from w3d_library_capabilities() (the experimental-metal
+ * feature is off, the platform is not Apple's, or, for MSL fragment stages and order-independent
+ * transparency, the iOS simulator); "device" is a build that has it, on a GPU that cannot run
+ * it.
+ *
+ *   Entry point                              | build lacks it             | device lacks it
+ *   -----------------------------------------+----------------------------+-------------------
+ *   w3d_engine_set_native_hooks              | W3D_STATUS_UNSUPPORTED     | installed; stages
+ *     (W3D_CAPABILITY_NATIVE_METAL)          |   (nothing installed, no   |   run (the device
+ *                                            |   release)                 |   info says what
+ *                                            |                            |   it offers)
+ *   w3d_native_pass_*_encoder                | null                       | null if Metal
+ *     (W3D_CAPABILITY_NATIVE_METAL)          |                            |   refuses one
+ *   w3d_shader_create_with_msl_fragment      | W3D_STATUS_UNSUPPORTED,    | W3D_STATUS_OK; the
+ *     (W3D_CAPABILITY_MSL_FRAGMENT)          |   after the arguments are  |   failure is queued
+ *                                            |   checked (nothing         |   for poll_error and
+ *                                            |   registered)              |   its materials are
+ *                                            |                            |   not drawn
+ *   W3D_RENDER_FEATURE_ORDER_INDEPENDENT_    | W3D_STATUS_OK, ignored:    | W3D_STATUS_OK,
+ *     TRANSPARENCY in                        |   alpha-blended materials  |   ignored, as for
+ *     w3d_engine_set_render_features         |   are sorted, and          |   a build that
+ *     (W3D_CAPABILITY_ORDER_INDEPENDENT_     |   W3DRenderStats.          |   lacks it (a GPU
+ *     TRANSPARENCY)                          |   transparency_draw_calls  |   other than an
+ *                                            |   stays 0                  |   Apple GPU)
  */
 
 #ifndef W3D_ENGINE_H
@@ -136,7 +191,12 @@ typedef enum W3DHalt {
     W3D_HALT_NONE = 0,
     /** GPU work is unusually late; rendering resumes by itself when it finishes. */
     W3D_HALT_QUARANTINED = 1,
-    /** Completion of some GPU work could not be proven; its surface and layer are kept. */
+    /**
+     * Completion of some GPU work could not be proven: its surface and layer are kept for the
+     * rest of the process, and no new submission epoch or surface generation opens. This can
+     * happen before the surface is detached (for example when a command buffer the host saw is
+     * neither committed nor let go), not only at a detach.
+     */
     W3D_HALT_RETAINED = 2,
     /** An unrecoverable error. No further rendering in this process. */
     W3D_HALT_FAILED = 3,
@@ -330,7 +390,8 @@ typedef enum W3DRenderFeature {
      * Experimental. Order-independent transparency: built-in materials with
      * W3D_BLEND_MODE_ALPHA or W3D_BLEND_MODE_PREMULTIPLIED are combined by weighted blended
      * order-independent transparency in tile memory instead of being sorted. Needs an Apple GPU
-     * (not the simulator) and a library built with the experimental-metal feature (the default).
+     * (not the simulator) and a library with W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY (built
+     * with the experimental-metal feature, the default); otherwise accepted and ignored.
      */
     W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY = 8
 } W3DRenderFeature;
@@ -342,6 +403,24 @@ typedef enum W3DLightKind {
     /** A spot light, shining in a cone. */
     W3D_LIGHT_KIND_SPOT = 1
 } W3DLightKind;
+
+/**
+ * What a build of the library has compiled in: a mask of these values, from
+ * w3d_library_capabilities. A fact of the build (its features and target), not of the device
+ * and not of the ABI revision. See "Experimental features" at the top for what each entry point
+ * answers without it.
+ */
+typedef enum W3DCapability {
+    /** Native Metal hooks (w3d_engine_set_native_hooks, w3d_native_pass_*): Apple platforms,
+     *  including the simulator, with the experimental-metal feature. */
+    W3D_CAPABILITY_NATIVE_METAL = 1,
+    /** MSL fragment stages (w3d_shader_create_with_msl_fragment): as NATIVE_METAL, but not in
+     *  the iOS simulator. */
+    W3D_CAPABILITY_MSL_FRAGMENT = 2,
+    /** W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY: as MSL_FRAGMENT. It still needs an
+     *  Apple GPU at run time. */
+    W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY = 4
+} W3DCapability;
 
 /* ------------------------------------------------------------------------------------------
  * Structures
@@ -559,6 +638,7 @@ typedef struct W3DVertexAttribute {
 
 /** Interleaved geometry with an arbitrary vertex layout. */
 typedef struct W3DMeshDesc {
+    /** `vertex_bytes` bytes, every one initialized (padding included; see Ownership). */
     const void *vertices;
     /** Size of `vertices` in bytes: a multiple of `vertex_stride`. */
     size_t vertex_bytes;
@@ -589,6 +669,7 @@ typedef struct W3DStandardVertex {
 
 /** An RGBA8 image, rows top to bottom, 4 bytes per pixel, no row padding. */
 typedef struct W3DTextureDesc {
+    /** width * height * 4 initialized bytes. */
     const uint8_t *pixels;
     uint32_t width;
     uint32_t height;
@@ -621,7 +702,8 @@ typedef struct W3DMaterialDesc {
     W3DTexture textures[4];
     /** Application storage buffers, bound read-only in bind group 2, bindings 0..3. */
     W3DBuffer buffers[4];
-    /** Custom materials: the uniform block, copied. At most 256 bytes, a multiple of 16. */
+    /** Custom materials: the uniform block, copied. At most 256 bytes, a multiple of 16, every
+     *  one initialized (padding included; see Ownership). */
     const void *params;
     size_t params_len;
     bool disable_depth_test;
@@ -729,6 +811,9 @@ typedef void (*W3DNativeContextFn)(void *context);
  * Experimental. Native Metal work encoded into stages of every frame. Filled in by the caller
  * and copied by w3d_engine_set_native_hooks.
  *
+ * Every function is called from Rust and must return normally: never throw an Objective-C or
+ * C++ exception, let a Swift error escape, or longjmp out of it.
+ *
  * Every function is called on the render thread, never on the UI thread, while a frame is
  * encoded and before it is admitted for submission. Each stage the mask names is a Metal command
  * buffer of its own, made through the engine's observed command queue and committed with the
@@ -769,6 +854,13 @@ typedef struct W3DNativeHooks {
 
 /** The ABI revision of the linked library. Any thread. */
 uint32_t w3d_abi_version(void);
+
+/**
+ * What the linked library has compiled in: a mask of W3DCapability values. Constant for the
+ * process; independent of the ABI revision; never fails and needs no host. Whether the device
+ * can run a capability is still decided at run time. Any thread.
+ */
+uint32_t w3d_library_capabilities(void);
 
 /**
  * Copies the library version (for example "0.1.0") into `buf` as a NUL-terminated string,
@@ -926,7 +1018,8 @@ W3DStatus w3d_engine_poll_error(W3DEngine engine, char *buf, size_t cap, size_t 
  * ---------------------------------------------------------------------------------------- */
 
 /**
- * Validates WGSL source (`wgsl_len` bytes of UTF-8, no terminator needed) and registers it.
+ * Validates WGSL source (`wgsl_len` initialized bytes of UTF-8, no terminator needed) and
+ * registers it.
  * Validation happens before the call returns: W3D_STATUS_SHADER_ERROR carries the diagnostic.
  * `name` is a NUL-terminated label used in messages; it may be null.
  */
@@ -941,8 +1034,20 @@ W3DStatus w3d_shader_create(W3DEngine engine, const char *name, const char *wgsl
  * (programmable blending, with W3D_BLEND_MODE_PROGRAMMABLE). Fragment resources: `buffer(0)`
  * frame globals, `buffer(1)` material parameters, `texture(i)`/`sampler(i)` material texture
  * slot i, `buffer(2 + i)` storage buffer i (all one higher if the WGSL declares
- * `var<immediate>`, whose block is then `buffer(0)`). MSL errors surface later through w3d_engine_poll_error, without
- * Metal's diagnostic. A wrong shader can produce garbage or GPU errors.
+ * `var<immediate>`, whose block is then `buffer(0)`).
+ *
+ * Safety contract (the same in the Rust and Swift APIs):
+ *  - MSL that Metal fails to compile is not a breach of it: the failure is queued for
+ *    w3d_engine_poll_error (without Metal's diagnostic) and materials using the shader are not
+ *    drawn;
+ *  - the caller guarantees that the fragment entry point matches the WGSL vertex outputs and
+ *    the engine's resource slots above, that every resource access stays within what is bound
+ *    (no out-of-range buffer, texture or threadgroup access), and that the source is trusted:
+ *    it runs as native GPU code, unchecked. Breaking this can produce garbage, GPU errors or
+ *    reads of other memory.
+ * W3D_STATUS_UNSUPPORTED, after the arguments are checked and with nothing registered, unless
+ * the library has W3D_CAPABILITY_MSL_FRAGMENT: without the experimental-metal feature, off
+ * Apple platforms and in the iOS simulator.
  */
 W3DStatus w3d_shader_create_with_msl_fragment(W3DEngine engine, const char *name, const char *wgsl,
                                               size_t wgsl_len, const char *msl, size_t msl_len,
@@ -968,7 +1073,8 @@ W3DStatus w3d_mesh_create_primitive(W3DEngine engine, W3DPrimitive kind, const f
 
 /**
  * Overwrites vertices of a DYNAMIC mesh, starting at vertex `first_vertex`. `len` must be a
- * multiple of the mesh's vertex stride and stay inside the mesh.
+ * multiple of the mesh's vertex stride and stay inside the mesh. Every byte initialized
+ * (padding included; see Ownership).
  */
 W3DStatus w3d_mesh_update_vertices(W3DEngine engine, W3DMesh mesh, uint32_t first_vertex,
                                    const void *bytes, size_t len);
@@ -981,11 +1087,12 @@ W3DStatus w3d_texture_destroy(W3DEngine engine, W3DTexture texture);
 /**
  * Creates an application storage buffer. The engine never interprets its contents; a custom
  * shader reads it as `var<storage, read>` in bind group 2. `len` must be a non-zero multiple
- * of 4.
+ * of 4. Every byte initialized (padding included; see Ownership).
  */
 W3DStatus w3d_buffer_create(W3DEngine engine, const void *bytes, size_t len,
                             W3DBuffer *out_buffer);
-/** Overwrites part of a buffer. `offset` and `len` must be multiples of 4. */
+/** Overwrites part of a buffer. `offset` and `len` must be multiples of 4. Every byte of `bytes`
+ *  initialized (see Ownership). */
 W3DStatus w3d_buffer_update(W3DEngine engine, W3DBuffer buffer, size_t offset, const void *bytes,
                             size_t len);
 W3DStatus w3d_buffer_destroy(W3DEngine engine, W3DBuffer buffer);
@@ -994,7 +1101,8 @@ W3DStatus w3d_material_create(W3DEngine engine, const W3DMaterialDesc *desc,
                               W3DMaterial *out_material);
 /** Built-in materials: replaces the base colour (linear RGBA). */
 W3DStatus w3d_material_set_color(W3DEngine engine, W3DMaterial material, const float rgba[4]);
-/** Custom materials: replaces the uniform block. Same size rules as at creation. */
+/** Custom materials: replaces the uniform block. Same size and initialization rules as at
+ *  creation. */
 W3DStatus w3d_material_set_params(W3DEngine engine, W3DMaterial material, const void *params,
                                   size_t params_len);
 W3DStatus w3d_material_destroy(W3DEngine engine, W3DMaterial material);
@@ -1007,6 +1115,12 @@ W3DStatus w3d_node_create(W3DEngine engine, W3DMesh mesh, W3DMaterial material,
                           const float transform[16], W3DNode *out_node);
 W3DStatus w3d_node_set_transform(W3DEngine engine, W3DNode node, const float transform[16]);
 W3DStatus w3d_node_set_tint(W3DEngine engine, W3DNode node, const float rgba[4]);
+/**
+ * Shows or hides the node. `visible` is declared as C `bool`; the library receives it as one
+ * byte (`uint8_t`) and reads any non-zero value as true. This is the same thing on Apple
+ * platforms, where `bool` is passed as one byte; a port to a calling convention that passes
+ * `bool` differently must check it.
+ */
 W3DStatus w3d_node_set_visible(W3DEngine engine, W3DNode node, bool visible);
 W3DStatus w3d_node_set_material(W3DEngine engine, W3DNode node, W3DMaterial material);
 /**
@@ -1019,7 +1133,7 @@ W3DStatus w3d_node_set_instances(W3DEngine engine, W3DNode node, const W3DInstan
  * Sets the bytes the node's shader reads from its `var<immediate>` block when the node is drawn
  * (4 to 256, a multiple of 4; bytes past them read as zero). `len` 0 (with any `bytes`) clears
  * them. A node whose bytes are longer than its shader's block is not drawn. Needs
- * W3DHostConfig.immediate_size.
+ * W3DHostConfig.immediate_size. Every byte initialized (padding included; see Ownership).
  */
 W3DStatus w3d_node_set_immediates(W3DEngine engine, W3DNode node, const void *bytes, size_t len);
 /**
@@ -1136,8 +1250,9 @@ W3DStatus w3d_scene_set_lod_bias(W3DEngine engine, float bias);
  * Installs native Metal hooks (see W3DNativeHooks); null removes them. The structure is copied.
  * Hooks replaced or removed receive release. A failing stage removes its hooks. A call that
  * fails installs nothing and never calls the new hooks' release.
- * W3D_STATUS_INVALID_ARGUMENT if stages or encode is null; W3D_STATUS_UNSUPPORTED off Apple
- * platforms.
+ * W3D_STATUS_INVALID_ARGUMENT if stages or encode is null; W3D_STATUS_UNSUPPORTED unless the
+ * library has W3D_CAPABILITY_NATIVE_METAL (off Apple platforms, or built without the
+ * experimental-metal feature).
  */
 W3DStatus w3d_engine_set_native_hooks(W3DEngine engine, const W3DNativeHooks *hooks);
 
@@ -1146,7 +1261,9 @@ W3DStatus w3d_engine_set_native_hooks(W3DEngine engine, const W3DNativeHooks *ho
  * any other pass, thread or time gets null. Each returns an encoder borrowed until the next one
  * is asked for or encode returns, and ends the encoder returned before; the engine ends the last.
  * `pass` is an opaque token that names one encode call (a pass from an earlier call is refused,
- * whatever its value); never dereference it.
+ * whatever its value); never dereference it. These functions return no status: they answer null
+ * for every refusal, also without W3D_CAPABILITY_NATIVE_METAL, and if they ever panicked. The
+ * encoder still open when encode returns, true or false, is ended by the engine.
  */
 
 /** id<MTLRenderCommandEncoder> for `descriptor` (an MTLRenderPassDescriptor *); null if it is

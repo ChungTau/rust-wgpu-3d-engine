@@ -18,8 +18,12 @@ that the library's ABI matches the header's and that its version is VERSION, cre
 Engine with a primitive mesh, a lit material and a node, and prints `OK <library version>`.
 Then:
 
-  1. swift run (macOS; needs a Metal device), and
-  2. xcodebuild -scheme ReleaseCheck -destination 'generic/platform=iOS Simulator' build.
+  1. swift package resolve, which downloads the release's XCFramework and checks its
+     checksum, and tools/build/link-matrix.sh on that downloaded XCFramework: every slice
+     carries the header of the tag and links into a minimal C, C++ and Swift client with
+     default flags;
+  2. swift run (macOS; needs a Metal device), and
+  3. xcodebuild -scheme ReleaseCheck -destination 'generic/platform=iOS Simulator' build.
 
 SwiftPM's caches, configuration, security fingerprints, scratch and derived data are kept
 inside the temporary directory, so nothing cached on this machine can stand in for the
@@ -30,7 +34,7 @@ Options:
   --keep           Keep the temporary directory and print its path.
   -h, --help       Show this help.
 
-Exit status is zero only if both steps succeed.
+Exit status is zero only if every step succeeds.
 EOF
 }
 
@@ -79,7 +83,7 @@ if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; th
     exit 2
 fi
 
-for tool in swift xcodebuild; do
+for tool in swift xcodebuild xcrun; do
     command -v "$tool" >/dev/null 2>&1 || { echo "error: $tool is required" >&2; exit 1; }
 done
 
@@ -209,7 +213,7 @@ struct ReleaseCheck {
 EOF
 
 # ---------------------------------------------------------------------------------------------
-# macOS: swift run
+# SwiftPM, with everything inside the temporary directory
 
 swiftpm_args=(
     --package-path "$consumer"
@@ -219,6 +223,40 @@ swiftpm_args=(
     --security-path "$tmp/swiftpm-security"
     --manifest-cache none
 )
+
+# ---------------------------------------------------------------------------------------------
+# The downloaded XCFramework: the link matrix
+
+echo "==> swift package resolve"
+swift package "${swiftpm_args[@]}" resolve
+
+if [[ -z "$local_xcframework" ]]; then
+    # SwiftPM extracts the binary target under <scratch>/artifacts and checks out the tag
+    # under <scratch>/checkouts; the layout below those directories differs between versions.
+    downloaded=()
+    while IFS= read -r path; do
+        downloaded+=("$path")
+    done < <(find "$tmp/scratch/artifacts" -type d -name "WGPU3DEngineFFI.xcframework" -prune)
+    tag_headers=()
+    while IFS= read -r path; do
+        tag_headers+=("$path")
+    done < <(find "$tmp/scratch/checkouts" -maxdepth 3 -type f -path "*/include/w3d_engine.h")
+    if [[ ${#downloaded[@]} -ne 1 || ${#tag_headers[@]} -ne 1 ]]; then
+        echo "error: expected one downloaded WGPU3DEngineFFI.xcframework and one checked-out" \
+            "include/w3d_engine.h under $tmp/scratch (found ${#downloaded[@]} and" \
+            "${#tag_headers[@]})" >&2
+        exit 1
+    fi
+    matrix_xcframework="${downloaded[0]}"
+    matrix_header="${tag_headers[0]}"
+else
+    matrix_xcframework="$local_xcframework"
+    matrix_header="$root/include/w3d_engine.h"
+fi
+"$root/tools/build/link-matrix.sh" --xcframework "$matrix_xcframework" --header "$matrix_header"
+
+# ---------------------------------------------------------------------------------------------
+# macOS: swift run
 
 echo "==> swift run (macOS)"
 output="$(swift run "${swiftpm_args[@]}" ReleaseCheck)"

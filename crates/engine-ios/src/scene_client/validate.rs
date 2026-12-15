@@ -16,6 +16,17 @@ pub enum ClientError {
     InvalidData(String),
     /// The WGSL source failed validation.
     Shader(ShaderError),
+    /// The commands waiting for the render thread already take up `queued` bytes, and this one
+    /// would go beyond the client's queue limit, `limit` bytes
+    /// ([`SceneClient::set_queue_limit`](super::SceneClient::set_queue_limit)). Nothing was
+    /// sent and nothing changed: try again once the render thread has applied what waits (a
+    /// frame, or any pass of the render thread, applies commands).
+    Busy {
+        /// Bytes of commands waiting when the change was refused.
+        queued: u64,
+        /// The client's queue limit.
+        limit: u64,
+    },
 }
 
 impl fmt::Display for ClientError {
@@ -25,6 +36,11 @@ impl fmt::Display for ClientError {
             Self::InvalidArgument(message) => write!(f, "invalid argument: {message}"),
             Self::InvalidData(message) => write!(f, "invalid data: {message}"),
             Self::Shader(error) => error.fmt(f),
+            Self::Busy { queued, limit } => write!(
+                f,
+                "busy: {queued} bytes of commands wait for the render thread and the limit is \
+                 {limit}; try again once they are applied"
+            ),
         }
     }
 }

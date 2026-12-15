@@ -687,3 +687,275 @@ fn local_lights_are_validated_first_and_mapped_to_scene_handles() {
         "another client's light"
     );
 }
+
+/// `count` instances, each a translation by its index.
+fn instances(count: usize) -> Vec<InstanceTransform> {
+    (0..count)
+        .map(|i| InstanceTransform {
+            transform: translation(i as f32),
+            tint: Color::WHITE,
+        })
+        .collect()
+}
+
+#[test]
+fn queued_bytes_follow_send_and_apply() {
+    let (mut inbox, mut client) = pair();
+    assert_eq!(
+        (client.stats().queued_commands, client.stats().queued_bytes),
+        (0, 0)
+    );
+    let mesh = primitives::cube(1.0);
+    let mesh_payload = SceneCommand::CreateMesh {
+        id: MeshId::from_raw(1),
+        mesh: mesh.clone(),
+        usage: MeshUsage::Static,
+    }
+    .payload_bytes();
+    assert!(mesh_payload > 0);
+    client.create_mesh(mesh, MeshUsage::Static).unwrap();
+    client.set_clear_color(Color::BLACK).unwrap();
+    let one = std::mem::size_of::<SceneCommand>() as u64;
+    let stats = client.stats();
+    assert_eq!(stats.queued_commands, 2);
+    assert_eq!(stats.queued_bytes, 2 * one + mesh_payload);
+    assert_eq!(stats.peak_queued_bytes, stats.queued_bytes);
+    assert_eq!(inbox.apply(1), 1);
+    assert_eq!(client.stats().queued_commands, 1);
+    assert_eq!(client.stats().queued_bytes, one);
+    inbox.apply(usize::MAX);
+    let stats = client.stats();
+    assert_eq!((stats.queued_commands, stats.queued_bytes), (0, 0));
+    assert_eq!(
+        stats.peak_queued_bytes,
+        2 * one + mesh_payload,
+        "the peak stays"
+    );
+}
+
+#[test]
+fn a_full_queue_refuses_payloads_before_changing_the_client() {
+    let (mut inbox, mut client) = pair();
+    assert_eq!(client.queue_limit(), DEFAULT_QUEUE_LIMIT);
+    client.set_queue_limit(4096);
+    let mesh = client
+        .create_mesh(primitives::cube(1.0), MeshUsage::Dynamic)
+        .unwrap();
+    let material = client
+        .create_material(MaterialSpec::lit(Color::RED))
+        .unwrap();
+    let node = client.create_node(mesh, material, Mat4::IDENTITY).unwrap();
+    inbox.apply(usize::MAX);
+    // More than the limit waits now: the payload was accepted into an empty queue.
+    client.create_buffer(vec![0; 8192]).unwrap();
+    let full = client.stats();
+    assert!(full.queued_bytes > 4096);
+    let busy = Err(ClientError::Busy {
+        queued: full.queued_bytes,
+        limit: 4096,
+    });
+    assert_eq!(client.create_buffer(vec![0; 16]).map(drop), busy);
+    assert_eq!(
+        client
+            .create_mesh(primitives::cube(1.0), MeshUsage::Static)
+            .map(drop),
+        busy
+    );
+    assert_eq!(
+        client
+            .create_texture(
+                ImageData::solid(Color::WHITE, 2, 2).unwrap(),
+                TextureOptions::default()
+            )
+            .map(drop),
+        busy
+    );
+    assert_eq!(client.create_shader("custom", CUSTOM).map(drop), busy);
+    assert_eq!(client.set_node_instances(node, Some(instances(4))), busy);
+    let immediates = ImmediateData::new(vec![0; 16]).unwrap();
+    assert_eq!(client.set_node_immediates(node, Some(immediates)), busy);
+    let stride = primitives::cube(1.0).layout.stride as usize;
+    assert_eq!(client.update_mesh_vertices(mesh, 0, vec![0; stride]), busy);
+    assert!(busy.as_ref().unwrap_err().to_string().contains("busy"));
+    // Nothing was sent, and no resource was recorded.
+    assert_eq!(client.stats().queued_bytes, full.queued_bytes);
+    assert_eq!(client.stats().requested, full.requested);
+    assert_eq!(client.stats().queued_commands, full.queued_commands);
+    // Once the render thread applied what waits, the same call succeeds.
+    inbox.apply(usize::MAX);
+    let buffer = client.create_buffer(vec![0; 16]).unwrap();
+    assert!(client.has_buffer(buffer));
+    inbox.apply(usize::MAX);
+    assert!(inbox.buffer_handle(buffer).is_some());
+    assert_eq!(client.poll_error(), None);
+}
+
+#[test]
+fn destroys_are_accepted_when_the_queue_is_full() {
+    let (mut inbox, mut client) = pair();
+    let mesh = client
+        .create_mesh(primitives::cube(1.0), MeshUsage::Static)
+        .unwrap();
+    let material = client
+        .create_material(MaterialSpec::lit(Color::RED))
+        .unwrap();
+    let node = client.create_node(mesh, material, Mat4::IDENTITY).unwrap();
+    let buffer = client.create_buffer(vec![0; 64]).unwrap();
+    inbox.apply(usize::MAX);
+    client.set_queue_limit(1024);
+    client.create_buffer(vec![0; 4096]).unwrap();
+    assert!(matches!(
+        client.create_buffer(vec![0; 4]),
+        Err(ClientError::Busy { .. })
+    ));
+    // Removals, small changes, requests and hooks are never refused.
+    client.set_node_transform(node, translation(1.0)).unwrap();
+    client.set_node_instances(node, None).unwrap();
+    client.set_frame_hooks(None);
+    client.request_frame();
+    client.destroy_node(node).unwrap();
+    client.destroy_material(material).unwrap();
+    client.destroy_mesh(mesh).unwrap();
+    client.destroy_buffer(buffer).unwrap();
+    inbox.apply(usize::MAX);
+    assert_eq!(client.poll_error(), None);
+    assert_eq!(inbox.scene().node_count(), 0);
+    assert_eq!(client.stats().queued_bytes, 0);
+}
+
+#[test]
+fn an_oversized_payload_is_accepted_into_an_empty_queue() {
+    let (mut inbox, mut client) = pair();
+    client.set_queue_limit(64);
+    let buffer = client.create_buffer(vec![7; 4096]).unwrap();
+    assert!(client.stats().queued_bytes > 64);
+    assert!(matches!(
+        client.create_buffer(vec![7; 4096]),
+        Err(ClientError::Busy { queued, limit: 64 }) if queued > 64
+    ));
+    inbox.apply(usize::MAX);
+    assert!(inbox.buffer_handle(buffer).is_some());
+    client.create_buffer(vec![7; 4096]).unwrap();
+    // No limit at all.
+    client.set_queue_limit(u64::MAX);
+    for _ in 0..4 {
+        client.create_buffer(vec![7; 4096]).unwrap();
+    }
+}
+
+#[test]
+fn superseded_instances_are_released_when_applied() {
+    let (mut inbox, mut client) = pair();
+    let mesh = client
+        .create_mesh(primitives::cube(1.0), MeshUsage::Static)
+        .unwrap();
+    let material = client
+        .create_material(MaterialSpec::lit(Color::RED))
+        .unwrap();
+    let node = client.create_node(mesh, material, Mat4::IDENTITY).unwrap();
+    inbox.apply(usize::MAX);
+    for count in 1..=50 {
+        client
+            .set_node_instances(node, Some(instances(count * 10)))
+            .unwrap();
+    }
+    let peak = client.stats().queued_bytes;
+    assert!(peak >= 50 * std::mem::size_of::<InstanceTransform>() as u64 * 10);
+    inbox.apply(usize::MAX);
+    let stats = client.stats();
+    assert_eq!((stats.queued_commands, stats.queued_bytes), (0, 0));
+    assert_eq!(stats.peak_queued_bytes, peak);
+    let handle = inbox.node_handle(node).unwrap();
+    let kept = inbox.scene().node(handle).unwrap().instances.as_ref();
+    assert_eq!(kept.map(Vec::len), Some(500), "only the last one is kept");
+}
+
+#[test]
+fn a_dropped_inbox_counts_nothing_as_waiting() {
+    let (inbox, mut client) = pair();
+    client.create_buffer(vec![0; 1024]).unwrap();
+    assert!(client.stats().queued_bytes > 0);
+    drop(inbox);
+    assert_eq!(client.stats().queued_bytes, 0, "dropped with the inbox");
+    client.set_queue_limit(16);
+    client.create_buffer(vec![0; 1024]).unwrap();
+    client.create_buffer(vec![0; 1024]).unwrap();
+    let stats = client.stats();
+    assert_eq!((stats.queued_commands, stats.queued_bytes), (0, 0));
+}
+
+#[test]
+fn a_command_sent_while_the_inbox_drops_is_not_left_counted() {
+    // The window the inbox's own drain cannot close: a command that reaches the channel after
+    // the drain and is dropped with the receiver.
+    let (mut inbox, mut client) = pair();
+    let (_keep, stand_in) = std::sync::mpsc::channel();
+    let receiver = std::mem::replace(&mut inbox.receiver, stand_in);
+    drop(inbox);
+    client.create_buffer(vec![0; 1024]).unwrap();
+    client.request_frame();
+    assert!(client.stats().queued_bytes > 1024, "in the channel");
+    drop(receiver);
+    let stats = client.stats();
+    assert_eq!((stats.queued_commands, stats.queued_bytes), (0, 0));
+    // And the limit sees nothing waiting: no spurious `Busy`.
+    client.set_queue_limit(16);
+    client.create_buffer(vec![0; 1024]).unwrap();
+    client.create_buffer(vec![0; 1024]).unwrap();
+}
+
+#[test]
+fn sends_racing_the_inbox_drop_leave_nothing_counted() {
+    for _ in 0..200 {
+        let (inbox, mut client) = pair();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let wait = std::sync::Arc::clone(&barrier);
+        let dropper = std::thread::spawn(move || {
+            wait.wait();
+            drop(inbox);
+        });
+        barrier.wait();
+        for _ in 0..64 {
+            client.create_buffer(vec![0; 64]).unwrap();
+        }
+        dropper.join().unwrap();
+        let stats = client.stats();
+        assert_eq!((stats.queued_commands, stats.queued_bytes), (0, 0));
+    }
+}
+
+#[test]
+fn a_frame_request_is_taken_once_and_equal_values_change_no_revision() {
+    let (mut inbox, mut client) = pair();
+    let mesh = client
+        .create_mesh(primitives::cube(1.0), MeshUsage::Static)
+        .unwrap();
+    let material = client
+        .create_material(MaterialSpec::lit(Color::RED))
+        .unwrap();
+    let node = client.create_node(mesh, material, Mat4::IDENTITY).unwrap();
+    inbox.apply(usize::MAX);
+    assert!(!inbox.take_frame_request());
+    client.request_frame();
+    inbox.apply(usize::MAX);
+    assert!(inbox.take_frame_request());
+    assert!(!inbox.take_frame_request(), "taken once");
+    // Every setter with the value the scene already has: no revision moves.
+    let revision = inbox.scene().revision();
+    let clear = inbox.scene().clear_color();
+    client.set_clear_color(clear).unwrap();
+    client.set_node_transform(node, Mat4::IDENTITY).unwrap();
+    client.set_node_tint(node, Color::WHITE).unwrap();
+    client.set_node_visible(node, true).unwrap();
+    client.set_node_material(node, material).unwrap();
+    client.set_node_instances(node, None).unwrap();
+    client.set_node_immediates(node, None).unwrap();
+    client.set_material_color(material, Color::RED).unwrap();
+    inbox.apply(usize::MAX);
+    assert_eq!(client.poll_error(), None);
+    assert_eq!(inbox.scene().revision(), revision, "nothing changed");
+    assert!(!inbox.take_frame_request());
+    client.set_node_tint(node, Color::BLACK).unwrap();
+    inbox.apply(usize::MAX);
+    assert!(inbox.scene().revision() > revision);
+}

@@ -221,7 +221,10 @@ public enum EngineHost {
     /// ``setAppPhase(_:)`` itself.
     public static var onLifecycleEvent: ((LifecycleEvent) -> Void)?
 
-    /// Called whenever a surface is opened, detached or retired, by any view.
+    /// Called whenever a surface is opened, detached or retired, by any view. A surface is
+    /// reported ``SurfaceEvent/Kind/detached`` at most once. When ``EngineUIView`` reports it, the
+    /// view has already given the surface up: calling ``EngineUIView/tearDown()`` or removing the
+    /// view from its window inside the callback detaches nothing more.
     public static var onSurfaceEvent: ((SurfaceEvent) -> Void)?
 
     static func report(_ kind: LifecycleEvent.Kind, _ stage: LifecycleEvent.Stage) {
@@ -229,6 +232,14 @@ public enum EngineHost {
     }
 
     static func report(_ kind: SurfaceEvent.Kind, _ surface: SurfaceHandle) {
+        switch kind {
+        case .opened, .retired, .retiredWithError, .retiredByHost:
+            // The handle is new, or the host no longer knows it: forget its detach report.
+            detachedSurfaces.remove(surface)
+        case .detached, .keptForProcess:
+            // A kept surface stays registered: a later detach must not report it again.
+            break
+        }
         onSurfaceEvent?(SurfaceEvent(kind: kind, surface: surface, hostTime: now))
     }
 
@@ -239,12 +250,33 @@ public enum EngineHost {
     /// statement of the code that learns the hosting view left its window. Then keep the view
     /// (and its layer) alive and call ``destroy(_:)`` on later ticks until it retires.
     ///
-    /// ``EngineUIView`` does all of this by itself. A stale handle is ignored.
+    /// ``EngineUIView`` does all of this by itself. A stale handle is ignored. Detaching a surface
+    /// again (before it retires) is harmless: ``onSurfaceEvent`` reports
+    /// ``SurfaceEvent/Kind/detached`` once per surface.
     public static func detach(_ surface: SurfaceHandle) {
-        let status = w3d_surface_detach(surface.rawValue)
-        if status == W3D_STATUS_OK {
-            report(.detached, surface)
+        if closeSurface(surface) {
+            reportDetached(surface)
         }
+    }
+
+    /// Surfaces whose ``SurfaceEvent/Kind/detached`` event was reported and that have not retired.
+    private static var detachedSurfaces: Set<SurfaceHandle> = []
+
+    /// Closes GPU submission for `surface` (`w3d_surface_detach`) and reports nothing: no
+    /// application code runs. Returns whether the library knew the surface.
+    ///
+    /// Callers that own the surface give up their ownership (and hand the surface to the
+    /// ``SurfaceArbiter``) before they call ``reportDetached(_:)``, so that a callback reentering
+    /// them finds nothing left to detach.
+    static func closeSurface(_ surface: SurfaceHandle) -> Bool {
+        w3d_surface_detach(surface.rawValue) == W3D_STATUS_OK
+    }
+
+    /// Reports ``SurfaceEvent/Kind/detached`` for `surface`, unless it was reported already.
+    /// Runs application code (``onSurfaceEvent``).
+    static func reportDetached(_ surface: SurfaceHandle) {
+        guard detachedSurfaces.insert(surface).inserted else { return }
+        report(.detached, surface)
     }
 
     /// Retires a detached surface and releases its layer. Returns ``RetireResult/refused`` until

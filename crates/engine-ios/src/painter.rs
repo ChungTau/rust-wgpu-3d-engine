@@ -196,6 +196,12 @@ mod apple {
     /// GPU, or map buffers: the render thread owns submission, and waiting would stall the
     /// lifecycle barrier. A panic in a painter halts the render thread for good (the lifecycle
     /// state is then poisoned), so painters should not panic.
+    ///
+    /// **A painter is trusted code.** It is given the `wgpu::Device`, from which wgpu returns
+    /// the queue (`Device::queue`). The host cannot stop a painter that breaks the contract above
+    /// from submitting outside an admitted section, and its counters cannot prove when such a
+    /// submission happened: the lifecycle guarantees do not cover it. See the crate's
+    /// documentation, "Trusted extensions".
     pub trait Painter: Send + 'static {
         /// A device is ready to draw to surfaces of `format`: create (or create again) the GPU
         /// resources. Called before the first frame, and again after a device rebuild or a format
@@ -241,6 +247,25 @@ mod apple {
 
         /// The system is low on memory: release what can be created again.
         fn trim(&mut self) {}
+
+        /// Called on every pass of the render thread, for every registered painter, attached
+        /// or not, in any phase and whatever the gate says: apply what the application sent
+        /// (for example scene commands) so that it does not pile up while the painter cannot
+        /// draw. CPU work only: no wgpu call at all (the painter is given no device here).
+        /// Returns true if more is waiting than one call applies; the render thread then
+        /// looks again soon. By default nothing is done.
+        fn service(&mut self) -> bool {
+            false
+        }
+
+        /// The device reported an error outside any error scope (a validation or out-of-memory
+        /// error), described by `message` (the first such error's description). The host fails
+        /// right after this call and draws nothing more. Made once to every registered painter
+        /// (the attached view's first), so that each application can learn why; by default
+        /// nothing is done.
+        fn device_error(&mut self, message: &str) {
+            let _ = message;
+        }
     }
 }
 

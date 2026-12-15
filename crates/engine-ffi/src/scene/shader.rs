@@ -14,8 +14,8 @@ use crate::types::*;
 ///
 /// # Safety
 ///
-/// `name` is null or a NUL-terminated string; `wgsl` is null or valid for `wgsl_len` bytes;
-/// `out_shader` is null or valid for a write.
+/// `name` is null or a NUL-terminated string; `wgsl` is null or valid for `wgsl_len` initialized
+/// bytes; `out_shader` is null or valid for a write.
 #[no_mangle]
 pub unsafe extern "C" fn w3d_shader_create(
     engine: W3DEngine,
@@ -47,13 +47,23 @@ pub unsafe extern "C" fn w3d_shader_create(
 
 /// Experimental: registers a shader whose vertex stage and interface come from WGSL (validated
 /// as by `w3d_shader_create`) and whose fragment stage is MSL, passed to Metal unchecked.
-/// `W3D_STATUS_UNSUPPORTED` without the `experimental-metal` feature (on by default), after the
-/// arguments are checked.
+/// `W3D_STATUS_UNSUPPORTED`, after the arguments are checked, unless the build has
+/// `W3D_CAPABILITY_MSL_FRAGMENT` (`w3d_library_capabilities`): without the `experimental-metal`
+/// feature (on by default), off Apple platforms and in the iOS simulator.
+///
+/// The MSL contract, the same in the C header, the Swift package and `engine-render`:
+///
+/// * a fragment stage that Metal fails to compile is not a breach of it: the failure is reported
+///   later through `w3d_engine_poll_error` and materials using the shader are not drawn;
+/// * the caller guarantees that the fragment entry point matches the WGSL vertex outputs and the
+///   engine's resource slots, that every resource access stays within what is bound, and that
+///   the source is trusted: it runs as native GPU code.
 ///
 /// # Safety
 ///
-/// As for `w3d_shader_create`, and `msl` is null or valid for `msl_len` bytes. The MSL itself
-/// is the caller's responsibility (see `ValidatedShader::with_msl_fragment`).
+/// As for `w3d_shader_create`, and `msl` is null or valid for `msl_len` bytes, every byte
+/// initialized. The MSL itself is the caller's responsibility, as above (see
+/// `ValidatedShader::with_msl_fragment`).
 #[allow(clippy::too_many_arguments)]
 #[no_mangle]
 pub unsafe extern "C" fn w3d_shader_create_with_msl_fragment(
@@ -87,6 +97,13 @@ pub unsafe extern "C" fn w3d_shader_create_with_msl_fragment(
         }
         #[cfg(feature = "experimental-metal")]
         {
+            if crate::library::capabilities() & W3D_CAPABILITY_MSL_FRAGMENT == 0 {
+                return Err(crate::guard::fail(
+                    W3D_STATUS_UNSUPPORTED,
+                    "MSL fragment stages need an Apple GPU: not off Apple platforms or in the \
+                     iOS simulator",
+                ));
+            }
             let id = with_engine(engine, |engine| {
                 // SAFETY: the C caller vouches for the MSL, as this function's contract states.
                 let id = unsafe {

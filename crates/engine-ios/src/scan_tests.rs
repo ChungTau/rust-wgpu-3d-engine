@@ -49,7 +49,7 @@ pub(super) const IN_THE_QUEUE_MODULE: [&str; 21] = [
     "get_mapped_range",
     ".unmap(",
     "queue.on_",
-    // The upload sink's raw queue (deprecated): its writes go through the sink's own methods.
+    // The upload sink's raw queue, removed: its writes go through the sink's own methods.
     "sink.queue(",
 ];
 

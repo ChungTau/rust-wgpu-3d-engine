@@ -83,8 +83,20 @@ impl FrameStages {
 /// Buffer and texture writes must go through [`FrameContext::uploads`]
 /// (never the queue directly); they are performed before the frame's
 /// command buffers execute.
+///
+/// # Hooks are trusted code
+///
+/// [`FrameHooks`] are a trusted extension of the renderer, not a sandbox.
+/// The device they are given also gives them its queue (wgpu's
+/// `Device::queue`), so nothing stops a hook from writing or submitting
+/// outside the frame, or from keeping GPU objects past it. The rules above
+/// are a contract the hook keeps; a host's guarantees about what is
+/// submitted when (such as the Apple host's admission gate and its
+/// counters) assume it and do not cover a hook that breaks it. Code that
+/// must not have that power should use the scene API only, without hooks.
 pub struct FrameContext<'a> {
-    /// The device.
+    /// The device (and through it, its queue: see
+    /// [Hooks are trusted code](FrameContext#hooks-are-trusted-code)).
     pub device: &'a wgpu::Device,
     /// The command encoder to record into: the frame's, or in
     /// [`FrameHooks::encode_stage`] a new encoder of the stage alone, whose

@@ -429,7 +429,11 @@ const RENDER_FEATURES: u32 = W3D_RENDER_FEATURE_DEPTH_PREPASS
     | W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY;
 
 /// Turns the optional passes of the engine's renderer on and off: `features` is a mask of
-/// `W3DRenderFeature` values, 0 for none (the default). From the next frame on.
+/// `W3DRenderFeature` values, 0 for none (the default). From the next frame on. A known feature
+/// that the build or the device cannot run is accepted and ignored, not refused: order-independent
+/// transparency without `W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY`
+/// (`w3d_library_capabilities`), or on a GPU other than an Apple GPU. Its counter in
+/// `W3DRenderStats` stays 0.
 #[no_mangle]
 pub extern "C" fn w3d_engine_set_render_features(engine: W3DEngine, features: u32) -> W3DStatus {
     guard(|| {

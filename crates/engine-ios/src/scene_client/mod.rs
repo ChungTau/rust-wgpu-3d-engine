@@ -5,8 +5,10 @@
 //! itself, so a creation returns at once, without waiting for the render thread; it validates
 //! everything that can be validated on the CPU (mesh layouts and data, image sizes, material
 //! limits, WGSL) before it sends anything, so that such errors reach the caller synchronously;
-//! and it sends one [`SceneCommand`] per change over an unbounded channel, which never blocks and
-//! shares no lock with the render thread.
+//! and it sends one [`SceneCommand`] per change over a channel, which never blocks and shares no
+//! lock with the render thread. The bytes waiting in the channel are counted, and a change that
+//! carries data is refused with [`ClientError::Busy`] instead of going beyond the client's
+//! queue limit ([`DEFAULT_QUEUE_LIMIT`] unless set).
 //!
 //! A [`SceneInbox`] owns the [`Scene`] and the receiving end. It applies the commands in the
 //! order they were sent and maps the client's ids to the scene's handles. What can only fail
@@ -34,6 +36,10 @@ pub const MAX_TEXTURE_SIZE: u32 = 16_384;
 pub const MAX_BUFFER_SIZE: usize = 128 << 20;
 /// How many errors wait for the UI thread at most; later ones are counted as dropped.
 pub const MAX_QUEUED_ERRORS: usize = 64;
+/// Bytes of commands that may wait for the render thread, by default, before a change that
+/// carries data is refused with [`ClientError::Busy`]
+/// ([`SceneClient::set_queue_limit`] changes it).
+pub const DEFAULT_QUEUE_LIMIT: u64 = 512 << 20;
 
 mod client;
 mod command;

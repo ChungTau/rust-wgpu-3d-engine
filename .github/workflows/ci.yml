@@ -66,9 +66,40 @@ jobs:
   gpu-tests:
     name: GPU tests (Metal)
     runs-on: macos-latest
-    # Hosted runners do not guarantee a GPU. Without an adapter this job
-    # fails by design (W3D_REQUIRE_GPU=1), so it must not block merges.
-    continue-on-error: true
+    # Required: a missing adapter and a GPU regression both fail this job
+    # (W3D_REQUIRE_GPU=1). The "Metal device" step names the runner's device.
+    # Only if the runner image has none, set the repository variable
+    # W3D_GPU_OPTIONAL to "true": GPU failures are then reported without
+    # blocking (here and in the Swift tests of the xcframework job).
+    continue-on-error: ${{ vars.W3D_GPU_OPTIONAL == 'true' }}
+    env:
+      W3D_REQUIRE_GPU: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup component add rustfmt clippy
+      - name: Metal device
+        run: |
+          cat > "$RUNNER_TEMP/metal-device.swift" <<'EOF'
+          import Metal
+          guard let device = MTLCreateSystemDefaultDevice() else {
+              print("::error::This runner has no Metal device; the GPU tests cannot run.")
+              exit(1)
+          }
+          print("Metal device: \(device.name)")
+          EOF
+          swift "$RUNNER_TEMP/metal-device.swift"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --all-features --locked --no-fail-fast
+      # The experimental Metal functions compiled out: the end-to-end test
+      # must pass against the stubs too.
+      - run: cargo test -p engine-ffi --no-default-features --locked --test metal_e2e
+
+  no-default-features:
+    name: engine-ffi without default features
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install the toolchain from rust-toolchain.toml
@@ -76,9 +107,33 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
-        env:
-          W3D_REQUIRE_GPU: "1"
+      # Without `experimental-metal` the header's functions still exist (as
+      # stubs that return W3D_STATUS_UNSUPPORTED or null).
+      - run: cargo clippy -p engine-ffi --no-default-features --all-targets --locked -- -D warnings
+      - run: cargo test -p engine-ffi --no-default-features --locked --lib --test header_conformance --test painter_cleanup
+
+  xcframework:
+    name: XCFramework and link matrix
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Xcode
+        run: xcodebuild -version
+      # The release configuration. The script ends with
+      # tools/build/link-matrix.sh: every final slice must link into a minimal
+      # C, C++ and Swift client with default flags, carry the repository's
+      # header and export every function it declares.
+      - run: tools/build/build-xcframework.sh --release
+      # The Swift package against the final XCFramework, as SwiftPM links it.
+      - run: swift build --build-tests --disable-automatic-resolution
+      # Its tests need a Metal device (see the gpu-tests job).
+      - run: swift test --disable-automatic-resolution
+        continue-on-error: ${{ vars.W3D_GPU_OPTIONAL == 'true' }}
 
   build-release:
     name: Release build
@@ -157,6 +212,7 @@ jobs:
           rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo check -p engine-core -p engine-render -p engine-ios -p engine-ffi
+      - run: cargo check -p engine-ffi --all-targets --no-default-features --locked
       # engine-core is GPU-free; the other crates are not checked for wasm32.
       - run: cargo check -p engine-core --target wasm32-unknown-unknown
 

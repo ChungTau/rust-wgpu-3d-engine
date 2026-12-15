@@ -546,7 +546,8 @@ impl<R: Layer> Ui<R> {
         self.config
     }
 
-    /// Wakes the render thread: sets a one-place token, which neither blocks nor queues.
+    /// Wakes the render thread: sets a one-place token, which neither blocks nor queues. Asks
+    /// for no frame: on demand, only a painter that wants one draws.
     pub(crate) fn wake(&self) {
         if let Some(owner) = &self.owner {
             owner.unpark();
@@ -778,6 +779,9 @@ impl<R: Layer> Ui<R> {
         std::mem::take(&mut self.retired)
     }
 
+    /// A frame from the attached painter, whether it wants one or not: the host's global
+    /// request, for what no painter can see. A change of one painter wakes the render thread
+    /// instead ([`Ui::wake`]).
     pub(crate) fn request_frame(&self) {
         self.mail.request_frame();
         self.wake();
@@ -792,6 +796,15 @@ impl<R: Layer> Ui<R> {
     pub(crate) fn set_render_mode(&self, mode: RenderMode) {
         self.mail.set_render_mode(mode);
         self.wake();
+    }
+
+    /// After a change of what a painter draws: on demand, a wake (the attached painter decides
+    /// whether it needs a frame); in continuous mode, where painters are not asked, a frame.
+    pub(crate) fn changed(&self) {
+        match self.mail.render_mode() {
+            RenderMode::OnDemand => self.wake(),
+            RenderMode::Continuous => self.request_frame(),
+        }
     }
 
     pub(crate) fn simulate_device_loss(&self) {

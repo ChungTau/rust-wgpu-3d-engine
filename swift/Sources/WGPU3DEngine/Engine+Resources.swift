@@ -5,6 +5,14 @@ import WGPU3DEngineFFI
 
 // Scene resources. The library copies every buffer it is given exactly once, before the call
 // returns; nothing passed in needs to outlive the call.
+//
+// Raw inputs (vertex bytes, storage buffer bytes, material parameters, immediate data) must be
+// initialized in every byte, padding included: the library reads all of them. Build them with
+// `PackedBytes`, which starts zero-filled and writes fields at explicit offsets. The overloads
+// generic over a trivial Swift type are an expert API: they zero each element's tail padding,
+// but the type must have no internal padding (gaps between fields, or a `SIMD3`, whose fourth
+// lane is padding) and its layout must match the shader's. Lengths and lifetimes are checked
+// separately; they say nothing about initialization.
 
 extension Engine {
     // MARK: Meshes
@@ -44,7 +52,8 @@ extension Engine {
     /// Creates a mesh from interleaved vertices with an arbitrary layout.
     ///
     /// - Parameters:
-    ///   - vertices: The vertex bytes: a whole number of vertices of `stride` bytes.
+    ///   - vertices: The vertex bytes: a whole number of vertices of `stride` bytes, every byte
+    ///     initialized (padding included).
     ///   - stride: Bytes per vertex: a multiple of 4.
     ///   - attributes: The layout. A `.float32x3` position at location 0 is required; locations
     ///     0...10 are available, 11...15 belong to instance data.
@@ -89,14 +98,28 @@ extension Engine {
         }
     }
 
+    /// Creates a mesh from interleaved vertices packed field by field, with an arbitrary layout.
+    /// The stride is `vertices.stride`; `attributes` give the offsets the fields were written at.
+    public func makeMesh(packed vertices: PackedBytes, attributes: [VertexAttribute],
+                         indices: IndexData? = nil, topology: Topology = .triangleList,
+                         usage: MeshUsage = .static) throws -> Mesh {
+        try vertices.withUnsafeBytes {
+            try makeMesh(vertices: $0, stride: vertices.stride, attributes: attributes,
+                         indices: indices, topology: topology, usage: usage)
+        }
+    }
+
     /// Creates a mesh from an array of trivial vertex structs with an arbitrary layout. The
     /// stride is `MemoryLayout<Vertex>.stride`; describe the fields' offsets in `attributes`
     /// (for example with `MemoryLayout<Vertex>.offset(of:)`).
+    ///
+    /// Expert API: `Vertex` must have no internal padding (no gaps between fields, no `SIMD3`
+    /// field) and must match the layout in `attributes`. Its tail padding is sent as zeros.
+    /// ``makeMesh(packed:attributes:indices:topology:usage:)`` has none of these requirements.
     public func makeMesh<Vertex>(vertices: [Vertex], attributes: [VertexAttribute],
                                  indices: IndexData? = nil, topology: Topology = .triangleList,
                                  usage: MeshUsage = .static) throws -> Mesh {
-        precondition(_isPOD(Vertex.self), "\(Vertex.self) must be a trivial type")
-        return try vertices.withUnsafeBytes {
+        try withInitializedBytes(of: vertices) {
             try makeMesh(vertices: $0, stride: MemoryLayout<Vertex>.stride,
                          attributes: attributes, indices: indices, topology: topology,
                          usage: usage)
@@ -104,7 +127,7 @@ extension Engine {
     }
 
     /// Overwrites vertices of a `.dynamic` mesh, starting at vertex `firstVertex`. `bytes` must
-    /// be a whole number of vertices and stay inside the mesh. Throws
+    /// be a whole number of vertices, initialized in every byte, and stay inside the mesh. Throws
     /// ``EngineError/Code-swift.enum/invalidArgument`` if `firstVertex` is negative or does not
     /// fit in 32 bits.
     public func updateVertices(of mesh: Mesh, startingAt firstVertex: Int = 0,
@@ -127,11 +150,23 @@ extension Engine {
         }
     }
 
+    /// Overwrites vertices of a `.dynamic` mesh from vertices packed field by field (with the
+    /// mesh's stride).
+    public func updateVertices(of mesh: Mesh, startingAt firstVertex: Int = 0,
+                               packed vertices: PackedBytes) throws {
+        try vertices.withUnsafeBytes {
+            try updateVertices(of: mesh, startingAt: firstVertex, bytes: $0)
+        }
+    }
+
     /// Overwrites vertices of a `.dynamic` mesh from an array of trivial vertex structs.
+    ///
+    /// Expert API, with the requirements of
+    /// ``makeMesh(vertices:attributes:indices:topology:usage:)``: no internal padding in
+    /// `Vertex`; its tail padding is sent as zeros.
     public func updateVertices<Vertex>(of mesh: Mesh, startingAt firstVertex: Int = 0,
                                        with vertices: [Vertex]) throws {
-        precondition(_isPOD(Vertex.self), "\(Vertex.self) must be a trivial type")
-        try vertices.withUnsafeBytes {
+        try withInitializedBytes(of: vertices) {
             try updateVertices(of: mesh, startingAt: firstVertex, bytes: $0)
         }
     }
@@ -203,7 +238,8 @@ extension Engine {
 
     // MARK: Storage buffers
 
-    /// Creates an application storage buffer. `bytes.count` must be a non-zero multiple of 4.
+    /// Creates an application storage buffer. `bytes.count` must be a non-zero multiple of 4, and
+    /// every byte must be initialized (padding included).
     public func makeStorageBuffer(bytes: UnsafeRawBufferPointer) throws -> StorageBuffer {
         var handle: W3DBuffer = 0
         try mutate { w3d_buffer_create(rawHandle, bytes.baseAddress, bytes.count, &handle) }
@@ -215,14 +251,24 @@ extension Engine {
         try data.withUnsafeBytes { try makeStorageBuffer(bytes: $0) }
     }
 
-    /// Creates an application storage buffer from an array of trivial values (for example
-    /// `SIMD4<Float>` or a struct that mirrors a WGSL struct with its padding).
-    public func makeStorageBuffer<Element>(_ elements: [Element]) throws -> StorageBuffer {
-        precondition(_isPOD(Element.self), "\(Element.self) must be a trivial type")
-        return try elements.withUnsafeBytes { try makeStorageBuffer(bytes: $0) }
+    /// Creates an application storage buffer from elements packed field by field (for example at
+    /// the offsets of a WGSL struct).
+    public func makeStorageBuffer(packed elements: PackedBytes) throws -> StorageBuffer {
+        try elements.withUnsafeBytes { try makeStorageBuffer(bytes: $0) }
     }
 
-    /// Overwrites part of a storage buffer. `offset` and `bytes.count` must be multiples of 4.
+    /// Creates an application storage buffer from an array of trivial values (for example
+    /// `SIMD4<Float>` or a struct that mirrors a WGSL struct with its padding).
+    ///
+    /// Expert API: `Element` must have no internal padding (spell the WGSL padding out as fields;
+    /// no `SIMD3` field) and its layout must match the shader's. Its tail padding is sent as
+    /// zeros. ``makeStorageBuffer(packed:)`` has none of these requirements.
+    public func makeStorageBuffer<Element>(_ elements: [Element]) throws -> StorageBuffer {
+        try withInitializedBytes(of: elements) { try makeStorageBuffer(bytes: $0) }
+    }
+
+    /// Overwrites part of a storage buffer. `offset` and `bytes.count` must be multiples of 4, and
+    /// every byte must be initialized.
     public func updateStorageBuffer(_ buffer: StorageBuffer, offset: Int = 0,
                                     bytes: UnsafeRawBufferPointer) throws {
         try mutate {
@@ -236,11 +282,21 @@ extension Engine {
         try data.withUnsafeBytes { try updateStorageBuffer(buffer, offset: offset, bytes: $0) }
     }
 
+    /// Overwrites part of a storage buffer from elements packed field by field. `offset` is in
+    /// bytes.
+    public func updateStorageBuffer(_ buffer: StorageBuffer, offset: Int = 0,
+                                    packed elements: PackedBytes) throws {
+        try elements.withUnsafeBytes {
+            try updateStorageBuffer(buffer, offset: offset, bytes: $0)
+        }
+    }
+
     /// Overwrites part of a storage buffer from an array of trivial values. `offset` is in bytes.
+    ///
+    /// Expert API, with the requirements of ``makeStorageBuffer(_:)``.
     public func updateStorageBuffer<Element>(_ buffer: StorageBuffer, offset: Int = 0,
                                              with elements: [Element]) throws {
-        precondition(_isPOD(Element.self), "\(Element.self) must be a trivial type")
-        try elements.withUnsafeBytes {
+        try withInitializedBytes(of: elements) {
             try updateStorageBuffer(buffer, offset: offset, bytes: $0)
         }
     }
@@ -285,9 +341,24 @@ extension Engine {
     /// `[[user(locN)]]` after the WGSL vertex outputs at `@location(N)`. Fragment resources:
     /// `buffer(0)` frame globals, `buffer(1)` material parameters, `texture(i)` and `sampler(i)`
     /// material texture `i`, `buffer(2 + i)` storage buffer `i`; if the WGSL declares
-    /// `var<immediate>`, its block is `buffer(0)` and the buffers above move up by one. MSL
-    /// errors are not thrown here: they arrive later as render errors, and the material's nodes
-    /// are skipped. A wrong shader can produce garbage or GPU errors.
+    /// `var<immediate>`, its block is `buffer(0)` and the buffers above move up by one.
+    ///
+    /// **Safety.** Two different things can go wrong:
+    /// - *MSL that does not compile is not a safety violation.* It is not thrown here: Metal
+    ///   compiles the fragment later, the failure arrives as a render error
+    ///   (``drainErrors()``), and the material's nodes are skipped.
+    /// - *MSL that compiles runs unchecked on the GPU*, so the caller must guarantee that the
+    ///   `fs_main` entry point and its `[[stage_in]]` members match the WGSL vertex outputs and
+    ///   the engine's resource slots above, that every resource access stays inside the range
+    ///   bound to that slot, and that the source is trusted: registering it is the same as
+    ///   running native GPU code. Breaking these can produce garbage, GPU errors or out-of-bounds
+    ///   GPU memory access.
+    ///
+    /// **Availability.** Throws ``EngineError/Code-swift.enum/unsupported`` wherever the
+    /// library lacks ``LibraryCapabilities/mslFragment``: in the iOS simulator, off Apple
+    /// platforms and in a build without the `experimental-metal` feature. It is refused before
+    /// the WGSL is validated, with nothing registered; check ``EngineHost/capabilities`` first
+    /// and fall back to a WGSL-only shader (``makeShader(wgsl:name:)``).
     public func makeShader(wgsl: String, mslFragment: String, name: String? = nil) throws -> Shader {
         var source = wgsl
         var msl = mslFragment
@@ -380,7 +451,12 @@ extension Engine {
         }
     }
 
-    /// Custom materials: replaces the uniform block with the bytes of a trivial value.
+    /// Custom materials: replaces the uniform block with the bytes of a trivial value: its
+    /// `MemoryLayout<Parameters>.size` bytes, no tail padding.
+    ///
+    /// Expert API: `Parameters` must have no internal padding (no gaps between fields, no `SIMD3`
+    /// field) and must match the WGSL struct's layout. Otherwise build the block with
+    /// ``PackedBytes`` and pass its ``PackedBytes/data``.
     public func setParameters<Parameters>(_ parameters: Parameters,
                                           of material: Material) throws {
         try setParameters(bytesOf(parameters), of: material)
@@ -440,8 +516,9 @@ extension Engine {
     }
 
     /// Sets the bytes the node's shader reads from its `var<immediate>` block when the node is
-    /// drawn: 4 to 256 bytes, a multiple of 4; bytes past them read as zero. An empty buffer
-    /// clears them. A node whose bytes are longer than its shader's block is not drawn. Needs
+    /// drawn: 4 to 256 bytes, a multiple of 4, every byte initialized; bytes past them read as
+    /// zero. An empty buffer clears them. A node whose bytes are longer than its shader's block
+    /// is not drawn. Needs
     /// ``HostConfiguration/immediateSize``.
     public func setImmediates(bytes: UnsafeRawBufferPointer, of node: Node) throws {
         try mutate {
@@ -449,8 +526,17 @@ extension Engine {
         }
     }
 
+    /// Sets a node's immediate data from bytes packed field by field.
+    public func setImmediates(packed bytes: PackedBytes, of node: Node) throws {
+        try bytes.withUnsafeBytes { try setImmediates(bytes: $0, of: node) }
+    }
+
     /// Sets a node's immediate data from a trivial value (for example `SIMD4<Float>` or a struct
-    /// that mirrors the shader's `var<immediate>` struct with its padding).
+    /// that mirrors the shader's `var<immediate>` struct with its padding): its
+    /// `MemoryLayout<Value>.size` bytes, no tail padding, so the size must be a multiple of 4.
+    ///
+    /// Expert API: `Value` must have no internal padding (no gaps between fields, no `SIMD3`
+    /// field). ``setImmediates(packed:of:)`` has no such requirement.
     public func setImmediates<Value>(_ value: Value, of node: Node) throws {
         precondition(_isPOD(Value.self), "\(Value.self) must be a trivial type")
         try withUnsafeBytes(of: value) { try setImmediates(bytes: $0, of: node) }

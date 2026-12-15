@@ -9,7 +9,8 @@
 //!
 //! # One pass
 //!
-//! 1. Take in painters, finish what the GPU finished.
+//! 1. Take in painters, let every painter apply what waits for it (CPU work only), finish what
+//!    the GPU finished.
 //! 2. Unless the app is in the background: meet a new epoch (and begin its generation), then work
 //!    while the epoch is open: create the surface, open the device in an Open or Rebuild
 //!    section, configure (only once the generation's GPU work finished, so that a configure never
@@ -95,6 +96,18 @@ pub(crate) trait Gpu {
     fn lose(&mut self);
     /// Keeps a lost device, and its queue, to the end of the process.
     fn park_device(&mut self);
+
+    /// Lets `painter` apply what waits for it, on the CPU only: no wgpu call that could reach
+    /// the GPU. True if it has more waiting than one call applies.
+    fn service(&mut self, _painter: &mut Self::Painter) -> bool {
+        false
+    }
+    /// What the device's first error said, if it reported one and kept it.
+    fn error_message(&self) -> Option<String> {
+        None
+    }
+    /// Tells `painter` of the device's error, before the host fails.
+    fn device_error(&mut self, _painter: &mut Self::Painter, _message: &str) {}
 }
 
 /// How long the thread rests after a pass.
@@ -184,6 +197,7 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         let word = self.mail.gate.word();
         let phase = self.mail.app.read().phase;
         self.painters.receive();
+        let backlog = self.service();
         self.barrier.finish(self.gpu.now(), phase, &mut self.ledger);
         if self.mail.take_trim() {
             self.trim();
@@ -208,7 +222,39 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
             self.release();
         }
         self.report();
-        self.rest(pause, phase)
+        self.rest(soon_if(backlog, pause), phase)
+    }
+
+    /// Every painter, attached or not, applies what waits for it: CPU work only, so it runs in
+    /// any phase and whatever the gate says. A painter that cannot draw (no view, a hidden one,
+    /// another view attached) would otherwise keep every change sent to it. True if one has
+    /// more waiting.
+    fn service(&mut self) -> bool {
+        let Self { painters, gpu, .. } = self;
+        let mut backlog = false;
+        for slot in painters.iter_mut() {
+            backlog |= gpu.service(&mut slot.painter);
+        }
+        backlog
+    }
+
+    /// Before the host fails on a device error: every painter hears what the device said, so
+    /// that each application learns why and not only that the host halted. All of them, the
+    /// attached one first: the device is shared and the host stops drawing for good, and the
+    /// error must reach someone even when no generation is running.
+    fn tell_device_error(&mut self) {
+        let message = self
+            .gpu
+            .error_message()
+            .unwrap_or_else(|| "the GPU device reported an error".to_owned());
+        let attached = self.generation.as_ref().map(|g| g.painter);
+        let Self { painters, gpu, .. } = self;
+        if let Some(slot) = attached.and_then(|painter| painters.get_mut(painter)) {
+            gpu.device_error(&mut slot.painter, &message);
+        }
+        for slot in painters.iter_mut().filter(|slot| Some(slot.id) != attached) {
+            gpu.device_error(&mut slot.painter, &message);
+        }
     }
 
     /// A memory warning: every painter trims, and a frame follows.
@@ -292,7 +338,10 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
                 }
                 self.end_generation(State::DeviceLost);
             }
-            Some(Reported::Error) if self.barrier.halt() < Halt::Failed => self.fail(),
+            Some(Reported::Error) if self.barrier.halt() < Halt::Failed => {
+                self.tell_device_error();
+                self.fail();
+            }
             Some(_) => {}
         }
         false
@@ -454,7 +503,9 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
             Finished::Waiting => false,
             Finished::Completed | Finished::Errored => true,
             // The first configure replaces nothing of its own, so the known buffers are enough.
-            // One whose completed handler failed is missing, and never finishes.
+            // One whose completed handler failed is missing, and never finishes. A missing record
+            // halts the host (`Halt::Retained`) at the barrier's next look at the ledger, which
+            // every pass begins with, so this only meets one that went missing during this pass.
             Finished::Missing(_) => {
                 !generation.configured && self.barrier.unfinished_since().is_none()
             }
@@ -663,6 +714,31 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
     }
 }
 
+/// `pause`, but no longer than [`LOOK_AGAIN`] if a painter has more waiting.
+fn soon_if(backlog: bool, pause: Pause) -> Pause {
+    match pause {
+        Pause::For(duration) if backlog => Pause::For(duration.min(LOOK_AGAIN)),
+        Pause::UntilWoken if backlog => Pause::For(LOOK_AGAIN),
+        pause => pause,
+    }
+}
+
 #[cfg(test)]
 #[path = "render_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+
+    #[test]
+    fn a_backlog_looks_again_soon_and_nothing_else_changes_the_pause() {
+        let long = Pause::For(LOOK_AGAIN * 10);
+        let short = Pause::For(LOOK_AGAIN / 2);
+        assert_eq!(soon_if(false, Pause::UntilWoken), Pause::UntilWoken);
+        assert_eq!(soon_if(false, long), long);
+        assert_eq!(soon_if(true, Pause::UntilWoken), Pause::For(LOOK_AGAIN));
+        assert_eq!(soon_if(true, long), Pause::For(LOOK_AGAIN));
+        assert_eq!(soon_if(true, short), short);
+    }
+}

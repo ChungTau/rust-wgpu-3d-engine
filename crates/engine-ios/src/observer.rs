@@ -64,7 +64,8 @@ use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
 use wgpu::hal::{self, api::Metal, Adapter as _, Queue as _};
 
 use crate::ledger::{
-    DeviceId, Finished, Ledger, LedgerDiagnostics, Present, SectionId, SectionKind, Snapshot, Swept,
+    DeviceId, Finished, Ledger, LedgerDiagnostics, MissingReason, Present, SectionId, SectionKind,
+    Snapshot, Swept,
 };
 use crate::records::{self, Counters, Outcome};
 use crate::sys::Uptime;
@@ -344,6 +345,10 @@ impl Ledger for Observer {
 
     fn finished(&mut self, generation: u64) -> Finished {
         self.records(|records| records.finished(generation))
+    }
+
+    fn missing(&self) -> Option<MissingReason> {
+        self.records(|records| Ledger::missing(records))
     }
 
     fn diagnostics(&mut self) -> LedgerDiagnostics {

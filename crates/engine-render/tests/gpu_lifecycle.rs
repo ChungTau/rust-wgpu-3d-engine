@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use common::*;
 use engine_render::prelude::*;
-use engine_render::{FramePacing, NoHooks, RenderMode, ResourceRetention};
+use engine_render::{
+    FramePacing, NoHooks, RawBindGroup, RenderMode, ResourceRetention, SceneError, ShaderError,
+};
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -653,4 +655,153 @@ fn missing_resources_do_not_grow_the_error_list_without_bound() {
     let errors = engine.renderer_mut().take_errors();
     assert!(errors.len() <= 64, "{} errors kept", errors.len());
     assert!(engine.renderer().dropped_errors() > 0);
+}
+
+/// Loses the engine's device and recovers it.
+fn lose_and_recover(engine: &mut Engine, now: u64) {
+    engine.device().destroy();
+    // Some backends report the loss only once the device is polled.
+    let _ = engine.render_frame(ms(now));
+    let _ = engine.context().wait_idle();
+    assert!(engine.context().is_device_lost());
+    engine.recover_device().expect("recover");
+}
+
+#[test]
+fn device_generation_counts_recoveries() {
+    let Some(mut engine) = engine(32, 32) else {
+        return;
+    };
+    simple_scene(&mut engine);
+    assert_eq!(engine.device_generation(), 0);
+    assert!(engine.render_frame(ms(0)).is_ok());
+    lose_and_recover(&mut engine, 16);
+    assert_eq!(engine.device_generation(), 1);
+    assert!(engine.render_frame(ms(32)).is_ok());
+    lose_and_recover(&mut engine, 48);
+    assert_eq!(engine.device_generation(), 2);
+    // Rendering does not count.
+    assert!(engine.render_frame(ms(64)).is_ok());
+    assert_eq!(engine.device_generation(), 2);
+}
+
+const TINT_WGSL: &str = r"
+@group(2) @binding(0) var<storage, read> tint: array<vec4<f32>, 4>;
+
+@vertex
+fn vs_main(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(position, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return tint[0];
+}
+";
+
+/// A raw bind group of a 64-byte, read-only storage buffer on `device`.
+fn tint_group(device: &wgpu::Device) -> RawBindGroup {
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("raw tint"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("raw tint"),
+        size: 64,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("raw tint"),
+        layout: &layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        }],
+    });
+    RawBindGroup {
+        layout: std::sync::Arc::new(layout),
+        group: std::sync::Arc::new(group),
+    }
+}
+
+#[test]
+fn a_raw_bind_group_of_a_lost_device_is_quarantined() {
+    let Some(mut engine) = engine(32, 32) else {
+        return;
+    };
+    let raw = tint_group(engine.device());
+    let scene = engine.scene_mut();
+    scene.set_camera(ortho_camera());
+    scene.set_clear_color(Color::BLACK);
+    let shader = scene.add_shader("tint", TINT_WGSL).expect("shader");
+    let mesh = scene
+        .add_mesh(primitives::quad(Vec2::splat(1.0)))
+        .expect("mesh");
+    let custom = scene
+        .add_material(Material::custom(shader).with_raw_bind_group(raw))
+        .expect("material");
+    let green = scene
+        .add_material(Material::unlit(Color::GREEN))
+        .expect("material");
+    scene.add_node(Node::new(mesh, custom));
+    scene.add_node(Node::new(mesh, green));
+    let target = |engine: &Engine| {
+        OffscreenTarget::new(engine.device(), 32, 32, wgpu::TextureFormat::Rgba8UnormSrgb)
+            .expect("target")
+    };
+    let stats = engine.render_to(&target(&engine)).expect("render");
+    assert_eq!((stats.nodes_drawn, stats.nodes_skipped), (2, 0));
+    assert!(engine.take_errors().is_empty());
+
+    // The application does not replace its bind group after recovering.
+    // wgpu refuses the old device's layout when the pipeline is made (or, at
+    // the latest, when the frame is finished): at most one frame fails, the
+    // material is reported once and skipped, and the rest is drawn.
+    lose_and_recover(&mut engine, 16);
+    let after = target(&engine);
+    let mut failed = 0;
+    let mut errors = Vec::new();
+    let mut last = None;
+    for _ in 0..3 {
+        match engine.render_to(&after) {
+            Ok(stats) => last = Some(stats),
+            Err(RenderError::Validation(_)) => failed += 1,
+            Err(other) => panic!("{other}"),
+        }
+        errors.extend(engine.take_errors());
+    }
+    assert!(failed <= 1, "at most one frame fails: {failed}");
+    match &errors[..] {
+        [RenderError::Shader(ShaderError::Device { name, .. })] => assert_eq!(name, "tint"),
+        [RenderError::Scene(SceneError::InvalidMaterial(m))] => {
+            assert!(m.contains("raw bind group"), "{m}")
+        }
+        _ => panic!("the material is reported once, and nothing else: {errors:?}"),
+    }
+    let stats = last.expect("frames after it");
+    assert_eq!((stats.nodes_drawn, stats.nodes_skipped), (1, 1));
+    let image = after
+        .read_pixels(engine.device(), engine.queue())
+        .expect("readback");
+    assert_eq!(px(&image, 16, 16), [0, 255, 0, 255], "the rest is drawn");
+
+    // Rebuilt on the new device, it draws again.
+    let raw = tint_group(engine.device());
+    engine
+        .scene_mut()
+        .set_material(custom, Material::custom(shader).with_raw_bind_group(raw))
+        .expect("set");
+    let stats = engine.render_to(&after).expect("render");
+    assert_eq!((stats.nodes_drawn, stats.nodes_skipped), (2, 0));
+    assert!(engine.take_errors().is_empty());
 }
