@@ -13,6 +13,8 @@ final class DemoModel: ObservableObject {
     /// Native Metal work drawn into every frame (experimental).
     private(set) var nativeOverlay: NativeOverlay?
     private(set) var log: DiagnosticsLog?
+    /// Large uploads for device checks (launch arguments).
+    private(set) var stress: StressUploads?
 
     /// The engine view is in the hierarchy.
     @Published var attached = true
@@ -44,9 +46,14 @@ final class DemoModel: ObservableObject {
             // Before anything else reaches the host: the device enables 16 bytes of per-draw
             // immediate data, which the scene's beacons use.
             try EngineHost.configure(HostConfiguration(immediateSize: DemoScene.immediateSize))
-            let engine = try Engine(configuration: EngineConfiguration(sampleCount: 4))
+            let engine = try Engine(configuration: EngineConfiguration(
+                sampleCount: 4, releaseCPUCopies: options.releaseCPUCopies))
             created = engine
             scene = try DemoScene(engine: engine)
+            if options.stressTextures > 0 || options.stressReupload {
+                stress = try StressUploads(engine: engine, textures: options.stressTextures,
+                                           reupload: options.stressReupload)
+            }
             let overlay = NativeOverlay()
             try engine.setNativeHooks(overlay)
             nativeOverlay = overlay
@@ -56,7 +63,11 @@ final class DemoModel: ObservableObject {
         engine = created
         log?.write("launch", [
             "library": EngineHost.version, "abi": EngineHost.abiVersion,
-            "options": ["logDiagnostics": options.logDiagnostics, "selfTest": options.selfTest],
+            "options": [
+                "logDiagnostics": options.logDiagnostics, "selfTest": options.selfTest,
+                "releaseCPUCopies": options.releaseCPUCopies,
+                "stressTextures": options.stressTextures, "stressReupload": options.stressReupload,
+            ],
             "setupError": setupError ?? NSNull(),
             "programmableBlending": DemoScene.programmableBlending,
             "documents": log?.url.lastPathComponent ?? "",
