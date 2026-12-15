@@ -75,8 +75,11 @@ pub struct RenderStats {
     /// [`Scene::set_ambient_occlusion`](crate::Scene::set_ambient_occlusion),
     /// otherwise 0).
     pub ambient_occlusion_passes: u32,
-    /// Light tiles built by the tiled light culling pass (0 without it, see
+    /// Light tiles of tiled lighting: the 16 × 16 pixel tiles covering the
+    /// target (0 without it, see
     /// [`RenderSettings::tiled_lighting`](crate::RenderSettings::tiled_lighting)).
+    /// The culling pass fills them only in a frame with local lights: without
+    /// one no shader reads them.
     pub light_tiles: u32,
     /// Draw calls that added to the order-independent transparency sums
     /// (see

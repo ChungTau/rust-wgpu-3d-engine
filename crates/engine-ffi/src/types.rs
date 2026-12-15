@@ -521,7 +521,8 @@ pub struct W3DRenderStats {
     pub occlusion_tested_instances: u32,
     /// Local lights shaded with.
     pub local_lights: u32,
-    /// Light tiles built by tiled light culling.
+    /// Light tiles of tiled lighting: the tiles covering the target (culled
+    /// only in frames with local lights).
     pub light_tiles: u32,
     /// Draw calls that added to the order-independent transparency sums.
     pub transparency_draw_calls: u32,

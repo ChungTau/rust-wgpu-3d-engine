@@ -127,7 +127,9 @@ struct FrameGlobals {
 // that reach the tile between its nearest and farthest depth in the depth
 // prepass, texels 2-3 those that reach it at any depth, and texel 4 those
 // depths (x = nearest, y = farthest, as f32 bits). A placeholder without
-// tiled lighting; use `light_tile` and `light_word`.
+// tiled lighting; use `light_tile` and `light_word`. Filled only in frames
+// with tiled lights (`frame.local_light_count.y` above 0): in others it
+// holds an earlier frame's tiles, and the helpers do not read it.
 @group(3) @binding(7) var light_tiles: texture_2d<u32>;
 
 // The lights of tiled lighting, nearest first; the first ones are

@@ -179,7 +179,68 @@ How to read it:
 
 - **This is one device, one scene and two runs.** The baseline repeated within 0.04 ms, but no other variance was measured. Nothing here predicts another device or a larger scene.
 - **GPU busy time is not the frame time.** It is the time the GPU spent on the demo's work in a frame. Every configuration still presented 120 frames per second. With everything on, the GPU was busy for 96.5% (run 1) of the 8.33 ms a frame lasts at 120 Hz, so a heavier scene would miss frames.
-- **The clock was not fixed.** The GPU's frequency follows its load, and other processes used the GPU at the same time: about 1% of the window in most rows, but 7.8% in run 1 of ambient occlusion and 15% in run 2 of tiled lighting, the row whose two runs differ most. Ambient occlusion measured less than the depth prepass alone in both runs; why was not investigated.
-- **Occlusion culling and tiled lighting cost most, on the compute channel.** For this scene of about 14 draw calls they added about 3.5 ms and 2.5 ms of compute per frame, more than the whole baseline frame. They only pay with many more draws or local lights; tiled lighting had no local light to cull here.
+- **The GPU's performance state was not the same in every row.** A later run found the rows with ambient occlusion measured at the Maximum state and the others at the Minimum state ([below](#ambient-occlusion-below-the-depth-prepass)). Other processes also used the GPU at the same time: about 1% of the window in most rows, but 7.8% in run 1 of ambient occlusion and 15% in run 2 of tiled lighting, the row whose two runs differ most. Ambient occlusion measured less than the depth prepass alone in both runs; see [below](#ambient-occlusion-below-the-depth-prepass) for what the traces show.
+- **Occlusion culling and tiled lighting cost most, on the compute channel.** For this scene of about 14 draw calls they added about 3.5 ms and 2.5 ms of compute per frame, more than the whole baseline frame. They only pay with many more draws or local lights; tiled lighting had no local light to cull here. These figures predate the changes described [below](#compute-of-occlusion-culling-and-tiled-lighting-macos); see [after the compute changes](#after-the-compute-changes-iphone-18-pro) for the device figures since.
 - **The second `glass-sorted` launch produced no data**: the analysis found no `bench-phase` interval in its trace, which was much smaller than the others. That row has one run.
 - **The trace itself has a cost**, which was not measured. Instruments keeps only the last few tens of seconds of signposts in such a trace, which is why each configuration runs in its own launch.
+
+#### Ambient occlusion below the depth prepass
+
+Ambient occlusion runs the same depth prepass and adds two full-screen passes, yet both runs measured less GPU time for it (1.48 and 1.35 ms) than for the prepass alone (1.75 ms). The GPU did not run at the same speed in the two configurations. The later run [below](#after-the-compute-changes-iphone-18-pro) also exported Instruments' GPU performance-state table: in every window with ambient occlusion on (alone, and in "all") the GPU was in the *Maximum* performance state throughout, and in every other window in the *Minimum* state. Instruments marks both states as induced. What chose them was not established: neither the demo nor the engine sets a performance state, and occlusion culling kept the GPU busy for 60% of the window at the Minimum state. So the rows with ambient occlusion were measured at a higher GPU clock than the others, and they are not comparable with them; only rows measured in the same state are, and even within one state the speed can change ([see below](#tiled-lighting-with-local-lights-iphone-18-pro)). The ambient-occlusion configuration did draw the prepass (7 prepass draws and 2 occlusion passes in the simulator's bench log), and on a Mac (whose traces showed the Minimum state throughout) it cost more than the prepass alone.
+
+#### Compute of occlusion culling and tiled lighting (macOS)
+
+To find where the compute time of these two passes goes, a scratch program (not in the repository) rendered a scene of 13 draw calls (a ground slab and 12 objects, PBR, `Engine::new_headless`) at the iPhone 18 Pro's 1206 × 2622 (12 464 light tiles) with MSAA 4, waiting for each frame, on an Apple M5 Pro (macOS 27.3, Release build). Each configuration ran about 800 frames under a Metal System Trace; the compute figures are medians per frame over the last three quarters of them. The span is the median, over 300 frames, of GPU timestamps from the start of the depth prepass to the end of the main pass (`RenderStats::gpu_main_pass_time`), which includes every compute pass except the first culling pass. One machine, one scene; the before and after runs were made one after the other on an otherwise idle GPU.
+
+| Configuration | Compute per frame, before → after | Largest compute pass, before → after | Prepass to main pass, before → after |
+|---|---:|---:|---:|
+| Occlusion culling | 495 → 245 µs | 462 → 212 µs (Hi-Z build) | 0.790 → 0.530 ms |
+| Tiled lighting, 4 local lights | 303 → 203 µs | 297 → 198 µs (light culling) | 0.694 → 0.591 ms |
+| Tiled lighting, no local light | 289 → 6 µs | 283 µs → none | 0.565 → 0.280 ms |
+| Depth prepass alone (for reference) | | | 0.281 → 0.280 ms |
+
+Where the time went, read from single frames of traces (with each pyramid level in a pass of its own); the table has the medians:
+
+- **Occlusion culling: the first pyramid level.** Building level 0 (half the target size) from the multisampled depth buffer took 414-418 µs of about 490 µs. The ten smaller levels took about 5 µs each (24 and 10 µs for the first two), the first culling pass about 6 µs and the second about 13 µs for 13 instances; the second prepass phase, which loads and stores the depth buffer, about 6 µs. With one sample instead of four, level 0 took 48 µs: four times the data, eight and a half times the time. Unrolling its loops over pixels and samples changed nothing (414 µs), so the cost is in how the samples are read. With one thread per pixel instead of one per level-0 texel, so that neighbouring threads read neighbouring pixels, it took 171 µs. That is the change: `build_halves` makes level 0 when the target's width and height are even (each texel then covers exactly 2 × 2 pixels), and the per-texel build stays for odd sizes and the other levels. A test renders a different depth into every sample and checks that both builds give the same level 0, bit for bit.
+- **Tiled lighting: the tile planes.** Every one of the 256 threads of every tile worked out the tile's four planes and depth bounds (13 unprojections), although only the threads that test a light use them. Doing that only in those threads took the pass from 281 to 174 µs with no light and from 295 to 197 µs with 4. Replacing the two shared atomics per thread for the tile's depth range with a two-stage reduction in workgroup memory made it slower (545 µs) and was not kept.
+- **Tiled lighting without local lights is skipped.** The shaders read the tiles only when `frame.local_light_count.y` is above 0, so a frame without local lights now skips the culling pass; the tile texture keeps whatever an earlier frame left in it, and `RenderStats::light_tiles` still counts the target's tiles. The prepass still runs, so switching lights on and off does not reallocate the depth buffer. This was the case of the iPhone table's tiled-lighting row (the host has no local lights yet).
+- **What is left** is mostly reading every sample of the multisampled depth buffer, which both passes need for exact results (about 200 µs each here). Not changed: one dispatch per pyramid level, the culling passes and the second prepass phase, a few microseconds each here.
+
+The pixels are unchanged: the workspace tests compare every culled and tiled frame with an unculled, untiled one. Instruments reported the Mac's GPU in the Minimum performance state (induced) throughout these traces; the timestamp spans, taken without a trace, agree with the traced figures.
+
+#### After the compute changes (iPhone 18 Pro)
+
+The same iPhone 18 Pro (iOS 27.2.1) and method as the table above, with Release builds of the demo before (`feat/ios-render-features`) and after the changes, both installed under the same bundle identifier. The two builds were alternated phase by phase (before, then after), in two rounds; each launch recorded its own trace. The traces' GPU performance state is shown for each row: it was the same for both builds of a phase, and differs between phases, so compare before with after within a row, not rows with each other.
+
+| Configuration | GPU state | GPU busy per frame, before → after (round 1 / round 2) | Compute per frame, before → after | Frames per second |
+|---|---|---:|---:|---:|
+| Baseline (no optional pass) | Minimum | 1.224 / 1.222 → 1.225 / 1.230 ms | 0.007 / 0.006 → 0.007 / 0.007 ms | 120 |
+| Depth prepass | Minimum | 1.774 / 1.783 → 1.773 / 1.923 ms | 0.007 / 0.009 → 0.006 / 0.030 ms | 120 (111 in round 2 after) |
+| Ambient occlusion | Maximum | 1.364 / 1.361 → 1.375 / 1.398 ms | 0.002 / 0.003 → 0.003 / 0.003 ms | 120 |
+| Occlusion culling | Minimum | 5.035 / 4.941 → 3.297 / 3.310 ms | 3.453 / 3.422 → 1.486 / 1.493 ms | 120 |
+| Tiled lighting (no local lights) | Minimum | 4.108 / 4.244 → 1.790 / 1.784 ms | 2.342 / 2.504 → 0.009 / 0.007 ms | 120 |
+| All of them | Maximum | 7.981 / 7.947 → 1.948 / 1.932 ms | 6.651 / 6.636 → 0.442 / 0.444 ms | 120 |
+
+- **Occlusion culling** spends 57% less compute per frame (3.44 → 1.49 ms) and the GPU is busy a third less (about 5.0 → 3.3 ms). The fragment channel's share grew from about 1.5 to 1.73 ms, the same as with the prepass alone: the fragment work is unchanged, and how the channels' intervals overlap is not a measure of work.
+- **Tiled lighting without local lights** no longer runs its culling pass: the frame costs what the prepass alone costs (about 1.78 ms).
+- **All of them** went from 96% of the 8.33 ms frame to 23% (at the Maximum state of that row). Its compute fell from 6.6 to 0.44 ms: the light culling is skipped (no local lights), and the culling passes take much less at the Maximum state than the 1.49 ms they take at the Minimum one. Before the change, this row's 6.6 ms of compute at the Maximum state was more than its two passes took alone at the Minimum state (3.4 + 2.4 ms), so the old builds did not speed up with the clock; why was not investigated (reading the multisampled depth buffer one texel per thread may have been limited by memory rather than by the GPU's clock).
+- **Round 2 of the prepass after the change** had other processes on the GPU for 6.5% of the window and presented 111 frames per second; its 1.923 ms is not comparable with the rest.
+- Not measured: any configuration without a trace running.
+
+#### Tiled lighting with local lights (iPhone 18 Pro)
+
+The host gains local lights on `feat/ios-local-lights` (`2623008`), so for this measurement that branch was merged into both builds above (the merges were clean, and the `engine-render` tests passed on the merged tree), and two bench phases were added to the demo for it: `local-lights` adds the self-test's five local lights (four ranged point lights and a ranged spot light) with no optional pass, and `tiled-local-lights` adds them with tiled lighting on. The phases are not in this branch, as it has no light API. Same device, method and alternation as above, two rounds; every window was in the Minimum performance state, and the simulator showed `local_lights` 5 in both phases and 12 464 tiles in the tiled one.
+
+| Configuration | GPU busy per frame, before → after (round 1 / round 2) | Compute per frame, before → after |
+|---|---:|---:|
+| Baseline (no optional pass) | 1.227 / 1.226 → 1.225 / 1.226 ms | 0.006 / 0.006 → 0.006 / 0.006 ms |
+| Five local lights, forward loop | 2.890 / 2.896 → 2.893 / 2.894 ms | 0.006 / 0.008 → 0.007 / 0.006 ms |
+| Five local lights, tiled lighting | 4.916 / 4.944 → 4.833 / 4.777 ms | 2.205 / 2.211 → 1.628 / 1.590 ms |
+
+The busy time fell less than the compute did, and the fragment channel grew (2.68 → 3.15 ms). One more launch of each build, whose GPU intervals were kept, shows why, frame by frame (each frame runs the prepass, the light-culling pass and the main pass one after the other):
+
+- **Before the change, the launch ran at two speeds.** In 369 of its 609 frames the culling pass and the main pass were both about a quarter faster (median 1.98 and 1.95 ms) than in the other 240 (2.60 and 2.60 ms); the two durations correlate (0.71). After the change, 588 of 599 frames ran at the slower speed. Instruments reported the Minimum state throughout both launches, so the state table does not capture every change of the GPU's speed.
+- **At the same speed, the culling pass takes 40% less and the main pass is unchanged:** in the slower frames, the culling pass went from 2.60 to 1.56 ms (median) and the main pass stayed at 2.60 ms (2.60 before). The prepass was 0.49 → 0.50 ms.
+- **Tiled lighting does not pay in this scene.** With five ranged lights the forward loop costs about 1.7 ms of GPU time per frame over the baseline; tiled lighting costs about 3.6 ms, as its culling pass alone (about 1.6 ms) costs nearly as much as the lights' whole forward loop, and the prepass it needs adds about 0.5 ms. It is meant for many more lights per frame than the forward loop's 16.
+
+Because of the speed change within the Minimum state, figures from different launches agree only as far as their frames ran at the same speed; the alternation of the builds and the two rounds are what the comparisons above rely on.

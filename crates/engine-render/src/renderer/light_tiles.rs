@@ -19,6 +19,11 @@
 //! grown by a small margin for rounding, lies outside one of the tile's
 //! planes. Lights shade nothing outside their range, so a frame shades the
 //! same with and without the tiles.
+//!
+//! Only the threads that test a light work out the tile's planes, and a
+//! frame without local lights skips the pass: its shaders do not read the
+//! tiles (`frame.local_light_count.y` is 0), so the texture keeps whatever
+//! an earlier frame left in it.
 
 use crate::error::ShaderError;
 use crate::postfx::ComputeTask;
@@ -134,8 +139,36 @@ fn build(
     }
     workgroupBarrier();
 
-    let lo = vec2<f32>(tile.xy * TILE);
-    let hi = vec2<f32>(min((tile.xy + vec2<u32>(1u)) * TILE, params.size.xy));
+    // Thread i tests lights i, i + 256, ...: only those with a light need
+    // the tile's planes and depths.
+    if index < params.size.w {
+        test_lights(tile.xy, index);
+    }
+    workgroupBarrier();
+
+    if index < 5u {
+        var texel: vec4<u32>;
+        if index < 4u {
+            for (var c = 0u; c < 4u; c++) {
+                let w = (index % 2u) * 4u + c;
+                if index < 2u {
+                    texel[c] = atomicLoad(&bounded[w]);
+                } else {
+                    texel[c] = atomicLoad(&unbounded[w]);
+                }
+            }
+        } else {
+            texel = vec4<u32>(atomicLoad(&nearest), atomicLoad(&farthest), 0u, 0u);
+        }
+        textureStore(tiles, vec2<u32>(tile.x * 5u + index, tile.y), texel);
+    }
+}
+
+// Sets the bits of the lights `index`, `index + 256`, ... that can reach
+// `tile`, once its nearest and farthest depth are known.
+fn test_lights(tile: vec2<u32>, index: u32) {
+    let lo = vec2<f32>(tile * TILE);
+    let hi = vec2<f32>(min((tile + vec2<u32>(1u)) * TILE, params.size.xy));
     let centre = unproject((lo + hi) * 0.5, 0.25);
     let planes = array<vec4<f32>, 4>(
         side(lo, vec2<f32>(hi.x, lo.y), centre),
@@ -175,24 +208,6 @@ fn build(
         if d + r >= near_depth && d - r <= far_depth {
             atomicOr(&bounded[word], bit);
         }
-    }
-    workgroupBarrier();
-
-    if index < 5u {
-        var texel: vec4<u32>;
-        if index < 4u {
-            for (var c = 0u; c < 4u; c++) {
-                let w = (index % 2u) * 4u + c;
-                if index < 2u {
-                    texel[c] = atomicLoad(&bounded[w]);
-                } else {
-                    texel[c] = atomicLoad(&unbounded[w]);
-                }
-            }
-        } else {
-            texel = vec4<u32>(bitcast<u32>(z0), bitcast<u32>(z1), 0u, 0u);
-        }
-        textureStore(tiles, vec2<u32>(tile.x * 5u + index, tile.y), texel);
     }
 }
 "#;
@@ -392,7 +407,8 @@ impl LightTiles {
     }
 
     /// Records the culling pass over `depth` (with `samples` samples,
-    /// reallocated at `generation`) for `count` lights. Call
+    /// reallocated at `generation`) for `count` lights; nothing without
+    /// lights, as no shader reads the tiles then. Call
     /// [`LightTiles::prepare`] for the same size first.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
@@ -406,7 +422,7 @@ impl LightTiles {
         camera: &engine_core::Camera,
         count: u32,
     ) -> Result<(), crate::RenderError> {
-        let Some(tiles) = &self.tiles else {
+        let Some(tiles) = self.tiles.as_ref().filter(|_| count > 0) else {
             return Ok(());
         };
         let (width, height) = tiles.size;
