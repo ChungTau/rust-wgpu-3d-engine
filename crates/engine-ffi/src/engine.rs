@@ -24,6 +24,9 @@ fn painter_config(config: &W3DEngineConfig) -> Outcome<ScenePainterConfig> {
         } else {
             RenderSettings::default().depth_format
         },
+        // Frustum culling stays on: it only skips nodes drawn with a built-in
+        // shader whose bounds are outside the view, which changes no pixel.
+        ..RenderSettings::default()
     };
     let retention = if flag(config.release_cpu_copies) {
         ResourceRetention::ReleaseAfterUpload

@@ -26,8 +26,9 @@ initialisation (first in process, and repeated), scene creation, first
 frame (including pipeline creation), steady-state encode time
 (`RenderStats::encode_time`) and GPU submission (`RenderStats::submit_time`,
 i.e. `flush` + `submit`, plus the blocking wait for the GPU) for 1 000 static
-nodes, 1 000 moving nodes, 10 000 instances and 4 096 nodes with 512
-materials, the main pass's GPU time in those four (`RenderStats::gpu_main_pass_time`,
+nodes, 1 000 moving nodes, 10 000 instances, 4 096 nodes with 512
+materials and an 8 192-node field mostly outside the view (with frustum
+culling on, then off), the main pass's GPU time in those four (`RenderStats::gpu_main_pass_time`,
 from timestamp queries, where the device has `TIMESTAMP_QUERY`), resource uploads (100k-vertex
 mesh, 1024² texture: CPU mip chain and first frame using it), offscreen
 target resize, continuous-rendering throughput, on-demand idle ticks per

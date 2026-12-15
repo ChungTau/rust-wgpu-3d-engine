@@ -23,6 +23,9 @@ pub struct RenderStats {
     pub triangles: u64,
     /// Visible nodes drawn.
     pub nodes_drawn: u32,
+    /// Visible nodes not drawn because their bounds are outside the
+    /// camera's view ([`RenderSettings::frustum_culling`](super::RenderSettings::frustum_culling)).
+    pub nodes_culled: u32,
     /// Visible nodes skipped because their mesh, material, shader or
     /// pipeline was unavailable, or their immediate data is larger than
     /// their shader's immediate block.

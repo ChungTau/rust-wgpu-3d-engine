@@ -243,12 +243,15 @@ fn msl_that_does_not_compile_is_reported_not_fatal() {
             .any(|e| matches!(e, RenderError::Shader(ShaderError::Device { .. }))),
         "{errors:?}"
     );
-    // The device survives: an ordinary scene still renders.
+    // The device survives: an ordinary scene still renders (in front of the
+    // default camera, so frustum culling keeps it).
     let scene = engine.scene_mut();
     let red = scene
         .add_material(Material::unlit(Color::new(1.0, 0.0, 0.0, 1.0)))
         .expect("material");
-    scene.add_node(Node::new(mesh, red));
+    scene.add_node(
+        Node::new(mesh, red).with_transform(Mat4::from_translation(Vec3::new(0.0, 0.0, -2.0))),
+    );
     let (stats, _) = draw(&mut engine);
     assert_eq!(stats.nodes_drawn, 1);
     assert!(!engine.context().errors().is_device_lost());

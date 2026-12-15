@@ -164,7 +164,22 @@ fn steady_state(
     animate: bool,
     rows: &mut Vec<Row>,
 ) -> Result<RenderStats, ExampleError> {
+    steady_state_culled(config, label, build, animate, true, rows)
+}
+
+/// As [`steady_state`], with frustum culling on or off.
+fn steady_state_culled(
+    config: &Config,
+    label: &str,
+    build: fn(&mut Scene) -> Result<(), ExampleError>,
+    animate: bool,
+    frustum_culling: bool,
+    rows: &mut Vec<Row>,
+) -> Result<RenderStats, ExampleError> {
     let (mut bench, _) = Bench::with_timing(config, true)?;
+    let mut settings = bench.engine.renderer().settings();
+    settings.frustum_culling = frustum_culling;
+    bench.engine.renderer_mut().set_settings(settings);
     build(bench.scene())?;
     let nodes: Vec<_> = bench.scene().nodes().map(|(h, _)| h).collect();
     let mut timings = Vec::new();
@@ -187,8 +202,8 @@ fn steady_state(
     let encode: Vec<Duration> = timings.iter().map(|t| t.encode).collect();
     let submit: Vec<Duration> = timings.iter().map(|t| t.submit).collect();
     let note = format!(
-        "{} draw calls, {} instances, {} triangles",
-        stats.draw_calls, stats.instances, stats.triangles
+        "{} draw calls, {} instances, {} triangles, {} nodes culled",
+        stats.draw_calls, stats.instances, stats.triangles, stats.nodes_culled
     );
     rows.push(Row::ms(
         &format!("Steady-state frame encode, {label}"),
@@ -630,6 +645,22 @@ fn run() -> Result<(), ExampleError> {
         &config,
         "4 096 nodes, 512 materials",
         scenes::materials,
+        false,
+        &mut rows,
+    )?;
+    steady_state_culled(
+        &config,
+        "8 192-node field, culling on",
+        scenes::field,
+        false,
+        true,
+        &mut rows,
+    )?;
+    steady_state_culled(
+        &config,
+        "8 192-node field, culling off",
+        scenes::field,
+        false,
         false,
         &mut rows,
     )?;

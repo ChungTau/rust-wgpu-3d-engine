@@ -10,7 +10,9 @@ This document lists the design decisions in the renderer that matter for perform
 
 **Draw-list reuse and no per-frame allocation in the steady state.** The draw list, the upload arena and every other scratch vector keep their capacity across frames. Encoding an unchanged scene allocates nothing in this crate (wgpu itself allocates while recording commands). `Renderer::scratch_growth_events()` counts frames in which any scratch buffer had to grow, and tests assert it stays constant.
 
-**Sorting and batching.** Visible nodes become draw items. Opaque items are sorted by pipeline, then material, then mesh, to minimise state changes. Blended items follow, sorted back to front. Neighbours with the same pipeline, material and mesh are merged into one instanced draw call, so the draw-call count depends on the number of distinct (pipeline, material, mesh) combinations, not on the number of nodes. In the benchmark below, 1 000 static nodes become 24 draw calls.
+**Frustum culling.** Before a node becomes a draw item, its mesh's bounds, transformed by the node's transform, are tested against the six planes of the camera's view volume (`engine_core::Frustum`); a node entirely outside is skipped and counted in `RenderStats::nodes_culled`. The test is conservative (a box that only grazes the volume near an edge or corner is drawn), so culling never changes a pixel. It applies only where the bounds are known to be right: nodes drawn with a built-in shader, not instanced, whose mesh is `MeshUsage::Static`. Custom shaders can place vertices anywhere, instanced nodes would need the union of every instance, and dynamic meshes change vertices without updating their bounds, so those are always drawn. `RenderSettings::frustum_culling` (on by default) and `Node::cull` turn it off.
+
+**Sorting and batching.** Visible nodes become draw items. Opaque items are sorted by pipeline, then material, then mesh, to minimise state changes. Blended items follow, sorted back to front by the distance to the centre of their bounds (the node's origin where the bounds are not used, as above). Neighbours with the same pipeline, material and mesh are merged into one instanced draw call, so the draw-call count depends on the number of distinct (pipeline, material, mesh) combinations, not on the number of nodes. In the benchmark below, 1 000 static nodes become 24 draw calls.
 
 **Opaque pipelines carry no blend state.** `BlendMode::Opaque` creates pipelines without a blend state, because on tile-based GPUs any blend state, even "replace", disables hidden-surface removal. Blended modes are drawn after opaque draws with depth writes off.
 
@@ -24,7 +26,7 @@ This document lists the design decisions in the renderer that matter for perform
 
 **Shader guidance.** Avoid module-scope `var<private>` in WGSL: some backends copy it per invocation. The engine's source records it as a measured hazard on Metal; `engine_render::shader::contains_private_var` detects it, and lookup tables belong in `const` declarations. No numbers about this are published here.
 
-**What the renderer does not do.** There is no frustum or occlusion culling: every visible node is drawn, so culling is the application's job (`Node::visible`, `Aabb`, `BoundingSphere`, camera helpers). There is no level-of-detail selection and no GPU-driven rendering. Draw submission is a single render pass on a single thread.
+**What the renderer does not do.** There is no occlusion culling, and frustum culling covers only the nodes described above; for the rest, culling is the application's job (`Node::visible`, `Frustum`, `Aabb`, `BoundingSphere`, camera helpers). There is no level-of-detail selection and no GPU-driven rendering. Draw submission is a single render pass on a single thread.
 
 ## Measured results
 
@@ -87,6 +89,17 @@ Later, with GPU timing added, the steady-state rows were measured again, with th
 | 4 096 nodes, 512 materials | 0.373 / 0.355 ms | 0.826 / 0.797 ms | 0.395 / 0.394 ms | 512, 4 096, 989 184 |
 
 Each cell gives the first run, then the second. Encode times varied more between the runs than the GPU times did. They are also higher than in the table above (0.041 ms there), but these rows have GPU timing on and differ in OS version and sample count, so the two tables must not be compared row by row; the cost of timing itself was not measured separately. The main-pass time is the GPU's time between the start and the end of the main render pass: draws, MSAA resolve, clears. It excludes uploads, frame hooks, frame stages and everything wgpu adds around the pass, which is why it is well below "GPU submission".
+
+#### Frustum culling
+
+The benchmark's field scene has 8 192 nodes (3 meshes, 8 lit materials) on a 128x64 ground grid, with the camera standing in the grid and looking along it, so most nodes are outside the view. It was rendered with culling on and off, under the same conditions as the GPU-time table above (macOS 27.3, release, 1920x1080, MSAA 4, median of 200 samples after 30 warm-up frames, two runs):
+
+| Field scene | Frame encode (CPU) | GPU submission | Main pass GPU time | Drawn |
+|---|---:|---:|---:|---|
+| Culling off | 0.258 / 0.258 ms | 0.919 / 0.927 ms | 0.568 / 0.566 ms | 8 192 nodes, 3 571 380 triangles |
+| Culling on | 0.124 / 0.127 ms | 0.530 / 0.526 ms | 0.327 / 0.328 ms | 2 687 nodes (5 505 culled), 1 173 744 triangles |
+
+The encode time includes the culling test for every node; the remaining GPU time is mostly the visible geometry and the fixed cost of the pass at this resolution. In the scenes whose nodes are all in view, culling changes little: in the same runs the 1 000-node grid encoded in 0.046 / 0.042 ms with no node culled, and the 512-material scene culled one node (4 095 drawn) and encoded in 0.329 / 0.332 ms.
 
 Example windows, run with `--frames 120` in a 1920x1280 window on a 120 Hz display, showed about 8.1-8.3 ms between presents. That is the display refresh interval: those runs are display-bound, and say nothing about the renderer's own cost.
 

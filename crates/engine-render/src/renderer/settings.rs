@@ -15,14 +15,25 @@ pub struct RenderSettings {
     pub sample_count: u32,
     /// Depth buffer format (`None` = no depth buffer).
     pub depth_format: Option<wgpu::TextureFormat>,
+    /// Skips nodes whose bounds are entirely outside the camera's view
+    /// volume, counted in [`RenderStats::nodes_culled`]: each node's mesh
+    /// bounds, transformed by the node's transform, against the frustum of
+    /// the frame's camera and aspect ratio. Only nodes drawn with a built-in
+    /// shader are culled; nodes with a custom shader, with [`Node::cull`]
+    /// off, instanced nodes and nodes with a dynamic mesh are always drawn.
+    /// On by default.
+    ///
+    /// [`Node::cull`]: crate::Node::cull
+    pub frustum_culling: bool,
 }
 
 impl Default for RenderSettings {
-    /// 4× MSAA with a `Depth32Float` depth buffer.
+    /// 4× MSAA with a `Depth32Float` depth buffer, frustum culling on.
     fn default() -> Self {
         Self {
             sample_count: 4,
             depth_format: Some(wgpu::TextureFormat::Depth32Float),
+            frustum_culling: true,
         }
     }
 }
@@ -36,5 +47,6 @@ mod tests {
         let s = RenderSettings::default();
         assert_eq!(s.sample_count, 4);
         assert_eq!(s.depth_format, Some(wgpu::TextureFormat::Depth32Float));
+        assert!(s.frustum_culling);
     }
 }

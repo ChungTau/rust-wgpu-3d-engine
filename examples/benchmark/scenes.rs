@@ -98,6 +98,40 @@ pub fn materials(scene: &mut Scene) -> Result<(), ExampleError> {
     Ok(())
 }
 
+/// 8 192 nodes on a 128×64 ground grid around a camera standing in it and
+/// looking along it, so most of the field is outside the view: the scene for
+/// frustum culling.
+pub fn field(scene: &mut Scene) -> Result<(), ExampleError> {
+    style::apply(scene);
+    let meshes = [
+        scene.add_mesh(primitives::cube(0.8))?,
+        scene.add_mesh(primitives::uv_sphere(0.5, 24, 12))?,
+        scene.add_mesh(primitives::torus(0.4, 0.15, 32, 12))?,
+    ];
+    let materials = (0..8)
+        .map(|i| scene.add_material(Material::lit(style::palette(i))))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (columns, rows) = (128, 64);
+    for i in 0..columns * rows {
+        let (x, z) = ((i % columns) as f32 - 63.5, (i / columns) as f32 - 31.5);
+        scene.add_node(
+            Node::new(
+                meshes[i % meshes.len()],
+                materials[(i / 3) % materials.len()],
+            )
+            .with_transform(Mat4::from_translation(Vec3::new(x * 2.0, 0.0, z * 2.0))),
+        );
+    }
+    scene.set_camera(
+        Camera::perspective(50f32.to_radians(), 0.1, 500.0).looking_at(
+            Vec3::new(0.0, 3.0, 0.0),
+            Vec3::new(40.0, 0.0, 10.0),
+            Vec3::Y,
+        ),
+    );
+    Ok(())
+}
+
 /// One node drawing 10 000 instances (100×100) of one mesh.
 pub fn instances(scene: &mut Scene) -> Result<(), ExampleError> {
     style::apply(scene);

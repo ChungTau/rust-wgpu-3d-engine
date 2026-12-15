@@ -57,6 +57,15 @@ pub struct Node {
     /// Bytes for the shader's immediate data block (`var<immediate>`),
     /// set before this node is drawn. `None` fills the block with zeros.
     pub immediates: Option<ImmediateData>,
+    /// Whether the renderer may skip the node when its bounds (the mesh's
+    /// bounds under [`Node::transform`]) are outside the camera's view
+    /// ([`RenderSettings::frustum_culling`](crate::RenderSettings::frustum_culling)).
+    /// Only nodes drawn with a built-in shader are culled: the engine cannot
+    /// know where a custom shader puts its vertices. Instanced nodes and
+    /// nodes with a [`MeshUsage::Dynamic`](crate::MeshUsage::Dynamic) mesh
+    /// are never culled either. On by default; turn it off to always draw
+    /// the node.
+    pub cull: bool,
 }
 
 impl Node {
@@ -70,6 +79,7 @@ impl Node {
             visible: true,
             instances: None,
             immediates: None,
+            cull: true,
         }
     }
 
@@ -98,6 +108,13 @@ impl Node {
     #[must_use]
     pub fn with_visible(mut self, visible: bool) -> Self {
         self.visible = visible;
+        self
+    }
+
+    /// Sets whether the node may be culled ([`Node::cull`]).
+    #[must_use]
+    pub fn with_cull(mut self, cull: bool) -> Self {
+        self.cull = cull;
         self
     }
 

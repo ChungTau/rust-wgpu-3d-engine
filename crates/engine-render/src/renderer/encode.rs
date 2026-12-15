@@ -216,7 +216,8 @@ impl Renderer {
             sample_count: self.attachments.samples,
             ..RenderStats::default()
         };
-        self.build_draws(device, scene, target_key, &mut stats);
+        let aspect = target.width as f32 / target.height as f32;
+        self.build_draws(device, scene, target_key, aspect, &mut stats);
         draw_list::sort(&mut self.draws);
 
         let Some(core) = self.core.as_mut() else {

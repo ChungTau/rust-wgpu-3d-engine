@@ -4,22 +4,31 @@
 use super::mirrors::lookup;
 use super::pipeline_cache::resolve_pipeline;
 use super::{RenderStats, Renderer};
+use engine_core::{Aabb, Frustum};
+
 use crate::draw_list::{self, DrawItem};
 use crate::error::RenderError;
 use crate::pipeline::{PipelineKey, TargetKey};
-use crate::scene::Scene;
+use crate::scene::{MeshUsage, Scene};
 
 impl Renderer {
-    /// Builds the unsorted draw list (one item per visible node).
+    /// Builds the unsorted draw list (one item per visible node in view),
+    /// for a target of `aspect` (width / height).
     pub(super) fn build_draws(
         &mut self,
         device: &wgpu::Device,
         scene: &Scene,
         target: TargetKey,
+        aspect: f32,
         stats: &mut RenderStats,
     ) {
         self.draws.clear();
-        let view = scene.camera().view_matrix();
+        let camera = scene.camera();
+        let view = camera.view_matrix();
+        let frustum = self
+            .settings
+            .frustum_culling
+            .then(|| Frustum::from_view_projection(&camera.view_projection(aspect)));
         let mut new_errors: Vec<RenderError> = Vec::new();
         let Self {
             draws,
@@ -39,6 +48,20 @@ impl Renderer {
             if instances == 0 {
                 continue;
             }
+            // World bounds of a node that draws its mesh once, from a mesh
+            // whose bounds stay true (dynamic meshes change their vertices
+            // without updating them).
+            let entry = scene.meshes.get(node.mesh.index(), node.mesh.generation());
+            let bounds: Option<Aabb> = match entry {
+                Some(entry)
+                    if node.instances.is_none()
+                        && entry.info.usage == MeshUsage::Static
+                        && !entry.info.bounds.is_empty() =>
+                {
+                    Some(entry.info.bounds.transformed(&node.transform))
+                }
+                _ => None,
+            };
             let mesh_index = node.mesh.index();
             let Some(mesh) = lookup(&mirrors.meshes, mesh_index, node.mesh.generation(), |m| {
                 m.generation
@@ -61,6 +84,16 @@ impl Renderer {
                 stats.nodes_skipped += 1;
                 continue;
             };
+            // Only the built-in shaders are known to place the mesh with the
+            // node's transform and the camera.
+            if let (Some(frustum), Some(bounds), true) =
+                (&frustum, &bounds, node.cull && gpu.shader.is_builtin())
+            {
+                if !frustum.intersects_aabb(bounds) {
+                    stats.nodes_culled += 1;
+                    continue;
+                }
+            }
             if gpu.pipelines_epoch != pipelines.epoch {
                 gpu.pipelines.clear();
                 gpu.pipelines_epoch = pipelines.epoch;
@@ -113,8 +146,11 @@ impl Renderer {
             }
             let blended = gpu.state.blend.is_blended();
             let key = if blended {
-                let origin = view * node.transform.w_axis;
-                draw_list::blended_key(-origin.z, pipeline)
+                // Distance along the view direction to the centre of the
+                // node's bounds (its origin when they are unknown).
+                let centre = bounds.map_or(node.transform.w_axis, |b| b.center().extend(1.0));
+                let centre = view * centre;
+                draw_list::blended_key(-centre.z, pipeline)
             } else {
                 draw_list::opaque_key(pipeline, material_index, mesh_index)
             };

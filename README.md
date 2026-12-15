@@ -23,7 +23,7 @@ The images are output of the examples (960x640).
 - **Scene model**: a device-free, `Send` `Scene` with generational handles. Stale handles are rejected, never reused for another resource.
 - **Geometry**: meshes with arbitrary interleaved vertex layouts, application-defined vertex attributes, procedural primitives (triangle, quad, plane, cube, cuboid, UV sphere, cylinder, torus), normal and tangent generation, instanced nodes. Static glTF 2.0 geometry through the optional `gltf` feature.
 - **Materials**: built-in unlit and Lambert-lit shaders (one directional light plus ambient), four texture slots per material, blend modes, cull and depth state, alpha test. Custom WGSL materials are validated on the CPU with naga before they reach a device. Application storage buffers or a raw bind group can be bound per material.
-- **Rendering**: MSAA and depth, draw-list sorting and batching, offscreen targets with pixel readback, surface presentation.
+- **Rendering**: MSAA and depth, frustum culling of nodes with built-in shaders, draw-list sorting and batching, offscreen targets with pixel readback, surface presentation.
 - **Extension points**: frame hooks that run inside the frame's command encoder, a fullscreen-pass helper for post-processing, a compute-task helper.
 - **Scheduling**: continuous or on-demand rendering with optional frame-rate pacing. An unchanged scene in on-demand mode submits no GPU work.
 - **Resilience**: device-loss recovery from the scene's CPU copies, surface-loss handling, errors reported as values instead of panics.
