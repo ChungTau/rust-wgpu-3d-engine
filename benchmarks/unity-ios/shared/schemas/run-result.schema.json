@@ -479,8 +479,12 @@
     },
     "render_features": {
       "type": "object",
-      "description": "Rust apps: requested versus effective render features (Engine.effectiveRenderFeatures) after the first frame. A requested feature that is not in effect, or lowered MSAA, fails the run.",
+      "description": "Rust apps: requested versus effective render features (Engine.effectiveRenderFeatures) after the first frame. A requested feature that is not in effect, or lowered MSAA, fails the run. Unity apps: light_loop only.",
       "properties": {
+        "light_loop": {
+          "type": "string",
+          "description": "Unity apps (BenchRunner.LightLoop): the additional-light loop the bench lit shader ran, cluster (Forward+) or per_object (Forward, at most 8 lights); cluster_undeclared if URP ran Forward+ but the shader does not declare _CLUSTER_LIGHT_LOOP. A run whose loop is not its renderer variant's is INVALID (unity_variants.light_loop_problem)."
+        },
         "requested": {
           "type": "array",
           "items": {

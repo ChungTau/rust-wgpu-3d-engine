@@ -92,7 +92,13 @@ def merge_builds(previous: dict[str, Any] | None, new_builds: list[dict[str, Any
         return (str(b.get("name")), str(b.get("renderer_variant") or unity_variants.FORWARD))
 
     replaced = {key(b) for b in new_builds}
-    kept = [b for b in (previous or {}).get("builds") or [] if isinstance(b, dict) and key(b) not in replaced]
+    # Kept entries say their variant (an older one's is Forward), so that no reader falls back to
+    # the summary's frozen_config, which describes the latest build only.
+    kept = [
+        {**b, "renderer_variant": unity_variants.entry_variant(b)}
+        for b in (previous or {}).get("builds") or []
+        if isinstance(b, dict) and key(b) not in replaced
+    ]
     return sorted(kept + new_builds, key=key)
 
 
@@ -130,6 +136,16 @@ def changed_tracked_files(before: dict[str, str], after: dict[str, str]) -> list
     return sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
 
 
+def app_bundle_identifier(app_path: Path) -> str | None:
+    """CFBundleIdentifier of a built .app (None without a readable Info.plist)."""
+    try:
+        with (app_path / "Info.plist").open("rb") as fh:
+            value = plistlib.load(fh).get("CFBundleIdentifier")
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return None
+    return str(value) if value else None
+
+
 def _write_summary(payload: dict[str, Any]) -> None:
     out_path = SUMMARY_PATH
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -137,7 +153,9 @@ def _write_summary(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, indent=2))
 
 
-def _run_unity_export(editor_path: str, method: str, xcode_out: Path, log_path: Path, prepare_only: bool = False) -> int:
+def _run_unity_export(
+    editor_path: str, method: str, xcode_out: Path, log_path: Path, prepare_only: bool = False, bundle_id: str | None = None
+) -> int:
     if not prepare_only:
         xcode_out.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -152,6 +170,9 @@ def _run_unity_export(editor_path: str, method: str, xcode_out: Path, log_path: 
         cmd.extend(["-buildTarget", "iOS"])
     cmd.extend(["-executeMethod", method, "-logFile", str(log_path)])
     env = dict(os.environ, BENCH_UNITY_XCODE_OUT=str(xcode_out))
+    if bundle_id:
+        # The benchmark app's bundle id comes from the suite spec (BenchmarkBuild.BenchBundleId).
+        env["BENCH_UNITY_BUNDLE_ID"] = bundle_id
     proc = subprocess.run(cmd, env=env, check=False)
     return proc.returncode
 
@@ -213,6 +234,11 @@ def _build_and_archive_unity_xcode(
     products_dir = derived_dir / "Build" / "Products" / "Release-iphoneos"
     apps = sorted(products_dir.glob("*.app"))
     app_path = apps[0] if apps else (products_dir / "Unity-iPhone.app")
+    built_id = app_bundle_identifier(app_path)
+    if built_id is not None and built_id != bundle_id:
+        # Two variants under one bundle id would replace each other on the phone, and the runs of
+        # one would be labelled as the other.
+        raise RuntimeError(f"{name} ({renderer_variant or unity_variants.FORWARD}) was built as {built_id}, not {bundle_id} (suite spec unity_renderer)")
 
     info: dict[str, Any] = {
         "name": name,
@@ -409,13 +435,30 @@ def main() -> int:
         log_name = "unity-batch-export.log" if default_variant else f"unity-batch-export-{variant}.log"
         snapshot = snapshot_files(VARIANT_RESTORED_FILES) if not default_variant else {}
         try:
-            rc_full = _run_unity_export(selected["path"], EXPORT_METHODS[variant], bench_xcode, BUILDS_DIR / log_name)
+            rc_full = _run_unity_export(
+                selected["path"], EXPORT_METHODS[variant], bench_xcode, BUILDS_DIR / log_name, bundle_id=unity_variants.bundle_id(variant)
+            )
         finally:
             # The editor has quit: put back what the variant's export changed on purpose.
             restored = restore_files(snapshot)
         if rc_full != 0:
             _write_summary({"status": "FAIL", "stage": "unity_bench_export", "returncode": rc_full, "log_path": str(BUILDS_DIR / log_name)})
             return rc_full
+        # The bench lit shader must keep the variant that runs this renderer's light loop
+        # (Forward+: _CLUSTER_LIGHT_LOOP), or the app silently shades fewer lights.
+        log_text = (BUILDS_DIR / log_name).read_text(encoding="utf-8", errors="replace")
+        shader_problems, kept_variants = unity_variants.shader_variant_problems(variant, log_text)
+        if shader_problems:
+            _write_summary(
+                {
+                    "status": "FAIL",
+                    "stage": "unity_shader_light_loop",
+                    "renderer_variant": variant,
+                    "problems": shader_problems,
+                    "log_path": str(BUILDS_DIR / log_name),
+                }
+            )
+            return 5
         modified = changed_tracked_files(tracked_before, tracked_file_hashes())
         if modified:
             _write_summary(
@@ -445,19 +488,21 @@ def main() -> int:
                 allow_provisioning_updates=args.allow_provisioning_updates,
             )
         )
-    builds.append(
-        _build_and_archive_unity_xcode(
-            name="UnityBench",
-            bundle_id=unity_variants.bundle_id(variant),
-            xcode_dir=bench_xcode,
-            derived_dir=bench_derived,
-            team_id=team_id,
-            device_udid=device_udid,
-            archive=not args.no_archive,
-            renderer_variant=variant,
-            allow_provisioning_updates=args.allow_provisioning_updates,
-        )
+    bench = _build_and_archive_unity_xcode(
+        name="UnityBench",
+        bundle_id=unity_variants.bundle_id(variant),
+        xcode_dir=bench_xcode,
+        derived_dir=bench_derived,
+        team_id=team_id,
+        device_udid=device_udid,
+        archive=not args.no_archive,
+        renderer_variant=variant,
+        allow_provisioning_updates=args.allow_provisioning_updates,
     )
+    if not args.skip_unity_export:
+        bench["light_loop"] = unity_variants.LIGHT_LOOPS[variant]
+        bench["lit_shader_fragment_variants"] = sorted({" ".join(k) or "<none>" for k in kept_variants})
+    builds.append(bench)
 
     frozen = {
         "baseline_id": "U0",

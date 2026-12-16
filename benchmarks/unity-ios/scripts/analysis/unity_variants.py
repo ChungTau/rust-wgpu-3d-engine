@@ -33,6 +33,14 @@ VARIANT_DIRS = {
     FORWARD: ("unity-xcode", "DerivedData-unity"),
     FORWARD_PLUS: ("unity-xcode-fplus", "DerivedData-unity-fplus"),
 }
+# The additional-light loop each variant's app must run (the Unity app reports it in
+# `render_features.light_loop`, BenchRunner.LightLoop; the build checks the kept shader variants,
+# `shader_variant_problems`). Forward+ that runs the per-object loop shades only 8 lights.
+LIGHT_LOOPS = {FORWARD: "per_object", FORWARD_PLUS: "cluster"}
+# The keyword whose kept fragment variants of WGPU3DBench/Lambert run each loop.
+LIGHT_LOOP_KEYWORDS = {FORWARD: "_ADDITIONAL_LIGHTS", FORWARD_PLUS: "_CLUSTER_LIGHT_LOOP"}
+VARIANT_LOG_PREFIX = "W3D-SHADER-VARIANT "
+DEPRECATED_KEYWORD_WARNING = "_FORWARD_PLUS shader keyword has been deprecated"
 
 
 def renderer_spec(spec: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -44,6 +52,14 @@ def renderer_spec(spec: dict[str, Any] | None = None) -> dict[str, Any]:
             spec = {}
     section = spec.get("unity_renderer") if isinstance(spec, dict) else None
     return section if isinstance(section, dict) and section.get("variants") else FALLBACK
+
+
+def entry_variant(entry: dict[str, Any]) -> str:
+    """The renderer variant of a Unity build summary entry. An entry without one is a Forward build
+    (summaries from before variants). Never the summary's `frozen_config.renderer_variant`: that is
+    the variant of the last build only, and taking it for an entry without a variant made the old
+    Forward app pass for the Forward+ one (same bundle id, 8 lights)."""
+    return str(entry.get("renderer_variant") or FORWARD)
 
 
 def variants(spec: dict[str, Any] | None = None) -> list[str]:
@@ -77,8 +93,44 @@ def run_variant(run: dict[str, Any]) -> str | None:
     return str(value) if value else None
 
 
+def light_loop_problem(variant: str | None, render_features: Any) -> str | None:
+    """Why a Unity app of `variant` did not run that variant's light loop (`render_features` of
+    its record); None if it did. A Forward+ record must report the cluster loop: one that does not
+    (or predates the report) may have shaded only the per-object limit of lights. A Forward record
+    without a report is accepted (older records; Forward cannot shade more than its limit)."""
+    want = LIGHT_LOOPS.get(str(variant or FORWARD))
+    have = render_features.get("light_loop") if isinstance(render_features, dict) else None
+    if want is None or have == want or (have is None and variant in (None, FORWARD)):
+        return None
+    return (
+        f"the Unity {variant or FORWARD} app ran the {have or 'unreported'} light loop, not {want}"
+        f"{' (it shades at most the per-object limit of lights)' if want == 'cluster' else ''}"
+    )
+
+
+def shader_variant_problems(variant: str, log_text: str) -> tuple[list[str], list[list[str]]]:
+    """Check a Unity export log (BenchShaderVariantLog lines) for the variant's light loop: at least
+    one kept fragment variant of the bench lit shader with the variant's keyword, and no
+    deprecated _FORWARD_PLUS warning. Returns (problems, the kept variants' keyword lists)."""
+    kept: list[list[str]] = []
+    for line in log_text.splitlines():
+        if not line.startswith(VARIANT_LOG_PREFIX) or "keywords=[" not in line:
+            continue
+        kept.append(line.split("keywords=[", 1)[1].rsplit("]", 1)[0].split())
+    problems: list[str] = []
+    keyword = LIGHT_LOOP_KEYWORDS.get(variant)
+    if not kept:
+        problems.append(f"the export log has no {VARIANT_LOG_PREFIX.strip()} lines: the kept variants of the bench lit shader are unknown")
+    elif keyword and not any(keyword in k for k in kept):
+        problems.append(f"the {variant} build kept no fragment variant of the bench lit shader with {keyword}: {kept}")
+    if DEPRECATED_KEYWORD_WARNING in log_text:
+        problems.append("a shader still uses the deprecated _FORWARD_PLUS keyword (use _CLUSTER_LIGHT_LOOP)")
+    return problems, kept
+
+
 def variant_problems(unity_runs: list[dict[str, Any]], spec: dict[str, Any] | None = None) -> list[str]:
-    """Why Unity runs are not of the renderer variant their scene requires; empty if they are."""
+    """Why Unity runs are not of the renderer variant their scene requires, or did not run its
+    light loop; empty if they are and did."""
     problems: list[str] = []
     for run in unity_runs:
         want = required_variant(run.get("scenario"), run.get("scene_density"), spec)  # type: ignore[arg-type]
@@ -88,6 +140,10 @@ def variant_problems(unity_runs: list[dict[str, Any]], spec: dict[str, Any] | No
                 f"Unity run {run.get('run_id')} used the {have or 'unrecorded'} renderer, {run.get('scenario')} "
                 f"{run.get('scene_density')} requires {want} (suite spec unity_renderer)"
             )
+            continue
+        loop = light_loop_problem(have, run.get("render_features"))
+        if loop:
+            problems.append(f"Unity run {run.get('run_id')}: {loop}")
     if len(problems) > 1:
         return [problems[0] + f" (and {len(problems) - 1} more)"]
     return problems

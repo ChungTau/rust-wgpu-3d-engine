@@ -263,7 +263,7 @@ def unity_summary_entry(
     for entry in summary.get("builds") or []:
         if not isinstance(entry, dict) or entry.get("name") != name:
             continue
-        if shell or str(entry.get("renderer_variant") or (summary.get("frozen_config") or {}).get("renderer_variant") or unity_variants.FORWARD) == want:
+        if shell or unity_variants.entry_variant(entry) == want:
             return entry
     return None
 
@@ -293,6 +293,24 @@ def discover_unity_app(shell: bool = False, variant: str | None = None) -> Path 
         return None
     apps = sorted(products_dir.glob("*.app"))
     return apps[0] if apps else None
+
+
+def app_bundle_identifier(app_path: Path | None) -> str | None:
+    """CFBundleIdentifier of a built .app (None if it has no readable Info.plist)."""
+    try:
+        with (Path(app_path) / "Info.plist").open("rb") as fh:  # type: ignore[arg-type]
+            value = plistlib.load(fh).get("CFBundleIdentifier")
+    except (OSError, TypeError, ValueError, plistlib.InvalidFileException):
+        return None
+    return str(value) if value else None
+
+
+def bundle_id_mismatch(app_path: Path | None, bundle_id: str) -> str | None:
+    """Why the app at `app_path` is not the one with `bundle_id`; None if it is (or cannot tell)."""
+    have = app_bundle_identifier(app_path)
+    if have is None or have == bundle_id:
+        return None
+    return f"{app_path} is {have}, not {bundle_id}: it is another renderer variant's app (rebuild that variant)"
 
 
 def _bundle_process_name(app_path: Path | None, default_name: str) -> str:
@@ -330,6 +348,12 @@ def deploy_app(
     if not app_path.exists():
         raise FileNotFoundError(f"App bundle not found: {app_path}")
     report = None
+    if bundle_id:
+        # Installing another bundle id than the ledger records would label the runs with the wrong
+        # app (the Forward app ran as Forward+ this way).
+        mismatch = bundle_id_mismatch(app_path, bundle_id)
+        if mismatch:
+            raise RuntimeError(mismatch)
     fingerprint = app_fingerprint(app_path) if bundle_id else None
     if bundle_id:
         report = remove_stale_installs(
@@ -564,6 +588,14 @@ def _run_device(
         errors.append(f"launch failed after {len(launch_attempts)} attempt(s): {launch_attempts[-1].get('error')}")
     if warnings and status == "PASS" and mode == "idle" and any(w.startswith("idle trace") for w in warnings):
         status = "PROVISIONAL"
+    if engine == "unity" and scenario != "S00" and done_payload:
+        # A Unity app that did not run its renderer's light loop (e.g. Forward+ shading only the
+        # per-object 8 lights) measured another workload: not comparable, and said so loudly.
+        loop = unity_variants.light_loop_problem((build_info or {}).get("renderer_variant"), done_payload.get("render_features"))
+        if loop:
+            status = "INVALID" if status in {"PASS", "PROVISIONAL"} else status
+            errors.append(loop)
+            print(f"ERROR: {loop}", file=sys.stderr)
     if device_facts["product_type"] == "unknown":
         # A run that cannot be tied to a device model is not comparable.
         status = "INVALID" if status in {"PASS", "PROVISIONAL"} else status
@@ -789,14 +821,14 @@ UNITY_DEFAULT_ENGINE_VERSION = "6000.7.0f1-urp17.7.0"
 UNITY_BUILD_CONFIGURATION = "Release-IL2CPP-ARM64"
 
 
-def unity_build_info(shell: bool, summary_path: Path = UNITY_SUMMARY_PATH, variant: str | None = None) -> dict[str, Any]:
+def unity_build_info(shell: bool, summary_path: Path | None = None, variant: str | None = None) -> dict[str, Any]:
     """Engine version, build configuration and `build` block of a Unity run, from the Unity build
     summary. `build.build_id` is the fingerprint of the built app (`build_unity_ios.app_fingerprint`),
     "unknown" for a summary that predates it; the visual-equivalence gate binds to it.
     `build.renderer_variant` is that of the app (`variant`, default forward); compare refuses a
     run whose variant is not its scene's (unity_variants.variant_problems)."""
     try:
-        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        summary = json.loads((summary_path or UNITY_SUMMARY_PATH).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         summary = {}
     frozen = summary.get("frozen_config") or {}
@@ -813,7 +845,7 @@ def unity_build_info(shell: bool, summary_path: Path = UNITY_SUMMARY_PATH, varia
             for b in summary.get("builds") or []
             if isinstance(b, dict)
             and b.get("name") == name
-            and (shell or str(b.get("renderer_variant") or frozen.get("renderer_variant") or unity_variants.FORWARD) == want)
+            and (shell or unity_variants.entry_variant(b) == want)
         ),
         {},
     )
@@ -824,7 +856,7 @@ def unity_build_info(shell: bool, summary_path: Path = UNITY_SUMMARY_PATH, varia
             "build_id": entry.get("app_fingerprint") or "unknown",
             "app": name,
             "built_utc": entry.get("built_utc") or summary.get("built_utc"),
-            "renderer_variant": (entry.get("renderer_variant") or frozen.get("renderer_variant") or unity_variants.FORWARD) if entry else want,
+            "renderer_variant": unity_variants.entry_variant(entry) if entry else want,
             "bundle_id": entry.get("bundle_id") or (UNITY_SHELL_BUNDLE_ID if shell else unity_variants.bundle_id(want)),
         },
     }
@@ -901,6 +933,10 @@ def run_unity_device(
         )
     proc_name = _bundle_process_name(app_path, "WGPU3D")
     unity = unity_build_info(shell=is_shell, variant=None if is_shell else variant)
+    if not is_shell:
+        mismatch = bundle_id_mismatch(app_path, str(unity["build"]["bundle_id"]))
+        if mismatch:
+            raise RuntimeError(mismatch)
     return _run_device(
         engine="unity",
         baseline_id="U0",

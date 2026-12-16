@@ -338,6 +338,23 @@ namespace WGPU3DBench
             return sb.Append('"').ToString();
         }
 
+        // Which additional-light loop the bench lit shader ran (the record's render_features.light_loop):
+        // "cluster" (Forward+: every light of the pixel's cluster) or "per_object" (Forward: at most
+        // the per-object limit, 8). URP enables the global _CLUSTER_LIGHT_LOOP keyword on every
+        // Forward+ frame; the shader must declare it too, or the per-object variant runs
+        // ("cluster_undeclared"). The suite refuses a run whose loop is not its renderer variant's.
+        private static string LightLoop()
+        {
+            bool clusterOn = Shader.IsKeywordEnabled("_CLUSTER_LIGHT_LOOP");
+            Shader lit = Shader.Find("WGPU3DBench/Lambert");
+            bool declared = lit != null && lit.keywordSpace.FindKeyword("_CLUSTER_LIGHT_LOOP").isValid;
+            if (!clusterOn)
+            {
+                return "per_object";
+            }
+            return declared ? "cluster" : "cluster_undeclared";
+        }
+
         private void ExportDone(string status, Dictionary<string, object> metrics)
         {
             ExportDone(status, metrics, null, null);
@@ -352,6 +369,7 @@ namespace WGPU3DBench
             sb.Append(",\"width_px\":").Append(Screen.width);
             sb.Append(",\"height_px\":").Append(Screen.height);
             sb.Append(",\"render_mode\":\"").Append(_mode == "idle" ? "onDemand" : "continuous").Append('"');
+            sb.Append(",\"render_features\":{\"light_loop\":\"").Append(LightLoop()).Append("\"}");
             sb.Append(",\"thermal_state\":{\"initial\":\"").Append(_initialThermal)
               .Append("\",\"final\":\"").Append(finalThermal)
               .Append("\",\"max_observed\":\"").Append(maxThermal).Append("\"}");

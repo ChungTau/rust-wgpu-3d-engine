@@ -469,8 +469,8 @@ class TestUnityRendererVariants(unittest.TestCase):
 
     def test_unity_bundle_ids_match_the_editor_script(self) -> None:
         cs = (BENCH_ROOT / "unity" / "Assets" / "Editor" / "BenchmarkBuild.cs").read_text(encoding="utf-8")
-        self.assertIn(f'BuildForwardPlusVariant()\n        {{\n            ExportIOS(useForwardPlus: true, bundleId: "{unity_variants.bundle_id("forward_plus", SPEC)}"', cs)
-        self.assertIn(f'bundleId: "{unity_variants.bundle_id("forward", SPEC)}"', cs)
+        self.assertIn(f'BuildForwardPlusVariant()\n        {{\n            ExportIOS(useForwardPlus: true, bundleId: BenchBundleId("{unity_variants.bundle_id("forward_plus", SPEC)}")', cs)
+        self.assertIn(f'bundleId: BenchBundleId("{unity_variants.bundle_id("forward", SPEC)}")', cs)
         self.assertLessEqual(unity_variants.all_bundle_ids(SPEC), deploy_ios.OWN_BUNDLE_IDS)
 
     def test_compare_refuses_another_variant(self) -> None:
@@ -481,6 +481,12 @@ class TestUnityRendererVariants(unittest.TestCase):
         self.assertTrue(any("requires forward_plus" in why for why in comp["invalid_reasons"]))
         for run in u:
             run["build"]["renderer_variant"] = "forward_plus"
+        # A Forward+ run that does not report the cluster light loop may have shaded 8 lights.
+        comp = compare.compare_paired_runs(r, u, visual_gate=_bound_gate(r[0], u[0]))
+        self.assertEqual(comp["status"], "INVALID")
+        self.assertTrue(any("not cluster" in why for why in comp["invalid_reasons"]), comp["invalid_reasons"])
+        for run in u:
+            run["render_features"] = {"light_loop": "cluster"}
         comp = compare.compare_paired_runs(r, u, visual_gate=_bound_gate(r[0], u[0]))
         self.assertEqual(comp["status"], "PASS", comp["reason"])
 
@@ -537,6 +543,129 @@ class TestUnityRendererVariants(unittest.TestCase):
             with mock.patch.object(deploy_ios, "UNITY_SUMMARY_PATH", tmp / "none.json"), mock.patch.object(deploy_ios, "discover_unity_app", return_value=None):
                 with self.assertRaisesRegex(RuntimeError, "--renderer-variant forward_plus"):
                     deploy_ios.run_unity_device("S07", "64")
+
+    def test_variant_lookup_ignores_the_last_builds_frozen_config(self) -> None:
+        # Bug A/B: after a Forward+ build, frozen_config says forward_plus; the Forward entry of an
+        # older summary has no variant. It must stay the Forward app, not pass for Forward+.
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            summary = {
+                "status": "PASS",
+                "frozen_config": {"unity_version": "6000.7.0f1", "urp_version": "17.7.0", "renderer_variant": "forward_plus"},
+                "builds": [
+                    {"name": "UnityBench", "bundle_id": "com.wgpu3d.bench.phase0.unity", "app_fingerprint": "a" * 64, "app_path": str(tmp / "fwd.app")},
+                    {"name": "UnityBench", "renderer_variant": "forward_plus", "bundle_id": "com.wgpu3d.bench.phase0.unity.fplus", "app_fingerprint": "b" * 64, "app_path": str(tmp / "plus.app")},
+                ],
+            }
+            path = tmp / "unity-build-summary.json"
+            path.write_text(json.dumps(summary), encoding="utf-8")
+            (tmp / "plus.app").mkdir()
+            fwd = deploy_ios.unity_build_info(False, path)
+            plus = deploy_ios.unity_build_info(False, path, variant="forward_plus")
+            # B: the Forward app stays identified (the gate's "no app_fingerprint" warning).
+            self.assertEqual((fwd["build"]["build_id"], fwd["build"]["renderer_variant"]), ("a" * 64, "forward"))
+            self.assertEqual((plus["build"]["build_id"], plus["build"]["bundle_id"]), ("b" * 64, "com.wgpu3d.bench.phase0.unity.fplus"))
+            with mock.patch.object(deploy_ios, "UNITY_SUMMARY_PATH", path):
+                self.assertEqual(deploy_ios.unity_bench_bundle_id("forward_plus"), "com.wgpu3d.bench.phase0.unity.fplus")
+                self.assertEqual(deploy_ios.unity_bench_bundle_id("forward"), "com.wgpu3d.bench.phase0.unity")
+                self.assertEqual(deploy_ios.discover_unity_app(variant="forward_plus"), tmp / "plus.app")
+                rust_build, unity_build, warnings = cli.gate_build_identities("B2", rust_summary=tmp / "none.json", unity_summary=path)
+                self.assertEqual(unity_build["build_id"], "a" * 64)
+                self.assertFalse(any("Unity build not identified" in w for w in warnings), warnings)
+                builds, variant_warnings = cli.gate_unity_builds(path)
+                self.assertEqual(builds["forward_plus"]["build_id"], "b" * 64)
+                self.assertEqual(variant_warnings, [])
+            with mock.patch.object(deploy_ios, "UNITY_SUMMARY_PATH", path), mock.patch.object(cli.deploy_ios, "BUILD_SUMMARY_PATH", tmp / "none.json"):
+                current = cli.current_build_fingerprints()["unity"]
+            self.assertEqual(current, {"UnityBench": "a" * 64, "UnityBench[forward_plus]": "b" * 64})
+            # The next build writes each kept entry's variant explicitly.
+            merged = build_unity_ios.merge_builds(summary, [{"name": "UnityBench", "renderer_variant": "forward_plus", "app_fingerprint": "c" * 64}])
+            self.assertEqual([(b["renderer_variant"], b["app_fingerprint"][0]) for b in merged], [("forward", "a"), ("forward_plus", "c")])
+
+    def test_each_variant_installs_and_runs_under_its_own_bundle_id(self) -> None:
+        import plistlib
+
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            app = tmp / "unity.app"
+            app.mkdir()
+            with (app / "Info.plist").open("wb") as fh:
+                plistlib.dump({"CFBundleIdentifier": "com.wgpu3d.bench.phase0.unity"}, fh)
+            self.assertEqual(deploy_ios.app_bundle_identifier(app), "com.wgpu3d.bench.phase0.unity")
+            self.assertEqual(build_unity_ios.app_bundle_identifier(app), "com.wgpu3d.bench.phase0.unity")
+            self.assertIsNone(deploy_ios.bundle_id_mismatch(app, "com.wgpu3d.bench.phase0.unity"))
+            # The Forward app is refused as the Forward+ one: on install and before a run.
+            calls: list = []
+            with self.assertRaisesRegex(RuntimeError, "not com.wgpu3d.bench.phase0.unity.fplus"):
+                deploy_ios.deploy_app(app, udid="X", bundle_id="com.wgpu3d.bench.phase0.unity.fplus", run=lambda *a, **k: calls.append(a))
+            self.assertEqual(calls, [])
+            summary = {
+                "status": "PASS",
+                "builds": [{"name": "UnityBench", "renderer_variant": "forward_plus", "bundle_id": "com.wgpu3d.bench.phase0.unity.fplus", "app_fingerprint": "b" * 64, "app_path": str(app)}],
+            }
+            path = tmp / "unity-build-summary.json"
+            path.write_text(json.dumps(summary), encoding="utf-8")
+            with mock.patch.object(deploy_ios, "UNITY_SUMMARY_PATH", path), mock.patch.object(deploy_ios, "_run_device") as run_device:
+                with self.assertRaisesRegex(RuntimeError, "another renderer variant"):
+                    deploy_ios.run_unity_device("S07", "16")
+                run_device.assert_not_called()
+
+    def test_forward_plus_light_loop_must_be_cluster(self) -> None:
+        self.assertIsNone(unity_variants.light_loop_problem("forward_plus", {"light_loop": "cluster"}))
+        self.assertIsNone(unity_variants.light_loop_problem("forward", {"light_loop": "per_object"}))
+        self.assertIsNone(unity_variants.light_loop_problem("forward", None))  # older Forward records
+        self.assertIn("per-object limit", unity_variants.light_loop_problem("forward_plus", {"light_loop": "per_object"}))
+        self.assertIsNotNone(unity_variants.light_loop_problem("forward_plus", None))
+        self.assertIsNotNone(unity_variants.light_loop_problem("forward_plus", {"light_loop": "cluster_undeclared"}))
+        self.assertIsNotNone(unity_variants.light_loop_problem("forward", {"light_loop": "cluster"}))
+        # The app reports the loop (BenchRunner.LightLoop) and the shader declares the keyword.
+        cs = (BENCH_ROOT / "unity" / "Assets" / "Scripts" / "BenchRunner.cs").read_text(encoding="utf-8")
+        self.assertIn('\\"render_features\\":{\\"light_loop\\":', cs)
+        shader = (BENCH_ROOT / "unity" / "Assets" / "Shaders" / "BenchLambert.shader").read_text(encoding="utf-8")
+        self.assertIn("#pragma multi_compile_fragment _ _CLUSTER_LIGHT_LOOP", shader)
+        self.assertNotIn("multi_compile _ _FORWARD_PLUS", shader)
+
+    def test_run_with_the_wrong_light_loop_is_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            run_id = "r1"
+            container = tmp / "runs" / run_id / "device_container"
+
+            def fake_run(cmd, **kw):
+                if "copy" in cmd:
+                    container.mkdir(parents=True, exist_ok=True)
+                    (container / "measurements.json").write_text(
+                        json.dumps({"status": "PASS", "metrics": {}, "render_features": {"light_loop": "per_object"}}), encoding="utf-8"
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(deploy_ios, "RUNS_DIR", tmp / "runs"), mock.patch.object(deploy_ios, "make_run_id", return_value=run_id), mock.patch.object(
+                deploy_ios, "launch_with_retry", return_value=("", [{"outcome": "launched"}])
+            ), mock.patch.object(deploy_ios.subprocess, "run", side_effect=fake_run), mock.patch.object(
+                deploy_ios, "read_device_facts", return_value={"model": "iPhone", "product_type": "iPhone19,2", "os_version": "26"}
+            ):
+                rec = deploy_ios._run_device(
+                    engine="unity", baseline_id="U0", engine_version="u", build_configuration="c", bundle_id="com.wgpu3d.bench.phase0.unity.fplus",
+                    process_name="unity", scenario="S07", density="16", udid="X", build_info={"renderer_variant": "forward_plus"},
+                )
+            self.assertEqual(rec["status"], "INVALID")
+            self.assertTrue(any("not cluster" in e for e in rec["errors"]), rec["errors"])
+            self.assertEqual(rec["render_features"], {"light_loop": "per_object"})
+
+    def test_build_checks_the_kept_light_loop_variant(self) -> None:
+        line = "W3D-SHADER-VARIANT shader=WGPU3DBench/Lambert pass=UniversalForward stage=fragment api=Metal keywords=[{}]"
+        plus_log = "\n".join([line.format("_CLUSTER_LIGHT_LOOP"), line.format("_CLUSTER_LIGHT_LOOP INSTANCING_ON")])
+        problems, kept = unity_variants.shader_variant_problems("forward_plus", plus_log)
+        self.assertEqual(problems, [])
+        self.assertEqual(kept, [["_CLUSTER_LIGHT_LOOP"], ["_CLUSTER_LIGHT_LOOP", "INSTANCING_ON"]])
+        fwd_log = "\n".join([line.format(""), line.format("_ADDITIONAL_LIGHTS")])
+        self.assertEqual(unity_variants.shader_variant_problems("forward", fwd_log)[0], [])
+        # A Forward+ build without a cluster variant, or with the deprecated keyword, or with no
+        # variant lines at all (an editor script without the logger) fails.
+        self.assertTrue(unity_variants.shader_variant_problems("forward_plus", fwd_log)[0])
+        warn = "Shader warning in 'WGPU3DBench/Lambert': _FORWARD_PLUS shader keyword has been deprecated. Please update"
+        self.assertTrue(unity_variants.shader_variant_problems("forward_plus", plus_log + "\n" + warn)[0])
+        self.assertTrue(unity_variants.shader_variant_problems("forward_plus", "no variants")[0])
 
     def test_forward_plus_export_puts_tracked_settings_back(self) -> None:
         with tempfile.TemporaryDirectory() as t:
