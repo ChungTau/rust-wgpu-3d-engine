@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://wgpu3d.local/schemas/visual-equivalence.schema.json",
   "title": "Unity-iOS Phase 0 Visual-Equivalence Gate",
-  "description": "Written by `benchmark validate-images` to out/unity-ios-phase0/comparisons/visual-equivalence-<baseline>.json and read only through image_compare.load_visual_gate, which also enforces the cross-field rules (a PASS scene has all expected pairs passing; a PASS document has only PASS scenes). Schema 3 binds the gate to the builds and scenes it compared (provenance, scenes.*.scene_manifest_hash); compare and report accept a PASS only for runs of exactly those (image_compare.gate_binding_problems). 2.x files (no binding) and the earlier {\"pairs\": [...]} format are rejected, not migrated.",
+  "description": "Written by `benchmark validate-images` to out/unity-ios-phase0/comparisons/visual-equivalence-<baseline>.json and read only through image_compare.load_visual_gate, which also enforces the cross-field rules (a PASS scene has all expected pairs passing; a PASS document has only PASS scenes). Schema 3 binds the gate to the builds and scenes it compared (provenance, scenes.*.scene_manifest_hash); 3.1 also binds the Rust screenshots to the app that captured them (provenance.rust_capture must name the Rust build's own Release app, provenance.rust_build.app_fingerprint), and 3.0.x files are rejected; compare and report accept a PASS only for runs of exactly those (image_compare.gate_binding_problems). 2.x files (no binding) and the earlier {\"pairs\": [...]} format are rejected, not migrated.",
   "type": "object",
   "required": [
     "schema",
@@ -19,7 +19,7 @@
     },
     "schema_version": {
       "type": "string",
-      "pattern": "^3\\."
+      "pattern": "^3\\.[1-9]"
     },
     "generated_utc": {
       "type": "string"
@@ -55,7 +55,8 @@
       "type": "object",
       "required": [
         "rust_build",
-        "unity_build"
+        "unity_build",
+        "rust_capture"
       ],
       "properties": {
         "rust_build": {
@@ -66,7 +67,8 @@
             "xcframework_profile",
             "engine_dirty",
             "xcframework_verified",
-            "build_instance"
+            "build_instance",
+            "app_fingerprint"
           ],
           "properties": {
             "git_sha": {
@@ -92,6 +94,10 @@
                 "null"
               ],
               "description": "Build time of a dirty or unverified build (its SHA does not identify it); null otherwise."
+            },
+            "app_fingerprint": {
+              "type": "string",
+              "description": "SHA-256 over the built WGPU3DBench.app (build_rust_ios.app_fingerprint, from the build summary), or \"unknown\"."
             }
           }
         },
@@ -113,6 +119,29 @@
             "build_id": {
               "type": "string",
               "description": "build_unity_ios.app_fingerprint of the UnityBench app, or \"unknown\"."
+            }
+          }
+        },
+        "rust_capture": {
+          "type": "object",
+          "description": "image_compare.rust_capture_identity of the capture record `benchmark capture-checkpoints` wrote next to the Rust screenshots (capture.json). A PASS gate is evidence only if app_fingerprint is the Rust build's app_fingerprint and configuration is Release (image_compare.capture_binding_problems).",
+          "required": [
+            "method",
+            "configuration",
+            "app_fingerprint"
+          ],
+          "properties": {
+            "method": {
+              "type": "string",
+              "description": "xcuitest-test-without-building, or \"unknown\"."
+            },
+            "configuration": {
+              "type": "string",
+              "description": "Build configuration of the app under test (must be Release)."
+            },
+            "app_fingerprint": {
+              "type": "string",
+              "description": "SHA-256 over the app under test, the same before and after the UI tests, or \"unknown\"."
             }
           }
         }

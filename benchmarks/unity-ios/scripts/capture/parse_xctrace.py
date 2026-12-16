@@ -134,6 +134,43 @@ def parse_os_signpost_windows(trace_path: Path, signpost_name: str = "bench-wind
     return windows
 
 
+def estimate_frames(intervals: list[tuple[int, int]], frame_numbers: list[tuple[int, int, str]]) -> int:
+    """GPU frames among `intervals`: distinct `gpu-frame-number`s when the trace has them, else
+    bursts of GPU work separated by more than 1.5 ms."""
+    distinct = {f for _, _, f in frame_numbers if f}
+    if distinct:
+        return len(distinct)
+    merged = merge_intervals(intervals)
+    if not merged:
+        return 0
+    count = 1
+    for i in range(1, len(merged)):
+        if merged[i][0] - merged[i - 1][1] > 1_500_000:
+            count += 1
+    return count
+
+
+def window_gpu_summary(
+    window: dict[str, Any],
+    gpu_intervals: list[tuple[int, int]],
+    frame_numbers: list[tuple[int, int, str]],
+) -> dict[str, Any]:
+    """GPU busy time (interval union) and GPU frames of the target process inside one signpost
+    window. Used for idle runs, which have several windows (the Rust idle suite) or one (Unity)."""
+    ws, we = window["start_ns"], window["end_ns"]
+    clipped = clip_intervals(gpu_intervals, ws, we)
+    frames = [(s, e, f) for s, e, f in frame_numbers if e > ws and s < we]
+    return {
+        "name": window.get("name"),
+        "message": window.get("message"),
+        "start_ns": ws,
+        "end_ns": we,
+        "duration_ms": (we - ws) / 1e6,
+        "gpu_busy_ms": total_union_ns(clipped) / 1e6,
+        "gpu_frames": estimate_frames(clipped, frames),
+    }
+
+
 def parse_metal_trace(trace_path: Path, process_substring: str = "WGPU3D", signpost_name: str = "bench-window") -> dict[str, Any]:
     tables = list_trace_tables(trace_path)
     schemas = [t.get("schema", "") for t in tables]
@@ -213,6 +250,7 @@ def parse_metal_trace(trace_path: Path, process_substring: str = "WGPU3D", signp
         except Exception:
             pass
 
+    per_window = [window_gpu_summary(w, gpu_intervals, frame_numbers) for w in windows]
     window_used: dict[str, Any] | None = windows[-1] if windows else None
     if window_used is not None:
         ws, we = window_used["start_ns"], window_used["end_ns"]
@@ -259,6 +297,7 @@ def parse_metal_trace(trace_path: Path, process_substring: str = "WGPU3D", signp
         "trace_path": str(trace_path),
         "tables": schemas,
         "signpost_windows": windows,
+        "per_window": per_window,
         "window_used": window_used,
         "window_duration_ms": window_dur_ns / 1e6 if window_dur_ns else None,
         "gpu_busy_total_ms": gpu_union_ns / 1e6,

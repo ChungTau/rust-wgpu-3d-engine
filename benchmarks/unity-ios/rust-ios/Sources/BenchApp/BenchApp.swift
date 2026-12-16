@@ -80,8 +80,28 @@ private struct BenchRootView: View {
                     .foregroundColor(.red)
                     .font(.caption.monospaced())
             }
+            if runner.options.mode == "checkpoints" {
+                CheckpointSignalView(signal: runner.checkpointSignal)
+            }
         }
         .modifier(HideChromeModifier())
+    }
+}
+
+/// The checkpoint the app holds (`BenchRunner.checkpointSignal`), for CheckpointCaptureUITests,
+/// which screenshots a checkpoint only while this reports it held. An accessibility element only:
+/// the text is transparent, so the screenshots do not show it. Present in `--mode checkpoints`
+/// only.
+private struct CheckpointSignalView: View {
+    static let identifier = "w3d-checkpoint-signal"
+    let signal: String
+
+    var body: some View {
+        Text(signal)
+            .font(.system(size: 1))
+            .foregroundColor(.clear)
+            .allowsHitTesting(false)
+            .accessibilityIdentifier(Self.identifier)
     }
 }
 

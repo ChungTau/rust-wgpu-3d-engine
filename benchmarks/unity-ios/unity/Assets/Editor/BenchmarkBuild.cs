@@ -63,8 +63,11 @@ namespace WGPU3DBench.Editor
             {
                 renderingModeProp.intValue = (int)(useForwardPlus ? RenderingMode.ForwardPlus : RenderingMode.Forward);
             }
-            rendererSo.ApplyModifiedPropertiesWithoutUndo();
-            EditorUtility.SetDirty(rendererData);
+            // Only a real change dirties (and re-serializes) the tracked asset.
+            if (rendererSo.ApplyModifiedPropertiesWithoutUndo())
+            {
+                EditorUtility.SetDirty(rendererData);
+            }
 
             // 2. Create or update UniversalRenderPipelineAsset
             var pipelineAsset = AssetDatabase.LoadAssetAtPath<UniversalRenderPipelineAsset>(PipelineAssetPath);
@@ -86,18 +89,28 @@ namespace WGPU3DBench.Editor
             SetBool(pipeSo, "m_SoftShadowsSupported", false);
             SetBool(pipeSo, "m_RequireDepthTexture", false);
             SetBool(pipeSo, "m_RequireOpaqueTexture", false);
-            pipeSo.ApplyModifiedPropertiesWithoutUndo();
-            EditorUtility.SetDirty(pipelineAsset);
+            if (pipeSo.ApplyModifiedPropertiesWithoutUndo())
+            {
+                EditorUtility.SetDirty(pipelineAsset);
+            }
 
-            GraphicsSettings.defaultRenderPipeline = pipelineAsset;
-            QualitySettings.renderPipeline = pipelineAsset;
+            if (GraphicsSettings.defaultRenderPipeline != pipelineAsset)
+            {
+                GraphicsSettings.defaultRenderPipeline = pipelineAsset;
+            }
+            if (QualitySettings.renderPipeline != pipelineAsset)
+            {
+                QualitySettings.renderPipeline = pipelineAsset;
+            }
 
             // 3. Register benchmark shaders in GraphicsSettings AlwaysIncludedShaders
             RegisterAlwaysIncludedShaders(new[] { "WGPU3DBench/Unlit", "WGPU3DBench/Lambert" });
 
-            // 4. Create BenchMain.unity and BenchShellS00.unity
-            CreateMainScene();
-            CreateShellScene();
+            // 4. BenchMain.unity and BenchShellS00.unity: tracked files, created only if missing and
+            // otherwise checked, never re-saved. Re-creating them on every build gave new random
+            // fileIDs each time, so every build rewrote both tracked scenes.
+            EnsureScene(BenchMainScenePath, CreateMainScene, typeof(BenchRunner));
+            EnsureScene(BenchShellScenePath, CreateShellScene, typeof(ShellStartup));
 
             AssetDatabase.SaveAssets();
             AssetDatabase.Refresh();
@@ -141,6 +154,38 @@ namespace WGPU3DBench.Editor
             var brgStrip = gfxSo.FindProperty("m_BrgStripping");
             if (brgStrip != null) brgStrip.intValue = 2;
             gfxSo.ApplyModifiedPropertiesWithoutUndo();
+        }
+
+        // A tracked scene is used as committed: the build checks that it has a "MainCamera" camera and
+        // the component that runs the benchmark, and fails otherwise; it does not save it. Only a
+        // missing scene is created (and saved once, to be committed).
+        private static void EnsureScene(string path, Action create, Type runner)
+        {
+            if (AssetDatabase.LoadAssetAtPath<SceneAsset>(path) == null)
+            {
+                create();
+                Debug.Log($"Created {path}; commit it (later builds use it as it is).");
+                return;
+            }
+            var scene = EditorSceneManager.OpenScene(path, OpenSceneMode.Single);
+            bool hasCamera = false;
+            bool hasRunner = false;
+            foreach (var root in scene.GetRootGameObjects())
+            {
+                foreach (var cam in root.GetComponentsInChildren<Camera>(true))
+                {
+                    hasCamera |= cam.CompareTag("MainCamera");
+                }
+                hasRunner |= root.GetComponentInChildren(runner, true) != null;
+            }
+            if (!hasCamera || !hasRunner)
+            {
+                throw new Exception($"{path} has no MainCamera camera or no {runner.Name}; the build does not rewrite tracked scenes: fix it in the Editor (or delete it to have it re-created) and commit it");
+            }
+            if (scene.isDirty)
+            {
+                throw new Exception($"{path} was modified on load (Unity re-serialized it); open and save it once in the Editor and commit it");
+            }
         }
 
         private static void CreateMainScene()
@@ -195,6 +240,30 @@ namespace WGPU3DBench.Editor
 
             PrepareProjectAssetsInternal(useForwardPlus);
 
+            // The bundle id (and the Forward+ renderer mode of that variant) differ per export; they
+            // are restored afterwards so that ProjectSettings.asset and the tracked renderer asset
+            // end as committed (Unity saves changed settings when it quits).
+            string previousBundleId = PlayerSettings.GetApplicationIdentifier(NamedBuildTarget.iOS);
+            try
+            {
+                ExportIOSWithSettings(useForwardPlus, bundleId, scenes, outDir);
+            }
+            finally
+            {
+                if (PlayerSettings.GetApplicationIdentifier(NamedBuildTarget.iOS) != previousBundleId)
+                {
+                    PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.iOS, previousBundleId);
+                }
+                if (useForwardPlus)
+                {
+                    PrepareProjectAssetsInternal(useForwardPlus: false);
+                }
+                AssetDatabase.SaveAssets();
+            }
+        }
+
+        private static void ExportIOSWithSettings(bool useForwardPlus, string bundleId, string[] scenes, string outDir)
+        {
             PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.iOS, bundleId);
             PlayerSettings.SetScriptingBackend(NamedBuildTarget.iOS, ScriptingImplementation.IL2CPP);
             PlayerSettings.SetArchitecture(NamedBuildTarget.iOS, 1); // ARM64

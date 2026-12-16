@@ -27,6 +27,22 @@ namespace WGPU3DBench
         [DllImport("__Internal")]
         private static extern string w3d_unity_thermal_state();
 
+        // Startup clock shared with the Rust apps (BenchSignpost.mm, ProcessClock.swift).
+        [DllImport("__Internal")]
+        private static extern double w3d_unity_ms_since_process_start();
+
+        [DllImport("__Internal")]
+        private static extern IntPtr w3d_unity_first_present_event_func();
+
+        [DllImport("__Internal")]
+        private static extern double w3d_unity_first_present_ms();
+
+        // Must equal kW3DFirstPresentEvent in BenchSignpost.mm.
+        private const int FirstPresentEventId = 0x57334450;
+        // startup_clock.source values; the first is the Rust app's too (ProcessClock.firstPresentSource).
+        private const string FirstPresentClockSource = "process_start_to_first_present_submit_v1";
+        private const string EndOfFrameClockSource = "process_start_to_end_of_first_frame_v1";
+
         private string _scene = "S09";
         private string _density = "1x";
         private string _mode = "bench";
@@ -50,9 +66,16 @@ namespace WGPU3DBench
         private ulong _frameIndex;
         private double _peakFootprintMb;
         private string _initialThermal = "unknown";
+        // Milliseconds since process start at BenchRunner.Awake (the player and graphics are up) and
+        // after the scene was built; -1 if not measured.
+        private double _firstScriptMs = -1.0;
+        private double _sceneLoadMs = -1.0;
+
+        private static bool IsIOS => Application.platform == RuntimePlatform.IPhonePlayer;
 
         private void Awake()
         {
+            _firstScriptMs = IsIOS ? w3d_unity_ms_since_process_start() : -1.0;
             ParseArgs();
             QualitySettings.vSyncCount = 0;
             Application.targetFrameRate = _targetFps;
@@ -77,11 +100,46 @@ namespace WGPU3DBench
                     _loader.Build(_manifest, dir, _cam);
                 }
             }
+            _sceneLoadMs = IsIOS ? w3d_unity_ms_since_process_start() : -1.0;
 
             if (_mode == "startup")
             {
+                // The end of the first frame that rendered the loaded scene. The plugin event runs on
+                // the render thread after this frame's commands, right before its present: the same
+                // instant the Rust app records (the present call of frame 1), on the same clock
+                // (process start, BenchSignpost.mm).
                 yield return new WaitForEndOfFrame();
-                double firstPresentedMs = Time.realtimeSinceStartupAsDouble * 1000.0;
+                double playerClockMs = Time.realtimeSinceStartupAsDouble * 1000.0;
+                double endOfFrameMs = IsIOS ? w3d_unity_ms_since_process_start() : -1.0;
+                if (IsIOS)
+                {
+                    GL.IssuePluginEvent(w3d_unity_first_present_event_func(), FirstPresentEventId);
+                }
+                double firstPresentedMs = -1.0;
+                for (int i = 0; i < 30 && firstPresentedMs < 0.0 && IsIOS; i++)
+                {
+                    yield return null;
+                    firstPresentedMs = w3d_unity_first_present_ms();
+                }
+                string clockSource = FirstPresentClockSource;
+                string firstPresent = "render-thread plugin event after the first scene frame, before its present";
+                string status = "PASS";
+                var errors = new List<string>();
+                if (firstPresentedMs < 0.0)
+                {
+                    // No render-thread event: fall back to the main thread's end of frame, under
+                    // another clock source, which compare refuses to set against the Rust value.
+                    firstPresentedMs = endOfFrameMs;
+                    clockSource = EndOfFrameClockSource;
+                    firstPresent = "main-thread end of the first scene frame (render-thread event not received)";
+                    status = "PROVISIONAL";
+                    errors.Add("first-present render event not received; startup_first_presented_ms is the end of the first frame");
+                }
+                if (firstPresentedMs < 0.0)
+                {
+                    status = "FAIL";
+                    errors.Add("process start time unavailable (sysctl KERN_PROC_PID); startup not measured");
+                }
                 double tInput = Time.realtimeSinceStartupAsDouble;
                 if (_cam != null)
                 {
@@ -91,12 +149,22 @@ namespace WGPU3DBench
                 yield return new WaitForEndOfFrame();
                 double interactiveMs = (Time.realtimeSinceStartupAsDouble - tInput) * 1000.0;
                 double resident = Application.platform == RuntimePlatform.IPhonePlayer ? w3d_unity_phys_footprint_mb() : 0.0;
-                ExportDone("PASS", new Dictionary<string, object>
+                var startupMetrics = new Dictionary<string, object>
                 {
-                    { "startup_first_presented_ms", firstPresentedMs },
                     { "startup_interactive_response_ms", interactiveMs },
+                    { "startup_player_clock_first_frame_ms", playerClockMs },
                     { "phys_footprint_peak_mb", resident },
-                });
+                };
+                if (firstPresentedMs >= 0.0) startupMetrics["startup_first_presented_ms"] = firstPresentedMs;
+                if (_firstScriptMs >= 0.0) startupMetrics["startup_first_script_ms"] = _firstScriptMs;
+                if (_sceneLoadMs >= 0.0) startupMetrics["startup_scene_load_ms"] = _sceneLoadMs;
+                var startupClock = new Dictionary<string, string>
+                {
+                    { "source", clockSource },
+                    { "origin", "sysctl(KERN_PROC_PID).kp_proc.p_starttime, CLOCK_REALTIME" },
+                    { "first_present", firstPresent },
+                };
+                ExportDone(status, startupMetrics, startupClock, errors);
                 yield break;
             }
 
@@ -258,7 +326,24 @@ namespace WGPU3DBench
             _ => -1,
         };
 
+        private static string JsonString(string s)
+        {
+            var sb = new StringBuilder("\"");
+            foreach (char c in s ?? "")
+            {
+                if (c == '"' || c == '\\') sb.Append('\\').Append(c);
+                else if (c < ' ') sb.Append(' ');
+                else sb.Append(c);
+            }
+            return sb.Append('"').ToString();
+        }
+
         private void ExportDone(string status, Dictionary<string, object> metrics)
+        {
+            ExportDone(status, metrics, null, null);
+        }
+
+        private void ExportDone(string status, Dictionary<string, object> metrics, Dictionary<string, string> startupClock, List<string> errors)
         {
             string finalThermal = SampleThermal();
             string maxThermal = ThermalRank(finalThermal) >= ThermalRank(_initialThermal) ? finalThermal : _initialThermal;
@@ -276,15 +361,45 @@ namespace WGPU3DBench
             {
                 if (!first) sb.Append(',');
                 first = false;
-                sb.Append('"').Append(kv.Key).Append("\":").Append(Convert.ToString(kv.Value, CultureInfo.InvariantCulture));
+                sb.Append('"').Append(kv.Key).Append("\":").Append(JsonValue(kv.Value));
             }
-            sb.Append("}}");
+            sb.Append('}');
+            if (startupClock != null)
+            {
+                sb.Append(",\"startup_clock\":{");
+                bool firstClock = true;
+                foreach (var kv in startupClock)
+                {
+                    if (!firstClock) sb.Append(',');
+                    firstClock = false;
+                    sb.Append(JsonString(kv.Key)).Append(':').Append(JsonString(kv.Value));
+                }
+                sb.Append('}');
+            }
+            if (errors != null && errors.Count > 0)
+            {
+                sb.Append(",\"errors\":[");
+                for (int i = 0; i < errors.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append(JsonString(errors[i]));
+                }
+                sb.Append(']');
+            }
+            sb.Append('}');
             string json = sb.ToString();
             string dir = Path.Combine(Application.persistentDataPath, "bench-runs", _runId);
             Directory.CreateDirectory(dir);
             File.WriteAllText(Path.Combine(dir, "measurements.json"), json, Encoding.UTF8);
             Console.WriteLine("W3D-PHASE0-DONE " + json);
             Debug.Log("W3D-PHASE0-DONE " + json);
+        }
+
+        // Numbers in invariant culture, booleans as JSON booleans.
+        private static string JsonValue(object v)
+        {
+            if (v is bool b) return b ? "true" : "false";
+            return Convert.ToString(v, CultureInfo.InvariantCulture);
         }
 
         private void ParseArgs()

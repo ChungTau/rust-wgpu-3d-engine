@@ -20,7 +20,8 @@ if str(SCRIPTS_DIR / "environment") not in sys.path:
 if str(SCRIPTS_DIR / "build") not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR / "build"))
 
-from build_rust_ios import discover_available_device_udid, discover_team_id  # noqa: E402
+# app_fingerprint: the identity of one built app (also used for the Rust apps); re-exported here.
+from build_rust_ios import app_fingerprint, discover_available_device_udid, discover_team_id  # noqa: E402,F401
 from doctor import discover_unity  # noqa: E402
 
 BENCH_ROOT = Path(__file__).resolve().parents[2]
@@ -49,20 +50,25 @@ def stage_unity_assets(include_assets: bool = True) -> None:
         shutil.copytree(MANIFESTS_DIR, dest)
 
 
-def app_fingerprint(app_path: Path) -> str | None:
-    """SHA-256 over every file of a built .app (relative path and contents, in path order): the
-    identity of one Unity build. Runs record it (`build.build_id`) and the visual-equivalence gate
-    binds to it, so a gate made from another Unity build's screenshots is rejected."""
-    if not app_path.is_dir():
-        return None
-    h = hashlib.sha256()
-    for f in sorted(p for p in app_path.rglob("*") if p.is_file() and not p.is_symlink()):
-        h.update(str(f.relative_to(app_path)).encode("utf-8") + b"\0")
-        with f.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                h.update(chunk)
-        h.update(b"\0")
-    return h.hexdigest()
+def tracked_file_hashes(root: Path = UNITY_DIR, repo: Path = REPO_ROOT) -> dict[str, str]:
+    """SHA-256 of every git-tracked file under `root` (paths relative to the repository). The
+    Unity export must leave these as they were (`changed_tracked_files`)."""
+    proc = subprocess.run(["git", "ls-files", "-z", "--", str(root)], cwd=repo, capture_output=True, check=False)
+    if proc.returncode != 0:
+        return {}
+    out: dict[str, str] = {}
+    for rel in filter(None, proc.stdout.decode("utf-8").split("\0")):
+        path = repo / rel
+        if path.is_file():
+            out[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+        else:
+            out[rel] = "missing"
+    return out
+
+
+def changed_tracked_files(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    """Tracked files whose content the export changed (or removed)."""
+    return sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
 
 
 def _write_summary(payload: dict[str, Any]) -> None:
@@ -307,6 +313,9 @@ def main() -> int:
         return rc
 
     if not args.skip_unity_export:
+        # The export must not modify tracked files (it used to re-save both scenes with new
+        # fileIDs): checked across both exports, which fail the build if it does.
+        tracked_before = tracked_file_hashes()
         # 1. Export S00 minimal shell without StreamingAssets/Generated
         stage_unity_assets(include_assets=False)
         rc_shell = _run_unity_export(selected["path"], "WGPU3DBench.Editor.BenchmarkBuild.BuildShellS00", UNITY_SHELL_XCODE_OUT, BUILDS_DIR / "unity-shell-export.log")
@@ -325,6 +334,17 @@ def main() -> int:
         if rc_full != 0:
             _write_summary({"status": "FAIL", "stage": "unity_bench_export", "returncode": rc_full, "log_path": str(BUILDS_DIR / "unity-batch-export.log")})
             return rc_full
+        modified = changed_tracked_files(tracked_before, tracked_file_hashes())
+        if modified:
+            _write_summary(
+                {
+                    "status": "FAIL",
+                    "stage": "unity_export_modified_tracked_files",
+                    "modified_tracked_files": modified,
+                    "reason": "the Unity export changed tracked files; the built app may not match the committed project. Review them (git diff), commit or revert, and rebuild.",
+                }
+            )
+            return 4
 
     team_id = discover_team_id()
     device_udid = discover_available_device_udid()

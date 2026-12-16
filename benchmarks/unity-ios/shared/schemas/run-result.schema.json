@@ -392,13 +392,21 @@
           "description": "Unity: fingerprint of the built app, or \"unknown\"."
         },
         "app": {
-          "type": "string"
+          "type": "string",
+          "description": "Rust: WGPU3DBench or WGPU3DBenchShell; Unity: UnityBench or UnityBenchShell."
         },
         "renderer_variant": {
           "type": [
             "string",
             "null"
           ]
+        },
+        "app_fingerprint": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Rust: SHA-256 over the Release app that ran (build summary `builds[].app_fingerprint`); the visual-equivalence gate binds to it."
         }
       }
     },
@@ -450,6 +458,72 @@
         "type": "string"
       },
       "description": "Added in memory by the loader, never written: legacy fields it renamed."
+    },
+    "startup_clock": {
+      "type": "object",
+      "description": "Startup records (measurement_method app_startup): the clock the startup_* metrics were measured with. `source` names the interval; both engines' apps write process_start_to_first_present_submit_v1 for process start (sysctl KERN_PROC_PID p_starttime) to the submission of the first presented frame of the loaded scene. Records from before the common clock get source \"unknown\". compare --kind startup refuses records whose sources differ.",
+      "required": [
+        "source"
+      ],
+      "properties": {
+        "source": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "first_present": {
+          "type": "string",
+          "description": "The engine-specific hook that marks the first present."
+        },
+        "end": {
+          "type": "string",
+          "description": "End point of a shell (S00) startup."
+        }
+      }
+    },
+    "launch_attempts": {
+      "type": "array",
+      "description": "devicectl launches of this run (deploy_ios.launch_with_retry): a transient launch failure (CoreDeviceError 10002 caused by NSPOSIXErrorDomain 22) is retried with backoff, at most 4 attempts in all; any other failure is not retried.",
+      "items": {
+        "type": "object",
+        "required": [
+          "attempt",
+          "outcome"
+        ],
+        "properties": {
+          "attempt": {
+            "type": "integer"
+          },
+          "outcome": {
+            "enum": [
+              "launched",
+              "failed",
+              "transient_failure_retried",
+              "transient_failure_gave_up"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "devicectl's error chain, outermost first (\"domain code / domain code\")."
+          },
+          "returncode": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "backoff_s": {
+            "type": "number"
+          },
+          "started_utc": {
+            "type": "string"
+          }
+        }
+      }
     }
   }
 }

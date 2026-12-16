@@ -13,7 +13,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(SCRIPTS_DIR / "analysis") not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR / "analysis"))
 
-from compare import MEMORY_METRIC, load_runs  # noqa: E402
+from compare import MEMORY_METRIC, load_runs, startup_clock_source  # noqa: E402
 from image_compare import equivalence_file_name, gate_binding_problems, load_visual_gate  # noqa: E402
 from stats import relative_improvement, summarize_samples  # noqa: E402
 
@@ -108,6 +108,9 @@ def _startup_rows(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "scenario": scenario,
                 "density": density,
                 "trials": len(items),
+                # Which clock measured these trials (compare.startup_clock_source); only rows of
+                # one engine-independent source can be set against each other.
+                "clock_sources": sorted({startup_clock_source(x) for x in items}),
                 "shell_ready_ms": _summarize_metric(items, "startup_shell_ready_ms"),
                 "engine_init_ms": _summarize_metric(items, "startup_engine_init_ms"),
                 "scene_load_ms": _summarize_metric(items, "startup_scene_load_ms"),
@@ -343,8 +346,11 @@ def generate_report(out_root: Path = OUT_ROOT, allow_synthetic: bool = False) ->
             "Rust `B1` and later coalesce continuous-mode scene edits to the next display-link tick (CHANGELOG item B5), so `Interactive Nudge` includes that wait; "
             "do not compare it with `B0`.",
             "",
-            "| Engine | Scenario | Density | Trials | Shell Ready med/p95 (ms) | Engine Init med (ms) | Scene Load med (ms) | First Running med (ms) | First Presented med/p95 (ms) | Interactive Nudge med (ms) | Phys Footprint (MiB) |",
-            "|---|---|---|---:|---|---:|---:|---:|---|---:|---:|",
+            "Times are from the process start when the clock is `process_start_to_*` (both engines, METHODOLOGY.md section 4); rows with another or an `unknown` clock "
+            "(records from before the common clock) are not comparable across engines. `benchmark compare --kind startup` refuses records whose clocks differ.",
+            "",
+            "| Engine | Scenario | Density | Trials | Clock | Shell Ready med/p95 (ms) | Engine Init med (ms) | Scene Load med (ms) | First Running med (ms) | First Presented med/p95 (ms) | Interactive Nudge med (ms) | Phys Footprint (MiB) |",
+            "|---|---|---|---:|---|---|---:|---:|---:|---|---:|---:|",
         ]
     )
     startup_groups = [(f"Rust {active_baseline}", rust_startup_rows)]
@@ -356,7 +362,7 @@ def generate_report(out_root: Path = OUT_ROOT, allow_synthetic: bool = False) ->
             shell_s = f"{_fmt(sr['shell_ready_ms']['median'], digits=2)} / {_fmt(sr['shell_ready_ms']['p95'], digits=2)}"
             pres_s = f"{_fmt(sr['first_presented_ms']['median'], digits=2)} / {_fmt(sr['first_presented_ms']['p95'], digits=2)}"
             md.append(
-                f"| {eng_label} | {sr['scenario']} | {sr['density']} | {sr['trials']} | {shell_s} | "
+                f"| {eng_label} | {sr['scenario']} | {sr['density']} | {sr['trials']} | {', '.join(sr['clock_sources'])} | {shell_s} | "
                 f"{_fmt(sr['engine_init_ms']['median'], digits=2)} | {_fmt(sr['scene_load_ms']['median'], digits=2)} | "
                 f"{_fmt(sr['first_running_ms']['median'], digits=2)} | {pres_s} | "
                 f"{_fmt(sr['interactive_response_ms']['median'], digits=2)} | {_fmt(sr['phys_footprint_peak_mb']['median'], digits=2)} |"
@@ -422,6 +428,11 @@ def generate_report(out_root: Path = OUT_ROOT, allow_synthetic: bool = False) ->
                 f"  - bound to Rust `{str(rb.get('git_sha'))[:12]}` `{rb.get('xcframework_profile')}` (engine dirty: `{rb.get('engine_dirty')}`, "
                 f"XCFramework verified: `{rb.get('xcframework_verified')}`), Unity `{ub.get('engine_version')}` build `{str(ub.get('build_id'))[:12]}`, "
                 f"scene manifest `{str(b.get('scene_manifest_hash'))[:12]}`; runs of other builds or scenes are not covered"
+            )
+            cap = b.get("rust_capture") or {}
+            md.append(
+                f"  - Rust screenshots captured by `{cap.get('method', 'unknown')}` ({cap.get('configuration', 'unknown')}) app "
+                f"`{str(cap.get('app_fingerprint', 'unknown'))[:12]}`; gated Rust app `{str(rb.get('app_fingerprint', 'unknown'))[:12]}`"
             )
 
     if invalid_runs:
