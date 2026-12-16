@@ -5,8 +5,17 @@
 //! and the pixels must match exactly, across tiled lighting on and off, local shadows on and off,
 //! 0, 1, 4, 16 and 20 lights (more than the 16 a frame shades without tiling), Lambert and PBR
 //! surfaces, opaque and blended, with and without MSAA.
+//!
+//! The same pairing checks the shaders' per-fragment range test (`beyond_light_range`, which skips
+//! a light before any of its maths where the fragment is beyond its range): the shipped sources
+//! against the same sources with the test switched off, with ranges that reach none, part or all
+//! of the scene, also with the local lights a million times brighter and no other light, so that
+//! light far below one 8-bit step would show; and a deliberately broken test (a range shrunk by
+//! 20%) must differ.
 
 mod common;
+
+use std::ops::Range;
 
 use common::*;
 use engine_render::prelude::*;
@@ -34,6 +43,37 @@ fn general_loop_only(source: &str) -> String {
         "the shader no longer has the plain-loop condition this test patches"
     );
     source.replace(PLAIN_CONDITION, "return false;")
+}
+
+/// The range test of both shaders and the range it tests against.
+const RANGE_TEST: &str =
+    "return min(dot(to_light, to_light) - reach * reach, light.position_range.w) > 0.0;";
+const RANGE_REACH: &str = "let reach = light.position_range.w * 1.001;";
+
+/// `source` with `from` (which must occur once) replaced by `to`.
+fn patched(source: &str, from: &str, to: &str) -> String {
+    assert_eq!(
+        source.matches(from).count(),
+        1,
+        "the shader no longer has the line this test patches: {from}"
+    );
+    source.replace(from, to)
+}
+
+/// `source` without the range test: every light is shaded at every
+/// fragment, as before the test existed.
+fn unculled(source: &str) -> String {
+    patched(source, RANGE_TEST, "return false;")
+}
+
+/// `source` with a broken range test that skips lights within the last 20%
+/// of their range, where they still shine.
+fn culled_too_early(source: &str) -> String {
+    patched(
+        source,
+        RANGE_REACH,
+        "let reach = light.position_range.w * 0.8;",
+    )
 }
 
 fn settings(sample_count: u32, tiled_lighting: bool) -> RenderSettings {
@@ -148,14 +188,30 @@ fn scene(engine: &mut Engine, sources: Option<(&str, &str)>) {
     }
 }
 
+/// How far the ranged lights of [`ranged_light`] reach.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ranges {
+    /// 0.2: no ranged light reaches a surface under test.
+    None,
+    /// 2.5 to 6: each light reaches part of the scene.
+    Partial,
+    /// 50: every light reaches the whole scene.
+    All,
+}
+
 /// Light `i` of the 20: a bright point light above the casters, then
-/// points and spots around the centre at several heights, ranges and
-/// colours, one unbounded. With `shadows`, the first three cast shadows
-/// (6 + 1 + 6 layers).
-fn light(i: usize, shadows: bool) -> LocalLight {
+/// points and spots around the centre at several heights, ranges (set by
+/// `ranges`) and colours, one unbounded. With `shadows`, the first three
+/// cast shadows (6 + 1 + 6 layers).
+fn ranged_light(i: usize, shadows: bool, ranges: Ranges) -> LocalLight {
+    let range = |partial: f32| match ranges {
+        Ranges::None => 0.2,
+        Ranges::Partial => partial,
+        Ranges::All => 50.0,
+    };
     if i == 0 {
         return LocalLight::point(Vec3::new(0.0, 2.5, 0.5), Color::WHITE, 4.0)
-            .with_range(6.0)
+            .with_range(range(6.0))
             .with_shadows(shadows);
     }
     let angle = i as f32 * 2.4;
@@ -186,19 +242,32 @@ fn light(i: usize, shadows: bool) -> LocalLight {
     let light = if i == 7 {
         light
     } else {
-        light.with_range(2.5 + (i % 4) as f32)
+        light.with_range(range(2.5 + (i % 4) as f32))
     };
     light.with_shadows(shadows && i < 3)
 }
 
 fn set_lights(engine: &mut Engine, count: usize, shadows: bool) {
+    set_ranged_lights(engine, 0..count, shadows, Ranges::Partial, 1.0);
+}
+
+/// Lights `lights` of [`ranged_light`], their intensities times `boost`.
+fn set_ranged_lights(
+    engine: &mut Engine,
+    lights: Range<usize>,
+    shadows: bool,
+    ranges: Ranges,
+    boost: f32,
+) {
     let scene = engine.scene_mut();
     let handles: Vec<_> = scene.lights().map(|(h, _)| h).collect();
     for handle in handles {
         scene.remove_light(handle).expect("remove");
     }
-    for i in 0..count {
-        scene.add_light(light(i, shadows));
+    for i in lights {
+        let mut light = ranged_light(i, shadows, ranges);
+        light.intensity *= boost;
+        scene.add_light(light);
     }
 }
 
@@ -338,4 +407,129 @@ fn builtin_shaders_draw_the_shipped_sources() {
         let n = differing(&a, &b);
         assert_eq!(n, 0, "shadows={shadows}: {n} pixels differ");
     }
+}
+
+/// Light counts of the range test: one, a few, the most a frame shades
+/// without tiled lighting, and more.
+const RANGE_COUNTS: [usize; 4] = [1, 4, 16, 20];
+
+/// The local light's intensity factor of an `amplified` frame, which has
+/// one local light and no ambient or directional light: where the light
+/// is not saturated, near the end of its range, light down to ~1e-10 of
+/// its usual intensity changes the 8-bit output (one step near black is
+/// ~1.5e-4 linear).
+const AMPLIFIED: f32 = 1e6;
+
+/// Sets the ambient and directional light: none when `amplified`,
+/// otherwise as [`scene`] does.
+fn set_amplified(engine: &mut Engine, amplified: bool) {
+    let scene = engine.scene_mut();
+    let (ambient, directional) = if amplified { (0.0, 0.0) } else { (0.05, 0.2) };
+    scene.set_ambient(engine_core::AmbientLight::new(Color::WHITE, ambient));
+    scene.set_directional(engine_core::DirectionalLight::new(
+        Vec3::new(-0.3, -1.0, -0.2),
+        Color::WHITE,
+        directional,
+    ));
+}
+
+/// The per-fragment range test changes no pixel: the shipped sources
+/// (range test on, plain or general loop as the frame allows) draw the same
+/// as the sources without it, for ranges reaching none, part or all of the
+/// scene, 1 to 20 lights (points, spots, one unbounded), MSAA 1 and 4,
+/// tiled lighting on and off, local shadows on and off, Lambert and PBR;
+/// and amplified, each of the 20 lights alone, a million times brighter,
+/// so that what it adds just inside its range shows. A range test that
+/// skips lights too early fails the same comparison on both the Lambert
+/// and the PBR half, in every loop.
+#[test]
+fn light_range_test_changes_no_pixel() {
+    let Some(mut shipped) = engine_with(SIZE.0, SIZE.1, settings(1, false)) else {
+        return;
+    };
+    let Some(mut reference) = engine_with(SIZE.0, SIZE.1, settings(1, false)) else {
+        return;
+    };
+    let Some(mut broken) = engine_with(SIZE.0, SIZE.1, settings(1, false)) else {
+        return;
+    };
+    scene(&mut shipped, Some((STANDARD_WGSL, PBR_WGSL)));
+    let (standard, pbr) = (unculled(STANDARD_WGSL), unculled(PBR_WGSL));
+    scene(&mut reference, Some((&standard, &pbr)));
+    let (standard, pbr) = (culled_too_early(STANDARD_WGSL), culled_too_early(PBR_WGSL));
+    scene(&mut broken, Some((&standard, &pbr)));
+    let cases = [
+        (Ranges::None, false),
+        (Ranges::Partial, false),
+        (Ranges::All, false),
+        (Ranges::Partial, true),
+    ];
+    let mut amplified_edges = 0;
+    for samples in [1, 4] {
+        for tiled in [false, true] {
+            for shadows in [false, true] {
+                for (ranges, amplified) in cases {
+                    for engine in [&mut shipped, &mut reference, &mut broken] {
+                        engine.renderer_mut().set_settings(settings(samples, tiled));
+                        set_amplified(engine, amplified);
+                    }
+                    let (boost, light_sets): (f32, Vec<Range<usize>>) = if amplified {
+                        (AMPLIFIED, (0..20).map(|i| i..i + 1).collect())
+                    } else {
+                        (1.0, RANGE_COUNTS.iter().map(|&n| 0..n).collect())
+                    };
+                    for lights in light_sets {
+                        let what = format!(
+                            "{samples}x tiled={tiled} shadows={shadows} {ranges:?} \
+                             amplified={amplified} lights={lights:?}"
+                        );
+                        set_ranged_lights(&mut shipped, lights.clone(), shadows, ranges, boost);
+                        set_ranged_lights(&mut reference, lights.clone(), shadows, ranges, boost);
+                        let (stats, image) = frame(&mut shipped);
+                        let (reference_stats, unculled) = frame(&mut reference);
+                        assert_eq!(stats.sample_count, samples, "{what}");
+                        assert_eq!(stats.light_tiles > 0, tiled, "{what}");
+                        assert_eq!(
+                            (stats.local_lights, stats.local_shadow_layers),
+                            (
+                                reference_stats.local_lights,
+                                reference_stats.local_shadow_layers
+                            ),
+                            "{what}"
+                        );
+                        let n = differing(&image, &unculled);
+                        if n > 0 {
+                            let name = what.replace([' ', '='], "-");
+                            save_png(&format!("light-range-{name}-shipped"), &image);
+                            save_png(&format!("light-range-{name}-unculled"), &unculled);
+                        }
+                        assert_eq!(n, 0, "{what}: {n} pixels differ without the range test");
+                        if amplified {
+                            // Its range ends in view: surfaces both lit to
+                            // white and black (beyond the range).
+                            let black = count(&image, |p| p[..3] == [0, 0, 0]);
+                            let white = count(&image, |p| p[..3] == [255, 255, 255]);
+                            if black > 0 && white > 0 {
+                                amplified_edges += 1;
+                            }
+                        }
+                        // The comparison sees a range test that is wrong
+                        // (and that the test is in the loop the frame runs,
+                        // in both shaders).
+                        if ranges == Ranges::Partial && !amplified && lights == (0..4) {
+                            set_ranged_lights(&mut broken, lights, shadows, ranges, boost);
+                            let (_, wrong) = frame(&mut broken);
+                            let (left, right) = differing_halves(&wrong, &unculled);
+                            assert!(
+                                left > 10 && right > 10,
+                                "{what}: a broken range test changes only {left} / {right} pixels"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Most amplified lights end in view.
+    assert!(amplified_edges > 8 * 10, "{amplified_edges} of 160");
 }
