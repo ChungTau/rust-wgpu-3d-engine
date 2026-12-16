@@ -1,0 +1,391 @@
+{
+  "scene_id": "S09",
+  "camera_path": {
+    "far": 400.0,
+    "fov_y_deg": 50.0,
+    "keyframes": [
+      {
+        "eye": [
+          0.0,
+          3.2,
+          42.0
+        ],
+        "t": 0.0,
+        "target": [
+          0.0,
+          4.0,
+          0.0
+        ],
+        "up": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      },
+      {
+        "eye": [
+          0.0,
+          2.8,
+          12.0
+        ],
+        "t": 12.0,
+        "target": [
+          0.0,
+          3.0,
+          -18.0
+        ],
+        "up": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      },
+      {
+        "eye": [
+          8.5,
+          2.6,
+          4.5
+        ],
+        "t": 22.0,
+        "target": [
+          -14.0,
+          5.0,
+          -14.0
+        ],
+        "up": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      },
+      {
+        "eye": [
+          24.0,
+          26.0,
+          32.0
+        ],
+        "t": 34.0,
+        "target": [
+          0.0,
+          4.0,
+          0.0
+        ],
+        "up": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      },
+      {
+        "eye": [
+          -20.0,
+          18.0,
+          -28.0
+        ],
+        "t": 46.0,
+        "target": [
+          0.0,
+          3.0,
+          0.0
+        ],
+        "up": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      },
+      {
+        "eye": [
+          3.5,
+          2.5,
+          9.5
+        ],
+        "t": 50.0,
+        "target": [
+          0.0,
+          2.2,
+          0.0
+        ],
+        "up": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      },
+      {
+        "eye": [
+          3.5,
+          2.5,
+          9.5
+        ],
+        "t": 60.0,
+        "target": [
+          0.0,
+          2.2,
+          0.0
+        ],
+        "up": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      }
+    ],
+    "loop_duration_s": 60.0,
+    "near": 0.1
+  },
+  "checkpoints": [
+    {
+      "eye": [
+        0.0,
+        3.2,
+        42.0
+      ],
+      "id": "CP01",
+      "label": "avenue_entry",
+      "region_focus": "central_avenue",
+      "t": 0.0,
+      "target": [
+        0.0,
+        4.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "eye": [
+        0.0,
+        3.0,
+        24.0
+      ],
+      "id": "CP02",
+      "label": "avenue_mid",
+      "region_focus": "plaza_glass",
+      "t": 6.0,
+      "target": [
+        0.0,
+        3.5,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "eye": [
+        2.2,
+        2.1,
+        8.5
+      ],
+      "id": "CP03",
+      "label": "plaza_close_glass",
+      "region_focus": "glass_and_monument",
+      "t": 10.0,
+      "target": [
+        0.0,
+        2.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "eye": [
+        4.0,
+        6.0,
+        14.0
+      ],
+      "id": "CP04",
+      "label": "facade_detail_a",
+      "region_focus": "window_facade",
+      "t": 14.0,
+      "target": [
+        15.0,
+        8.0,
+        15.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "eye": [
+        -4.0,
+        7.0,
+        -10.0
+      ],
+      "id": "CP05",
+      "label": "facade_detail_b",
+      "region_focus": "window_facade",
+      "t": 18.0,
+      "target": [
+        -15.0,
+        9.0,
+        -15.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "eye": [
+        8.5,
+        2.6,
+        4.5
+      ],
+      "id": "CP06",
+      "label": "alley_occluded",
+      "region_focus": "occluding_buildings",
+      "t": 22.0,
+      "target": [
+        -14.0,
+        5.0,
+        -14.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "eye": [
+        -2.0,
+        2.3,
+        18.0
+      ],
+      "id": "CP07",
+      "label": "street_trees_lod_near",
+      "region_focus": "trees_and_lamps",
+      "t": 26.0,
+      "target": [
+        -6.5,
+        2.2,
+        8.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "eye": [
+        -2.0,
+        2.3,
+        45.0
+      ],
+      "id": "CP08",
+      "label": "street_trees_lod_far",
+      "region_focus": "lod_transition",
+      "t": 30.0,
+      "target": [
+        -6.5,
+        2.2,
+        8.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "eye": [
+        24.0,
+        26.0,
+        32.0
+      ],
+      "id": "CP09",
+      "label": "elevated_se",
+      "region_focus": "skyline_se",
+      "t": 34.0,
+      "target": [
+        0.0,
+        4.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "eye": [
+        -20.0,
+        18.0,
+        -28.0
+      ],
+      "id": "CP10",
+      "label": "elevated_nw",
+      "region_focus": "skyline_nw",
+      "t": 44.0,
+      "target": [
+        0.0,
+        3.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "eye": [
+        0.1,
+        62.0,
+        18.0
+      ],
+      "id": "CP11",
+      "label": "top_overview",
+      "region_focus": "full_grid",
+      "t": 48.0,
+      "target": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "eye": [
+        3.5,
+        2.5,
+        9.5
+      ],
+      "id": "CP12",
+      "label": "stationary_inspection",
+      "region_focus": "plaza_inspection",
+      "t": 55.0,
+      "target": [
+        0.0,
+        2.2,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ]
+    }
+  ]
+}

@@ -1,0 +1,455 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wgpu3d.local/schemas/run-result.schema.json",
+  "title": "Unity-iOS Phase 0 Benchmark Run Result",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_id",
+    "baseline_id",
+    "engine",
+    "engine_version",
+    "build_configuration",
+    "suite_version",
+    "scenario",
+    "scene_density",
+    "scene_manifest_hash",
+    "asset_hashes",
+    "device",
+    "os_version",
+    "render_settings",
+    "workload_duration_s",
+    "measurement_method",
+    "thermal_state",
+    "status",
+    "affected_findings",
+    "metrics",
+    "errors",
+    "evidence_paths"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "enum": [
+        "1.0.0",
+        "1.1.0"
+      ],
+      "description": "1.1.0 adds build, trial, render_features and the phys_footprint memory metrics. 1.0.0 records' metrics.peak_resident_mb is read as phys_footprint_peak_mb for Unity and peak_rss_mb for Rust (compare.migrate_legacy_record)."
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "baseline_id": {
+      "type": "string",
+      "enum": [
+        "B0",
+        "B1",
+        "U0",
+        "SYNTHETIC"
+      ]
+    },
+    "engine": {
+      "type": "string",
+      "enum": [
+        "rust",
+        "unity"
+      ]
+    },
+    "engine_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "build_configuration": {
+      "type": "string",
+      "minLength": 1
+    },
+    "suite_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scenario": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scene_density": {
+      "type": "string"
+    },
+    "scene_manifest_hash": {
+      "type": "string"
+    },
+    "asset_hashes": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "device": {
+      "type": "object",
+      "required": [
+        "model",
+        "product_type",
+        "reality"
+      ],
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "product_type": {
+          "type": "string",
+          "description": "From devicectl; \"unknown\" makes the run INVALID."
+        },
+        "soc": {
+          "type": "string",
+          "description": "\"unknown\" unless measured; never assumed."
+        },
+        "gpu_family": {
+          "type": "string",
+          "description": "Highest MTLGPUFamily.appleN the app's device supports, or \"unknown\"."
+        },
+        "reality": {
+          "type": "string",
+          "enum": [
+            "physical",
+            "simulated",
+            "unavailable"
+          ]
+        },
+        "gpu_name": {
+          "type": "string",
+          "description": "MTLDevice.name as the app reports it, or \"unknown\"."
+        }
+      }
+    },
+    "os_version": {
+      "type": "string"
+    },
+    "render_settings": {
+      "type": "object",
+      "required": [
+        "target_fps",
+        "msaa",
+        "render_scale",
+        "dynamic_resolution",
+        "color_space"
+      ],
+      "properties": {
+        "width_px": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "height_px": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "target_fps": {
+          "type": "integer"
+        },
+        "msaa": {
+          "type": "integer"
+        },
+        "render_scale": {
+          "type": "number"
+        },
+        "dynamic_resolution": {
+          "type": "boolean"
+        },
+        "color_space": {
+          "type": "string"
+        },
+        "render_mode": {
+          "type": "string"
+        }
+      }
+    },
+    "workload_duration_s": {
+      "type": "number",
+      "minimum": 0
+    },
+    "measurement_method": {
+      "type": "string",
+      "minLength": 1
+    },
+    "thermal_state": {
+      "type": "object",
+      "required": [
+        "initial",
+        "final",
+        "max_observed"
+      ],
+      "properties": {
+        "initial": {
+          "type": "string",
+          "enum": [
+            "nominal",
+            "fair",
+            "serious",
+            "critical",
+            "unknown"
+          ]
+        },
+        "final": {
+          "type": "string",
+          "enum": [
+            "nominal",
+            "fair",
+            "serious",
+            "critical",
+            "unknown"
+          ]
+        },
+        "max_observed": {
+          "type": "string",
+          "enum": [
+            "nominal",
+            "fair",
+            "serious",
+            "critical",
+            "unknown"
+          ]
+        }
+      }
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "PASS",
+        "FAIL",
+        "SKIPPED",
+        "BLOCKED",
+        "INVALID",
+        "PROVISIONAL",
+        "NOT_MEASURED"
+      ]
+    },
+    "affected_findings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "description": "Measured values only; unavailable metrics must be null or omitted, never 0.",
+      "properties": {
+        "phys_footprint_peak_mb": {
+          "type": "number",
+          "description": "task_vm_info.phys_footprint, MiB (2^20 bytes): the maximum of the samples taken in the mode's window (bench: every display-link tick of the timed window plus one at its end; startup, idle, checkpoints, shell: one sample at the end). Both engines. The compared memory metric."
+        },
+        "phys_footprint_samples": {
+          "type": "integer",
+          "description": "Number of phys_footprint samples behind phys_footprint_peak_mb (Rust apps)."
+        },
+        "peak_rss_mb": {
+          "type": "number",
+          "description": "getrusage().ru_maxrss, MiB: peak resident set size since launch. Rust apps only; secondary, never compared."
+        },
+        "frame_interval_p50_ms": {
+          "type": "number",
+          "description": "Display-link tick interval (CADisplayLink timestamps on Rust, Update deltas on Unity), not compositor presentation time."
+        },
+        "cpu_process_time_per_frame_ms": {
+          "type": "number",
+          "description": "Time Profiler runs: summed sample weight of every thread of the app's process inside the bench-window, divided by the app's presented_frames."
+        },
+        "cpu_render_thread_time_per_frame_ms": {
+          "type": "number",
+          "description": "Time Profiler runs: the part of cpu_process_time_per_frame_ms on the engine's render thread (w3d-render / UnityGfxDeviceWorker). Informational, not compared."
+        },
+        "frames_dropped_delta": {
+          "type": "integer",
+          "description": "Rust: HostDiagnostics.framesDropped during the timed window; > 0 makes the run PROVISIONAL."
+        }
+      }
+    },
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "evidence_paths": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Measurements that could not be taken, e.g. Time Profiler CPU time not measured (the metric is then null)."
+    },
+    "trial": {
+      "type": "object",
+      "description": "Explicit pairing of a Rust and a Unity trial (benchmark run-pairs / run --pair-id). compare pairs runs by pair_id only.",
+      "required": [
+        "pair_id",
+        "order"
+      ],
+      "properties": {
+        "pair_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "order": {
+          "type": "string",
+          "enum": [
+            "AB",
+            "BA"
+          ],
+          "description": "AB: Rust ran first."
+        },
+        "position": {
+          "type": "integer",
+          "enum": [
+            1,
+            2
+          ]
+        }
+      }
+    },
+    "build": {
+      "type": "object",
+      "description": "Rust apps: provenance from out/unity-ios-phase0/builds/rust-build-summary.json at build time (deploy_ios.rust_build_info). Unity apps: build_id (app fingerprint) and build time from unity-build-summary.json (deploy_ios.unity_build_info). The visual-equivalence gate binds to these.",
+      "properties": {
+        "git_sha": {
+          "type": "string",
+          "description": "Full SHA of HEAD."
+        },
+        "git_dirty": {
+          "type": "boolean",
+          "description": "An engine input (build_rust_ios.is_engine_input) was modified or untracked when built."
+        },
+        "dirty_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "suite_dirty": {
+          "type": "boolean"
+        },
+        "baseline_registered": {
+          "type": "boolean",
+          "description": "HEAD is the baseline's SHA in shared/manifests/suite-spec.json rust_baselines; if false, baseline_sha is the registered commit whose engine inputs HEAD's equal."
+        },
+        "xcframework_profile": {
+          "type": "string",
+          "description": "Cargo profile build-xcframework.sh built with (dist-naga-z for --release on main)."
+        },
+        "xcframework_profile_source": {
+          "type": "string"
+        },
+        "lto_check": {
+          "type": "object"
+        },
+        "built_utc": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "baseline_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "xcframework_provenance": {
+          "type": "string",
+          "enum": [
+            "built",
+            "stamp-verified",
+            "unverified",
+            "unrecorded"
+          ],
+          "description": "built: with the apps; stamp-verified: reused, tied to the SHA by its stamp; unverified: reused, not tied (PROVISIONAL)."
+        },
+        "xcframework_built_from_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provisional": {
+          "type": "boolean",
+          "description": "Build provenance incomplete; compare caps the comparison at PROVISIONAL."
+        },
+        "provisional_reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "build_id": {
+          "type": "string",
+          "description": "Unity: fingerprint of the built app, or \"unknown\"."
+        },
+        "app": {
+          "type": "string"
+        },
+        "renderer_variant": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "render_features": {
+      "type": "object",
+      "description": "Rust apps: requested versus effective render features (Engine.effectiveRenderFeatures) after the first frame. A requested feature that is not in effect, or lowered MSAA, fails the run.",
+      "properties": {
+        "requested": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "effective": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "pending": {
+          "type": "boolean"
+        },
+        "requested_sample_count": {
+          "type": "integer"
+        },
+        "sample_count": {
+          "type": "integer"
+        },
+        "ambient_occlusion": {
+          "type": "string"
+        },
+        "library_capabilities": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "migrations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Added in memory by the loader, never written: legacy fields it renamed."
+    }
+  }
+}

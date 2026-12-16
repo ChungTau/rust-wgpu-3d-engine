@@ -1,0 +1,299 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wgpu3d.local/schemas/scene-manifest.schema.json",
+  "title": "Unity-iOS Phase 0 Shared Scene Manifest",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "scene_id",
+    "scene_version",
+    "seed",
+    "coordinate_system",
+    "render_config",
+    "lighting",
+    "materials",
+    "textures",
+    "meshes",
+    "nodes",
+    "instances",
+    "camera_path",
+    "checkpoints",
+    "lod_config",
+    "visibility_expectations",
+    "asset_hashes"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0.0" },
+    "scene_id": {
+      "type": "string",
+      "pattern": "^S(0[0-9]|10)$"
+    },
+    "scene_version": { "type": "string" },
+    "density_label": { "type": "string" },
+    "seed": { "type": "integer", "minimum": 0 },
+    "coordinate_system": {
+      "type": "object",
+      "required": ["handedness", "up", "forward", "depth_range", "winding", "uv_origin", "color_space"],
+      "properties": {
+        "handedness": { "type": "string", "const": "right" },
+        "up": { "type": "string", "const": "+Y" },
+        "forward": { "type": "string", "const": "-Z" },
+        "depth_range": { "type": "string", "const": "0..1" },
+        "winding": { "type": "string", "const": "CCW" },
+        "uv_origin": { "type": "string", "const": "top_left" },
+        "color_space": { "type": "string", "const": "linear" }
+      }
+    },
+    "render_config": {
+      "type": "object",
+      "required": [
+        "initialize_renderer",
+        "orientation",
+        "render_scale",
+        "msaa",
+        "color_space",
+        "hdr",
+        "dynamic_resolution",
+        "depth_precision",
+        "target_fps",
+        "clear_color",
+        "duration_s"
+      ],
+      "properties": {
+        "initialize_renderer": { "type": "boolean" },
+        "orientation": { "type": "string", "enum": ["portrait", "landscape"] },
+        "reference_width_px": { "type": "integer", "minimum": 1 },
+        "reference_height_px": { "type": "integer", "minimum": 1 },
+        "render_scale": { "type": "number", "const": 1.0 },
+        "msaa": { "type": "integer", "enum": [1, 2, 4, 8] },
+        "color_space": { "type": "string", "enum": ["srgb_target_linear_math"] },
+        "hdr": { "type": "boolean" },
+        "dynamic_resolution": { "type": "boolean", "const": false },
+        "depth_precision": { "type": "string", "enum": ["depth32_or_24_unorm", "none"] },
+        "target_fps": { "type": "integer", "enum": [60, 120] },
+        "clear_color": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "duration_s": { "type": "number", "minimum": 0 },
+        "depth_prepass": { "type": "boolean" },
+        "occlusion_culling": { "type": "boolean" },
+        "tiled_lighting": { "type": "boolean" },
+        "order_independent_transparency": { "type": "boolean" }
+      }
+    },
+    "lighting": {
+      "type": "object",
+      "required": ["directional", "ambient", "local_lights"],
+      "properties": {
+        "directional": {
+          "type": "object",
+          "required": ["direction", "color", "intensity"],
+          "properties": {
+            "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            "color": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            "intensity": { "type": "number", "minimum": 0 }
+          }
+        },
+        "ambient": {
+          "type": "object",
+          "required": ["color", "intensity"],
+          "properties": {
+            "color": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            "intensity": { "type": "number", "minimum": 0 }
+          }
+        },
+        "local_lights": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "kind", "position", "color", "intensity", "range"],
+            "properties": {
+              "id": { "type": "string" },
+              "kind": { "type": "string", "enum": ["point", "spot"] },
+              "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+              "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+              "color": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+              "intensity": { "type": "number", "minimum": 0 },
+              "range": { "type": "number", "exclusiveMinimum": 0 },
+              "inner_angle_rad": { "type": "number", "minimum": 0 },
+              "outer_angle_rad": { "type": "number", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "textures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "width", "height", "srgb", "mipmaps", "filter", "address_mode", "binary_file", "sha256"],
+        "properties": {
+          "id": { "type": "string" },
+          "width": { "type": "integer", "minimum": 1 },
+          "height": { "type": "integer", "minimum": 1 },
+          "srgb": { "type": "boolean" },
+          "mipmaps": { "type": "boolean" },
+          "filter": { "type": "string", "enum": ["linear", "nearest"] },
+          "address_mode": { "type": "string", "enum": ["repeat", "clamp", "mirror"] },
+          "binary_file": { "type": "string" },
+          "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+        }
+      }
+    },
+    "materials": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "shader_model", "base_color", "blend", "cull", "depth_test", "depth_write"],
+        "properties": {
+          "id": { "type": "string" },
+          "shader_model": { "type": "string", "enum": ["unlit", "lambert", "pbr"] },
+          "base_color": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+          "texture_id": { "type": ["string", "null"] },
+          "blend": { "type": "string", "enum": ["opaque", "alpha", "premultiplied", "additive"] },
+          "cull": { "type": "string", "enum": ["back", "none", "front"] },
+          "depth_test": { "type": "boolean" },
+          "depth_write": { "type": "boolean" }
+        }
+      }
+    },
+    "meshes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "vertex_count", "index_count", "triangle_count", "usage", "binary_file", "sha256"],
+        "properties": {
+          "id": { "type": "string" },
+          "vertex_count": { "type": "integer", "minimum": 0 },
+          "index_count": { "type": "integer", "minimum": 0 },
+          "triangle_count": { "type": "integer", "minimum": 0 },
+          "usage": { "type": "string", "enum": ["static", "dynamic"] },
+          "bounds_min": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "bounds_max": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "binary_file": { "type": "string" },
+          "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+        }
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "mesh_id", "material_id", "transform_cols", "tint", "visible"],
+        "properties": {
+          "id": { "type": "string" },
+          "mesh_id": { "type": "string" },
+          "material_id": { "type": "string" },
+          "transform_cols": { "type": "array", "items": { "type": "number" }, "minItems": 16, "maxItems": 16 },
+          "tint": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+          "visible": { "type": "boolean" },
+          "instance_group_id": { "type": ["string", "null"] },
+          "lod_group_id": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "instances": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "count", "dynamic", "binary_file", "sha256"],
+        "properties": {
+          "id": { "type": "string" },
+          "count": { "type": "integer", "minimum": 1 },
+          "dynamic": { "type": "boolean" },
+          "update_fraction": { "type": "number", "minimum": 0, "maximum": 1 },
+          "binary_file": { "type": "string" },
+          "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+        }
+      }
+    },
+    "camera_path": {
+      "type": "object",
+      "required": ["fov_y_deg", "near", "far", "loop_duration_s", "keyframes"],
+      "properties": {
+        "fov_y_deg": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 180 },
+        "near": { "type": "number", "exclusiveMinimum": 0 },
+        "far": { "type": "number", "exclusiveMinimum": 0 },
+        "loop_duration_s": { "type": "number", "minimum": 0 },
+        "keyframes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["t", "eye", "target", "up"],
+            "properties": {
+              "t": { "type": "number", "minimum": 0 },
+              "eye": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+              "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+              "up": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+            }
+          }
+        }
+      }
+    },
+    "checkpoints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "label", "t", "eye", "target", "up"],
+        "properties": {
+          "id": { "type": "string" },
+          "label": { "type": "string" },
+          "t": { "type": "number", "minimum": 0 },
+          "eye": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "up": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "region_focus": { "type": "string" }
+        }
+      }
+    },
+    "lod_config": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "hysteresis", "cull_distance", "levels"],
+        "properties": {
+          "id": { "type": "string" },
+          "hysteresis": { "type": "number", "minimum": 0, "maximum": 0.5 },
+          "cull_distance": { "type": ["number", "null"] },
+          "levels": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["mesh_id", "distance"],
+              "properties": {
+                "mesh_id": { "type": "string" },
+                "distance": { "type": "number", "exclusiveMinimum": 0 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "visibility_expectations": {
+      "type": "object",
+      "required": ["total_nodes", "total_instances", "total_triangles", "expected_non_bg_min_ratio"],
+      "properties": {
+        "total_nodes": { "type": "integer", "minimum": 0 },
+        "total_instances": { "type": "integer", "minimum": 0 },
+        "total_triangles": { "type": "integer", "minimum": 0 },
+        "expected_non_bg_min_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "notes": { "type": "string" }
+      }
+    },
+    "asset_hashes": {
+      "type": "object",
+      "required": ["manifest_content_sha256", "payloads"],
+      "properties": {
+        "manifest_content_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "payloads": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+        }
+      }
+    }
+  }
+}

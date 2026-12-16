@@ -1,0 +1,100 @@
+import QuartzCore
+import SwiftUI
+import WGPU3DEngine
+
+private let benchProcessStartUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+
+struct BenchLaunchOptions: Sendable {
+    var scene: String = "S09"
+    var density: String = "1x"
+    var mode: String = "bench"
+    var targetFPS: Int = 60
+    var msaaOverride: Int?
+    var warmupSeconds: Double = 2.0
+    var settleSeconds: Double = 1.0
+    var measureSeconds: Double = 6.0
+    var checkpointDwellSeconds: Double = 2.0
+    var multiEngineIdle: Bool = false
+    var runId: String = "local-\(Int(Date().timeIntervalSince1970))"
+
+    static var current: BenchLaunchOptions {
+        let args = ProcessInfo.processInfo.arguments
+        func value(_ flag: String) -> String? {
+            guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
+            return args[i + 1]
+        }
+        var opts = BenchLaunchOptions()
+        if let s = value("--scene") { opts.scene = s }
+        if let d = value("--density") { opts.density = d }
+        if let m = value("--mode") { opts.mode = m }
+        if let fps = value("--target-fps").flatMap(Int.init) { opts.targetFPS = fps }
+        if let msaa = value("--msaa").flatMap(Int.init) { opts.msaaOverride = msaa }
+        if let w = value("--warmup").flatMap(Double.init) { opts.warmupSeconds = w }
+        if let st = value("--settle").flatMap(Double.init) { opts.settleSeconds = st }
+        if let ms = value("--measure").flatMap(Double.init) { opts.measureSeconds = ms }
+        if let cd = value("--checkpoint-dwell").flatMap(Double.init) { opts.checkpointDwellSeconds = cd }
+        if let id = value("--run-id") { opts.runId = id }
+        opts.multiEngineIdle = args.contains("--multi-engine-idle")
+        return opts
+    }
+}
+
+@main
+struct WGPU3DBenchApp: App {
+    @StateObject private var runner = BenchRunner(
+        options: .current,
+        processStartUptimeNs: benchProcessStartUptimeNs
+    )
+
+    var body: some Scene {
+        WindowGroup {
+            BenchRootView(runner: runner)
+        }
+    }
+}
+
+private struct BenchRootView: View {
+    @ObservedObject var runner: BenchRunner
+
+    private var frameRateRange: CAFrameRateRange {
+        let fps = Float(runner.options.targetFPS)
+        return CAFrameRateRange(minimum: fps, maximum: fps, preferred: fps)
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let engine = runner.engine {
+                EngineView(engine: engine)
+                    .cameraControls(false)
+                    .preferredFrameRateRange(frameRateRange)
+                    .onFrame { [runner] frame in
+                        runner.onFrame(frame)
+                    }
+                    .onStateChange { [runner] state in
+                        runner.onStateChange(state)
+                    }
+                    .ignoresSafeArea()
+            } else {
+                Text(runner.statusText)
+                    .foregroundColor(.red)
+                    .font(.caption.monospaced())
+            }
+        }
+        .modifier(HideChromeModifier())
+    }
+}
+
+private struct HideChromeModifier: ViewModifier {
+    func body(content: Content) -> some View {
+#if os(iOS)
+        if #available(iOS 16.0, *) {
+            content.statusBarHidden(true).persistentSystemOverlays(.hidden)
+        } else {
+            content.statusBarHidden(true)
+        }
+#else
+        content
+#endif
+    }
+}

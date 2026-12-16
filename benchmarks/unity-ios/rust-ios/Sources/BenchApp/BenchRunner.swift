@@ -1,0 +1,607 @@
+import Darwin
+import Foundation
+import Metal
+import os
+import QuartzCore
+import UIKit
+import WGPU3DEngine
+
+struct FrameSample {
+    let index: UInt64
+    let deltaMs: Double
+    let presentedDelta: UInt64
+    let thermal: String
+    /// task_vm_info.phys_footprint at this tick, MiB; nil if it could not be read.
+    let footprintMB: Double?
+}
+
+@MainActor
+final class BenchRunner: ObservableObject {
+    let options: BenchLaunchOptions
+    let engine: Engine?
+    private var sceneController: BenchSceneController?
+    private var manifest: SceneManifest?
+
+    @Published private(set) var finished = false
+    @Published private(set) var statusText = "Initializing..."
+
+    private var samples: [FrameSample] = []
+    private var recordingFrames = false
+    private var lastPresented: UInt64 = 0
+    private var lastLinkTimestamp: CFTimeInterval?
+    private var animationActive = false
+    private var animationOrigin: CFTimeInterval?
+    private var viewState = EngineUIView.State()
+    private var setupErrors: [String] = []
+    /// Requested-versus-effective render features, read once the first frame is presented.
+    private var renderFeatureRecord: [String: Any]?
+    /// Requested render features that are not in effect; any makes the run FAIL.
+    private var featureErrors: [String] = []
+    private var currentViewWidthPx: UInt32?
+    private var currentViewHeightPx: UInt32?
+
+    private var firstPipelineNs: UInt64?
+    private var firstPresentedNs: UInt64?
+    private let processStartUptimeNs: UInt64
+    private var engineInitDoneNs: UInt64 = 0
+    private var sceneLoadDoneNs: UInt64 = 0
+
+    private let signposter = OSSignposter(subsystem: "com.wgpu3d.bench.phase0.rust", category: .pointsOfInterest)
+
+    init(options: BenchLaunchOptions, processStartUptimeNs: UInt64) {
+        self.options = options
+        self.processStartUptimeNs = processStartUptimeNs
+        var createdEngine: Engine?
+        do {
+            // Deliberate: main's default render mode is .onDemand. The timed benchmark needs a
+            // frame every display-link tick, so it asks for continuous mode explicitly; only the
+            // idle suite switches to .onDemand. runTimedBenchmark checks the mode again.
+            try EngineHost.configure(HostConfiguration(renderMode: .continuous, immediateSize: 0))
+            let assetDir = try ManifestLoader.directoryURL(scene: options.scene, density: options.density)
+            let loadedManifest = try ManifestLoader.loadManifest(from: assetDir)
+            self.manifest = loadedManifest
+
+            let msaa = options.msaaOverride ?? loadedManifest.render_config.msaa
+            let eng = try Engine(configuration: EngineConfiguration(sampleCount: msaa))
+            createdEngine = eng
+            self.engineInitDoneNs = DispatchTime.now().uptimeNanoseconds
+
+            if loadedManifest.render_config.initialize_renderer {
+                self.sceneController = try BenchSceneController(engine: eng, manifest: loadedManifest, assetDir: assetDir)
+            }
+            self.sceneLoadDoneNs = DispatchTime.now().uptimeNanoseconds
+        } catch {
+            self.setupErrors.append("\(error)")
+        }
+        self.engine = createdEngine
+
+        Task { @MainActor [weak self] in
+            await self?.run()
+        }
+    }
+
+    func onFrame(_ frame: FrameInfo) {
+        if animationActive, let sceneController {
+            let origin = animationOrigin ?? frame.timestamp
+            animationOrigin = origin
+            do {
+                try sceneController.update(elapsedSeconds: frame.timestamp - origin)
+            } catch {
+                setupErrors.append("frame update error: \(error)")
+                animationActive = false
+            }
+        }
+
+        if recordingFrames {
+            let dtMs: Double
+            if let prev = lastLinkTimestamp {
+                dtMs = (frame.timestamp - prev) * 1000.0
+            } else {
+                dtMs = 0.0
+            }
+            lastLinkTimestamp = frame.timestamp
+            let currentPresented = EngineHost.status.presented
+            let pDelta = currentPresented >= lastPresented ? (currentPresented - lastPresented) : 0
+            lastPresented = currentPresented
+            samples.append(
+                FrameSample(
+                    index: frame.index,
+                    deltaMs: dtMs,
+                    presentedDelta: pDelta,
+                    thermal: Self.thermalName(ProcessInfo.processInfo.thermalState),
+                    // Every tick, as Unity's BenchRunner.Update samples phys_footprint every frame.
+                    footprintMB: ProcessMemory.physFootprintMB()
+                )
+            )
+        }
+    }
+
+    func onStateChange(_ state: EngineUIView.State) {
+        viewState = state
+        if state.surfaceState == .running && firstPipelineNs == nil {
+            firstPipelineNs = DispatchTime.now().uptimeNanoseconds
+        }
+    }
+
+    private func run() async {
+        guard let engine, let manifest else {
+            exportFailure(reason: setupErrors.joined(separator: "; "))
+            return
+        }
+
+        do {
+            // Wait until running and first frame presented
+            try await waitUntil(timeoutSeconds: 20.0) {
+                EngineHost.status.state == .running && EngineHost.status.presented >= 1
+            }
+            firstPresentedNs = DispatchTime.now().uptimeNanoseconds
+            updateScreenPixelSize()
+            try await verifyRenderFeatures(engine: engine)
+
+            switch options.mode {
+            case "startup":
+                try await runStartup(engine: engine)
+            case "idle":
+                try await runIdleSuite(engine: engine)
+            case "checkpoints":
+                try await runCheckpoints(manifest: manifest)
+            default:
+                try await runTimedBenchmark(engine: engine, manifest: manifest)
+            }
+        } catch {
+            exportFailure(reason: "\(error)")
+        }
+    }
+
+    private func runStartup(engine: Engine) async throws {
+        // Measure interactive response to a deterministic camera nudge
+        let startNudgeNs = DispatchTime.now().uptimeNanoseconds
+        let beforePresented = EngineHost.status.presented
+        let nudgeState = signposter.beginInterval("startup-interactive-response")
+        try sceneController?.applyInteractiveNudge()
+        try await waitUntil(timeoutSeconds: 5.0) {
+            EngineHost.status.presented > beforePresented
+        }
+        let afterNudgeNs = DispatchTime.now().uptimeNanoseconds
+        signposter.endInterval("startup-interactive-response", nudgeState)
+
+        let errs = engine.drainErrors()
+        let stats = engine.stats
+        let diag = EngineHost.diagnostics
+        let metrics: [String: Any] = [
+            "startup_engine_init_ms": Double(engineInitDoneNs &- processStartUptimeNs) / 1e6,
+            "startup_scene_load_ms": Double(sceneLoadDoneNs &- processStartUptimeNs) / 1e6,
+            "startup_first_running_ms": Double((firstPipelineNs ?? firstPresentedNs ?? sceneLoadDoneNs) &- processStartUptimeNs) / 1e6,
+            "startup_first_presented_ms": Double((firstPresentedNs ?? sceneLoadDoneNs) &- processStartUptimeNs) / 1e6,
+            "startup_interactive_response_ms": Double(afterNudgeNs &- startNudgeNs) / 1e6,
+            "upload_bytes_total": stats.uploadBytesTotal,
+            "draw_calls": stats.drawCalls,
+            "triangles": stats.triangles,
+            "buffers_committed": diag?.buffersCommitted ?? 0,
+        ].merging(Self.memoryMetrics(samples: [ProcessMemory.physFootprintMB()])) { a, _ in a }
+        exportSuccess(metrics: metrics, renderMode: "continuous", errors: errs, affectedFindings: [])
+    }
+
+    private func runTimedBenchmark(engine: Engine, manifest: SceneManifest) async throws {
+        let initialThermal = Self.thermalName(ProcessInfo.processInfo.thermalState)
+        var maxThermalRank = Self.thermalRank(ProcessInfo.processInfo.thermalState)
+
+        // Warmup
+        let warmState = signposter.beginInterval("bench-warmup")
+        animationActive = true
+        animationOrigin = nil
+        try await Task.sleep(nanoseconds: UInt64(options.warmupSeconds * 1e9))
+        signposter.endInterval("bench-warmup", warmState)
+
+        // Settle
+        let settleState = signposter.beginInterval("bench-settle")
+        try await Task.sleep(nanoseconds: UInt64(options.settleSeconds * 1e9))
+        signposter.endInterval("bench-settle", settleState)
+
+        // The window measures continuous rendering; nothing may have switched the host to on-demand.
+        guard EngineHost.renderMode == .continuous else {
+            throw NSError(domain: "BenchRunner", code: 2, userInfo: [NSLocalizedDescriptionKey: "render mode is \(EngineHost.renderMode), not continuous, before the timed window"])
+        }
+
+        // Timed measurement window (no logging, no disk writes inside)
+        samples.removeAll(keepingCapacity: true)
+        samples.reserveCapacity(Int(options.measureSeconds * Double(options.targetFPS)) + 128)
+        lastLinkTimestamp = nil
+        let errorsBefore = engine.stats.errorsQueued
+        let diagBefore = EngineHost.diagnostics
+        let presentedBefore = EngineHost.status.presented
+        lastPresented = presentedBefore
+
+        let label = "\(manifest.scene_id):\(manifest.density_label)"
+        let winId = signposter.makeSignpostID()
+        let winState = signposter.beginInterval("bench-window", id: winId, "\(label, privacy: .public)")
+        let startNs = EngineHost.now
+        recordingFrames = true
+        try await Task.sleep(nanoseconds: UInt64(options.measureSeconds * 1e9))
+        recordingFrames = false
+        let endNs = EngineHost.now
+        signposter.endInterval("bench-window", winState)
+
+        animationActive = false
+        let finalThermal = Self.thermalName(ProcessInfo.processInfo.thermalState)
+        for s in samples {
+            let rank = Self.thermalRankFromString(s.thermal)
+            if rank > maxThermalRank { maxThermalRank = rank }
+        }
+        let maxThermal = Self.thermalNameFromRank(maxThermalRank)
+
+        let diagAfter = EngineHost.diagnostics
+        let presentedAfter = EngineHost.status.presented
+        let elapsedS = Double(endNs &- startNs) / 1e9
+        let presentedFrames = presentedAfter >= presentedBefore ? (presentedAfter - presentedBefore) : 0
+        let committedDelta = (diagAfter?.buffersCommitted ?? 0) &- (diagBefore?.buffersCommitted ?? 0)
+        let stats = engine.stats
+        let rstats = engine.renderStats
+        let errs = engine.drainErrors()
+
+        // Window maximum of the per-tick samples plus one at the window's end, as Unity's
+        // WriteResults does.
+        let memory = Self.memoryMetrics(samples: samples.map(\.footprintMB) + [ProcessMemory.physFootprintMB()])
+        let droppedDelta = (diagAfter?.framesDropped ?? 0) &- (diagBefore?.framesDropped ?? 0)
+        var metrics: [String: Any] = [
+            "measured_duration_s": elapsedS,
+            "presented_frames": presentedFrames,
+            "delivered_fps": elapsedS > 0 ? Double(presentedFrames) / elapsedS : 0.0,
+            "buffers_committed_delta": committedDelta,
+            "command_buffers_per_frame": presentedFrames > 0 ? Double(committedDelta) / Double(presentedFrames) : 0.0,
+            "draw_calls": stats.drawCalls,
+            "instances": stats.instances,
+            "triangles": stats.triangles,
+            "nodes_drawn": stats.nodesDrawn,
+            "sample_count": stats.sampleCount,
+            "prepass_draw_calls": rstats.prepassDrawCalls,
+            "nodes_lod_reduced": rstats.nodesLODReduced,
+            "nodes_lod_culled": rstats.nodesLODCulled,
+            "occlusion_culled_draws": rstats.occlusionCulledDraws,
+            "local_lights": rstats.localLights,
+            "light_tiles": rstats.lightTiles,
+            "upload_bytes_total": stats.uploadBytesTotal,
+            "errors_queued_delta": stats.errorsQueued &- errorsBefore,
+            "frames_dropped": diagAfter?.framesDropped ?? 0,
+            "frames_dropped_delta": droppedDelta,
+        ]
+        metrics.merge(memory) { a, _ in a }
+
+        writeFramesCSV(runId: options.runId)
+        // A frame dropped inside the window (H5/M5 territory) makes the run PROVISIONAL.
+        let hardFailure = !errs.isEmpty || !setupErrors.isEmpty || EngineHost.status.halt != .none
+        exportSuccess(
+            metrics: metrics,
+            renderMode: "continuous",
+            thermalInitial: initialThermal,
+            thermalFinal: finalThermal,
+            thermalMax: maxThermal,
+            errors: errs,
+            status: hardFailure ? "FAIL" : (droppedDelta > 0 ? "PROVISIONAL" : "PASS"),
+            affectedFindings: droppedDelta > 0 ? ["H5", "M5"] : []
+        )
+    }
+
+    private func runIdleSuite(engine: Engine) async throws {
+        animationActive = false
+        EngineHost.renderMode = .onDemand
+        try await Task.sleep(nanoseconds: 500_000_000)
+
+        func measureQuietWindow(name: String, seconds: Double, actionBefore: (() async throws -> Void)? = nil) async throws -> [String: Any] {
+            if let actionBefore {
+                try await actionBefore()
+            }
+            try await Task.sleep(nanoseconds: 400_000_000)
+            let p0 = EngineHost.status.presented
+            let c0 = EngineHost.diagnostics?.buffersCommitted ?? 0
+            let wState = signposter.beginInterval("idle-window", "\(name, privacy: .public)")
+            try await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
+            signposter.endInterval("idle-window", wState)
+            let p1 = EngineHost.status.presented
+            let c1 = EngineHost.diagnostics?.buffersCommitted ?? 0
+            return [
+                "presented_delta": p1 >= p0 ? (p1 - p0) : 0,
+                "buffers_committed_delta": c1 >= c0 ? (c1 - c0) : 0,
+                "duration_s": seconds,
+            ]
+        }
+
+        // 1. Static / initialized scene quiet window
+        let staticRes = try await measureQuietWindow(name: "static_scene", seconds: 5.0)
+
+        // 2. After camera movement stops
+        let afterMoveRes = try await measureQuietWindow(name: "after_camera_stop", seconds: 5.0) {
+            try self.sceneController?.applyInteractiveNudge(deltaYawRad: 0.05)
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+
+        // 3. After completed upload (create small texture and let it present)
+        let afterUploadRes = try await measureQuietWindow(name: "after_upload", seconds: 5.0) {
+            let pixels = Data(repeating: 180, count: 64 * 64 * 4)
+            let tex = try engine.makeTexture(rgba8: pixels, width: 64, height: 64)
+            try await Task.sleep(nanoseconds: 250_000_000)
+            try engine.destroy(tex)
+        }
+
+        // 4. Multi-engine M2 regression probe (unattached engine B mutation while engine A is idle)
+        // Must sample p0/c0 BEFORE creating/mutating Engine B so spurious submissions are captured!
+        var m2Res: [String: Any] = ["tested": false]
+        if options.multiEngineIdle {
+            try await Task.sleep(nanoseconds: 400_000_000)
+            let p0 = EngineHost.status.presented
+            let c0 = EngineHost.diagnostics?.buffersCommitted ?? 0
+            let m2State = signposter.beginInterval("idle-window", "multi_engine_m2")
+            let unattachedEngine = try Engine(configuration: EngineConfiguration(sampleCount: 1))
+            try unattachedEngine.setClearColor([0.2, 0.3, 0.4, 1.0])
+            try await Task.sleep(nanoseconds: 500_000_000)
+            try unattachedEngine.setClearColor([0.5, 0.1, 0.1, 1.0])
+            try await Task.sleep(nanoseconds: 2_500_000_000)
+            signposter.endInterval("idle-window", m2State)
+            let p1 = EngineHost.status.presented
+            let c1 = EngineHost.diagnostics?.buffersCommitted ?? 0
+            _ = unattachedEngine
+            m2Res = [
+                "tested": true,
+                "presented_delta": p1 >= p0 ? (p1 - p0) : 0,
+                "buffers_committed_delta": c1 >= c0 ? (c1 - c0) : 0,
+                "duration_s": 3.0,
+            ]
+        }
+
+        // 5. Wake response latency after idle
+        let pBeforeWake = EngineHost.status.presented
+        let tWake0 = DispatchTime.now().uptimeNanoseconds
+        try sceneController?.applyInteractiveNudge(deltaYawRad: 0.12)
+        try await waitUntil(timeoutSeconds: 5.0) {
+            EngineHost.status.presented > pBeforeWake
+        }
+        let wakeLatencyMs = Double(DispatchTime.now().uptimeNanoseconds &- tWake0) / 1e6
+
+        let singleIdleZero = (staticRes["presented_delta"] as? UInt64 == 0)
+            && (staticRes["buffers_committed_delta"] as? UInt64 == 0)
+            && (afterMoveRes["presented_delta"] as? UInt64 == 0)
+            && (afterMoveRes["buffers_committed_delta"] as? UInt64 == 0)
+            && (afterUploadRes["presented_delta"] as? UInt64 == 0)
+            && (afterUploadRes["buffers_committed_delta"] as? UInt64 == 0)
+
+        let m2Triggered = ((m2Res["presented_delta"] as? UInt64 ?? 0) > 0)
+            || ((m2Res["buffers_committed_delta"] as? UInt64 ?? 0) > 0)
+
+        let metrics: [String: Any] = [
+            "idle_static": staticRes,
+            "idle_after_camera_stop": afterMoveRes,
+            "idle_after_upload": afterUploadRes,
+            "idle_multi_engine_m2": m2Res,
+            "idle_wake_response_ms": wakeLatencyMs,
+            "single_engine_zero_submissions": singleIdleZero,
+            "m2_regression_observed": m2Triggered,
+        ].merging(Self.memoryMetrics(samples: [ProcessMemory.physFootprintMB()])) { a, _ in a }
+        let affected: [String] = m2Triggered ? ["M2"] : []
+        let status = (singleIdleZero && !m2Triggered) ? "PASS" : "PROVISIONAL"
+        exportSuccess(metrics: metrics, renderMode: "onDemand", errors: engine.drainErrors(), status: status, affectedFindings: affected)
+    }
+
+    private func runCheckpoints(manifest: SceneManifest) async throws {
+        animationActive = false
+        let dwellNs = UInt64(options.checkpointDwellSeconds * 1e9)
+        for index in manifest.checkpoints.indices {
+            try sceneController?.setCheckpoint(index)
+            try await Task.sleep(nanoseconds: dwellNs)
+        }
+        exportSuccess(
+            metrics: ["checkpoints_presented": manifest.checkpoints.count]
+                .merging(Self.memoryMetrics(samples: [ProcessMemory.physFootprintMB()])) { a, _ in a },
+            renderMode: "continuous",
+            errors: engine?.drainErrors() ?? [],
+            affectedFindings: []
+        )
+    }
+
+    private func waitUntil(timeoutSeconds: Double, condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !condition() {
+            if Date() > deadline {
+                throw NSError(domain: "BenchRunner", code: 1, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for host running"])
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    private func updateScreenPixelSize() {
+        let bounds = UIScreen.main.bounds
+        let scale = UIScreen.main.nativeScale
+        currentViewWidthPx = UInt32((bounds.width * scale).rounded())
+        currentViewHeightPx = UInt32((bounds.height * scale).rounded())
+    }
+
+    private func writeFramesCSV(runId: String) {
+        let dir = runOutputDir(runId: runId)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var lines = ["frame_index,presented_delta,display_interval_ms,thermal_state,phys_footprint_mb"]
+        lines.reserveCapacity(samples.count + 1)
+        for s in samples {
+            let footprint = s.footprintMB.map { String(format: "%.3f", $0) } ?? ""
+            lines.append(String(format: "%llu,%llu,%.4f,%@,%@", s.index, s.presentedDelta, s.deltaMs, s.thermal, footprint))
+        }
+        try? (lines.joined(separator: "\n") + "\n").write(to: dir.appendingPathComponent("frames.csv"), atomically: true, encoding: .utf8)
+    }
+
+    private func exportSuccess(
+        metrics: [String: Any],
+        renderMode: String,
+        thermalInitial: String? = nil,
+        thermalFinal: String? = nil,
+        thermalMax: String? = nil,
+        errors: [String],
+        status: String? = nil,
+        affectedFindings: [String]
+    ) {
+        let nowThermal = BenchRunner.thermalName(ProcessInfo.processInfo.thermalState)
+        var finalStatus = status ?? (errors.isEmpty && setupErrors.isEmpty && EngineHost.status.halt == .none ? "PASS" : "FAIL")
+        if !featureErrors.isEmpty {
+            finalStatus = "FAIL"
+        }
+        let allErrors = setupErrors + featureErrors + errors
+        var payload: [String: Any] = [
+            "status": finalStatus,
+            "render_mode": renderMode,
+            "thermal_state": [
+                "initial": thermalInitial ?? nowThermal,
+                "final": thermalFinal ?? nowThermal,
+                "max_observed": thermalMax ?? nowThermal,
+            ],
+            "affected_findings": affectedFindings,
+            "metrics": metrics,
+            "errors": allErrors,
+        ]
+        if let w = currentViewWidthPx { payload["width_px"] = w }
+        if let h = currentViewHeightPx { payload["height_px"] = h }
+        if let renderFeatureRecord { payload["render_features"] = renderFeatureRecord }
+        payload["device_info"] = Self.deviceInfo()
+        writeResultJSON(payload: payload)
+        statusText = "\(finalStatus) (\(options.scene))"
+        finished = true
+    }
+
+    private func exportFailure(reason: String) {
+        let thermal = Self.thermalName(ProcessInfo.processInfo.thermalState)
+        let payload: [String: Any] = [
+            "status": "FAIL",
+            "render_mode": "continuous",
+            "thermal_state": ["initial": thermal, "final": thermal, "max_observed": thermal],
+            "affected_findings": [],
+            "metrics": [:],
+            "errors": setupErrors + [reason],
+        ]
+        writeResultJSON(payload: payload)
+        statusText = "FAIL: \(reason)"
+        finished = true
+    }
+
+    private func writeResultJSON(payload: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+              let jsonStr = String(data: data, encoding: .utf8)
+        else { return }
+        let dir = runOutputDir(runId: options.runId)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? data.write(to: dir.appendingPathComponent("measurements.json"))
+        FileHandle.standardOutput.write(Data(("W3D-PHASE0-DONE " + jsonStr + "\n").utf8))
+    }
+
+    private func runOutputDir(runId: String) -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("bench-runs", isDirectory: true)
+            .appendingPathComponent(runId, isDirectory: true)
+    }
+
+    /// The compared memory metric and its secondary, from phys_footprint samples (MiB): the
+    /// maximum of the samples taken in the mode's window and how many there were, plus the peak
+    /// RSS since launch (not comparable with Unity's footprint).
+    private static func memoryMetrics(samples: [Double?]) -> [String: Any] {
+        let read = samples.compactMap { $0 }
+        var out: [String: Any] = ["phys_footprint_samples": read.count]
+        if let peak = read.max() { out["phys_footprint_peak_mb"] = peak }
+        if let rss = ProcessMemory.peakRSSMB() { out["peak_rss_mb"] = rss }
+        return out
+    }
+
+    /// Reads which of the requested render features are in effect once a frame has gone through
+    /// with them, records the report, and fails the run for any requested feature that is not
+    /// (main ignores, rather than refuses, a feature the build or device cannot run; L3). A lower
+    /// MSAA sample count than requested fails it too.
+    private func verifyRenderFeatures(engine: Engine) async throws {
+        let requested = sceneController?.requestedRenderFeatures ?? []
+        do {
+            try await waitUntil(timeoutSeconds: 5.0) { !engine.effectiveRenderFeatures.isPending }
+        } catch {
+            featureErrors.append("render feature report still pending 5 s after the first frame")
+        }
+        let report = engine.effectiveRenderFeatures
+        let named: [(String, RenderFeatures)] = [
+            ("depth_prepass", .depthPrepass),
+            ("occlusion_culling", .occlusionCulling),
+            ("tiled_lighting", .tiledLighting),
+            ("order_independent_transparency", .orderIndependentTransparency),
+        ]
+        var statuses: [String: String] = [:]
+        for (name, feature) in named {
+            let status = report.status(of: feature)
+            statuses[name] = "\(status)"
+            if requested.contains(feature) && !status.isEffective {
+                featureErrors.append("requested render feature \(name) is not in effect: \(status)")
+            }
+        }
+        if report.isSampleCountLowered {
+            featureErrors.append("MSAA lowered from \(report.requestedSampleCount) to \(report.sampleCount) samples")
+        }
+        let caps = EngineHost.capabilities
+        renderFeatureRecord = [
+            "requested": named.filter { requested.contains($0.1) }.map(\.0),
+            "effective": named.filter { report.effective.contains($0.1) }.map(\.0),
+            "status": statuses,
+            "pending": report.isPending,
+            "requested_sample_count": report.requestedSampleCount,
+            "sample_count": report.sampleCount,
+            "ambient_occlusion": "\(report.ambientOcclusion)",
+            "library_capabilities": [
+                "native_metal": caps.contains(.nativeMetal),
+                "msl_fragment": caps.contains(.mslFragment),
+                "order_independent_transparency": caps.contains(.orderIndependentTransparency),
+            ],
+        ]
+    }
+
+    /// The GPU as Metal names it and the highest Apple GPU family it supports; read here rather
+    /// than assumed by the scripts.
+    private static func deviceInfo() -> [String: Any] {
+        guard let device = MTLCreateSystemDefaultDevice() else { return [:] }
+        var family = "unknown"
+        for raw in stride(from: 1020, through: 1001, by: -1) {
+            if let f = MTLGPUFamily(rawValue: raw), device.supportsFamily(f) {
+                family = "apple\(raw - 1000)"
+                break
+            }
+        }
+        return ["gpu_name": device.name, "gpu_family": family]
+    }
+
+    private static func thermalRank(_ state: ProcessInfo.ThermalState) -> Int {
+        switch state {
+        case .nominal: return 0
+        case .fair: return 1
+        case .serious: return 2
+        case .critical: return 3
+        @unknown default: return -1
+        }
+    }
+
+    private static func thermalRankFromString(_ s: String) -> Int {
+        switch s {
+        case "nominal": return 0
+        case "fair": return 1
+        case "serious": return 2
+        case "critical": return 3
+        default: return -1
+        }
+    }
+
+    private static func thermalName(_ state: ProcessInfo.ThermalState) -> String {
+        switch state {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private static func thermalNameFromRank(_ rank: Int) -> String {
+        switch rank {
+        case 0: return "nominal"
+        case 1: return "fair"
+        case 2: return "serious"
+        case 3: return "critical"
+        default: return "unknown"
+        }
+    }
+}

@@ -1,0 +1,283 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wgpu3d.local/schemas/visual-equivalence.schema.json",
+  "title": "Unity-iOS Phase 0 Visual-Equivalence Gate",
+  "description": "Written by `benchmark validate-images` to out/unity-ios-phase0/comparisons/visual-equivalence-<baseline>.json and read only through image_compare.load_visual_gate, which also enforces the cross-field rules (a PASS scene has all expected pairs passing; a PASS document has only PASS scenes). Schema 3 binds the gate to the builds and scenes it compared (provenance, scenes.*.scene_manifest_hash); compare and report accept a PASS only for runs of exactly those (image_compare.gate_binding_problems). 2.x files (no binding) and the earlier {\"pairs\": [...]} format are rejected, not migrated.",
+  "type": "object",
+  "required": [
+    "schema",
+    "schema_version",
+    "status",
+    "rust_baseline",
+    "provenance",
+    "thresholds",
+    "scenes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "w3d-unity-ios/visual-equivalence"
+    },
+    "schema_version": {
+      "type": "string",
+      "pattern": "^3\\."
+    },
+    "generated_utc": {
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "PASS",
+        "FAIL"
+      ]
+    },
+    "rust_baseline": {
+      "enum": [
+        "B0",
+        "B1"
+      ]
+    },
+    "unity_baseline": {
+      "const": "U0"
+    },
+    "reference_engine": {
+      "const": "unity"
+    },
+    "candidate_engine": {
+      "const": "rust"
+    },
+    "rust_source": {
+      "type": "string"
+    },
+    "unity_source": {
+      "type": "string"
+    },
+    "provenance": {
+      "type": "object",
+      "required": [
+        "rust_build",
+        "unity_build"
+      ],
+      "properties": {
+        "rust_build": {
+          "type": "object",
+          "description": "image_compare.rust_build_identity of the Rust build summary when the gate was made; \"unknown\" values bind nothing.",
+          "required": [
+            "git_sha",
+            "xcframework_profile",
+            "engine_dirty",
+            "xcframework_verified",
+            "build_instance"
+          ],
+          "properties": {
+            "git_sha": {
+              "type": "string",
+              "description": "Full SHA, or \"unknown\"."
+            },
+            "xcframework_profile": {
+              "type": "string"
+            },
+            "engine_dirty": {
+              "type": [
+                "boolean",
+                "string"
+              ]
+            },
+            "xcframework_verified": {
+              "type": "boolean",
+              "description": "The XCFramework was built with the apps or tied to the SHA by its stamp."
+            },
+            "build_instance": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Build time of a dirty or unverified build (its SHA does not identify it); null otherwise."
+            }
+          }
+        },
+        "unity_build": {
+          "type": "object",
+          "description": "image_compare.unity_build_identity of the Unity build summary when the gate was made.",
+          "required": [
+            "engine_version",
+            "build_configuration",
+            "build_id"
+          ],
+          "properties": {
+            "engine_version": {
+              "type": "string"
+            },
+            "build_configuration": {
+              "type": "string"
+            },
+            "build_id": {
+              "type": "string",
+              "description": "build_unity_ios.app_fingerprint of the UnityBench app, or \"unknown\"."
+            }
+          }
+        }
+      }
+    },
+    "thresholds": {
+      "type": "object",
+      "required": [
+        "min_ssim",
+        "min_tile_ssim",
+        "max_coverage_delta"
+      ],
+      "properties": {
+        "min_ssim": {
+          "type": "number"
+        },
+        "min_tile_ssim": {
+          "type": "number"
+        },
+        "max_coverage_delta": {
+          "type": "number"
+        }
+      }
+    },
+    "scenes": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "status",
+          "density",
+          "scene_manifest_hash",
+          "expected_checkpoints",
+          "pairs"
+        ],
+        "properties": {
+          "status": {
+            "enum": [
+              "PASS",
+              "FAIL"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "density": {
+            "type": "string"
+          },
+          "scene_manifest_hash": {
+            "type": "string",
+            "description": "asset_hashes.manifest_content_sha256 of the gated scene, or \"unknown\"."
+          },
+          "expected_checkpoints": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "count": {
+            "type": "integer"
+          },
+          "passed": {
+            "type": "integer"
+          },
+          "missing": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "failed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "min_ssim": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "min_tile_ssim": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_mae": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_coverage_delta": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "pairs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "status",
+                "checkpoint",
+                "file"
+              ],
+              "properties": {
+                "status": {
+                  "enum": [
+                    "PASS",
+                    "FAIL"
+                  ]
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "checkpoint": {
+                  "type": "integer"
+                },
+                "file": {
+                  "type": "string"
+                },
+                "ssim": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "min_tile_ssim": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "mae": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "coverage_delta": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "reference": {
+                  "type": "object"
+                },
+                "candidate": {
+                  "type": "object"
+                },
+                "diff_image": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

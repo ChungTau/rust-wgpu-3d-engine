@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0.0",
+  "materials": [
+    {
+      "id": "unlit_equivalence",
+      "shader_model": "unlit",
+      "rust_implementation": "MaterialDescriptor.unlit(color:texture:)",
+      "unity_implementation": "BenchUnlit.shader (URP UniversalForward, linear color * tex * vertex * instance tint, alpha cutoff)",
+      "color_space": "linear"
+    },
+    {
+      "id": "lambert_equivalence",
+      "shader_model": "lambert",
+      "rust_implementation": "MaterialDescriptor.lit(color:texture:)",
+      "unity_implementation": "BenchLambert.shader (URP UniversalForward, directional + ambient + inverse-square windowed local lights matching shaders/standard.wgsl)",
+      "color_space": "linear"
+    }
+  ]
+}
