@@ -607,6 +607,18 @@ fn shading_normal(in: VertexOutput, geometric: vec3<f32>, flip: f32) -> vec3<f32
     return safe_normalize(t * m.x + b * m.y + geometric * m.z);
 }
 
+// Whether `shade` may loop over `frame.local_lights` directly instead of
+// scanning light bits: without tiled lighting (`local_light_count.y` is 0)
+// the bits list every light of `frame.local_lights` in index order, and
+// without local light shadows (no shadow layer in use,
+// `local_shadow_params.w` is 0) `local_light_shadow` returns 1 for every
+// light. The plain loop then shades the same lights in the same order with
+// the same maths, minus the bit scan and the shadow lookups. Both values
+// come from the frame uniform, so the branch is uniform across a draw.
+fn plain_local_lights() -> bool {
+    return frame.local_light_count.y == 0u && frame.local_shadow_params.w == 0.0;
+}
+
 // The fragment's linear colour (straight alpha).
 fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     let texel = textureSample(base_texture, base_sampler, in.uv);
@@ -634,15 +646,27 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         n, v, frame.light_direction.xyz, frame.light_color.rgb * shadow, diffuse_color, f0, a,
         n_dot_v,
     );
-    let tile = light_tile(in.clip_position);
-    for (var w = 0u; w < light_words(); w++) {
-        var bits = light_word(tile, w);
-        while bits != 0u {
-            let i = w * 32u + countTrailingZeros(bits);
-            bits &= bits - 1u;
-            let sample = light_sample(shaded_light(i), in.world_position);
-            let radiance = sample.radiance * local_light_shadow(i, in.world_position, geometric);
-            direct += direct_light(n, v, sample.direction, radiance, diffuse_color, f0, a, n_dot_v);
+    if plain_local_lights() {
+        for (var i = 0u; i < local_light_count(); i++) {
+            let sample = local_light_sample(i, in.world_position);
+            direct += direct_light(
+                n, v, sample.direction, sample.radiance, diffuse_color, f0, a, n_dot_v,
+            );
+        }
+    } else {
+        let tile = light_tile(in.clip_position);
+        for (var w = 0u; w < light_words(); w++) {
+            var bits = light_word(tile, w);
+            while bits != 0u {
+                let i = w * 32u + countTrailingZeros(bits);
+                bits &= bits - 1u;
+                let sample = light_sample(shaded_light(i), in.world_position);
+                let radiance = sample.radiance
+                    * local_light_shadow(i, in.world_position, geometric);
+                direct += direct_light(
+                    n, v, sample.direction, radiance, diffuse_color, f0, a, n_dot_v,
+                );
+            }
         }
     }
     var ambient = frame.ambient.rgb * occlusion

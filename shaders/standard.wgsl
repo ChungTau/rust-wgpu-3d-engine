@@ -501,6 +501,18 @@ fn vs_main(vertex: VertexInput, instance: InstanceInput) -> VertexOutput {
     return out;
 }
 
+// Whether `shade` may loop over `frame.local_lights` directly instead of
+// scanning light bits: without tiled lighting (`local_light_count.y` is 0)
+// the bits list every light of `frame.local_lights` in index order, and
+// without local light shadows (no shadow layer in use,
+// `local_shadow_params.w` is 0) `local_light_shadow` returns 1 for every
+// light. The plain loop then shades the same lights in the same order with
+// the same maths, minus the bit scan and the shadow lookups. Both values
+// come from the frame uniform, so the branch is uniform across a draw.
+fn plain_local_lights() -> bool {
+    return frame.local_light_count.y == 0u && frame.local_shadow_params.w == 0.0;
+}
+
 // The fragment's linear colour (straight alpha).
 fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     let texel = textureSample(base_texture, base_sampler, in.uv);
@@ -517,15 +529,23 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     let ambient = (frame.ambient.rgb + environment_irradiance(n))
         * screen_ambient_occlusion(in.clip_position, in.world_position);
     var light = ambient + frame.light_color.rgb * (n_dot_l * shadow);
-    let tile = light_tile(in.clip_position);
-    for (var w = 0u; w < light_words(); w++) {
-        var bits = light_word(tile, w);
-        while bits != 0u {
-            let i = w * 32u + countTrailingZeros(bits);
-            bits &= bits - 1u;
-            let sample = light_sample(shaded_light(i), in.world_position);
-            light += sample.radiance
-                * (max(dot(n, sample.direction), 0.0) * local_light_shadow(i, in.world_position, n));
+    if plain_local_lights() {
+        for (var i = 0u; i < local_light_count(); i++) {
+            let sample = local_light_sample(i, in.world_position);
+            light += sample.radiance * max(dot(n, sample.direction), 0.0);
+        }
+    } else {
+        let tile = light_tile(in.clip_position);
+        for (var w = 0u; w < light_words(); w++) {
+            var bits = light_word(tile, w);
+            while bits != 0u {
+                let i = w * 32u + countTrailingZeros(bits);
+                bits &= bits - 1u;
+                let sample = light_sample(shaded_light(i), in.world_position);
+                light += sample.radiance
+                    * (max(dot(n, sample.direction), 0.0)
+                        * local_light_shadow(i, in.world_position, n));
+            }
         }
     }
     return vec4<f32>(base.rgb * light, base.a);
