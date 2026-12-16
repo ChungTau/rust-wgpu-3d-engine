@@ -185,12 +185,13 @@ fn features_that_need_depth_report_no_depth_buffer() {
     for status in [
         features.depth_prepass,
         features.occlusion_culling,
-        features.tiled_lighting,
         features.ambient_occlusion,
     ] {
         assert_eq!(status, FeatureStatus::NoDepthBuffer);
     }
-    assert_eq!(features.effective(), RenderFeatures::NONE);
+    // Tiled lighting needs no depth.
+    assert_eq!(features.tiled_lighting, FeatureStatus::On);
+    assert_eq!(features.effective(), RenderFeatures::TILED_LIGHTING);
     assert_eq!(
         features.requested(),
         RenderFeatures::DEPTH_PREPASS
@@ -214,21 +215,20 @@ fn culling_and_tiled_lighting_report_what_the_frame_ran() {
     };
     let (stats, features) = frame(&mut engine);
     if cfg!(target_vendor = "apple") {
-        // Metal runs both.
+        // Metal runs occlusion culling.
         assert_eq!(features.occlusion_culling, FeatureStatus::On);
-        assert_eq!(features.tiled_lighting, FeatureStatus::On);
     }
+    // Tiled lighting needs nothing from the device.
+    assert_eq!(features.tiled_lighting, FeatureStatus::On);
     let culling = features.occlusion_culling == FeatureStatus::On;
-    let tiled = features.tiled_lighting == FeatureStatus::On;
     if !culling {
         assert_eq!(features.occlusion_culling, FeatureStatus::UnsupportedDevice);
     }
-    if !tiled {
-        assert_eq!(features.tiled_lighting, FeatureStatus::UnsupportedDevice);
-    }
     assert_eq!(culling, stats.occlusion_tested_instances > 0, "{stats:?}");
-    assert_eq!(tiled, stats.light_tiles > 0, "{stats:?}");
-    let prepass = if culling || tiled {
+    // The scene has no local light, so nothing to put in a light grid.
+    assert_eq!(stats.light_tiles, 0, "{stats:?}");
+    // Tiled lighting no longer runs the prepass.
+    let prepass = if culling {
         FeatureStatus::Implied
     } else {
         FeatureStatus::Off

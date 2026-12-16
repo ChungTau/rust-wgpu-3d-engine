@@ -278,23 +278,27 @@ scene.remove_light(torch)?;
 
 A local light falls off with the inverse square of the distance (clamped at 1 cm), so its `intensity` is its strength at distance 1 in the units of the directional light's. A positive `range` fades it smoothly to zero at that distance; `range` 0 means unbounded. A spot light is at full strength inside `inner_angle` and dark outside `outer_angle` (half-angles in radians). `LocalLight::radiance_at` computes the same light on the CPU.
 
-The standard and PBR shaders shade each frame with up to `MAX_LOCAL_LIGHTS` (16) local lights, in a loop in the fragment shader ([tiled lighting](#tiled-lighting) raises that to 256). With frustum culling on, lights whose range ends outside the view are left out; of the rest the 16 nearest to the camera are kept (for ranged lights, the nearest point of their range). `RenderStats::local_lights` and `local_lights_dropped` count the lights used and those left out over the limit. Lights with a non-finite field are ignored. Every light costs every lit pixel, so prefer few, ranged lights.
+The standard and PBR shaders shade each frame with up to `MAX_LOCAL_LIGHTS` (16) local lights, in a loop in the fragment shader ([tiled lighting](#tiled-lighting) raises that to 256). With frustum culling on, lights whose range ends outside the view are left out; of the rest the 16 nearest to the camera are kept (for ranged lights, the nearest point of their range). `RenderStats::local_lights` and `local_lights_dropped` count the lights used and those left out over the limit. Lights with a non-finite field are ignored. Prefer few, ranged lights: an unbounded light costs every lit pixel.
+
+### Light culling
+
+With three or more lights whose ranges cover little of the area they span, the renderer culls them per fragment with a light grid built on the CPU, with or without tiled lighting. The grid spans the bounds of the frame's ranged lights: its two widest axes are cut into 64 × 64 columns and the third into 64 slabs, and each column and slab lists, as one bit per light, the lights whose range (grown by a small margin) can reach it. A fragment loops over the lights listed for both its column and its slab, in the same order as without the grid, and a light adds nothing beyond its range, so the grid changes no pixel. It needs no depth prepass, compute pass or device feature; it is rebuilt and uploaded (66 KB, or 133 KB above 128 lights) only in frames whose lights moved or changed order, and left off when the lights' ranges cover most of their bounds (more than 60% on average), with fewer than three lights, or when the lights are so far from the origin that the shaders' `f32` cell lookup could be off. `RenderStats::light_tiles` is 64 × 64 in frames that use it, else 0.
 
 Custom shaders read the same values from the frame globals (`frame.ambient`, `frame.light_direction`, `frame.light_color`, and the local lights through `local_light_sample`; see [custom-rendering.md](custom-rendering.md#the-prelude)).
 
 ### Tiled lighting
 
-`RenderSettings::tiled_lighting` (off by default) raises the limit to `MAX_TILED_LIGHTS` (256) lights and has each pixel loop over the lights that can reach it only:
+`RenderSettings::tiled_lighting` (off by default) raises the limit to `MAX_TILED_LIGHTS` (256) lights, culled per fragment by the [light grid](#light-culling):
 
 ```rust
 let settings = RenderSettings { tiled_lighting: true, ..RenderSettings::default() };
 ```
 
-It turns the depth prepass on. After it, a compute pass divides the target into 16 × 16 pixel tiles and tests every light's range against each tile twice: between the tile's nearest and farthest prepass depth, and at any depth. A fragment between those depths (any surface the prepass drew) loops over the first list; any other fragment (blended, cut-out or custom surfaces in front of or behind them) over the second. The tests only leave out lights whose range cannot reach the tile, and a light shades nothing beyond its range, so a frame with 16 lights or fewer looks the same as without tiling, pixel for pixel; unbounded lights (range 0) are in every tile. Ranged lights are what makes it pay.
+A frame with 16 lights or fewer looks the same as without it, pixel for pixel; unbounded lights (range 0) are in every grid cell. Ranged lights are what makes it pay. It needs nothing from the device or the settings (no depth buffer, depth prepass or compute pass), so it is never ignored.
 
-The 256 nearest lights are kept as before (`RenderStats::local_lights` and `local_lights_dropped` count them); shadows stay with the 16 nearest, which are also those in `FrameGlobals::local_lights`. `RenderStats::light_tiles` counts the tiles covering the target; a frame without local lights skips the culling pass, as no shader reads the tiles then. Custom shaders see the 16 nearest lights unless they use the tile helpers of the prelude. The tiles need a depth buffer and compute shaders with 256-invocation workgroups and a storage texture; without them the setting is ignored.
+The 256 nearest lights are kept as before (`RenderStats::local_lights` and `local_lights_dropped` count them); shadows stay with the 16 nearest, which are also those in `FrameGlobals::local_lights`. Custom shaders see the 16 nearest lights unless they use the light-grid helpers of the prelude (`light_cell`, `light_word`, `shaded_light`).
 
-The tiles are built by a compute pass rather than by Metal tile shaders, which run inside a render pass: wgpu cannot add them to its passes. The lists are the same, and the pass runs on every backend.
+Before this, tiled lighting turned the depth prepass on and listed the lights of each 16 × 16 pixel tile in a compute pass over the prepass depth. On an iPhone 18 Pro that pass alone cost about 1.6 ms a frame and the prepass about 0.5 ms, more than the culling saved; see [performance.md](performance.md#light-culling-grid).
 
 ### Order-independent transparency (experimental, Apple GPUs)
 
@@ -503,10 +507,10 @@ if let Some(features) = engine.effective_features() {
 |---|---|
 | `Off` | Not requested, not in effect. |
 | `On` | Requested and in effect. |
-| `Implied` | Not requested, but in effect because a feature in effect needs it: the depth prepass under ambient occlusion, occlusion culling or tiled lighting. |
+| `Implied` | Not requested, but in effect because a feature in effect needs it: the depth prepass under ambient occlusion or occlusion culling. |
 | `UnsupportedBuild` | This build does not include it: order-independent transparency without the `experimental-metal` feature, or in the iOS simulator. |
 | `UnsupportedDevice` | The device cannot run it (limits, features, GPU), or its pipeline could not be created. |
-| `NoDepthBuffer` | `RenderSettings::depth_format` is `None`: the depth prepass, occlusion culling, tiled lighting and ambient occlusion. |
+| `NoDepthBuffer` | `RenderSettings::depth_format` is `None`: the depth prepass, occlusion culling and ambient occlusion. |
 | `Overridden` | Hooks with an intermediate format own the output, so the renderer neither tone maps nor blooms. |
 | `MissingPrerequisite` | Bloom without tone mapping. |
 

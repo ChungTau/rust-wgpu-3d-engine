@@ -712,7 +712,7 @@ pub(super) fn receive_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
                     min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
-                        super::light_tiles::TiledLights,
+                        super::light_grid::TiledLights,
                     >() as u64),
                 },
                 count: None,
@@ -747,8 +747,8 @@ pub(super) struct Group3Views<'a> {
     pub sampler: &'a wgpu::Sampler,
     /// The screen-space ambient occlusion map (a placeholder without it).
     pub ambient_occlusion: &'a wgpu::TextureView,
-    /// The light tiles and the tiled lights (placeholders without them).
-    pub light_tiles: &'a wgpu::TextureView,
+    /// The light grid and the tiled lights (placeholders without them).
+    pub light_grid: &'a wgpu::TextureView,
     pub tiled_lights: &'a wgpu::Buffer,
 }
 
@@ -777,7 +777,7 @@ pub(super) fn group3(
             sampler(4, views.sampler),
             view(5, views.local_shadow),
             view(6, views.ambient_occlusion),
-            view(7, views.light_tiles),
+            view(7, views.light_grid),
             wgpu::BindGroupEntry {
                 binding: 8,
                 resource: views.tiled_lights.as_entire_binding(),

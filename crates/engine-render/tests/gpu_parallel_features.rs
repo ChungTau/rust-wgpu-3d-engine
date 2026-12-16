@@ -198,8 +198,10 @@ fn every_combination_matches_one_thread() {
                 combo.occlusion_culling,
                 "{case}"
             );
-            assert_eq!(stats_one.light_tiles > 0, combo.tiled_lighting, "{case}");
         }
+        // Two local lights are too few for the light grid, with or without
+        // tiled lighting.
+        assert_eq!(stats_one.light_tiles, 0, "{case}");
         assert!(
             count(&image_one, |p| brightness(p) > 0.3) > 0,
             "something lit: {case}"

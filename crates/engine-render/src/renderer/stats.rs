@@ -75,11 +75,12 @@ pub struct RenderStats {
     /// [`Scene::set_ambient_occlusion`](crate::Scene::set_ambient_occlusion),
     /// otherwise 0).
     pub ambient_occlusion_passes: u32,
-    /// Light tiles of tiled lighting: the 16 × 16 pixel tiles covering the
-    /// target (0 without it, see
-    /// [`RenderSettings::tiled_lighting`](crate::RenderSettings::tiled_lighting)).
-    /// The culling pass fills them only in a frame with local lights: without
-    /// one no shader reads them.
+    /// Columns of the light grid the frame culled its local lights with
+    /// (64 × 64), or 0 when it shaded every local light at every fragment.
+    /// The grid is used for three or more lights when their ranges cover
+    /// little of the area they span (see "Light culling" in
+    /// `docs/performance.md`); it changes no pixel. The name dates from the
+    /// screen-tile culling it replaced.
     pub light_tiles: u32,
     /// Draw calls that added to the order-independent transparency sums
     /// (see

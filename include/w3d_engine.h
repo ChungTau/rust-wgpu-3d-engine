@@ -665,7 +665,7 @@ typedef struct W3DRenderStats {
     uint32_t occlusion_tested_instances;
     /** Local lights shaded with (see w3d_light_create). */
     uint32_t local_lights;
-    /** Light tiles of tiled lighting (the tiles covering the target; culled only in frames with local lights). */
+    /** Columns of the light grid the frame culled its local lights with (64 x 64), or 0 when it shaded every local light at every fragment. */
     uint32_t light_tiles;
     /** Draw calls that added to the order-independent transparency sums (also in draw_calls). */
     uint32_t transparency_draw_calls;

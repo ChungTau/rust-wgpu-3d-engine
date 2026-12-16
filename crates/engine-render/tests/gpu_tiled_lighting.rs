@@ -1,8 +1,8 @@
-//! GPU tests of tiled lighting: with up to 16 lights every frame matches the forward loop pixel
-//! for pixel (Lambert and PBR, point, spot, unbounded and shadowed lights, blended surfaces in
-//! front of the prepass depth, perspective and orthographic, with and without MSAA, resizes and
-//! device recovery); more lights are shaded, each where it reaches; and the tiles list only the
-//! lights that reach them.
+//! GPU tests of tiled lighting and the light grid: with up to 16 lights every frame matches the
+//! frame without tiled lighting pixel for pixel (Lambert and PBR, point, spot, unbounded and
+//! shadowed lights, blended surfaces, perspective and orthographic, with and without MSAA and a
+//! depth buffer, resizes and device recovery); more lights are shaded, each where it reaches; and
+//! the light grid lists every light that reaches a point, and few others.
 
 mod common;
 
@@ -215,7 +215,7 @@ fn tiled_lighting_matches_the_forward_loop() {
             pair.edit(|scene| room(scene, camera));
             let what = format!("room-{name}-{samples}x");
             let stats = pair.frame(&what);
-            assert_eq!(stats.light_tiles, 5 * 4, "{what}");
+            assert_eq!(stats.light_tiles, 64 * 64, "{what}: the light grid is used");
             // The light beside the view is culled on the CPU.
             assert_eq!(stats.local_lights, 11, "{what}");
             assert_eq!(stats.local_shadow_layers, 7, "{what}");
@@ -240,8 +240,7 @@ fn tiled_lighting_follows_resizes_settings_and_device_recovery() {
         scene.set_light(moved[2], light).expect("light");
     });
     pair.size = (67, 45);
-    let stats = pair.frame("resized");
-    assert_eq!(stats.light_tiles, 5 * 3);
+    pair.frame("resized");
     pair.tiled.renderer_mut().invalidate_device();
     pair.frame("recovered");
     // Lights moved and removed.
@@ -257,9 +256,8 @@ fn tiled_lighting_follows_resizes_settings_and_device_recovery() {
         scene.remove_light(lights[4]).expect("remove");
     });
     pair.frame("lights changed");
-    // Without lights the culling pass is skipped and the tiles keep the
-    // previous frame's bits, which no shader reads; they are culled again
-    // as soon as a light returns.
+    // Without lights, or with too few, there is no grid; it is built again
+    // when they return.
     let lights: Vec<_> = pair
         .tiled
         .scene()
@@ -272,7 +270,7 @@ fn tiled_lighting_follows_resizes_settings_and_device_recovery() {
         }
     });
     let stats = pair.frame("no lights");
-    assert_eq!((stats.light_tiles, stats.local_lights), (5 * 3, 0));
+    assert_eq!((stats.light_tiles, stats.local_lights), (0, 0));
     pair.edit(|scene| {
         scene.add_light(
             LocalLight::point(Vec3::new(1.0, -1.0, 2.0), Color::rgb(1.0, 0.5, 0.2), 4.0)
@@ -280,12 +278,22 @@ fn tiled_lighting_follows_resizes_settings_and_device_recovery() {
         );
     });
     let stats = pair.frame("a light again");
-    assert_eq!((stats.light_tiles, stats.local_lights), (5 * 3, 1));
-    // Off, and without a depth buffer, nothing is tiled.
+    assert_eq!((stats.light_tiles, stats.local_lights), (0, 1));
+    pair.edit(|scene| {
+        for x in [-2.0, 2.0] {
+            scene.add_light(
+                LocalLight::point(Vec3::new(x, 1.0, 1.0), Color::rgb(0.3, 0.5, 1.0), 3.0)
+                    .with_range(1.5),
+            );
+        }
+    });
+    let stats = pair.frame("three lights");
+    assert_eq!((stats.light_tiles, stats.local_lights), (64 * 64, 3));
+    // Off, the same.
     let mut settings = pair.tiled.renderer().settings();
     settings.tiled_lighting = false;
     pair.tiled.renderer_mut().set_settings(settings);
-    assert_eq!(pair.frame("off").light_tiles, 0);
+    assert_eq!(pair.frame("off").light_tiles, 64 * 64);
     let flat = RenderSettings {
         sample_count: 1,
         depth_format: None,
@@ -297,7 +305,8 @@ fn tiled_lighting_follows_resizes_settings_and_device_recovery() {
     };
     room(engine.scene_mut(), perspective());
     let (stats, _) = frame(&mut engine, SIZE, FORMAT);
-    assert_eq!((stats.light_tiles, stats.local_lights), (0, 11));
+    assert_eq!((stats.light_tiles, stats.local_lights), (64 * 64, 11));
+    assert_eq!(stats.prepass_draw_calls, 0);
 }
 
 /// 48 small lights over a floor seen from above, in three groups of 16
@@ -367,198 +376,130 @@ fn more_than_sixteen_lights_are_shaded_where_they_reach() {
     }
 }
 
-/// Draws over the whole target, without depth test, the number of lights
-/// its tile lists between the tile's depths (red), at any depth (green),
-/// and the number of tiled lights (blue), one unit per light. With the
-/// tile's depth range when `range` is set: nearest (red) and farthest
-/// (green) depth.
+/// Draws, for each fragment of a surface, the number of lights its light
+/// grid cell lists (red), the number that reach it (green: distance within
+/// the range, or no range), the number that reach it but are not listed
+/// (blue, must be 0) and the grid's cells per side (alpha), one unit each.
 const PROBE_WGSL: &str = r#"
-struct Probe {
-    range: u32,
+struct Out {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
 };
 
-@group(1) @binding(0) var<uniform> probe: Probe;
-
 @vertex
-fn vs_main(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
-    return vec4<f32>(position.xy, 0.5, 1.0);
+fn vs_main(@location(0) position: vec3<f32>, instance: InstanceInput) -> Out {
+    let world = instance_model(instance) * vec4<f32>(position, 1.0);
+    var out: Out;
+    out.clip = frame.view_proj * world;
+    out.world = world.xyz;
+    return out;
 }
 
 @fragment
-fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    let tiles = textureDimensions(light_tiles) / vec2<u32>(5u, 1u);
-    let tile = min(vec2<u32>(p.xy) / LIGHT_TILE_SIZE, tiles - vec2<u32>(1u));
-    let at = vec2<u32>(tile.x * 5u, tile.y);
-    if probe.range != 0u {
-        let range = textureLoad(light_tiles, at + vec2<u32>(4u, 0u), 0);
-        return vec4<f32>(bitcast<f32>(range.x), bitcast<f32>(range.y), 0.0, 1.0);
-    }
-    var counts = vec2<u32>(0u);
-    for (var t = 0u; t < 4u; t++) {
-        let texel = countOneBits(textureLoad(light_tiles, at + vec2<u32>(t, 0u), 0));
-        let n = texel.x + texel.y + texel.z + texel.w;
-        if t < 2u {
-            counts.x += n;
-        } else {
-            counts.y += n;
+fn fs_main(in: Out) -> @location(0) vec4<f32> {
+    let cell = light_cell(in.world);
+    let total = select(local_light_count(), frame.local_light_count.y, frame.local_light_count.y > 0u);
+    var listed = 0u;
+    var reaching = 0u;
+    var missed = 0u;
+    for (var w = 0u; w < light_words(); w++) {
+        let bits = light_word(cell, w);
+        listed += countOneBits(bits);
+        for (var b = 0u; b < 32u; b++) {
+            let i = w * 32u + b;
+            if i >= total {
+                break;
+            }
+            let light = shaded_light(i);
+            let range = light.position_range.w;
+            if range <= 0.0 || distance(light.position_range.xyz, in.world) <= range {
+                reaching += 1u;
+                if (bits & (1u << b)) == 0u {
+                    missed += 1u;
+                }
+            }
         }
     }
     return vec4<f32>(
-        f32(counts.x) / 255.0,
-        f32(counts.y) / 255.0,
-        f32(frame.local_light_count.y) / 255.0,
-        1.0,
+        f32(listed) / 255.0,
+        f32(reaching) / 255.0,
+        f32(missed) / 255.0,
+        f32(frame.local_light_count.z) / 255.0,
     );
 }
 "#;
 
-fn probe(scene: &mut Scene, range: bool) {
+/// A ground of `size` drawn with [`PROBE_WGSL`].
+fn probe_ground(scene: &mut Scene, size: f32) {
     let shader = scene
         .add_shader("probe", &format!("{SHADER_PRELUDE}{PROBE_WGSL}"))
         .expect("shader");
-    let mut params = [0u8; 16];
-    params[0] = u8::from(range);
     let material = scene
-        .add_material(
-            Material::custom(shader)
-                .with_params(params.to_vec())
-                .with_render_state(RenderState {
-                    depth_test: false,
-                    depth_write: false,
-                    cull: CullMode::None,
-                    ..RenderState::default()
-                }),
-        )
+        .add_material(Material::custom(shader).with_render_state(RenderState {
+            cull: CullMode::None,
+            ..RenderState::default()
+        }))
         .expect("material");
     let mesh = scene
-        .add_mesh(
-            MeshBuilder::new()
-                .positions(&[[-1.0, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]])
-                .indices_u16(&[0, 1, 2])
-                .build()
-                .expect("mesh"),
-        )
+        .add_mesh(primitives::plane(Vec2::splat(size), 8))
         .expect("mesh");
-    let mut node = Node::new(mesh, material);
-    node.cull = false;
-    scene.add_node(node);
+    scene.add_node(Node::new(mesh, material));
 }
 
 #[test]
-fn tiles_list_only_the_lights_that_reach_them() {
-    let size = (128, 96);
-    for samples in [1, 4] {
-        let Some(mut engine) = engine_with(size.0, size.1, settings(samples, true)) else {
+fn the_light_grid_lists_every_light_that_reaches_a_point() {
+    let size = (128, 128);
+    // (lights, tiled): one texel per cell; more than 16 lights; two texels.
+    for (count, tiled) in [(16, false), (60, true), (150, true)] {
+        let Some(mut engine) = engine_with(size.0, size.1, settings(1, tiled)) else {
             return;
         };
-        let camera = Camera::default().looking_at(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Y);
         let scene = engine.scene_mut();
-        scene.set_camera(camera);
-        // A wall filling the view at z = 0.
-        node(
-            scene,
-            primitives::plane(Vec2::splat(40.0), 1),
-            Material::lit(Color::WHITE),
-            Mat4::from_rotation_x(FRAC_PI_2),
-        );
-        // On the wall at the left; in front of the wall at the right
-        // (reaching only to z = 4); behind the wall at the top (reaching
-        // only to z = -2); unbounded.
-        let on_wall = Vec3::new(-2.5, 0.0, 0.3);
-        let in_front = Vec3::new(2.5, 0.0, 5.0);
-        let behind = Vec3::new(0.0, 2.5, -3.0);
-        scene.add_light(LocalLight::point(on_wall, Color::WHITE, 1.0).with_range(0.8));
-        scene.add_light(LocalLight::point(in_front, Color::WHITE, 1.0).with_range(1.0));
-        scene.add_light(LocalLight::point(behind, Color::WHITE, 1.0).with_range(1.0));
-        scene.add_light(LocalLight::point(
-            Vec3::new(0.0, 3.0, 4.0),
-            Color::WHITE,
-            1.0,
+        scene.set_camera(Camera::orthographic(24.0, 0.1, 50.0).looking_at(
+            Vec3::new(0.0, 20.0, 0.0),
+            Vec3::ZERO,
+            Vec3::NEG_Z,
         ));
-        probe(scene, false);
+        probe_ground(scene, 24.0);
+        // Lights over the ground at several heights, ranges 1 to 3; the
+        // last one unbounded.
+        for i in 0..count {
+            let angle = i as f32 * 2.4;
+            let radius = 1.0 + (i % 9) as f32 * 1.2;
+            let position = Vec3::new(
+                angle.cos() * radius,
+                0.2 + (i % 4) as f32 * 0.6,
+                angle.sin() * radius,
+            );
+            let light = LocalLight::point(position, Color::WHITE, 1.0);
+            scene.add_light(if i + 1 == count {
+                light
+            } else {
+                light.with_range(1.0 + (i % 5) as f32 * 0.5)
+            });
+        }
         let (stats, image) = frame(&mut engine, size, wgpu::TextureFormat::Rgba8Unorm);
-        assert_eq!(stats.light_tiles, 8 * 6);
-        let counts = |x: u32, y: u32| {
-            let p = px(&image, x, y);
-            (p[0], p[1], p[2])
-        };
-        let tile_of = |at: Vec3| {
-            let (x, y) = project(&camera, at, size.0, size.1);
-            (x / 16 * 16 + 8, y / 16 * 16 + 8)
-        };
-        let (x, y) = tile_of(on_wall);
-        assert_eq!(
-            counts(x, y),
-            (2, 2, 4),
-            "{samples}x: the tile under the light on the wall"
+        let what = format!("{count} lights");
+        assert_eq!(stats.local_lights as usize, count, "{what}");
+        assert_eq!(stats.light_tiles, 64 * 64, "{what}");
+        let mut listed = 0u64;
+        let mut reaching = 0u64;
+        for p in image.pixels.chunks_exact(4) {
+            assert_eq!(p[3], 64, "{what}: the grid is in use");
+            assert_eq!(
+                p[2], 0,
+                "{what}: a light that reaches a point is not listed"
+            );
+            assert!(p[0] >= p[1], "{what}");
+            listed += u64::from(p[0]);
+            reaching += u64::from(p[1]);
+        }
+        let pixels = image.pixels.len() as u64 / 4;
+        // Lights reach the ground, and each point lists few of them.
+        assert!(reaching > pixels, "{what}: {reaching}");
+        assert!(
+            listed * 4 < pixels * count as u64,
+            "{what}: {listed} listed over {pixels} pixels"
         );
-        let (x, y) = tile_of(in_front);
-        assert_eq!(
-            counts(x, y),
-            (1, 2, 4),
-            "{samples}x: the tile in front of the light"
-        );
-        let (x, y) = tile_of(behind);
-        assert_eq!(
-            counts(x, y),
-            (1, 2, 4),
-            "{samples}x: the tile behind the light"
-        );
-        assert_eq!(counts(8, 8), (1, 1, 4), "{samples}x: a corner tile");
-        // Most tiles list only the unbounded light.
-        let only = count(&image, |p| p[0] == 1 && p[1] == 1);
-        assert!(only >= 128 * 96 / 2, "{samples}x: {only}");
-        assert_eq!(count(&image, |p| p[0] > p[1]), 0, "{samples}x");
     }
-}
-
-#[test]
-fn tiles_hold_their_nearest_and_farthest_prepass_depth() {
-    let size = (64, 32);
-    let Some(mut engine) = engine_with(size.0, size.1, settings(4, true)) else {
-        return;
-    };
-    let scene = engine.scene_mut();
-    scene.set_camera(Camera::orthographic(8.0, 1.0, 11.0).looking_at(
-        Vec3::new(0.0, 0.0, 10.0),
-        Vec3::ZERO,
-        Vec3::Y,
-    ));
-    scene.add_light(LocalLight::point(Vec3::ZERO, Color::WHITE, 1.0));
-    // The left half: a wall at depth 0.5 (z = 4). The right half: nothing
-    // but a quad at depth 0.2 (z = 7) in the bottom-right corner of its
-    // top-left pixel, which covers only the last of the four samples
-    // (0.625, 0.875) of the standard pattern.
-    node(
-        scene,
-        primitives::plane(Vec2::new(8.0, 8.0), 1),
-        Material::lit(Color::WHITE),
-        Mat4::from_translation(Vec3::new(-4.0, 0.0, 4.0)) * Mat4::from_rotation_x(FRAC_PI_2),
-    );
-    // One pixel is 0.25 units, pixel (32, 0) spans x 0..0.25, y 3.75..4:
-    // the quad covers 0.56..1 of it across and 0.81..0.99 down.
-    node(
-        scene,
-        primitives::plane(Vec2::new(0.11, 0.045), 1),
-        Material::lit(Color::WHITE),
-        Mat4::from_translation(Vec3::new(0.195, 3.775, 7.0)) * Mat4::from_rotation_x(FRAC_PI_2),
-    );
-    probe(scene, true);
-    let (_, image) = frame(&mut engine, size, wgpu::TextureFormat::Rgba8Unorm);
-    let depth = |x: u32, y: u32| {
-        let p = px(&image, x, y);
-        (p[0], p[1])
-    };
-    // Depths 0.5 and 0.2 are 127.5 and 51 in unorm.
-    assert!(
-        matches!(depth(8, 8), (127 | 128, 127 | 128)),
-        "{:?}",
-        depth(8, 8)
-    );
-    assert_eq!(
-        depth(40, 8),
-        (51, 255),
-        "a sample at depth 0.2, the rest cleared"
-    );
-    assert_eq!(depth(40, 24), (255, 255), "only the cleared depth");
 }

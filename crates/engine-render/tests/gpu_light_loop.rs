@@ -12,6 +12,12 @@
 //! of the scene, also with the local lights a million times brighter and no other light, so that
 //! light far below one 8-bit step would show; and a deliberately broken test (a range shrunk by
 //! 20%) must differ.
+//!
+//! And the light grid (`light_cell`, built on the CPU from the lights' ranges): the shipped
+//! sources against the same sources that never read it (the counted loop, and the deprecated
+//! `light_tile` in the general loop, which lists every light), for 3 to 150 lights, MSAA 1 and 4,
+//! tiled lighting and local shadows on and off, amplified; a grid read eight cells off must
+//! differ.
 
 mod common;
 
@@ -342,7 +348,7 @@ fn plain_light_loop_matches_the_general_loop() {
                     let (reference_stats, reference) = frame(&mut general);
                     // The frame is what the case says it is.
                     assert_eq!(stats.sample_count, samples, "{what}");
-                    assert_eq!(stats.light_tiles > 0, tiled, "{what}");
+                    assert_eq!(stats.light_tiles, reference_stats.light_tiles, "{what}");
                     let shaded = if tiled { count } else { count.min(16) };
                     assert_eq!(stats.local_lights as usize, shaded, "{what}");
                     assert_eq!(
@@ -488,7 +494,7 @@ fn light_range_test_changes_no_pixel() {
                         let (stats, image) = frame(&mut shipped);
                         let (reference_stats, unculled) = frame(&mut reference);
                         assert_eq!(stats.sample_count, samples, "{what}");
-                        assert_eq!(stats.light_tiles > 0, tiled, "{what}");
+                        assert_eq!(stats.light_tiles, reference_stats.light_tiles, "{what}");
                         assert_eq!(
                             (stats.local_lights, stats.local_shadow_layers),
                             (
@@ -532,4 +538,163 @@ fn light_range_test_changes_no_pixel() {
     }
     // Most amplified lights end in view.
     assert!(amplified_edges > 8 * 10, "{amplified_edges} of 160");
+}
+
+/// The light grid's cell lookup in every shader, and the plain loop's
+/// test for the grid.
+const GRID_CELL: &str = "let x = clamp(dot(row.xyz, world_position) + row.w, 0.0, f32(size - 1u));";
+const PLAIN_GRID_TEST: &str = "if frame.local_light_count.z == 0u {";
+const GENERAL_CELL: &str = "let cell = light_cell(in.world_position);";
+
+/// `source` without the light grid: the counted loop over every light in
+/// the plain case, every light (through the deprecated `light_tile`) in
+/// the general one.
+fn without_grid(source: &str) -> String {
+    let source = patched(source, PLAIN_GRID_TEST, "if true {");
+    patched(
+        &source,
+        GENERAL_CELL,
+        "let cell = light_tile(in.clip_position);",
+    )
+}
+
+/// `source` reading the light grid eight cells off along every axis.
+fn grid_off_by_eight(source: &str) -> String {
+    patched(
+        source,
+        GRID_CELL,
+        "let x = clamp(dot(row.xyz, world_position) + row.w + 8.0, 0.0, f32(size - 1u));",
+    )
+}
+
+/// Lights `lights` of [`ranged_light`] with partial ranges, light `lit`
+/// `boost` times brighter and the others black (the grid is the same as
+/// with all of them lit).
+fn set_one_lit(engine: &mut Engine, lights: Range<usize>, shadows: bool, lit: usize, boost: f32) {
+    let scene = engine.scene_mut();
+    let handles: Vec<_> = scene.lights().map(|(h, _)| h).collect();
+    for handle in handles {
+        scene.remove_light(handle).expect("remove");
+    }
+    for i in lights {
+        let mut light = ranged_light(i, shadows, Ranges::Partial);
+        light.intensity *= if i == lit { boost } else { 0.0 };
+        scene.add_light(light);
+    }
+}
+
+/// Culling with the light grid changes no pixel: the shipped sources draw
+/// the same as the sources that never read the grid, with 3 to 150 lights
+/// (one and two 128-light texels per cell), MSAA 1 and 4, tiled lighting and
+/// local shadows on and off, Lambert and PBR, and amplified: one light at
+/// a time a million times brighter among 20 dark ones, no other light. A
+/// grid read eight cells off differs on both the Lambert and the PBR half.
+#[test]
+fn light_grid_changes_no_pixel() {
+    let Some(mut shipped) = engine_with(SIZE.0, SIZE.1, settings(1, false)) else {
+        return;
+    };
+    let Some(mut reference) = engine_with(SIZE.0, SIZE.1, settings(1, false)) else {
+        return;
+    };
+    let Some(mut broken) = engine_with(SIZE.0, SIZE.1, settings(1, false)) else {
+        return;
+    };
+    scene(&mut shipped, Some((STANDARD_WGSL, PBR_WGSL)));
+    let (standard, pbr) = (without_grid(STANDARD_WGSL), without_grid(PBR_WGSL));
+    scene(&mut reference, Some((&standard, &pbr)));
+    let (standard, pbr) = (
+        grid_off_by_eight(STANDARD_WGSL),
+        grid_off_by_eight(PBR_WGSL),
+    );
+    scene(&mut broken, Some((&standard, &pbr)));
+    let mut culled = 0;
+    let mut amplified_edges = 0;
+    for samples in [1, 4] {
+        for tiled in [false, true] {
+            for shadows in [false, true] {
+                for engine in [&mut shipped, &mut reference, &mut broken] {
+                    engine.renderer_mut().set_settings(settings(samples, tiled));
+                }
+                let counts: &[usize] = if tiled {
+                    &[3, 16, 20, 64, 150]
+                } else {
+                    &[3, 16]
+                };
+                let mut cases: Vec<(Range<usize>, Option<usize>)> =
+                    counts.iter().map(|&n| (0..n, None)).collect();
+                if samples == 1 {
+                    cases.extend((0..20).map(|lit| (0..20, Some(lit))));
+                }
+                for (lights, lit) in cases {
+                    let what = format!(
+                        "{samples}x tiled={tiled} shadows={shadows} lights={lights:?} lit={lit:?}"
+                    );
+                    for engine in [&mut shipped, &mut reference] {
+                        set_amplified(engine, lit.is_some());
+                        match lit {
+                            Some(lit) => {
+                                set_one_lit(engine, lights.clone(), shadows, lit, AMPLIFIED)
+                            }
+                            None => set_ranged_lights(
+                                engine,
+                                lights.clone(),
+                                shadows,
+                                Ranges::Partial,
+                                1.0,
+                            ),
+                        }
+                    }
+                    let (stats, image) = frame(&mut shipped);
+                    let (reference_stats, expected) = frame(&mut reference);
+                    let shaded = if tiled {
+                        lights.len()
+                    } else {
+                        lights.len().min(16)
+                    };
+                    assert_eq!(stats.local_lights as usize, shaded, "{what}");
+                    assert_eq!(stats.light_tiles, 64 * 64, "{what}: the grid is in use");
+                    assert_eq!(
+                        (stats.local_lights, stats.local_shadow_layers),
+                        (
+                            reference_stats.local_lights,
+                            reference_stats.local_shadow_layers
+                        ),
+                        "{what}"
+                    );
+                    let n = differing(&image, &expected);
+                    if n > 0 {
+                        let name = what.replace([' ', '=', '.'], "-");
+                        save_png(&format!("light-grid-{name}-shipped"), &image);
+                        save_png(&format!("light-grid-{name}-ungridded"), &expected);
+                    }
+                    assert_eq!(n, 0, "{what}: {n} pixels differ without the grid");
+                    if lit.is_some() {
+                        let black = count(&image, |p| p[..3] == [0, 0, 0]);
+                        let white = count(&image, |p| p[..3] == [255, 255, 255]);
+                        if black > 0 && white > 0 {
+                            amplified_edges += 1;
+                        }
+                    } else {
+                        culled += 1;
+                    }
+                    // The comparison sees a grid read wrongly, in the loop
+                    // this frame runs, in both shaders.
+                    if lit.is_none() && lights.len() == 16 {
+                        set_amplified(&mut broken, false);
+                        set_ranged_lights(&mut broken, lights, shadows, Ranges::Partial, 1.0);
+                        let (_, wrong) = frame(&mut broken);
+                        let (left, right) = differing_halves(&wrong, &expected);
+                        assert!(
+                            left > 10 && right > 10,
+                            "{what}: a grid eight cells off changes only {left} / {right} pixels"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(culled > 0);
+    // Most amplified lights end in view.
+    assert!(amplified_edges > 4 * 10, "{amplified_edges} of 80");
 }

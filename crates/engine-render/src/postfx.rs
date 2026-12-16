@@ -552,25 +552,6 @@ impl ComputeTask {
     pub(crate) fn pipeline(&self) -> &wgpu::ComputePipeline {
         &self.pipeline
     }
-
-    /// Records one compute pass dispatching `workgroups` with
-    /// `bind_groups` bound at groups 0...
-    pub(crate) fn dispatch(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        bind_groups: &[&wgpu::BindGroup],
-        workgroups: [u32; 3],
-    ) {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(&self.label),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        for (i, group) in bind_groups.iter().enumerate() {
-            pass.set_bind_group(i as u32, Some(*group), &[]);
-        }
-        pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
-    }
 }
 
 /// The public, restricted [`FullscreenPass`](restricted::FullscreenPass) and

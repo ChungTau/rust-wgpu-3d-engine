@@ -56,8 +56,7 @@ pub struct RenderSettings {
     /// depth tested and written with `<=` and without an alpha cutoff take
     /// part; the others are drawn by the main pass alone, as before. Needs
     /// a depth buffer.
-    /// Ambient occlusion, occlusion culling and tiled lighting turn it on
-    /// as well ([`FeatureStatus::Implied`] in
+    /// Ambient occlusion and occlusion culling turn it on as well ([`FeatureStatus::Implied`] in
     /// [`Renderer::effective_features`]).
     ///
     /// Depth masks (opaque materials that write depth but no colour, see
@@ -85,15 +84,14 @@ pub struct RenderSettings {
     pub occlusion_culling: bool,
     /// Tiled lighting: the built-in lit shaders shade with up to
     /// [`MAX_TILED_LIGHTS`](crate::MAX_TILED_LIGHTS) local lights instead of
-    /// [`MAX_LOCAL_LIGHTS`](crate::MAX_LOCAL_LIGHTS). After the depth
-    /// prepass (which this turns on), a compute pass finds the lights that
-    /// can reach each 16 × 16 pixel tile, and each fragment loops over its
-    /// tile's lights only. Shadows stay with the `MAX_LOCAL_LIGHTS` nearest
-    /// lights, and custom shaders see those in `FrameGlobals::local_lights`
-    /// unless they read the tiles themselves (see the custom-rendering
-    /// guide). Needs a depth buffer and compute shaders; ignored otherwise
-    /// ([`Renderer::effective_features`] reports whether it was in effect,
-    /// and why not).
+    /// [`MAX_LOCAL_LIGHTS`](crate::MAX_LOCAL_LIGHTS). Each fragment loops
+    /// only over the lights listed for its cell of the frame's light grid,
+    /// which the CPU builds from the lights' ranges whether or not this is
+    /// on ([`RenderStats::light_tiles`](crate::RenderStats::light_tiles));
+    /// it needs no depth prepass, compute pass or device feature. Shadows
+    /// stay with the `MAX_LOCAL_LIGHTS` nearest lights, and custom shaders
+    /// see those in `FrameGlobals::local_lights` unless they loop over the
+    /// light grid themselves (see the custom-rendering guide).
     pub tiled_lighting: bool,
     /// **Experimental, Apple GPUs.** Order-independent transparency:
     /// blended surfaces of the built-in shaders with

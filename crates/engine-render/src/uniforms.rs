@@ -94,9 +94,11 @@ pub struct FrameGlobals {
     /// screen-space ambient occlusion map is bound (`@group(3)
     /// @binding(6)`).
     pub params: [f32; 4],
-    /// x = number of valid entries in `local_lights`; with tiled lighting, y
-    /// = number of lights in the tiled light block and z = light tiles per
-    /// row (both 0 without); w = 0.
+    /// x = number of valid entries in `local_lights`; y = number of lights
+    /// in the tiled light block when the frame has more than
+    /// [`MAX_LOCAL_LIGHTS`] (tiled lighting), else 0; z = cells per side of
+    /// the light grid (0 when the frame does not cull with it); w = 128-light
+    /// texels per grid cell.
     pub local_light_count: [u32; 4],
     /// The frame's local lights; entries past the count are zero.
     pub local_lights: [LocalLightRecord; MAX_LOCAL_LIGHTS],
@@ -130,6 +132,10 @@ pub struct FrameGlobals {
     /// x = 1 / local shadow map size, y = depth bias, z = normal bias (both
     /// in texels), w = number of layers in use.
     pub local_shadow_params: [f32; 4],
+    /// The light grid's mapping from world positions to cells: rows u, v
+    /// and slab, the cell coordinate of `p` along each being
+    /// `dot(row.xyz, p) + row.w` (zero without the grid).
+    pub light_grid: [[f32; 4]; 3],
 }
 
 /// The local-shadow part of [`FrameGlobals`].
@@ -179,9 +185,12 @@ pub(crate) struct FrameGlobalsInput<'a> {
     pub local_shadow: Option<&'a LocalShadowGlobals>,
     /// Whether the frame has screen-space ambient occlusion.
     pub ambient_occlusion: bool,
-    /// With tiled lighting: the number of tiled lights and the tiles per
-    /// row.
-    pub tiled_lights: Option<(u32, u32)>,
+    /// The number of lights in the tiled light block (0: the frame has
+    /// at most [`MAX_LOCAL_LIGHTS`]).
+    pub tiled_lights: u32,
+    /// The light grid's rows and texels per cell, when the frame culls with
+    /// it.
+    pub light_grid: Option<([[f32; 4]; 3], u32)>,
 }
 
 impl FrameGlobals {
@@ -216,10 +225,14 @@ impl FrameGlobals {
                 (input.frame_index % (1 << 24)) as f32,
                 if input.ambient_occlusion { 1.0 } else { 0.0 },
             ],
-            local_light_count: match input.tiled_lights {
-                Some((lights, tiles_x)) => [count as u32, lights, tiles_x, 0],
-                None => [count as u32, 0, 0, 0],
-            },
+            local_light_count: [
+                count as u32,
+                input.tiled_lights,
+                input
+                    .light_grid
+                    .map_or(0, |_| crate::renderer::LIGHT_GRID_SIZE),
+                input.light_grid.map_or(0, |(_, texels)| texels),
+            ],
             local_lights,
             shadow_view_proj: input
                 .shadow
@@ -243,6 +256,7 @@ impl FrameGlobals {
                 .map_or([Mat4::IDENTITY; MAX_LOCAL_SHADOW_LAYERS], |s| s.view_proj)
                 .map(|m| m.to_cols_array_2d()),
             local_shadow_params: input.local_shadow.map_or([0.0; 4], |s| s.params),
+            light_grid: input.light_grid.map_or([[0.0; 4]; 3], |(rows, _)| rows),
         }
     }
 }
@@ -353,6 +367,7 @@ mod tests {
                 + 16 * MAX_LOCAL_LIGHTS
                 + 64 * MAX_LOCAL_SHADOW_LAYERS
                 + 16
+                + 16 * 3
         );
         assert_eq!(size_of::<LocalLightRecord>(), 48);
         assert_eq!(size_of::<InstanceRecord>(), 80);
@@ -401,11 +416,20 @@ mod tests {
             environment: None,
             local_shadow: None,
             ambient_occlusion: true,
-            tiled_lights: Some((40, 7)),
+            tiled_lights: 40,
+            light_grid: Some((
+                [
+                    [1.0, 0.0, 0.0, 2.0],
+                    [0.0, 0.0, 1.0, 3.0],
+                    [0.0, 4.0, 0.0, 5.0],
+                ],
+                1,
+            )),
         });
         assert_eq!(g.viewport, [200.0, 100.0, 0.005, 0.01]);
         assert_eq!(g.params[3], 1.0);
-        assert_eq!(g.local_light_count, [1, 40, 7, 0]);
+        assert_eq!(g.local_light_count, [1, 40, 64, 1]);
+        assert_eq!(g.light_grid[2], [0.0, 4.0, 0.0, 5.0]);
         assert_eq!(g.local_lights[0].position_range, [1.0, 2.0, 3.0, 0.0]);
         assert_eq!(g.local_lights[0].color_cone_scale, [2.0, 2.0, 2.0, 0.0]);
         assert_eq!(

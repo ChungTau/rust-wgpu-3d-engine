@@ -181,6 +181,7 @@ impl Renderer {
         self.ibl = None;
         self.environment = None;
         self.group3 = None;
+        self.light_grid.trim();
         if let Some(culler) = &mut self.occlusion {
             culler.reset();
         }
