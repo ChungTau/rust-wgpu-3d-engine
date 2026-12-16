@@ -18,7 +18,7 @@ cargo test --workspace
 
 Release builds (`cargo build --workspace --release`) are what the [performance numbers](performance.md) were measured with.
 
-The XCFramework for the Swift package and C/C++ apps is built with `tools/build/build-xcframework.sh` (see [Building the XCFramework](swift-integration.md#building-the-xcframework)). Its archives are not stripped by default: with Xcode 27.2, stripped archives failed to link into C, C++ and Swift apps (duplicate symbols). `--strip` opts in and must still pass the link matrix that ends every build, `tools/build/link-matrix.sh`, which links a minimal C, C++ and Swift client against every architecture of every slice with default flags and checks the slice's header and exports. `--skip-link-check` skips the matrix for quick local iterations (not with `--strip` or `--zip`).
+The XCFramework for the Swift package and C/C++ apps is built with `tools/build/build-xcframework.sh` (see [Building the XCFramework](swift-integration.md#building-the-xcframework)). Its optimised build uses a `dist-*` profile of the root `Cargo.toml` with fat LTO (named by `default_profile` in the script), not the `release` profile the workspace's own builds use, so it takes longer. Its archives are not stripped by default: with Xcode 27.2, stripped archives failed to link into C, C++ and Swift apps (duplicate symbols). `--strip` opts in and must still pass the link matrix that ends every build, `tools/build/link-matrix.sh`, which links a minimal C, C++ and Swift client against every architecture of every slice with default flags and checks the slice's header and exports. `--skip-link-check` skips the matrix for quick local iterations (not with `--strip` or `--zip`).
 
 ## Running the examples
 

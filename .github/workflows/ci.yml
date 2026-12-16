@@ -124,7 +124,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Xcode
         run: xcodebuild -version
-      # The release configuration. The script ends with
+      # The release configuration: the shipping dist-* profile (fat LTO, one
+      # codegen unit), so this step takes about twice as long as a plain
+      # release build; the script checks that LTO took effect. It ends with
       # tools/build/link-matrix.sh: every final slice must link into a minimal
       # C, C++ and Swift client with default flags, carry the repository's
       # header and export every function it declares.

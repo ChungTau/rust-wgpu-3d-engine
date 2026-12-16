@@ -89,7 +89,9 @@
 //!   `Ticked::wants_tick` or `Status::live` says so;
 //! * `detach(handle)` when the view goes away for good, then `destroy(handle)` on later ticks until
 //!   it answers `Retired` or `RetiredWithError`;
-//! * `wake()` after changing what a painter draws, `request_frame()` for a frame whatever the
+//! * `wake()` after changing what a painter draws (on demand the attached painter decides
+//!   whether that needs a frame; in continuous mode the next tick's frame draws it, or the render
+//!   thread does if no tick comes within 50 ms), `request_frame()` for a frame whatever the
 //!   painters say, and `memory_warning()`, `set_render_mode(RenderMode)`, `status()` and
 //!   `diagnostics()` as it needs.
 //!

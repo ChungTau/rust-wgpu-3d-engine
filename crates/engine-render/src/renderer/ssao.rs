@@ -17,12 +17,13 @@
 //! (blended, cut-out, custom) are not darkened by what lies behind them.
 
 use crate::error::{RenderError, ShaderError};
-use crate::postfx::{FullscreenPass, FullscreenPassDesc};
+use crate::postfx::FullscreenPass;
 use crate::scene::AmbientOcclusion;
 use crate::upload::UploadQueue;
 use engine_core::glam::Mat4;
 
 use super::shared::create_buffer;
+use super::{FeatureJobs, FeaturePass, FeatureResults, PassJob};
 
 /// Format of the occlusion textures: visibility and view depth.
 pub(crate) const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
@@ -238,8 +239,19 @@ fn occlusion_source(multisampled: bool) -> String {
     )
 }
 
+/// An [`Ssao`] whose pipelines are being created
+/// ([`super::Renderer::with_feature_passes`]).
+pub(crate) struct SsaoPlan {
+    occlusion_layout: [wgpu::BindGroupLayout; 2],
+    blur_layout: wgpu::BindGroupLayout,
+    occlusion: [PassJob; 2],
+    blur: PassJob,
+}
+
 impl Ssao {
-    pub(crate) fn new(device: &wgpu::Device) -> Result<Self, ShaderError> {
+    /// Makes the bind group layouts and describes the passes (made by
+    /// [`SsaoPlan::finish`]).
+    pub(super) fn plan(device: &wgpu::Device, jobs: &mut FeatureJobs) -> SsaoPlan {
         let depth = |multisampled| wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Depth,
             view_dimension: wgpu::TextureViewDimension::D2,
@@ -254,39 +266,51 @@ impl Ssao {
                 multisampled: false,
             },
         );
-        let pass = |source: &str, entry: &str, layout: &wgpu::BindGroupLayout| {
-            FullscreenPass::new(
-                device,
-                &FullscreenPassDesc {
-                    label: "engine ambient occlusion",
-                    fragment_wgsl: source,
-                    fragment_entry: Some(entry),
-                    format: AO_FORMAT,
-                    blend: None,
-                    bind_group_layouts: Some(&[layout]),
-                },
-            )
+        let mut pass = |source: String, entry: &'static str, layout: &wgpu::BindGroupLayout| {
+            jobs.pass(FeaturePass {
+                label: "engine ambient occlusion",
+                fragment_wgsl: source,
+                fragment_entry: Some(entry),
+                format: AO_FORMAT,
+                blend: None,
+                layouts: Some(vec![layout.clone()]),
+            })
         };
         let occlusion = [
             pass(
-                &occlusion_source(false),
+                occlusion_source(false),
                 "fs_occlusion",
                 &occlusion_layout[0],
-            )?,
-            pass(
-                &occlusion_source(true),
-                "fs_occlusion",
-                &occlusion_layout[1],
-            )?,
+            ),
+            pass(occlusion_source(true), "fs_occlusion", &occlusion_layout[1]),
         ];
-        let blur = pass(
-            &format!("{COMMON_WGSL}{BLUR_WGSL}"),
-            "fs_blur",
-            &blur_layout,
-        )?;
-        Ok(Self {
+        let blur = pass(format!("{COMMON_WGSL}{BLUR_WGSL}"), "fs_blur", &blur_layout);
+        SsaoPlan {
             occlusion_layout,
             blur_layout,
+            occlusion,
+            blur,
+        }
+    }
+}
+
+impl SsaoPlan {
+    /// The passes, once their pipelines were created: the first error in
+    /// the order single-sampled occlusion, multisampled occlusion, blur.
+    pub(super) fn finish(
+        self,
+        device: &wgpu::Device,
+        created: &mut FeatureResults,
+    ) -> Result<Ssao, ShaderError> {
+        let label = "engine ambient occlusion";
+        let occlusion = [
+            created.pass(self.occlusion[0], label)?,
+            created.pass(self.occlusion[1], label)?,
+        ];
+        let blur = created.pass(self.blur, label)?;
+        Ok(Ssao {
+            occlusion_layout: self.occlusion_layout,
+            blur_layout: self.blur_layout,
             occlusion,
             blur,
             params: create_buffer(
@@ -300,7 +324,9 @@ impl Ssao {
             next_id: 1,
         })
     }
+}
 
+impl Ssao {
     fn group(
         &self,
         device: &wgpu::Device,

@@ -6,6 +6,10 @@
 //! frame the test stops ticking, as a display link of an idle view does. Engine B is created,
 //! edited and destroyed without a view. Neither A's presentations nor the command buffers
 //! committed may move, until A itself is changed.
+//!
+//! Then in continuous mode: A draws one frame per tick, however many changes of B or of A come
+//! between two ticks. Once the ticks stop, a change of B still draws nothing, and one of A is
+//! drawn by the render thread itself, never earlier than 50 ms after the last tick.
 #![cfg(target_vendor = "apple")]
 
 use std::ffi::{c_char, c_void};
@@ -161,6 +165,8 @@ fn editing_an_engine_without_a_view_leaves_an_idle_view_alone() {
     ok(unsafe { w3d_engine_poll_error(a, message.as_mut_ptr(), message.len(), &mut len) });
     assert_eq!(len, 0, "no error");
 
+    continuous(a, pointer);
+
     // Retire A's surface, then A.
     ok(w3d_surface_detach(surface));
     let start = Instant::now();
@@ -178,4 +184,93 @@ fn editing_an_engine_without_a_view_leaves_an_idle_view_alone() {
     }
     ok(w3d_engine_destroy(a));
     assert_eq!(status().halt, W3D_HALT_NONE);
+}
+
+/// Ticks A every [`TICK`] while sleeping out the rest of the tick.
+fn tick_every(a: W3DEngine, layer: *mut c_void, ticks: u32, mut between: impl FnMut(u32)) {
+    for index in 0..ticks {
+        let started = Instant::now();
+        tick(a, layer);
+        between(index);
+        if let Some(rest) = TICK.checked_sub(started.elapsed()) {
+            std::thread::sleep(rest);
+        }
+    }
+}
+
+/// The continuous part: changes between two ticks are drawn by the next tick's frame.
+fn continuous(a: W3DEngine, layer: *mut c_void) {
+    ok(w3d_host_set_render_mode(W3D_RENDER_MODE_CONTINUOUS));
+    let b = create();
+    // Ticks with no change, to see what this machine draws per tick.
+    std::thread::sleep(QUIET);
+    let before = counts();
+    const TICKS: u32 = 30;
+    tick_every(a, layer, TICKS, |_| {});
+    std::thread::sleep(QUIET);
+    let plain = status().presented - before.0;
+    assert!(
+        plain <= u64::from(TICKS),
+        "{plain} frames for {TICKS} ticks"
+    );
+
+    // Four changes between every two ticks, two of B and two of A: each tick still draws one
+    // frame. (Before coalescing this drew about two frames per tick.) The last changes of A,
+    // after the last tick, are drawn once the grace has passed: one more frame.
+    let before = counts();
+    tick_every(a, layer, TICKS, |index| {
+        for step in 0..4u8 {
+            std::thread::sleep(Duration::from_millis(3));
+            let shade = (index * 4 + u32::from(step)) as f32 / 1000.0;
+            if step % 2 == 0 {
+                clear_color(b, [shade, 0.0, 0.0, 1.0]);
+            } else {
+                clear_color(a, [0.0, shade, 0.0, 1.0]);
+            }
+        }
+    });
+    std::thread::sleep(QUIET);
+    let after = counts();
+    let edited = after.0 - before.0;
+    assert!(
+        edited <= u64::from(TICKS) + 1,
+        "{edited} frames for {TICKS} ticks with 4 changes between each (no changes: {plain})"
+    );
+    assert!(after.1 > before.1, "the frames were committed");
+
+    // The ticks have stopped: B's change draws nothing.
+    clear_color(b, [0.5, 0.5, 0.0, 1.0]);
+    stays("B's change, the ticks stopped", after);
+    // A's is drawn without a tick, once.
+    clear_color(a, [0.0, 0.0, 0.5, 1.0]);
+    until("A's change drawn without a tick", || {
+        status().presented > after.0
+    });
+    std::thread::sleep(QUIET);
+    assert_eq!(status().presented, after.0 + 1, "exactly one frame");
+
+    // A tick, and a change of A once the tick's frame is drawn: the change waits for the next
+    // tick until 50 ms after this one, then the render thread draws it.
+    let before = status().presented;
+    let ticked_at = w3d_host_now_ns();
+    tick(a, layer);
+    until("the tick's frame", || status().presented > before);
+    clear_color(a, [0.0, 0.0, 0.75, 1.0]);
+    until("A's change drawn after the grace", || {
+        status().presented > before + 1
+    });
+    std::thread::sleep(QUIET);
+    let drawn = status();
+    assert_eq!(
+        drawn.presented,
+        before + 2,
+        "the tick's frame and the change's"
+    );
+    assert!(
+        drawn.last_present_ns >= ticked_at + 50_000_000,
+        "drawn {} ms after the tick",
+        (drawn.last_present_ns - ticked_at) as f64 / 1e6
+    );
+    ok(w3d_engine_destroy(b));
+    ok(w3d_host_set_render_mode(W3D_RENDER_MODE_ON_DEMAND));
 }

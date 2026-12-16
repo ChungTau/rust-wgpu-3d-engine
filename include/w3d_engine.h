@@ -250,7 +250,13 @@ typedef enum W3DDestroyResult {
 } W3DDestroyResult;
 
 typedef enum W3DRenderMode {
-    /** One frame per tick. */
+    /**
+     * One frame per tick. Scene changes and w3d_engine_request_frame between two ticks are
+     * drawn by the next tick's frame and cost no frame of their own. If no tick comes within
+     * 50 ms of the last one (one and a half tick periods for steady ticks slower than 30 Hz),
+     * the render thread draws a change of the attached engine itself, as on demand; a change of
+     * an engine without a view draws nothing.
+     */
     W3D_RENDER_MODE_CONTINUOUS = 1,
     /** A frame only when the scene changed or one was requested. Idle scenes submit nothing. */
     W3D_RENDER_MODE_ON_DEMAND = 2
@@ -1061,7 +1067,11 @@ W3DStatus w3d_engine_destroy(W3DEngine engine);
 W3DStatus w3d_engine_tick(W3DEngine engine, void *layer, const W3DViewState *view,
                           W3DTick *out_tick);
 
-/** Asks for one more frame (on-demand mode). Scene changes do this automatically. */
+/**
+ * Asks for one more frame of this engine's view. Scene changes do this automatically. On
+ * demand it is drawn at once; in continuous mode by the next tick's frame (see
+ * W3D_RENDER_MODE_CONTINUOUS). Nothing is drawn for an engine without a view.
+ */
 W3DStatus w3d_engine_request_frame(W3DEngine engine);
 
 /**

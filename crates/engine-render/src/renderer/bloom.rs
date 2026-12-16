@@ -10,12 +10,13 @@
 //! intensity / levels.
 
 use crate::error::{RenderError, ShaderError};
-use crate::postfx::{FullscreenPass, FullscreenPassDesc};
+use crate::postfx::FullscreenPass;
 use crate::scene::Bloom;
 use crate::upload::UploadQueue;
 
 use super::shared::create_buffer;
 use super::tone_map::HDR_FORMAT;
+use super::{FeatureJobs, FeaturePass, FeatureResults, PassJob};
 
 /// Most levels in the chain.
 pub const MAX_BLOOM_LEVELS: u32 = 7;
@@ -172,8 +173,19 @@ pub(crate) struct BloomOutput<'a> {
     pub levels: u32,
 }
 
+/// A [`Bloomer`] whose pipelines are being created
+/// ([`super::Renderer::with_feature_passes`]).
+pub(crate) struct BloomPlan {
+    layout: wgpu::BindGroupLayout,
+    prefilter: PassJob,
+    downsample: PassJob,
+    upsample: PassJob,
+}
+
 impl Bloomer {
-    pub(crate) fn new(device: &wgpu::Device) -> Result<Self, ShaderError> {
+    /// Makes the bind group layout and describes the passes (made by
+    /// [`BloomPlan::finish`]).
+    pub(super) fn plan(device: &wgpu::Device, jobs: &mut FeatureJobs) -> BloomPlan {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("engine bloom"),
             entries: &[
@@ -207,18 +219,15 @@ impl Bloomer {
                 },
             ],
         });
-        let pass = |entry: &str, blend: Option<wgpu::BlendState>| {
-            FullscreenPass::new(
-                device,
-                &FullscreenPassDesc {
-                    label: "engine bloom",
-                    fragment_wgsl: BLOOM_WGSL,
-                    fragment_entry: Some(entry),
-                    format: HDR_FORMAT,
-                    blend,
-                    bind_group_layouts: Some(&[&layout]),
-                },
-            )
+        let mut pass = |entry: &'static str, blend: Option<wgpu::BlendState>| {
+            jobs.pass(FeaturePass {
+                label: "engine bloom",
+                fragment_wgsl: BLOOM_WGSL.to_owned(),
+                fragment_entry: Some(entry),
+                format: HDR_FORMAT,
+                blend,
+                layouts: Some(vec![layout.clone()]),
+            })
         };
         let additive = wgpu::BlendState {
             color: wgpu::BlendComponent {
@@ -228,10 +237,28 @@ impl Bloomer {
             },
             alpha: wgpu::BlendComponent::REPLACE,
         };
-        Ok(Self {
-            prefilter: pass("fs_prefilter", None)?,
-            downsample: pass("fs_downsample", None)?,
-            upsample: pass("fs_upsample", Some(additive))?,
+        BloomPlan {
+            prefilter: pass("fs_prefilter", None),
+            downsample: pass("fs_downsample", None),
+            upsample: pass("fs_upsample", Some(additive)),
+            layout,
+        }
+    }
+}
+
+impl BloomPlan {
+    /// The passes, once their pipelines were created: the first error in
+    /// the order prefilter, downsample, upsample.
+    pub(super) fn finish(
+        self,
+        device: &wgpu::Device,
+        created: &mut FeatureResults,
+    ) -> Result<Bloomer, ShaderError> {
+        let label = "engine bloom";
+        Ok(Bloomer {
+            prefilter: created.pass(self.prefilter, label)?,
+            downsample: created.pass(self.downsample, label)?,
+            upsample: created.pass(self.upsample, label)?,
             params: create_buffer(
                 device,
                 "engine bloom params",
@@ -246,13 +273,15 @@ impl Bloomer {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            layout,
+            layout: self.layout,
             chain: None,
             source_group: None,
             next_id: 1,
         })
     }
+}
 
+impl Bloomer {
     fn group(&self, device: &wgpu::Device, source: &wgpu::TextureView) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("engine bloom"),

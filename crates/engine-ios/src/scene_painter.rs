@@ -11,6 +11,18 @@ use crate::scene_client::{scene_channel, SceneClient, SceneHooks, SceneInbox, Sc
 use crate::time::Nanos;
 use crate::UploadSink;
 
+/// Run first on every thread the renderer spawns to compile pipelines: gives it the render
+/// thread's QoS (user-interactive, `sys::raise_qos`). Threads do not inherit QoS from the
+/// thread that spawns them on Apple platforms (they start at `QOS_CLASS_DEFAULT`), and the
+/// render thread waits for them within the encode (the first frame's, typically), so a lower
+/// class would make it wait for lower-priority work; their compile requests to Metal's compiler
+/// service also carry the class of the thread that sends them. They live only for the frames
+/// that create pipelines and end before the encode returns.
+fn compile_thread_setup() {
+    // A failure (an error number) leaves the thread at the default class: slower, not wrong.
+    let _ = crate::sys::raise_qos();
+}
+
 /// Commands applied per call of `service`, `wants_frame` or `encode`, so that a burst delays a
 /// frame by a bounded amount of work. What is left waits for the next call, and the frame after.
 pub const COMMANDS_PER_CALL: usize = 4096;
@@ -324,9 +336,11 @@ impl Painter for ScenePainter {
         let covered = self.inbox.received();
         let start = *self.start.get_or_insert(target.time);
         let settings = self.settings;
-        let renderer = self
-            .renderer
-            .get_or_insert_with(|| Renderer::new(device, settings));
+        let renderer = self.renderer.get_or_insert_with(|| {
+            let mut renderer = Renderer::new(device, settings);
+            renderer.set_compile_thread_setup(Some(compile_thread_setup));
+            renderer
+        });
         renderer.set_time(target.time.since(start) as f64 / 1e9);
         let frame = FrameTarget {
             color_view: view,

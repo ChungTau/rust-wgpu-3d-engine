@@ -45,8 +45,11 @@ final class DemoModel: ObservableObject {
         var created: Engine?
         do {
             // Before anything else reaches the host: the device enables 16 bytes of per-draw
-            // immediate data, which the scene's beacons use.
-            try EngineHost.configure(HostConfiguration(immediateSize: DemoScene.immediateSize))
+            // immediate data, which the scene's beacons use. Continuous on purpose: the package's
+            // default is now `.onDemand`, and the demo (its `present-*` self-tests and the frame
+            // counts compared with earlier baselines) keeps the mode it always started in.
+            try EngineHost.configure(HostConfiguration(renderMode: .continuous,
+                                                       immediateSize: DemoScene.immediateSize))
             let engine = try Engine(configuration: EngineConfiguration(
                 sampleCount: 4, releaseCPUCopies: options.releaseCPUCopies))
             created = engine

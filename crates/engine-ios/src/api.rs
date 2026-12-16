@@ -326,12 +326,15 @@ pub fn request_frame() {
 /// Wakes the render thread after a change of what a painter draws, made from outside the render
 /// thread. Its next pass lets every painter apply what was sent to it ([`Painter::service`]).
 ///
-/// In [`RenderMode::OnDemand`] no frame is requested: the attached painter decides
-/// ([`Painter::wants_frame`]), so changing a painter that is not attached, or changing nothing,
-/// draws nothing. In [`RenderMode::Continuous`], where painters are not asked, a frame is
-/// requested as by [`request_frame`]: the attached view draws at every tick anyway, and this
-/// keeps a change of its painter drawn when its ticks are refused. Off the UI thread it does
-/// nothing.
+/// No frame is requested, in either mode. In [`RenderMode::OnDemand`] the attached painter
+/// decides ([`Painter::wants_frame`]), so changing a painter that is not attached, or changing
+/// nothing, draws nothing. In [`RenderMode::Continuous`] the change is drawn by the next tick's
+/// frame, together with every other change made before it: changes between two ticks cost no
+/// frame of their own. If no tick comes in time (50 ms after the last one; one and a half tick
+/// periods for ticks slower than 30 Hz, so that slow ticks still draw every change), the attached
+/// painter is asked as on demand: a change of its painter is drawn even when the ticks have
+/// stopped, and one of a painter that is not attached draws nothing.
+/// Off the UI thread it does nothing.
 pub fn wake() {
     with_ui((), |ui| ui.changed());
 }

@@ -29,7 +29,47 @@ use crate::barrier::{
 };
 use crate::gate::{AppPhase, CloseReason, Gate, Phase, Settle, DEFAULT_SETTLE_NS};
 use crate::painter::{PainterId, RenderMode};
-use crate::time::{AtomicNanos, Nanos};
+use crate::time::{AtomicNanos, Nanos, MILLISECOND};
+
+/// In [`RenderMode::Continuous`], how long after a tick a change of a painter waits for the next
+/// tick to draw it, when ticks come at least this often. A change drawn by a tick costs no frame
+/// of its own; a later one is drawn by the render thread itself (if the attached painter wants
+/// it), so that a change is drawn even when the ticks have stopped: past the grace, changes are
+/// drawn as on demand.
+pub(crate) const CHANGE_GRACE_NS: u64 = 50 * MILLISECOND;
+
+/// Ticks further apart than this count as no ticks: the period is not measured from them.
+pub(crate) const MAX_TICK_PERIOD_NS: u64 = 1_000 * MILLISECOND;
+
+/// The period of steady ticks, from the last two intervals between them: the longer, if neither
+/// is longer than [`MAX_TICK_PERIOD_NS`] nor three times the other (a tick or two missed); else 0
+/// (not known). One interval alone is no period, so that the first tick after a pause does not
+/// pass for slow ticks.
+pub(crate) const fn tick_period(last: u64, before: u64) -> u64 {
+    let (short, long) = if last < before {
+        (last, before)
+    } else {
+        (before, last)
+    };
+    if short == 0 || long > MAX_TICK_PERIOD_NS || long / 3 > short {
+        0
+    } else {
+        long
+    }
+}
+
+/// How long after a tick the next is waited for, given the period of the ticks (0 if not
+/// known): [`CHANGE_GRACE_NS`], or one and a half periods for steady ticks slower than that
+/// allows, so that ticks that keep coming, however slowly (down to one a second), draw every
+/// change and the fallback adds no frame between them.
+pub(crate) const fn tick_grace(period: u64) -> u64 {
+    let slow = period.saturating_add(period / 2);
+    if slow > CHANGE_GRACE_NS {
+        slow
+    } else {
+        CHANGE_GRACE_NS
+    }
+}
 
 /// The state of the current generation, as the render thread publishes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -193,6 +233,11 @@ pub(crate) struct Mailbox {
     scale: AtomicU32,
     mode: AtomicU32,
     requested: AtomicBool,
+    /// In continuous mode: a painter was changed since the render thread last looked.
+    changed: AtomicBool,
+    /// In continuous mode: the owner's next tick is expected before this; until then a change
+    /// waits for it. Unset before the first.
+    next_tick: AtomicNanos,
     trim: AtomicBool,
     lose: AtomicBool,
     /// The generation to detach, and since when.
@@ -231,6 +276,8 @@ impl Mailbox {
             scale: AtomicU32::new(1.0f32.to_bits()),
             mode: AtomicU32::new(RenderMode::Continuous.as_u32()),
             requested: AtomicBool::new(false),
+            changed: AtomicBool::new(false),
+            next_tick: AtomicNanos::new(),
             trim: AtomicBool::new(false),
             lose: AtomicBool::new(false),
             detach: AtomicU64::new(0),
@@ -300,6 +347,27 @@ impl Mailbox {
     /// Takes the pending request. However many were posted, there is at most one.
     pub(crate) fn take_request(&self) -> bool {
         self.requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// A painter was changed, in continuous mode: no frame is requested, the next tick draws it.
+    pub(crate) fn note_change(&self) {
+        self.changed.store(true, Ordering::Release);
+    }
+
+    /// Takes the change noted. However many were, there is at most one. Acquire: what was sent to
+    /// a painter before is received by the `service` that follows.
+    pub(crate) fn take_change(&self) -> bool {
+        self.changed.swap(false, Ordering::AcqRel)
+    }
+
+    /// UI thread, at a tick of the owner that asks for a continuous frame.
+    fn expect_tick_by(&self, at: Nanos) {
+        self.next_tick.store(at);
+    }
+
+    /// Until when a change waits for a tick; unset (always passed) before the first tick.
+    pub(crate) fn next_tick(&self) -> Nanos {
+        self.next_tick.load().unwrap_or(Nanos::UNSET)
     }
 
     pub(crate) fn request_trim(&self) {
@@ -509,6 +577,10 @@ pub(crate) struct Ui<R> {
     self_detached: bool,
     settle: Settle,
     retries: SurfaceRetries,
+    /// The last tick that asked for a continuous frame.
+    last_tick: Nanos,
+    /// The interval before it, in nanoseconds; 0 for none.
+    tick_interval: u64,
     /// Retired entries, released by the caller once it no longer borrows this.
     retired: Vec<Entry<R>>,
 }
@@ -526,6 +598,8 @@ impl<R: Layer> Ui<R> {
             self_detached: false,
             settle: Settle::new(DEFAULT_SETTLE_NS),
             retries: SurfaceRetries::default(),
+            last_tick: Nanos::UNSET,
+            tick_interval: 0,
             retired: Vec::new(),
         }
     }
@@ -603,6 +677,9 @@ impl<R: Layer> Ui<R> {
     /// [`Refusal::Halted`] / [`Refusal::Detaching`] when those apply. It posts no size, scale or
     /// frame request, so the live surface keeps rendering as its owner's ticks say; once that
     /// generation is detached and destroyed, the same tick may open a generation of its own.
+    ///
+    /// In continuous mode the owner's tick, while an epoch is open, asks for a frame and says
+    /// when the next one is expected ([`tick_grace`]): changes made before then wait for it.
     pub(crate) fn tick(
         &mut self,
         candidate: Option<(*mut c_void, View)>,
@@ -653,6 +730,7 @@ impl<R: Layer> Ui<R> {
             self.post_geometry(candidate, scale);
             let open = self.mail.gate.word().is_open();
             if open && self.mail.render_mode() == RenderMode::Continuous {
+                self.expect_tick(now);
                 self.mail.request_frame();
             }
         }
@@ -673,6 +751,16 @@ impl<R: Layer> Ui<R> {
             halt: status.halt,
             wants_tick: status.live || waits,
         }
+    }
+
+    /// Publishes when the tick after this one is expected, from the period of the ticks before
+    /// ([`tick_period`]).
+    fn expect_tick(&mut self, now: Nanos) {
+        let interval = self.last_tick.known().map_or(0, |last| now.since(last));
+        let period = tick_period(interval, self.tick_interval);
+        self.mail
+            .expect_tick_by(now.saturating_add(tick_grace(period)));
+        (self.last_tick, self.tick_interval) = (now, interval);
     }
 
     /// The render thread's halt level, or the UI thread's own if that is worse.
@@ -798,13 +886,18 @@ impl<R: Layer> Ui<R> {
         self.wake();
     }
 
-    /// After a change of what a painter draws: on demand, a wake (the attached painter decides
-    /// whether it needs a frame); in continuous mode, where painters are not asked, a frame.
+    /// After a change of what a painter draws, a wake: the render thread applies it at once. On
+    /// demand the attached painter then decides whether it needs a frame. In continuous mode no
+    /// frame is requested either: the change is noted, and the next tick's frame draws it with
+    /// every other change made before it, so that changes between two ticks cost no frame of
+    /// their own. If no tick comes in time ([`tick_grace`] after the last one, 50 ms at 30 Hz
+    /// and faster), the render thread draws the change itself, if the attached painter wants it
+    /// (a change of a painter that is not attached draws nothing), as on demand.
     pub(crate) fn changed(&self) {
-        match self.mail.render_mode() {
-            RenderMode::OnDemand => self.wake(),
-            RenderMode::Continuous => self.request_frame(),
+        if self.mail.render_mode() == RenderMode::Continuous {
+            self.mail.note_change();
         }
+        self.wake();
     }
 
     pub(crate) fn simulate_device_loss(&self) {
