@@ -42,12 +42,8 @@
     },
     "baseline_id": {
       "type": "string",
-      "enum": [
-        "B0",
-        "B1",
-        "U0",
-        "SYNTHETIC"
-      ]
+      "pattern": "^(?:[A-Z][A-Za-z0-9._-]{0,31}|candidate-[a-z0-9][a-z0-9._-]{0,47})$",
+      "description": "Rust: a registered baseline id (shared/manifests/suite-spec.json rust_baselines or the local registry, scripts/analysis/baselines.py) or candidate-<label> for a candidate build (never a headline result); Unity: U0; SYNTHETIC for test data. Which ids are registered is the registry's, not the schema's."
     },
     "engine": {
       "type": "string",
@@ -287,7 +283,7 @@
     },
     "trial": {
       "type": "object",
-      "description": "Explicit pairing of a Rust and a Unity trial (benchmark run-pairs / run --pair-id). compare pairs runs by pair_id only.",
+      "description": "Explicit pairing of two trials (benchmark run-pairs / run --pair-id). compare pairs runs by pair_id only. kind cross_engine: a Rust and a Unity trial (the default compare); same_engine: two builds of one engine (compare --a ENGINE:ID --b ENGINE:ID), which the default compare ignores.",
       "required": [
         "pair_id",
         "order"
@@ -303,13 +299,28 @@
             "AB",
             "BA"
           ],
-          "description": "AB: Rust ran first."
+          "description": "AB: side A ran first (cross-engine: A is Rust)."
         },
         "position": {
           "type": "integer",
           "enum": [
             1,
             2
+          ]
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "cross_engine",
+            "same_engine"
+          ],
+          "description": "Absent in older records: inferred from the engines of the pair's records (compare.pair_kinds)."
+        },
+        "side": {
+          "type": "string",
+          "enum": [
+            "A",
+            "B"
           ]
         }
       }
@@ -337,7 +348,7 @@
         },
         "baseline_registered": {
           "type": "boolean",
-          "description": "HEAD is the baseline's SHA in shared/manifests/suite-spec.json rust_baselines; if false, baseline_sha is the registered commit whose engine inputs HEAD's equal."
+          "description": "HEAD is the baseline's SHA in the registry (suite-spec rust_baselines or the local registry); if false, baseline_sha is the registered commit whose engine inputs HEAD's equal, or null for a candidate."
         },
         "xcframework_profile": {
           "type": "string",
@@ -399,7 +410,8 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "description": "Unity: the URP renderer variant of the app (forward, forward_plus; suite spec unity_renderer). compare refuses a Unity run whose variant is not its scene's."
         },
         "app_fingerprint": {
           "type": [
@@ -407,6 +419,61 @@
             "null"
           ],
           "description": "Rust: SHA-256 over the Release app that ran (build summary `builds[].app_fingerprint`); the visual-equivalence gate binds to it."
+        },
+        "baseline_source": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "suite-spec",
+            "local",
+            "candidate",
+            null
+          ],
+          "description": "Where the baseline id is registered: suite-spec (official, tracked), local (gitignored registry) or candidate (not registered). Absent in older records."
+        },
+        "candidate": {
+          "type": "object",
+          "description": "A candidate build (build rust-ios --candidate LABEL): an engine that is not a registered baseline. Its comparisons are at most PROVISIONAL.",
+          "required": [
+            "label",
+            "base_sha",
+            "engine_diff_sha256"
+          ],
+          "properties": {
+            "label": {
+              "type": "string"
+            },
+            "base_sha": {
+              "type": "string",
+              "description": "HEAD when it was built."
+            },
+            "base_baseline": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "The registered baseline whose engine inputs HEAD has, if any."
+            },
+            "engine_dirty": {
+              "type": "boolean"
+            },
+            "engine_dirty_paths": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "engine_diff_sha256": {
+              "type": "string",
+              "description": "SHA-256 of git diff --binary HEAD of the engine inputs plus the untracked engine inputs (build_rust_ios.engine_diff_sha256)."
+            }
+          }
+        },
+        "bundle_id": {
+          "type": "string",
+          "description": "Unity: the bundle id of the app that ran (each renderer variant has its own)."
         }
       }
     },

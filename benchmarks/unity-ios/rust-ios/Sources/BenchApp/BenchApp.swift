@@ -15,6 +15,9 @@ struct BenchLaunchOptions: Sendable {
     var measureSeconds: Double = 6.0
     var checkpointDwellSeconds: Double = 2.0
     var multiEngineIdle: Bool = false
+    /// `--mode checkpoints --capture-frames`: the app reads back each held checkpoint's frame and
+    /// writes it as a PNG (DrawableCapture), as Unity's checkpoints mode does.
+    var captureFrames: Bool = false
     var runId: String = "local-\(Int(Date().timeIntervalSince1970))"
 
     static var current: BenchLaunchOptions {
@@ -35,6 +38,7 @@ struct BenchLaunchOptions: Sendable {
         if let cd = value("--checkpoint-dwell").flatMap(Double.init) { opts.checkpointDwellSeconds = cd }
         if let id = value("--run-id") { opts.runId = id }
         opts.multiEngineIdle = args.contains("--multi-engine-idle")
+        opts.captureFrames = args.contains("--capture-frames")
         return opts
     }
 }
@@ -88,8 +92,9 @@ private struct BenchRootView: View {
     }
 }
 
-/// The checkpoint the app holds (`BenchRunner.checkpointSignal`), for CheckpointCaptureUITests,
-/// which screenshots a checkpoint only while this reports it held. An accessibility element only:
+/// The checkpoint the app holds (`BenchRunner.checkpointSignal`), for CheckpointCaptureUITests
+/// (the fallback capture; `--capture-frames` reads the frames back in the app instead), which
+/// screenshots a checkpoint only while this reports it held. An accessibility element only:
 /// the text is transparent, so the screenshots do not show it. Present in `--mode checkpoints`
 /// only.
 private struct CheckpointSignalView: View {

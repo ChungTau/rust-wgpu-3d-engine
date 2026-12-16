@@ -19,10 +19,13 @@ if str(SCRIPTS_DIR / "environment") not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR / "environment"))
 if str(SCRIPTS_DIR / "build") not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR / "build"))
+if str(SCRIPTS_DIR / "analysis") not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR / "analysis"))
 
 # app_fingerprint: the identity of one built app (also used for the Rust apps); re-exported here.
 from build_rust_ios import app_fingerprint, discover_available_device_udid, discover_team_id  # noqa: E402,F401
 from doctor import discover_unity  # noqa: E402
+import unity_variants  # noqa: E402
 
 BENCH_ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = BENCH_ROOT.parents[1]
@@ -33,8 +36,64 @@ MANIFESTS_DIR = OUT_ROOT / "manifests"
 UNITY_XCODE_OUT = BUILDS_DIR / "unity-xcode"
 UNITY_SHELL_XCODE_OUT = BUILDS_DIR / "unity-xcode-shell"
 
-UNITY_BUNDLE_ID = "com.wgpu3d.bench.phase0.unity"
+UNITY_BUNDLE_ID = unity_variants.bundle_id(unity_variants.FORWARD)
 UNITY_SHELL_BUNDLE_ID = "com.wgpu3d.bench.phase0.unity.shell"
+SUMMARY_PATH = BUILDS_DIR / "unity-build-summary.json"
+
+# The Unity editor method that exports each renderer variant's benchmark app.
+EXPORT_METHODS = {
+    unity_variants.FORWARD: "WGPU3DBench.Editor.BenchmarkBuild.BuildBenchmarkIOS",
+    unity_variants.FORWARD_PLUS: "WGPU3DBench.Editor.BenchmarkBuild.BuildForwardPlusVariant",
+}
+# Tracked files a non-default variant's export changes on purpose and the build puts back
+# afterwards (byte for byte, once the editor has quit): the renderer mode of the renderer asset,
+# the shader prefiltering keys URP writes into the pipeline asset for the variant it built, and
+# the settings Unity saves when it quits. A change to any other tracked file still fails the build.
+VARIANT_RESTORED_FILES = (
+    "benchmarks/unity-ios/unity/Assets/Settings/URP-Forward-Pipeline.asset",
+    "benchmarks/unity-ios/unity/Assets/Settings/URP-Forward-Renderer.asset",
+    "benchmarks/unity-ios/unity/ProjectSettings/ProjectSettings.asset",
+    "benchmarks/unity-ios/unity/ProjectSettings/GraphicsSettings.asset",
+)
+
+
+def variant_dirs(variant: str) -> tuple[Path, Path]:
+    """The Xcode export and DerivedData directories of a renderer variant's benchmark app."""
+    xcode, derived = unity_variants.VARIANT_DIRS[variant]
+    return BUILDS_DIR / xcode, BUILDS_DIR / derived
+
+
+def snapshot_files(rels: tuple[str, ...], repo: Path = REPO_ROOT) -> dict[str, bytes | None]:
+    """The bytes of each file (repository-relative), None for a missing one."""
+    return {rel: ((repo / rel).read_bytes() if (repo / rel).is_file() else None) for rel in rels}
+
+
+def restore_files(snapshot: dict[str, bytes | None], repo: Path = REPO_ROOT) -> list[str]:
+    """Put back the snapshotted files whose bytes changed; returns which were restored."""
+    restored: list[str] = []
+    for rel, data in sorted(snapshot.items()):
+        path = repo / rel
+        now = path.read_bytes() if path.is_file() else None
+        if now == data:
+            continue
+        if data is None:
+            path.unlink()
+        else:
+            path.write_bytes(data)
+        restored.append(rel)
+    return restored
+
+
+def merge_builds(previous: dict[str, Any] | None, new_builds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The summary's app list after a build: the new entries, plus the previous summary's entries
+    of other (name, renderer variant) pairs, so that building the Forward+ app keeps the Forward
+    apps (and the other way round). An entry without a variant is a Forward build (older summaries)."""
+    def key(b: dict[str, Any]) -> tuple[str, str]:
+        return (str(b.get("name")), str(b.get("renderer_variant") or unity_variants.FORWARD))
+
+    replaced = {key(b) for b in new_builds}
+    kept = [b for b in (previous or {}).get("builds") or [] if isinstance(b, dict) and key(b) not in replaced]
+    return sorted(kept + new_builds, key=key)
 
 
 def stage_unity_assets(include_assets: bool = True) -> None:
@@ -72,7 +131,7 @@ def changed_tracked_files(before: dict[str, str], after: dict[str, str]) -> list
 
 
 def _write_summary(payload: dict[str, Any]) -> None:
-    out_path = BUILDS_DIR / "unity-build-summary.json"
+    out_path = SUMMARY_PATH
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(payload, indent=2))
@@ -119,7 +178,11 @@ def _build_and_archive_unity_xcode(
     team_id: str | None,
     device_udid: str | None,
     archive: bool = True,
+    renderer_variant: str | None = None,
+    allow_provisioning_updates: bool = False,
 ) -> dict[str, Any]:
+    # Archives and exports of a non-default variant get their own directories.
+    artifact = name if renderer_variant in (None, unity_variants.FORWARD) else f"{name}-{renderer_variant}"
     proj = xcode_dir / "Unity-iPhone.xcodeproj"
     if not proj.exists():
         raise FileNotFoundError(f"Exported Unity Xcode project not found: {proj}")
@@ -141,6 +204,8 @@ def _build_and_archive_unity_xcode(
     ]
     if team_id:
         common.extend([f"DEVELOPMENT_TEAM={team_id}", "CODE_SIGN_STYLE=Automatic"])
+        if allow_provisioning_updates:
+            common.append("-allowProvisioningUpdates")
     else:
         common.append("CODE_SIGNING_ALLOWED=NO")
 
@@ -152,6 +217,8 @@ def _build_and_archive_unity_xcode(
     info: dict[str, Any] = {
         "name": name,
         "bundle_id": bundle_id,
+        "renderer_variant": renderer_variant,
+        "built_utc": datetime.now(timezone.utc).isoformat(),
         "configuration": "Release",
         "xcode_dir": str(xcode_dir),
         "derived_dir": str(derived_dir),
@@ -161,7 +228,7 @@ def _build_and_archive_unity_xcode(
     }
 
     if archive and team_id:
-        archive_path = BUILDS_DIR / "archives" / f"{name}.xcarchive"
+        archive_path = BUILDS_DIR / "archives" / f"{artifact}.xcarchive"
         archive_path.parent.mkdir(parents=True, exist_ok=True)
         if archive_path.exists():
             shutil.rmtree(archive_path)
@@ -182,6 +249,7 @@ def _build_and_archive_unity_xcode(
                 str(archive_path),
                 f"DEVELOPMENT_TEAM={team_id}",
                 "CODE_SIGN_STYLE=Automatic",
+                *(["-allowProvisioningUpdates"] if allow_provisioning_updates else []),
                 "archive",
             ],
             cwd=xcode_dir,
@@ -189,7 +257,7 @@ def _build_and_archive_unity_xcode(
         )
         info["archive_path"] = str(archive_path)
 
-        export_dir = BUILDS_DIR / "exports" / name
+        export_dir = BUILDS_DIR / "exports" / artifact
         if export_dir.exists():
             shutil.rmtree(export_dir)
         export_dir.mkdir(parents=True, exist_ok=True)
@@ -254,12 +322,21 @@ def _build_and_archive_unity_xcode(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build Unity 6.7 LTS iOS reference apps.")
-    parser.add_argument("--renderer-variant", choices=["forward", "forward_plus"], default="forward")
+    parser.add_argument(
+        "--renderer-variant",
+        choices=unity_variants.variants(),
+        default=unity_variants.FORWARD,
+        help="forward: the shell and the Forward benchmark app; forward_plus: the Forward+ benchmark app only (its own bundle id and directories; the other apps in the summary are kept)",
+    )
     parser.add_argument("--allow-any-unity-version", action="store_true")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--skip-unity-export", action="store_true")
     parser.add_argument("--no-archive", action="store_true")
+    parser.add_argument("--allow-provisioning-updates", action="store_true", help="Pass -allowProvisioningUpdates to xcodebuild")
     args = parser.parse_args()
+    variant = args.renderer_variant
+    default_variant = variant == unity_variants.FORWARD
+    bench_xcode, bench_derived = variant_dirs(variant)
 
     unity = discover_unity()
     if not unity["installed_editors"]:
@@ -312,27 +389,32 @@ def main() -> int:
         _write_summary({"status": "PASS" if rc == 0 else "FAIL", "mode": "prepare_only", "returncode": rc, "editor": selected, "log_path": str(log_path)})
         return rc
 
+    restored: list[str] = []
+    previous = _load_summary()
     if not args.skip_unity_export:
         # The export must not modify tracked files (it used to re-save both scenes with new
         # fileIDs): checked across both exports, which fail the build if it does.
         tracked_before = tracked_file_hashes()
-        # 1. Export S00 minimal shell without StreamingAssets/Generated
-        stage_unity_assets(include_assets=False)
-        rc_shell = _run_unity_export(selected["path"], "WGPU3DBench.Editor.BenchmarkBuild.BuildShellS00", UNITY_SHELL_XCODE_OUT, BUILDS_DIR / "unity-shell-export.log")
-        if rc_shell != 0:
-            _write_summary({"status": "FAIL", "stage": "unity_shell_export", "returncode": rc_shell, "log_path": str(BUILDS_DIR / "unity-shell-export.log")})
-            return rc_shell
+        if default_variant:
+            # 1. Export S00 minimal shell without StreamingAssets/Generated (renderer-independent;
+            # built with the default variant only).
+            stage_unity_assets(include_assets=False)
+            rc_shell = _run_unity_export(selected["path"], "WGPU3DBench.Editor.BenchmarkBuild.BuildShellS00", UNITY_SHELL_XCODE_OUT, BUILDS_DIR / "unity-shell-export.log")
+            if rc_shell != 0:
+                _write_summary({"status": "FAIL", "stage": "unity_shell_export", "returncode": rc_shell, "log_path": str(BUILDS_DIR / "unity-shell-export.log")})
+                return rc_shell
 
         # 2. Export full benchmark app with all StreamingAssets/Generated
         stage_unity_assets(include_assets=True)
-        method = (
-            "WGPU3DBench.Editor.BenchmarkBuild.BuildForwardPlusVariant"
-            if args.renderer_variant == "forward_plus"
-            else "WGPU3DBench.Editor.BenchmarkBuild.BuildBenchmarkIOS"
-        )
-        rc_full = _run_unity_export(selected["path"], method, UNITY_XCODE_OUT, BUILDS_DIR / "unity-batch-export.log")
+        log_name = "unity-batch-export.log" if default_variant else f"unity-batch-export-{variant}.log"
+        snapshot = snapshot_files(VARIANT_RESTORED_FILES) if not default_variant else {}
+        try:
+            rc_full = _run_unity_export(selected["path"], EXPORT_METHODS[variant], bench_xcode, BUILDS_DIR / log_name)
+        finally:
+            # The editor has quit: put back what the variant's export changed on purpose.
+            restored = restore_files(snapshot)
         if rc_full != 0:
-            _write_summary({"status": "FAIL", "stage": "unity_bench_export", "returncode": rc_full, "log_path": str(BUILDS_DIR / "unity-batch-export.log")})
+            _write_summary({"status": "FAIL", "stage": "unity_bench_export", "returncode": rc_full, "log_path": str(BUILDS_DIR / log_name)})
             return rc_full
         modified = changed_tracked_files(tracked_before, tracked_file_hashes())
         if modified:
@@ -348,32 +430,41 @@ def main() -> int:
 
     team_id = discover_team_id()
     device_udid = discover_available_device_udid()
-    builds = [
-        _build_and_archive_unity_xcode(
-            name="UnityBenchShell",
-            bundle_id=UNITY_SHELL_BUNDLE_ID,
-            xcode_dir=UNITY_SHELL_XCODE_OUT,
-            derived_dir=BUILDS_DIR / "DerivedData-unity-shell",
-            team_id=team_id,
-            device_udid=device_udid,
-            archive=not args.no_archive,
-        ),
+    builds = []
+    if default_variant:
+        builds.append(
+            _build_and_archive_unity_xcode(
+                name="UnityBenchShell",
+                bundle_id=UNITY_SHELL_BUNDLE_ID,
+                xcode_dir=UNITY_SHELL_XCODE_OUT,
+                derived_dir=BUILDS_DIR / "DerivedData-unity-shell",
+                team_id=team_id,
+                device_udid=device_udid,
+                archive=not args.no_archive,
+                renderer_variant=variant,
+                allow_provisioning_updates=args.allow_provisioning_updates,
+            )
+        )
+    builds.append(
         _build_and_archive_unity_xcode(
             name="UnityBench",
-            bundle_id=UNITY_BUNDLE_ID,
-            xcode_dir=UNITY_XCODE_OUT,
-            derived_dir=BUILDS_DIR / "DerivedData-unity",
+            bundle_id=unity_variants.bundle_id(variant),
+            xcode_dir=bench_xcode,
+            derived_dir=bench_derived,
             team_id=team_id,
             device_udid=device_udid,
             archive=not args.no_archive,
-        ),
-    ]
+            renderer_variant=variant,
+            allow_provisioning_updates=args.allow_provisioning_updates,
+        )
+    )
 
     frozen = {
         "baseline_id": "U0",
         "unity_version": selected["version"],
         "urp_version": "17.7.0",
-        "renderer_variant": args.renderer_variant,
+        # The variant of this build; each app's own is `builds[].renderer_variant`.
+        "renderer_variant": variant,
         "graphics_api": "Metal",
         "scripting_backend": "IL2CPP",
         "architecture": "ARM64",
@@ -387,17 +478,30 @@ def main() -> int:
         "strip_engine_code": True,
         "on_demand_rendering_idle_interval": 60,
     }
-    (BUILDS_DIR / "unity-u0-frozen-config.json").write_text(json.dumps(frozen, indent=2) + "\n", encoding="utf-8")
+    if default_variant:
+        (BUILDS_DIR / "unity-u0-frozen-config.json").write_text(json.dumps(frozen, indent=2) + "\n", encoding="utf-8")
     _write_summary(
         {
             "status": "PASS",
             "built_utc": datetime.now(timezone.utc).isoformat(),
             "editor": selected,
             "frozen_config": frozen,
-            "builds": builds,
+            "renderer_variants": {
+                v: unity_variants.bundle_id(v) for v in sorted({str(b.get("renderer_variant") or unity_variants.FORWARD) for b in merge_builds(previous, builds)})
+            },
+            "restored_variant_files": restored,
+            "builds": merge_builds(previous, builds),
         }
     )
     return 0
+
+
+def _load_summary() -> dict[str, Any] | None:
+    try:
+        data = json.loads(SUMMARY_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) and data.get("status") == "PASS" else None
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 import XCTest
 
-/// Captures compositor screenshots via XCUIScreen at the checkpoints of S02 and S09.
+/// Fallback capture (`capture-checkpoints --method xcuitest`): compositor screenshots via
+/// XCUIScreen at the checkpoints of the gated scenes (S02, S07, S09). They show system overlays;
+/// the default capture reads the frames back in the app (BenchApp/DrawableCapture.swift).
 ///
 /// Each shot is anchored to the app's own checkpoint signal, not to a sleep: the app
 /// (`--mode checkpoints`) steps through the manifest's checkpoints and reports through an
@@ -52,6 +54,11 @@ final class CheckpointCaptureUITests: XCTestCase {
     @MainActor
     func testCaptureS02Checkpoints() throws {
         try captureScene(scene: "S02", density: "default", checkpointCount: 4)
+    }
+
+    @MainActor
+    func testCaptureS07Checkpoints() throws {
+        try captureScene(scene: "S07", density: "16", checkpointCount: 1)
     }
 
     @MainActor

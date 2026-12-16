@@ -11,11 +11,12 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from baselines import is_candidate, is_valid_record_baseline  # noqa: E402
+from unity_variants import FORWARD, required_variant, run_variant, variant_problems  # noqa: E402
 from image_compare import gate_binding_problems  # noqa: E402
 from stats import paired_bootstrap_ci, relative_improvement, summarize_samples  # noqa: E402
 
 VALID_STATUSES = {"PASS", "FAIL", "SKIPPED", "BLOCKED", "INVALID", "PROVISIONAL", "NOT_MEASURED"}
-VALID_BASELINES = {"B0", "B1", "U0", "SYNTHETIC"}
 # 1.0.0: the first records. 1.1.0 adds `build`, `trial`, `render_features` and the memory metrics
 # `phys_footprint_peak_mb` / `peak_rss_mb` (see `migrate_legacy_record`).
 VALID_SCHEMA_VERSIONS = {"1.0.0", "1.1.0"}
@@ -71,7 +72,9 @@ def validate_run_result(record: dict[str, Any]) -> list[str]:
         return errors
     if record["schema_version"] not in VALID_SCHEMA_VERSIONS:
         errors.append(f"Invalid schema_version: {record['schema_version']}")
-    if record["baseline_id"] not in VALID_BASELINES:
+    # Any registered-style id or candidate (baselines.RECORD_BASELINE_PATTERN): which ids are
+    # registered is the registry's business, not the record's.
+    if not is_valid_record_baseline(record["baseline_id"]):
         errors.append(f"Invalid baseline_id: {record['baseline_id']}")
     if record["engine"] not in {"rust", "unity"}:
         errors.append(f"Invalid engine: {record['engine']}")
@@ -112,6 +115,99 @@ def _trial(run: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+# Pair kinds. `run-pairs` pairs a Rust and a Unity trial (cross_engine); `run --pair-kind
+# same-engine` pairs two builds of one engine, e.g. Rust B1 and B2 (same_engine). Each kind has
+# its own comparison: the default Rust-vs-Unity `compare` and `compare --a ENGINE:ID --b ...`.
+CROSS_ENGINE = "cross_engine"
+SAME_ENGINE = "same_engine"
+UNKNOWN_KIND = "unknown"
+
+
+def pair_kinds(runs: list[dict[str, Any]]) -> dict[str, str]:
+    """The kind of every pair id among `runs` (all records, before any selection): the kind a
+    record states (`trial.kind`), else inferred from the engines of the pair's records: both
+    engines is cross_engine, two or more records of one engine is same_engine, a single record
+    is unknown (a pair whose other half failed or is elsewhere)."""
+    stated: dict[str, set[str]] = {}
+    engines: dict[str, list[str]] = {}
+    for run in runs:
+        trial = _trial(run)
+        if trial is None:
+            continue
+        pid = str(trial["pair_id"])
+        engines.setdefault(pid, []).append(str(run.get("engine")))
+        if trial.get("kind") in (CROSS_ENGINE, SAME_ENGINE):
+            stated.setdefault(pid, set()).add(str(trial["kind"]))
+    kinds: dict[str, str] = {}
+    for pid, engs in engines.items():
+        if len(stated.get(pid, ())) == 1:
+            kinds[pid] = next(iter(stated[pid]))
+        elif len(set(engs)) > 1:
+            kinds[pid] = CROSS_ENGINE
+        elif len(engs) > 1:
+            kinds[pid] = SAME_ENGINE
+        else:
+            kinds[pid] = UNKNOWN_KIND
+    return kinds
+
+
+def run_pair_kind(run: dict[str, Any], kinds: dict[str, str]) -> str | None:
+    """The kind of a record's pair (`pair_kinds`), None for a record without a pair id."""
+    trial = _trial(run)
+    return kinds.get(str(trial["pair_id"]), UNKNOWN_KIND) if trial else None
+
+
+def exclude_pair_kind(
+    runs: list[dict[str, Any]], kinds: dict[str, str], exclude: str, reason: str, report: dict[str, Any] | None = None
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Drop the records whose pair is of kind `exclude`, counting them in `report` (a
+    `record_filter`, created if None) under `reason`. Such records belong to the other kind of
+    comparison, so they are not pairing problems of this one."""
+    report = report if report is not None else {"applied": False, "considered": len(runs), "kept": len(runs), "excluded": 0}
+    kept: list[dict[str, Any]] = []
+    dropped: list[dict[str, str]] = []
+    for run in runs:
+        if run_pair_kind(run, kinds) == exclude:
+            dropped.append({"run_id": str(run.get("run_id")), "reason": reason})
+        else:
+            kept.append(run)
+    if dropped:
+        report["excluded"] = int(report.get("excluded", 0)) + len(dropped)
+        report["kept"] = int(report.get("kept", len(runs))) - len(dropped)
+        by_reason = dict(report.get("excluded_by_reason") or {})
+        by_reason[reason] = by_reason.get(reason, 0) + len(dropped)
+        report["excluded_by_reason"] = dict(sorted(by_reason.items()))
+        report["excluded_runs"] = list(report.get("excluded_runs") or []) + dropped
+    return kept, report
+
+
+def pair_runs_by_side(
+    sides: dict[str, list[dict[str, Any]]]
+) -> tuple[list[tuple[dict[str, Any], ...]], list[str]]:
+    """Pair the records of two sides (`{"A": runs, "B": runs}`, in that order) by their
+    `trial.pair_id`, never by list position. Returns the pairs ordered by pair id, and problems:
+    runs without a pair id, and pair ids without exactly one record of each side."""
+    labels = list(sides)
+    problems: list[str] = []
+    by_pair: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for label, runs in sides.items():
+        for run in runs:
+            trial = _trial(run)
+            if trial is None:
+                problems.append(f"run {run['run_id']} has no trial.pair_id")
+                continue
+            by_pair.setdefault(str(trial["pair_id"]), {lab: [] for lab in labels})[label].append(run)
+    pairs: list[tuple[dict[str, Any], ...]] = []
+    for pair_id in sorted(by_pair):
+        slot = by_pair[pair_id]
+        if any(len(slot[lab]) != 1 for lab in labels):
+            counts = " and ".join(f"{len(slot[lab])} {lab}" for lab in labels)
+            problems.append(f"pair {pair_id} has {counts} runs (needs 1 and 1)")
+            continue
+        pairs.append(tuple(slot[lab][0] for lab in labels))
+    return pairs, problems
+
+
 def pair_runs(
     rust_runs: list[dict[str, Any]], unity_runs: list[dict[str, Any]]
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], list[str]]:
@@ -120,86 +216,152 @@ def pair_runs(
     Returns the pairs, ordered by pair id, and problems: runs without a pair id, pair ids with more
     than one run of an engine, and pair ids with only one engine.
     """
-    problems: list[str] = []
-    by_pair: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    for engine, runs in (("rust", rust_runs), ("unity", unity_runs)):
-        for run in runs:
-            trial = _trial(run)
-            if trial is None:
-                problems.append(f"run {run['run_id']} has no trial.pair_id")
-                continue
-            by_pair.setdefault(str(trial["pair_id"]), {"rust": [], "unity": []})[engine].append(run)
-    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    for pair_id in sorted(by_pair):
-        slot = by_pair[pair_id]
-        if len(slot["rust"]) != 1 or len(slot["unity"]) != 1:
-            problems.append(f"pair {pair_id} has {len(slot['rust'])} Rust and {len(slot['unity'])} Unity runs (needs 1 and 1)")
-            continue
-        pairs.append((slot["rust"][0], slot["unity"][0]))
-    return pairs, problems
+    pairs, problems = pair_runs_by_side({"Rust": rust_runs, "Unity": unity_runs})
+    return [(r, u) for r, u in pairs], problems  # type: ignore[misc]
 
 
 def _distinct(runs: list[dict[str, Any]], getter: Any) -> list[Any]:
     return [json.loads(v) for v in sorted({json.dumps(getter(r), sort_keys=True) for r in runs})]
 
 
-def _preconditions(
+def _invalid_reasons(
     rust_runs: list[dict[str, Any]],
     unity_runs: list[dict[str, Any]],
     visual_gate: dict[str, Any] | None,
-) -> tuple[str, str, dict[str, Any]] | None:
-    """(status, reason, extra) if these runs cannot be compared at all, else None. Shared by the
-    paired rendering comparison and the startup comparison: runs present, a PASS or NOT_DEFINED
-    gate bound to the runs, one device and OS, one scene manifest, one build per engine, and only
-    PASS/PROVISIONAL runs."""
-    if not rust_runs:
-        return "NOT_MEASURED", "No Rust runs available.", {}
-    if not unity_runs:
-        return "BLOCKED", "No Unity reference runs available.", {"rust_run_ids": [r["run_id"] for r in rust_runs]}
-
+) -> list[str]:
+    """Why these runs' comparison is INVALID; empty if it is not. Shared by the paired rendering
+    comparison and the startup comparison: a PASS or NOT_DEFINED gate bound to the runs, one
+    device and OS, one scene manifest, one build per engine, only PASS/PROVISIONAL runs, and Unity
+    runs of the renderer variant their scene requires.
+    Every reason is listed (not only the first): the numbers are still computed and shown, and
+    the reasons say why they are not a result."""
+    reasons: list[str] = []
     gate_status = (visual_gate or {}).get("status")
     if visual_gate is None or gate_status not in {"PASS", "NOT_DEFINED"}:
         why = (visual_gate or {}).get("reason") or "no visual-equivalence result"
-        return "INVALID", f"Visual-equivalence gate {gate_status or 'MISSING'}: {why}", {}
-    binding_problems = gate_binding_problems(visual_gate, rust_runs, unity_runs)
-    if binding_problems:
-        return "INVALID", "Visual-equivalence gate is not bound to these runs: " + "; ".join(binding_problems), {}
+        reasons.append(f"Visual-equivalence gate {gate_status or 'MISSING'}: {why}")
+    else:
+        binding_problems = gate_binding_problems(visual_gate, rust_runs, unity_runs)
+        if binding_problems:
+            reasons.append("Visual-equivalence gate is not bound to these runs: " + "; ".join(binding_problems))
+    reasons.extend(_comparability_problems({"Rust": rust_runs, "Unity": unity_runs}))
+    # Unity must have shaded what the engine shaded: the scene's renderer variant (Forward drops
+    # local lights beyond 8 per object; suite spec unity_renderer).
+    reasons.extend(variant_problems(unity_runs))
+    return reasons
 
-    all_runs = rust_runs + unity_runs
+
+def _comparability_problems(sides: dict[str, list[dict[str, Any]]]) -> list[str]:
+    """Device/OS, scene bytes, one build per side, and run statuses PASS/PROVISIONAL."""
+    problems: list[str] = []
+    all_runs = [r for runs in sides.values() for r in runs]
     # Every run, not the first of each engine: the same device model and OS, the same scene bytes.
     devices = _distinct(all_runs, _device_key)
     if len(devices) != 1:
-        return "INVALID", f"Device or OS mismatch across runs: {devices}", {}
-    if devices[0][0] == "unknown":
-        return "INVALID", "Device product type unknown; runs cannot be matched to a device.", {}
+        problems.append(f"Device or OS mismatch across runs: {devices}")
+    elif devices[0][0] == "unknown":
+        problems.append("Device product type unknown; runs cannot be matched to a device.")
     hashes = _distinct(all_runs, lambda r: r.get("scene_manifest_hash"))
     if len(hashes) != 1 or hashes[0] in (None, "", "unknown"):
-        return "INVALID", f"Scene manifest hash mismatch or unknown across runs: {hashes}", {}
-    for engine, runs in (("Rust", rust_runs), ("Unity", unity_runs)):
+        problems.append(f"Scene manifest hash mismatch or unknown across runs: {hashes}")
+    for label, runs in sides.items():
         builds = _distinct(runs, lambda r: [r.get("engine_version"), r.get("build_configuration")])
         if len(builds) != 1:
-            return "INVALID", f"{engine} runs mix builds: {builds}", {}
+            problems.append(f"{label} runs mix builds: {builds}")
+    bad = [r for r in all_runs if r["status"] not in {"PASS", "PROVISIONAL"}]
+    if bad:
+        problems.append(f"Run {bad[0]['run_id']} has non-comparable status {bad[0]['status']}" + (f" (and {len(bad) - 1} more)" if len(bad) > 1 else "") + ".")
+    return problems
 
-    for run in all_runs:
-        if run["status"] not in {"PASS", "PROVISIONAL"}:
-            return "INVALID", f"Run {run['run_id']} has non-comparable status {run['status']}.", {}
-    return None
 
-
-def _provisional_reasons(rust_runs: list[dict[str, Any]], unity_runs: list[dict[str, Any]], visual_gate: dict[str, Any]) -> list[str]:
+def _rust_build_reasons(label: str, runs: list[dict[str, Any]]) -> list[str]:
     reasons: list[str] = []
-    if visual_gate.get("status") == "NOT_DEFINED":
-        reasons.append(f"no image evidence: {visual_gate.get('reason')}")
-    if any(r["status"] == "PROVISIONAL" for r in rust_runs + unity_runs):
-        reasons.append("a run is PROVISIONAL")
-    if any((r.get("build") or {}).get("git_dirty") for r in rust_runs):
-        reasons.append("a Rust build was made from a modified engine tree")
+    candidates = sorted({str(r.get("baseline_id")) for r in runs if is_candidate(r.get("baseline_id"))})
+    if candidates:
+        reasons.append(f"{label} is a candidate build ({', '.join(candidates)}): not a registered baseline")
+    if any((r.get("build") or {}).get("git_dirty") for r in runs):
+        reasons.append(f"a {label} build was made from a modified engine tree")
     provisional_builds = sorted(
-        {why for r in rust_runs if (r.get("build") or {}).get("provisional") for why in (r["build"].get("provisional_reasons") or ["provisional build"])}
+        {why for r in runs if (r.get("build") or {}).get("provisional") for why in (r["build"].get("provisional_reasons") or ["provisional build"])}
     )
     if provisional_builds:
-        reasons.append("Rust build provenance incomplete: " + "; ".join(provisional_builds))
+        reasons.append(f"{label} build provenance incomplete: " + "; ".join(provisional_builds))
     return reasons
+
+
+def _provisional_reasons(rust_runs: list[dict[str, Any]], unity_runs: list[dict[str, Any]], visual_gate: dict[str, Any] | None) -> list[str]:
+    reasons: list[str] = []
+    if (visual_gate or {}).get("status") == "NOT_DEFINED":
+        reasons.append(f"no image evidence: {(visual_gate or {}).get('reason')}")
+    if any(r["status"] == "PROVISIONAL" for r in rust_runs + unity_runs):
+        reasons.append("a run is PROVISIONAL")
+    reasons.extend(_rust_build_reasons("Rust", rust_runs))
+    return reasons
+
+
+# What a comparison that is not PASS says about its numbers (also in the CLI's summary).
+NOT_HEADLINE = "NOT A HEADLINE RESULT"
+
+
+def _status_of(invalid: list[str], provisional: list[str]) -> str:
+    return "INVALID" if invalid else ("PROVISIONAL" if provisional else "PASS")
+
+
+def _validity_fields(status: str, invalid: list[str], provisional: list[str]) -> dict[str, Any]:
+    """`status`, `headline_valid`, `reason` and what the numbers may be used for: only a PASS is
+    a headline result; the numbers of an INVALID or PROVISIONAL comparison are shown so that the
+    problem can be understood, never cited."""
+    reasons = invalid + provisional
+    return {
+        "status": status,
+        "headline_valid": status == "PASS",
+        "reason": "; ".join(reasons) if reasons else "comparable",
+        "invalid_reasons": invalid,
+        "provisional_reasons": provisional,
+        "numbers": "headline" if status == "PASS" else f"{NOT_HEADLINE} ({status}): for diagnosis only, do not cite",
+    }
+
+
+def _paired_metrics(pairs: list[tuple[dict[str, Any], ...]], names: tuple[str, str] = ("rust", "unity")) -> dict[str, Any]:
+    """Per metric, the paired bootstrap of side 0 against side 1 (improvement of side 0), over the
+    pairs that have the metric on both sides. A metric missing from some pairs is PARTIAL (its
+    numbers are over the others), from all NOT_MEASURED."""
+    a_name, b_name = names
+    compared: dict[str, Any] = {}
+    for key, higher_better in METRIC_SPECS:
+        a_all = [p[0]["metrics"].get(key) for p in pairs]
+        b_all = [p[1]["metrics"].get(key) for p in pairs]
+        both = [(a, b) for a, b in zip(a_all, b_all) if a is not None and b is not None]
+        if not both:
+            compared[key] = {"status": "NOT_MEASURED", f"{a_name}_values": a_all, f"{b_name}_values": b_all, "improvement": None}
+            continue
+        a_vals = [a for a, _ in both]
+        b_vals = [b for _, b in both]
+        ci = paired_bootstrap_ci(a_vals, b_vals, higher_is_better=higher_better)  # type: ignore[arg-type]
+        missing = len(pairs) - len(both)
+        compared[key] = {
+            "status": ("PARTIAL" if missing else "PASS") if ci["improvement_defined"] else "UNDEFINED",
+            "n_pairs": len(both),
+            "pairs_missing_metric": missing,
+            f"{a_name}_values": a_vals,
+            f"{b_name}_values": b_vals,
+            f"{a_name}_median": ci["rust_median"],
+            f"{b_name}_median": ci["unity_median"],
+            "median_difference": ci["median_difference"],
+            "improvement": ci["improvement_median_ratio"],
+            "improvement_note": ci["note"],
+            "ci95_low": ci["ci95_low"],
+            "ci95_high": ci["ci95_high"],
+            "reliable_ci": ci["reliable_ci"],
+        }
+    return compared
+
+
+def _device_field(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    devices = _distinct(runs, _device_key)
+    if len(devices) == 1:
+        return {"product_type": devices[0][0], "os_version": devices[0][1]}
+    return {"mixed": [{"product_type": d[0], "os_version": d[1]} for d in devices]}
 
 
 def compare_paired_runs(
@@ -214,6 +376,10 @@ def compare_paired_runs(
     or density) caps it at PROVISIONAL. A gate that is not bound to these runs' Rust build, Unity
     build and scene bytes (`image_compare.gate_binding_problems`) makes it INVALID too.
     `headline_valid` is true only for status PASS.
+
+    The numbers are computed whenever there are pairs, whatever the status: an INVALID comparison
+    (a failed gate, say) still shows them, with `status`, `invalid_reasons` and `numbers` saying
+    that they are not a result.
     """
 
     def result(status: str, reason: str, **extra: Any) -> dict[str, Any]:
@@ -221,72 +387,216 @@ def compare_paired_runs(
             "status": status,
             "headline_valid": False,
             "reason": reason,
+            "numbers": f"{NOT_HEADLINE} ({status}): nothing to compare",
             "visual_gate": visual_gate,
             "metrics": {},
             **extra,
         }
 
-    blocked = _preconditions(rust_runs, unity_runs, visual_gate)
-    if blocked is not None:
-        status, reason, extra = blocked
-        return result(status, reason, **extra)
-    all_runs = rust_runs + unity_runs
-    devices = _distinct(all_runs, _device_key)
-
+    if not rust_runs:
+        return result("NOT_MEASURED", "No Rust runs available.")
+    if not unity_runs:
+        return result("BLOCKED", "No Unity reference runs available.", rust_run_ids=[r["run_id"] for r in rust_runs])
+    invalid = _invalid_reasons(rust_runs, unity_runs, visual_gate)
     pairs, pairing_problems = pair_runs(rust_runs, unity_runs)
     if not pairs:
         return result(
             "INVALID",
-            "No explicitly paired trials (trial.pair_id); run trials with `benchmark run-pairs`.",
+            "; ".join(["No explicitly paired trials (trial.pair_id); run trials with `benchmark run-pairs`."] + invalid),
+            invalid_reasons=["no paired trials"] + invalid,
             pairing_problems=pairing_problems,
         )
 
-    compared: dict[str, Any] = {}
-    for key, higher_better in METRIC_SPECS:
-        r_vals = [r["metrics"].get(key) for r, _ in pairs]
-        u_vals = [u["metrics"].get(key) for _, u in pairs]
-        if any(v is None for v in r_vals) or any(v is None for v in u_vals):
-            compared[key] = {"status": "NOT_MEASURED", "rust_values": r_vals, "unity_values": u_vals, "improvement": None}
-            continue
-        ci = paired_bootstrap_ci(r_vals, u_vals, higher_is_better=higher_better)  # type: ignore[arg-type]
-        compared[key] = {
-            "status": "PASS" if ci["improvement_defined"] else "UNDEFINED",
-            "n_pairs": len(pairs),
-            "rust_values": r_vals,
-            "unity_values": u_vals,
-            "rust_median": ci["rust_median"],
-            "unity_median": ci["unity_median"],
-            "median_difference": ci["median_difference"],
-            "improvement": ci["improvement_median_ratio"],
-            "improvement_note": ci["note"],
-            "ci95_low": ci["ci95_low"],
-            "ci95_high": ci["ci95_high"],
-            "reliable_ci": ci["reliable_ci"],
-        }
-
-    reasons = _provisional_reasons(rust_runs, unity_runs, visual_gate)  # type: ignore[arg-type]
+    provisional = _provisional_reasons(rust_runs, unity_runs, visual_gate)
     if pairing_problems:
-        reasons.append(f"{len(pairing_problems)} pairing problem(s)")
-    overall_status = "PROVISIONAL" if reasons else "PASS"
+        provisional.append(f"{len(pairing_problems)} pairing problem(s)")
+    status = _status_of(invalid, provisional)
     r0 = rust_runs[0]
     orders = [str((_trial(r) or {}).get("order", "unknown")) for r, _ in pairs]
     return {
-        "status": overall_status,
-        "headline_valid": overall_status == "PASS",
-        "reason": "; ".join(reasons) if reasons else "comparable",
+        "kind": "rust_vs_unity",
+        **_validity_fields(status, invalid, provisional),
         "visual_gate": visual_gate,
         "scenario": r0["scenario"],
         "scene_density": r0["scene_density"],
-        "device": {"product_type": devices[0][0], "os_version": devices[0][1]},
+        "device": _device_field(rust_runs + unity_runs),
         "n_pairs": len(pairs),
         "pair_ids": [str((_trial(r) or {}).get("pair_id")) for r, _ in pairs],
         "pair_orders": {o: orders.count(o) for o in sorted(set(orders))},
         "pairing_problems": pairing_problems,
         "rust_run_ids": [r["run_id"] for r, _ in pairs],
         "unity_run_ids": [u["run_id"] for _, u in pairs],
-        "metrics": compared,
+        "metrics": _paired_metrics(pairs),
     }
 
+
+# ---------------------------------------------------------------------------------------------
+# Engine vs engine. Two builds of the same engine (e.g. Rust B1 and B2, or a baseline and a
+# candidate), paired by `trial.pair_id` (`run --pair-kind same-engine --pair-side A|B`). There
+# is no image gate between them (the gate is Rust against Unity); the comparison says how B
+# differs from A on the same device, scene and method.
+
+
+def parse_engine_spec(spec: str) -> tuple[str, str]:
+    """`rust:B1` -> ("rust", "B1"); ValueError for anything else."""
+    engine, sep, baseline = (spec or "").partition(":")
+    if not sep or engine not in {"rust", "unity"} or not is_valid_record_baseline(baseline):
+        raise ValueError(f"{spec!r} is not ENGINE:BASELINE (for example rust:B1, rust:candidate-fix, unity:U0)")
+    return engine, baseline
+
+
+def compare_engine_runs(
+    a_runs: list[dict[str, Any]],
+    b_runs: list[dict[str, Any]],
+    a_spec: str,
+    b_spec: str,
+) -> dict[str, Any]:
+    """Paired comparison of two builds of one engine. `improvement` is B's against A (positive:
+    B better; for lower-is-better metrics 1 - B/A). INVALID for runs that cannot be compared
+    (device, scene bytes, a side mixing builds, failed runs, the two specs of different engines);
+    PROVISIONAL for a candidate, dirty or otherwise provisional build, PROVISIONAL runs, or pairing
+    problems. The numbers are computed whenever there are pairs."""
+    a_engine, _ = parse_engine_spec(a_spec)
+    b_engine, _ = parse_engine_spec(b_spec)
+    gate = {"status": "NOT_APPLICABLE", "reason": "same-engine comparison: the cross-engine image gate does not apply"}
+    base: dict[str, Any] = {"kind": "engine_vs_engine", "a": a_spec, "b": b_spec, "visual_gate": gate}
+
+    def result(status: str, reason: str, **extra: Any) -> dict[str, Any]:
+        return {**base, "status": status, "headline_valid": False, "reason": reason,
+                "numbers": f"{NOT_HEADLINE} ({status}): nothing to compare", "metrics": {}, **extra}
+
+    if a_engine != b_engine:
+        return result("INVALID", f"{a_spec} and {b_spec} are different engines: use the default Rust-vs-Unity compare")
+    if a_spec == b_spec:
+        return result("INVALID", f"--a and --b are both {a_spec}")
+    # A run that did not complete leaves its pair out (PROVISIONAL, named), rather than making
+    # the whole comparison INVALID: its partner build's trial is still a measurement.
+    failed = [r for r in a_runs + b_runs if r["status"] not in {"PASS", "PROVISIONAL"}]
+    a_runs = [r for r in a_runs if r not in failed]
+    b_runs = [r for r in b_runs if r not in failed]
+    if not a_runs or not b_runs:
+        missing = a_spec if not a_runs else b_spec
+        return result("NOT_MEASURED", f"No completed {missing} runs available.", failed_run_ids=[r["run_id"] for r in failed])
+    invalid = _comparability_problems({a_spec: a_runs, b_spec: b_runs})
+    methods = sorted({str(r.get("measurement_method")) for r in a_runs + b_runs})
+    if len(methods) != 1:
+        invalid.append(f"runs mix measurement methods: {methods} (pass --method)")
+    pairs, pairing_problems = pair_runs_by_side({"A": a_runs, "B": b_runs})
+    if not pairs:
+        return result(
+            "INVALID",
+            "No paired trials of A and B (trial.pair_id); run them with `benchmark run --pair-kind same-engine --pair-side A|B`.",
+            invalid_reasons=["no paired trials"] + invalid,
+            pairing_problems=pairing_problems,
+        )
+    provisional: list[str] = []
+    if failed:
+        provisional.append(
+            f"{len(failed)} run(s) did not complete and their pairs are left out: "
+            + ", ".join(f"{r['run_id']} ({r['status']})" for r in failed)
+        )
+    if any(r["status"] == "PROVISIONAL" for r in a_runs + b_runs):
+        provisional.append("a run is PROVISIONAL")
+    if a_engine == "rust":
+        provisional += _rust_build_reasons(f"A ({a_spec})", a_runs) + _rust_build_reasons(f"B ({b_spec})", b_runs)
+    if pairing_problems:
+        provisional.append(f"{len(pairing_problems)} pairing problem(s)")
+    status = _status_of(invalid, provisional)
+    # Side 0 of the bootstrap is B: its improvement is B's against A.
+    metrics = _paired_metrics([(b, a) for a, b in pairs], names=("b", "a"))
+    for m in metrics.values():
+        a_med, b_med = m.get("a_median"), m.get("b_median")
+        m["b_relative_change"] = (b_med / a_med - 1.0) if isinstance(a_med, (int, float)) and isinstance(b_med, (int, float)) and a_med else None
+    orders = [str((_trial(b) or {}).get("order", "unknown")) for _, b in pairs]
+    a0 = a_runs[0]
+    return {
+        **base,
+        **_validity_fields(status, invalid, provisional),
+        "scenario": a0["scenario"],
+        "scene_density": a0["scene_density"],
+        "measurement_method": methods[0] if len(methods) == 1 else methods,
+        "device": _device_field(a_runs + b_runs),
+        "n_pairs": len(pairs),
+        "pair_ids": [str((_trial(a) or {}).get("pair_id")) for a, _ in pairs],
+        "pair_orders": {o: orders.count(o) for o in sorted(set(orders))},
+        "pairing_problems": pairing_problems,
+        "a_run_ids": [a["run_id"] for a, _ in pairs],
+        "b_run_ids": [b["run_id"] for _, b in pairs],
+        "failed_run_ids": [r["run_id"] for r in failed],
+        "improvement_of": "B over A (positive: B better)",
+        "metrics": metrics,
+    }
+
+
+def newest_build_only(
+    runs: list[dict[str, Any]], label: str, report: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """The records of the newest build among `runs` (by the latest run id, which starts with its
+    UTC time); the others are counted in `report` (a record_filter). An engine-vs-engine
+    comparison cannot use the current-build filter: one side is usually not the current build."""
+    def build_key(r: dict[str, Any]) -> str:
+        return run_build_fingerprint(r) or f"{r.get('engine_version')}|{r.get('build_configuration')}"
+
+    latest: dict[str, str] = {}
+    for r in runs:
+        k = build_key(r)
+        latest[k] = max(latest.get(k, ""), str(r.get("run_id")))
+    if len(latest) <= 1:
+        return runs
+    keep = max(latest, key=lambda k: latest[k])
+    reason = f"{label}: record of an older build than the newest {label} build"
+    kept = [r for r in runs if build_key(r) == keep]
+    dropped = [{"run_id": str(r.get("run_id")), "reason": reason} for r in runs if build_key(r) != keep]
+    report["excluded"] = int(report.get("excluded", 0)) + len(dropped)
+    report["kept"] = int(report.get("kept", 0)) - len(dropped)
+    by_reason = dict(report.get("excluded_by_reason") or {})
+    by_reason[reason] = by_reason.get(reason, 0) + len(dropped)
+    report["excluded_by_reason"] = dict(sorted(by_reason.items()))
+    report["excluded_runs"] = list(report.get("excluded_runs") or []) + dropped
+    return kept
+
+
+def summary_lines(comp: dict[str, Any]) -> list[str]:
+    """A short human summary of a comparison, its validity first: what the CLI prints after the
+    JSON. Numbers of a comparison that is not PASS are labelled as not a result."""
+    status = comp.get("status")
+    banner = "HEADLINE RESULT" if comp.get("headline_valid") else NOT_HEADLINE
+    if comp.get("kind") == "engine_vs_engine":
+        title = f"{comp.get('a')} vs {comp.get('b')} (engine vs engine)"
+        sides = ("a", "b")
+    elif comp.get("kind") == "startup":
+        title = "Rust vs Unity startup"
+        sides = ("rust", "unity")
+    else:
+        title = f"Rust {comp.get('rust_baseline', '')} vs Unity U0".replace("  ", " ")
+        sides = ("rust", "unity")
+    where = " ".join(str(comp.get(k)) for k in ("scenario", "scene_density") if comp.get(k))
+    lines = [f"=== {status}: {banner} === {title} {where}".rstrip()]
+    for why in comp.get("invalid_reasons") or []:
+        lines.append(f"  INVALID because: {why}")
+    for why in comp.get("provisional_reasons") or []:
+        lines.append(f"  PROVISIONAL because: {why}")
+    if not comp.get("invalid_reasons") and not comp.get("provisional_reasons") and comp.get("reason") and status != "PASS":
+        lines.append(f"  {comp.get('reason')}")
+    metrics = comp.get("metrics") or {}
+    if metrics:
+        tag = "" if comp.get("headline_valid") else f"   [{status}, not a result]"
+        lines.append(f"  {'metric':<32} {sides[0] + ' median':>14} {sides[1] + ' median':>14} {'improvement':>12}  95% CI{tag}")
+        for key, m in metrics.items():
+            def f(v: Any) -> str:
+                return f"{v:.3f}" if isinstance(v, (int, float)) and not isinstance(v, bool) else "-"
+            imp = m.get("improvement")
+            imp_s = f"{imp * 100:+.1f}%" if isinstance(imp, (int, float)) else str(m.get("status"))
+            ci = (
+                f"{m['ci95_low'] * 100:+.1f}% .. {m['ci95_high'] * 100:+.1f}%"
+                if isinstance(m.get("ci95_low"), (int, float)) and isinstance(m.get("ci95_high"), (int, float))
+                else ""
+            )
+            lines.append(f"  {key:<32} {f(m.get(sides[0] + '_median')):>14} {f(m.get(sides[1] + '_median')):>14} {imp_s:>12}  {ci}")
+    rf = comp.get("record_filter") or {}
+    if rf.get("excluded"):
+        lines.append(f"  records excluded: {rf['excluded']} of {rf.get('considered')} ({'; '.join(f'{n} x {r}' for r, n in (rf.get('excluded_by_reason') or {}).items())})")
+    return lines
 
 
 # ---------------------------------------------------------------------------------------------
@@ -336,18 +646,22 @@ def compare_startup_runs(
 ) -> dict[str, Any]:
     """Startup comparison of one scene, failing closed like `compare_paired_runs`, and refusing
     (INVALID) records whose clock sources differ or are unknown. Trials are single launches, not
-    pairs: the metrics are the medians of each engine's trials (no CI)."""
+    pairs: the metrics are the medians of each engine's trials (no CI). As there, the numbers are
+    computed whenever both engines have records, whatever the status."""
 
     def result(status: str, reason: str, **extra: Any) -> dict[str, Any]:
-        return {"kind": "startup", "status": status, "headline_valid": False, "reason": reason, "visual_gate": visual_gate, "metrics": {}, **extra}
+        return {"kind": "startup", "status": status, "headline_valid": False, "reason": reason,
+                "numbers": f"{NOT_HEADLINE} ({status}): nothing to compare", "visual_gate": visual_gate, "metrics": {}, **extra}
 
-    clock_problems = startup_clock_problems(rust_runs, unity_runs) if rust_runs and unity_runs else []
+    if not rust_runs:
+        return result("NOT_MEASURED", "No Rust runs available.")
+    if not unity_runs:
+        return result("BLOCKED", "No Unity reference runs available.", rust_run_ids=[r["run_id"] for r in rust_runs])
+    invalid: list[str] = []
+    clock_problems = startup_clock_problems(rust_runs, unity_runs)
     if clock_problems:
-        return result("INVALID", "Startup clocks not comparable: " + "; ".join(clock_problems))
-    blocked = _preconditions(rust_runs, unity_runs, visual_gate)
-    if blocked is not None:
-        status, reason, extra = blocked
-        return result(status, reason, **extra)
+        invalid.append("Startup clocks not comparable: " + "; ".join(clock_problems))
+    invalid.extend(_invalid_reasons(rust_runs, unity_runs, visual_gate))
 
     compared: dict[str, Any] = {}
     for key, higher_better in STARTUP_METRIC_SPECS:
@@ -370,13 +684,11 @@ def compare_startup_runs(
             "median_difference": (r_med - u_med) if r_med is not None and u_med is not None else None,  # type: ignore[operator]
             "improvement": improvement,
         }
-    reasons = _provisional_reasons(rust_runs, unity_runs, visual_gate)  # type: ignore[arg-type]
-    status = "PROVISIONAL" if reasons else "PASS"
+    provisional = _provisional_reasons(rust_runs, unity_runs, visual_gate)
+    status = _status_of(invalid, provisional)
     return {
         "kind": "startup",
-        "status": status,
-        "headline_valid": status == "PASS",
-        "reason": "; ".join(reasons) if reasons else "comparable",
+        **_validity_fields(status, invalid, provisional),
         "visual_gate": visual_gate,
         "startup_clock": startup_clock_source(rust_runs[0]),
         "scenario": rust_runs[0]["scenario"],
@@ -403,6 +715,24 @@ def _run_app(run: dict[str, Any]) -> str:
     return "WGPU3DBenchShell" if shell else "WGPU3DBench"
 
 
+def unity_build_key(app: str, variant: str | None) -> str:
+    """The key of a Unity app in `current_builds`: each renderer variant is its own app (the
+    Forward one keeps the bare name, e.g. `UnityBench`; Forward+ is `UnityBench[forward_plus]`)."""
+    return app if variant in (None, FORWARD) else f"{app}[{variant}]"
+
+
+def _current_build_key(run: dict[str, Any]) -> str:
+    """Which current build a record is of: for Unity, the app of the scene's renderer variant
+    (suite spec unity_renderer), so S07's Forward+ build is not taken as current for S09. A Unity
+    record of another variant than its scene's is checked against its own variant's build, so that
+    it is kept and refused by compare for the renderer (as with --include-all-records)."""
+    app = _run_app(run)
+    if run.get("engine") != "unity":
+        return app
+    variant = run_variant(run) or required_variant(run.get("scenario"), run.get("scene_density"))  # type: ignore[arg-type]
+    return unity_build_key(app, variant)
+
+
 def run_build_fingerprint(run: dict[str, Any]) -> str | None:
     """The app fingerprint a run record names: `build.app_fingerprint` (Rust), `build.build_id`
     (Unity); None if it names none."""
@@ -417,7 +747,7 @@ def filter_current_records(
     startup: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Keep the records of the current builds: `current_builds` is `{"rust": {app: fingerprint},
-    "unity": {app: fingerprint}}` from the build summaries (None for an engine without one: its
+    "unity": {unity_build_key(app, variant): fingerprint}}` from the build summaries (None for an engine without one: its
     records are not filtered by build, and the report says so). With `startup`, records without a
     startup clock source (they predate the common clock) are excluded too. Returns the kept records
     and a report: how many were excluded, per reason, and which."""
@@ -428,14 +758,15 @@ def filter_current_records(
         builds = current_builds.get(engine)
         reason = None
         if builds is not None:
-            want = builds.get(_run_app(run))
+            key = _current_build_key(run)
+            want = builds.get(key)
             have = run_build_fingerprint(run)
             if not want:
-                reason = f"{engine}: no current build of {_run_app(run)}"
+                reason = f"{engine}: no current build of {key}"
             elif not have:
                 reason = f"{engine}: record names no app fingerprint (predates build binding)"
             elif have != want:
-                reason = f"{engine}: record of another build than the current {_run_app(run)}"
+                reason = f"{engine}: record of another build than the current {key}"
         if reason is None and startup and startup_clock_source(run) == UNKNOWN_CLOCK:
             reason = f"{engine}: no startup clock source (predates the common process-start clock)"
         if reason is None:

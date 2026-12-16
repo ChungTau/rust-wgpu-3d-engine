@@ -215,14 +215,16 @@ class TestCaptureDirectory(unittest.TestCase):
     def test_cli_exit_code(self) -> None:
         with tempfile.TemporaryDirectory() as t:
             fx = _CaptureFixture(Path(t))
-            for status, code in (("PASS", 0), ("FAIL", 1)):
-                rec = {"status": status, "problems": [] if status == "PASS" else ["x"], "screenshots": []}
-                with mock.patch.object(deploy_ios, "load_rust_build_info", return_value={"baseline_id": "B1"}), mock.patch.object(
-                    deploy_ios, "capture_rust_checkpoints", return_value=rec
-                ) as cap, mock.patch.object(cli, "OUT_ROOT", fx.tmp), mock.patch("builtins.print"):
-                    args = cli.build_parser().parse_args(["capture-checkpoints", "--baseline", "B1"])
-                    self.assertEqual(args.func(args), code)
-                    self.assertEqual(cap.call_args.kwargs["gate_scenes"], cli.load_suite_spec()["visual_equivalence"]["scenes"])
+            # The in-app capture by default; --method xcuitest the UI-test fallback.
+            for method, fn in (([], "capture_rust_checkpoints_in_app"), (["--method", "xcuitest"], "capture_rust_checkpoints")):
+                for status, code in (("PASS", 0), ("FAIL", 1)):
+                    rec = {"status": status, "problems": [] if status == "PASS" else ["x"], "screenshots": []}
+                    with mock.patch.object(deploy_ios, "load_rust_build_info", return_value={"baseline_id": "B1"}), mock.patch.object(
+                        deploy_ios, fn, return_value=rec
+                    ) as cap, mock.patch.object(cli, "OUT_ROOT", fx.tmp), mock.patch("builtins.print"):
+                        args = cli.build_parser().parse_args(["capture-checkpoints", "--baseline", "B1", *method])
+                        self.assertEqual(args.func(args), code)
+                        self.assertEqual(cap.call_args.kwargs["gate_scenes"], cli.load_suite_spec()["visual_equivalence"]["scenes"])
 
     def test_validate_images_refuses_a_failed_or_mismatched_capture(self) -> None:
         spec = {"visual_equivalence": dict(GATE_SPEC)}
@@ -327,7 +329,7 @@ class TestStaleInstalls(unittest.TestCase):
             self.assertIn(["xcrun", "simctl", "uninstall", "SIM1", RUNNER], tool.calls)
             self.assertFalse(any("devicectl" in c for cmd in tool.calls for c in cmd))
 
-    def test_deploy_removes_stale_runner_and_records_install(self) -> None:
+    def test_deploy_removes_stale_runner_and_installs_over_the_app(self) -> None:
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
             fx = _CaptureFixture(root)
@@ -344,7 +346,9 @@ class TestStaleInstalls(unittest.TestCase):
             ):
                 args = cli.build_parser().parse_args(["deploy", "--engine", "rust", "--scheme", "WGPU3DBench"])
                 self.assertEqual(args.func(args), 0)
-                self.assertEqual(sorted(tool.uninstalled), sorted([APP, RUNNER]))  # neither known to be this build
+                # Neither is known to be this build: the stale runner is removed, the app is
+                # installed over in place, never uninstalled (that broke launch trust on device).
+                self.assertEqual(tool.uninstalled, [RUNNER])
                 self.assertIn(["xcrun", "devicectl", "device", "install", "app", "--device", "DEV1", str(products / "WGPU3DBench.app")], tool.calls)
                 entries = next(iter(json.loads(ledger.read_text(encoding="utf-8"))["targets"].values()))
                 self.assertEqual(entries[APP]["app_fingerprint"], fx.fp)
@@ -352,6 +356,39 @@ class TestStaleInstalls(unittest.TestCase):
                 tool.installed, tool.uninstalled = {APP}, []
                 self.assertEqual(args.func(args), 0)
                 self.assertEqual(tool.uninstalled, [])
+
+    def test_unity_deploy_installs_over_an_unlisted_app(self) -> None:
+        """An app installed from another checkout (not in the ledger) is installed over, not
+        uninstalled first; explicit stale-install cleanup still uninstalls it."""
+        bench = deploy_ios.UNITY_BUNDLE_ID
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            app = root / "UnityBench.app"
+            app.mkdir()
+            (app / "Info.plist").write_text("x", encoding="utf-8")
+            ledger = root / "ledger.json"
+            tool = FakeDeviceTool({bench})
+            with mock.patch.object(deploy_ios, "built_unity_variants", return_value=["forward"]), mock.patch.object(
+                deploy_ios, "discover_unity_app", side_effect=lambda shell, variant=None: None if shell else app
+            ), mock.patch.object(deploy_ios, "discover_available_device_udid", return_value="DEV1"), mock.patch.object(
+                deploy_ios, "INSTALL_LEDGER_PATH", ledger
+            ), mock.patch.object(deploy_ios, "UNITY_SUMMARY_PATH", root / "none.json"), mock.patch.object(
+                deploy_ios.subprocess, "run", side_effect=tool
+            ), mock.patch("builtins.print"):
+                args = cli.build_parser().parse_args(["deploy", "--engine", "unity", "--scheme", "UnityBench"])
+                self.assertEqual(args.func(args), 0)
+            self.assertEqual(tool.uninstalled, [])
+            self.assertIn(["xcrun", "devicectl", "device", "install", "app", "--device", "DEV1", str(app)], tool.calls)
+            entries = next(iter(json.loads(ledger.read_text(encoding="utf-8"))["targets"].values()))
+            self.assertEqual(entries[bench]["app_fingerprint"], deploy_ios.app_fingerprint(app))
+            # The report says it was installed over, and why.
+            rep = deploy_ios.remove_stale_installs("device", "DEV1", {bench: "0" * 64}, run=FakeDeviceTool({bench}), ledger_path=ledger, log=lambda m: None, reinstall={bench})
+            self.assertEqual((rep["removed"], [x["bundle_id"] for x in rep["replaced"]]), ([], [bench]))
+            # Without `reinstall` (capture's cleanup) the unlisted install is still uninstalled.
+            cleanup = FakeDeviceTool({bench})
+            rep = deploy_ios.remove_stale_installs("device", "DEV1", {bench: "0" * 64}, run=cleanup, ledger_path=ledger, log=lambda m: None)
+            self.assertEqual(cleanup.uninstalled, [bench])
+
 
 
 def _current_summaries(root: Path) -> Any:
@@ -431,6 +468,61 @@ class TestCompareRecordFilter(unittest.TestCase):
                 comp = json.loads((root / "comparisons" / "compare-S02.json").read_text(encoding="utf-8"))
                 self.assertEqual(comp["status"], "INVALID")
                 self.assertFalse(comp["record_filter"]["applied"])
+
+    def test_unity_current_build_is_per_scene_renderer(self) -> None:
+        """The Forward+ build (built last) is current for S07 16/64 only; S09 keeps the Forward one."""
+        fwd, plus = "f" * 64, "9" * 64
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            (root / "unity.json").write_text(json.dumps({"builds": [
+                {"name": "UnityBench", "app_fingerprint": fwd},  # no variant: Forward (older summary)
+                {"name": "UnityBench", "renderer_variant": "forward_plus", "app_fingerprint": plus},
+            ]}), encoding="utf-8")
+            with mock.patch.object(deploy_ios, "BUILD_SUMMARY_PATH", root / "none.json"), mock.patch.object(deploy_ios, "UNITY_SUMMARY_PATH", root / "unity.json"):
+                builds = cli.current_build_fingerprints()
+        self.assertEqual(builds["unity"], {"UnityBench": fwd, "UnityBench[forward_plus]": plus})
+
+        def unity(run_id: str, scene: str, density: str, variant: str, fp: str) -> dict:
+            run = json.loads(json.dumps(_pair(1, scene=scene, density=density)[1][0]))
+            run["run_id"] = run_id
+            run["build"].update(build_id=fp, renderer_variant=variant)
+            return run
+
+        s09 = unity("s09", "S09", "1x", "forward", fwd)
+        s07 = unity("s07", "S07", "16", "forward_plus", plus)
+        s07_old = unity("s07-old", "S07", "64", "forward_plus", "1" * 64)
+        s07_fwd = unity("s07-fwd", "S07", "16", "forward", fwd)  # the wrong renderer, current Forward app
+        kept, rep = compare.filter_current_records([s09, s07, s07_old, s07_fwd], builds)
+        self.assertEqual([k["run_id"] for k in kept], ["s09", "s07", "s07-fwd"])
+        self.assertEqual((rep["considered"], rep["kept"], rep["excluded"]), (4, 3, 1))
+        self.assertEqual(rep["excluded_by_reason"], {"unity: record of another build than the current UnityBench[forward_plus]": 1})
+        self.assertEqual(rep["current_builds"]["unity"], builds["unity"])
+        # The wrong-renderer record is kept so that compare refuses it for the renderer, as it
+        # does with --include-all-records.
+        r, _ = _pair(1, scene="S07", density="16")
+        comp = compare.compare_paired_runs(r, [s07_fwd], visual_gate=_bound_gate(r[0], s07_fwd))
+        self.assertEqual(comp["status"], "INVALID")
+        self.assertTrue(any("requires forward_plus" in why for why in comp["invalid_reasons"]))
+
+    def test_cli_s09_compare_not_blocked_by_the_forward_plus_build(self) -> None:
+        r, u = _pair(scene="S09", density="1x")
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            self._write(root, r + u)
+            gate = _bound_gate(r[0], u[0])
+            with mock.patch.object(cli, "OUT_ROOT", root), _current_summaries(root), mock.patch.object(
+                image_compare, "load_visual_gate", return_value=gate
+            ), mock.patch("builtins.print"):
+                (root / "unity.json").write_text(json.dumps({"builds": [
+                    {"name": "UnityBench", "renderer_variant": "forward", "app_fingerprint": "f" * 64},
+                    {"name": "UnityBench", "renderer_variant": "forward_plus", "app_fingerprint": "9" * 64},
+                ]}), encoding="utf-8")
+                args = cli.build_parser().parse_args(["compare", "--scene", "S09", "--density", "1x", "--baseline", "B1"])
+                self.assertEqual(args.func(args), 0)
+                comp = json.loads((root / "comparisons" / "compare-S09-1x.json").read_text(encoding="utf-8"))
+                self.assertIn(comp["status"], {"PASS", "PROVISIONAL"})
+                self.assertEqual((comp["record_filter"]["kept"], comp["record_filter"]["excluded"]), (2, 0))
+                self.assertEqual(comp["unity_run_ids"], ["u0"])
 
     def test_cli_startup_compare_ignores_clockless_records(self) -> None:
         runs = [_startup_run("r0", "rust", SAME, 500.0), _startup_run("r-old", "rust", None, 900.0), _startup_run("u0", "unity", SAME, 20.0)]

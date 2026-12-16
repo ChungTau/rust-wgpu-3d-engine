@@ -19,6 +19,8 @@ struct FrameSample {
 final class BenchRunner: ObservableObject {
     let options: BenchLaunchOptions
     let engine: Engine?
+    /// The in-app checkpoint capture (`--capture-frames`), installed as the engine's native hooks.
+    private let drawableCapture: DrawableCapture?
     private var sceneController: BenchSceneController?
     private var manifest: SceneManifest?
 
@@ -68,6 +70,7 @@ final class BenchRunner: ObservableObject {
         self.options = options
         self.processStartUptimeNs = processStartUptimeNs
         var createdEngine: Engine?
+        var capture: DrawableCapture?
         do {
             // Deliberate: main's default render mode is .onDemand. The timed benchmark needs a
             // frame every display-link tick, so it asks for continuous mode explicitly; only the
@@ -81,6 +84,16 @@ final class BenchRunner: ObservableObject {
             let eng = try Engine(configuration: EngineConfiguration(sampleCount: msaa))
             createdEngine = eng
             self.engineInitDoneNs = DispatchTime.now().uptimeNanoseconds
+            if options.mode == "checkpoints" && options.captureFrames {
+                // Installed before the first frame; it asks for no stage until a capture is requested.
+                guard EngineHost.capabilities.contains(.nativeMetal) else {
+                    throw NSError(domain: "BenchRunner", code: 2, userInfo: [NSLocalizedDescriptionKey:
+                        "--capture-frames needs native Metal hooks; this engine build has no nativeMetal capability"])
+                }
+                let hooks = DrawableCapture()
+                try eng.setNativeHooks(hooks)
+                capture = hooks
+            }
 
             if loadedManifest.render_config.initialize_renderer {
                 self.sceneController = try BenchSceneController(engine: eng, manifest: loadedManifest, assetDir: assetDir)
@@ -90,6 +103,7 @@ final class BenchRunner: ObservableObject {
             self.setupErrors.append("\(error)")
         }
         self.engine = createdEngine
+        self.drawableCapture = capture
 
         Task { @MainActor [weak self] in
             await self?.run()
@@ -453,6 +467,10 @@ final class BenchRunner: ObservableObject {
         let dwellNs = UInt64(options.checkpointDwellSeconds * 1e9)
         let count = manifest.checkpoints.count
         var held: [Int] = []
+        var shots: [[String: Any]] = []
+        if drawableCapture != nil {
+            _ = DrawableCapture.prepareLayer()
+        }
         for index in manifest.checkpoints.indices {
             publishCheckpoint(number: index + 1, count: count, state: "moving")
             let before = EngineHost.status.presented
@@ -462,16 +480,121 @@ final class BenchRunner: ObservableObject {
             }
             publishCheckpoint(number: index + 1, count: count, state: "held")
             held.append(index + 1)
+            if let drawableCapture {
+                // The next frame after the pose was presented 3 times, read back in the app.
+                shots.append(try await captureCheckpoint(drawableCapture, number: index + 1, heldSince: before))
+            }
             try await Task.sleep(nanoseconds: dwellNs)
         }
         publishCheckpoint(number: count, count: count, state: "done")
-        let sequence: [String: Any] = ["checkpoints_presented": count, "checkpoint_sequence": held]
+        var sequence: [String: Any] = ["checkpoints_presented": count, "checkpoint_sequence": held]
+        if let drawableCapture {
+            let counters = drawableCapture.counters
+            sequence["checkpoint_capture"] = [
+                "method": "in-app-drawable-readback",
+                "method_kind": "in_app_back_buffer",
+                "pixel_format": (shots.first?["pixel_format"] as? String) ?? "unknown",
+                "framebuffer_only_overridden": true,
+                "framebuffer_only_refusals": counters.framebufferOnlyRefusals,
+                "dropped_frame_retries": counters.droppedRetries,
+                "completion_evidence": "EngineHost.diagnostics buffersCompleted + buffersErrored reached buffersCommitted, read after two later frames were presented",
+                "shots": shots,
+            ] as [String: Any]
+            try? engine?.setNativeHooks(nil)
+        }
         exportSuccess(
             metrics: sequence.merging(Self.memoryMetrics(samples: [ProcessMemory.physFootprintMB()])) { a, _ in a },
             renderMode: "continuous",
             errors: engine?.drainErrors() ?? [],
             affectedFindings: []
         )
+    }
+
+    /// Reads back the frame after checkpoint `number` was held (DrawableCapture) and writes
+    /// `screenshots/<scene>_<density>_CPnn.png` in the run directory. The read-back is taken only
+    /// once the command buffer of its frame has completed: two later frames presented (so it was
+    /// committed), then every command buffer committed by then completed, with none errored
+    /// meanwhile. A dropped frame or an error retries with the next frame (3 attempts).
+    private func captureCheckpoint(_ capture: DrawableCapture, number: Int, heldSince: UInt64) async throws -> [String: Any] {
+        let presentedAtRequest = EngineHost.status.presented
+        for attempt in 1...3 {
+            let errorsBefore = EngineHost.diagnostics?.buffersErrored ?? 0
+            let id = capture.request()
+            var encodedFrame: UInt64 = 0
+            var refused = false
+            try await waitUntil(timeoutSeconds: 5.0, waitingFor: "checkpoint \(number) frame to be read back") {
+                switch capture.currentState {
+                case let .encoded(encodedId, frameIndex) where encodedId == id:
+                    encodedFrame = frameIndex
+                    return true
+                case let .refused(refusedId) where refusedId == id:
+                    refused = true
+                    return true
+                default:
+                    // wgpu may have reconfigured the surface framebuffer-only (a resize).
+                    _ = DrawableCapture.prepareLayer()
+                    return false
+                }
+            }
+            if refused {
+                capture.cancel()
+                throw NSError(domain: "BenchRunner", code: 3, userInfo: [NSLocalizedDescriptionKey:
+                    "checkpoint \(number) cannot be read back: \(capture.refusalReason ?? "refused")"])
+            }
+            let presentedAtEncode = EngineHost.status.presented
+            try await waitUntil(timeoutSeconds: 5.0, waitingFor: "checkpoint \(number) frame to be committed") {
+                EngineHost.status.presented >= presentedAtEncode + 2
+            }
+            guard capture.currentState == .encoded(id: id, frameIndex: encodedFrame) else { continue }  // dropped
+            guard let committed = EngineHost.diagnostics?.buffersCommitted else {
+                capture.cancel()
+                throw NSError(domain: "BenchRunner", code: 4, userInfo: [NSLocalizedDescriptionKey:
+                    "no host diagnostics: cannot tell when checkpoint \(number)'s read-back completed"])
+            }
+            try await waitUntil(timeoutSeconds: 5.0, waitingFor: "checkpoint \(number) read-back to complete") {
+                guard let d = EngineHost.diagnostics else { return false }
+                return d.buffersCompleted + d.buffersErrored >= committed
+            }
+            if (EngineHost.diagnostics?.buffersErrored ?? 0) != errorsBefore {
+                capture.cancel()
+                if attempt == 3 { break }
+                continue
+            }
+            guard let frame = capture.take(id: id) else { continue }
+            let presentedAtCapture = EngineHost.status.presented
+            let name = String(format: "%@_%@_CP%02d.png", options.scene, options.density, number)
+            let url = runOutputDir(runId: options.runId).appendingPathComponent("screenshots", isDirectory: true).appendingPathComponent(name)
+            let sha = try DrawableCapture.writePNG(frame, to: url)
+            let format: String
+            switch frame.pixelFormat {
+            case .bgra8Unorm: format = "bgra8Unorm"
+            case .bgra8Unorm_srgb: format = "bgra8Unorm_srgb"
+            case .rgba8Unorm: format = "rgba8Unorm"
+            case .rgba8Unorm_srgb: format = "rgba8Unorm_srgb"
+            default: format = "\(frame.pixelFormat.rawValue)"
+            }
+            // The app sets the pose itself and holds it until the dwell ends, so the checkpoint
+            // held before and after the read-back is the one requested.
+            return [
+                "file": name,
+                "checkpoint": number,
+                "expected": number,
+                "reported_before": number,
+                "reported_after": number,
+                "frame_index": frame.frameIndex,
+                "width": frame.width,
+                "height": frame.height,
+                "pixel_format": format,
+                "sha256": sha,
+                "attempts": attempt,
+                "presented_when_pose_set": heldSince,
+                "presented_at_request": presentedAtRequest,
+                "presented_at_capture": presentedAtCapture,
+            ]
+        }
+        capture.cancel()
+        throw NSError(domain: "BenchRunner", code: 5, userInfo: [NSLocalizedDescriptionKey:
+            "checkpoint \(number) was not read back after 3 attempts (dropped frames or GPU errors)"])
     }
 
     /// The checkpoint signal the UI test reads (`checkpointSignal`), also written to stdout as

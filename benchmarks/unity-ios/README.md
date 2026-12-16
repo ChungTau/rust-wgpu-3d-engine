@@ -37,16 +37,17 @@ All generated manifests, `.w3dbin` payloads, Cargo targets, Xcode DerivedData, a
 ./benchmarks/unity-ios/benchmark test
 ./benchmarks/unity-ios/benchmark build rust-ios
 ./benchmarks/unity-ios/benchmark build unity-ios
+./benchmarks/unity-ios/benchmark build unity-ios --renderer-variant forward_plus   # S07 16/64 lights
 ./benchmarks/unity-ios/benchmark deploy --engine rust
 ./benchmarks/unity-ios/benchmark deploy --engine unity
-./benchmarks/unity-ios/benchmark capture-checkpoints --baseline B1 --destination 'platform=iOS,id=<device UDID>'
-./benchmarks/unity-ios/benchmark validate-images --baseline B1 --unity-shots <Unity checkpoints run>/screenshots
+./benchmarks/unity-ios/benchmark capture-checkpoints --destination 'platform=iOS,id=<device UDID>'
+./benchmarks/unity-ios/benchmark validate-images --unity-shots <Unity checkpoints run>/screenshots
 ./benchmarks/unity-ios/benchmark run-pairs --scene S09 --density 1x --trials 10 --metal-trace
 ./benchmarks/unity-ios/benchmark compare --scene S09 --density 1x
 ./benchmarks/unity-ios/benchmark report
 ```
 
-`build rust-ios` builds the Rust apps for testing in Release, and `capture-checkpoints` runs the UI tests against that same app, so the gate's screenshots come from the measured binary. `compare` and `report` fail closed: without a passing visual-equivalence result for the scene, a comparison is `INVALID` and the report marks its headline numbers invalid.
+`build rust-ios` builds the Release apps, and `capture-checkpoints` launches that same app, which reads back its own rendered frames (as Unity reads its back buffer), so the gate's screenshots come from the measured binary and show no system overlay. `compare` and `report` fail closed: without a passing visual-equivalence result for the scene, a comparison is `INVALID` and the report marks its headline numbers invalid; the numbers are still shown, labelled `NOT A HEADLINE RESULT`. Rust baselines are registered with `register-baseline` (a committed SHA); an uncommitted engine is measured with `build rust-ios --candidate <label>` (never headline). Two builds of one engine are compared with `compare --a rust:B1 --b rust:B2` (REPRODUCIBILITY.md).
 
 See [METHODOLOGY.md](METHODOLOGY.md), [REPRODUCIBILITY.md](REPRODUCIBILITY.md), and [LIMITATIONS.md](LIMITATIONS.md).
 

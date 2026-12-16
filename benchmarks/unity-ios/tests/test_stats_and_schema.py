@@ -24,8 +24,8 @@ SYNTHETIC_RUST_BUILD = {
     "app_fingerprint": "c" * 64,
 }
 # What `benchmark capture-checkpoints` records for screenshots taken by that Release app.
-SYNTHETIC_RUST_CAPTURE = {"method": "xcuitest-test-without-building", "configuration": "Release", "app_fingerprint": "c" * 64}
-SYNTHETIC_UNITY_BUILD = {"build_id": "f" * 64, "app": "UnityBench"}
+SYNTHETIC_RUST_CAPTURE = {"method": "in-app-drawable-readback", "method_kind": "in_app_back_buffer", "configuration": "Release", "app_fingerprint": "c" * 64}
+SYNTHETIC_UNITY_BUILD = {"build_id": "f" * 64, "app": "UnityBench", "renderer_variant": "forward"}
 PASS_GATE = {
     "status": "PASS",
     "reason": "equivalent",
