@@ -28,7 +28,7 @@ import generate_report  # noqa: E402
 import image_compare  # noqa: E402
 import parse_xctrace  # noqa: E402
 from test_gates_and_provenance import GATE_SPEC, _write_shots  # noqa: E402
-from test_stats_and_schema import SYNTHETIC_RUST_BUILD, _synthetic_run  # noqa: E402
+from test_stats_and_schema import SYNTHETIC_RUST_BUILD, SYNTHETIC_RUST_CAPTURE, _synthetic_run  # noqa: E402
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
@@ -45,6 +45,10 @@ def _summary(sha: str = SHA_B, dirty: bool = False, provenance: str = "built", b
         "git": {"sha": sha, "engine_dirty": dirty, "engine_dirty_paths": ["crates/x.rs"] if dirty else [], "suite_dirty": False},
         "xcframework": {"profile": "dist-naga-z", "profile_source": "--release", "provenance": provenance, "lto_check": {"status": "passed"}},
         "provisional_reasons": [],
+        "builds": [
+            {"scheme": "WGPU3DBenchShell", "configuration": "Release", "app_fingerprint": "d" * 64},
+            {"scheme": "WGPU3DBench", "configuration": "Release", "app_fingerprint": SYNTHETIC_RUST_CAPTURE["app_fingerprint"]},
+        ],
     }
     out.update(extra)
     return out
@@ -65,6 +69,7 @@ def _bound_gate(rust_run: dict, unity_run: dict, density: str | None = None) -> 
         "binding": {
             "rust_build": image_compare.rust_build_identity(rust_run["build"]),
             "unity_build": image_compare.unity_build_identity(unity_run),
+            "rust_capture": image_compare.rust_capture_identity(SYNTHETIC_RUST_CAPTURE),
             "scene_manifest_hash": rust_run["scene_manifest_hash"],
             "density": density or rust_run["scene_density"],
         },
@@ -88,7 +93,7 @@ def _commit(repo: Path, files: dict[str, str], msg: str) -> str:
 class TestGateBinding(unittest.TestCase):
     """Issue 1: a PASS gate unlocks only comparisons of the builds and scene it was made from."""
 
-    def _doc(self, tmp: Path, rust_build: dict | None, unity_build: dict | None, hashes: dict | None) -> dict:
+    def _doc(self, tmp: Path, rust_build: dict | None, unity_build: dict | None, hashes: dict | None, capture: dict | None = SYNTHETIC_RUST_CAPTURE) -> dict:
         colors = {1: (200, 80, 40), 2: (40, 200, 80)}
         return image_compare.validate_images(
             _write_shots(tmp / "rust", colors),
@@ -99,6 +104,7 @@ class TestGateBinding(unittest.TestCase):
             rust_build=rust_build,
             unity_build=unity_build,
             manifest_hashes=hashes,
+            rust_capture=image_compare.rust_capture_identity(capture) if capture is not None else None,
         )
 
     def _load(self, tmp: Path, doc: dict, density: str = "default") -> dict:
@@ -113,8 +119,8 @@ class TestGateBinding(unittest.TestCase):
             rb = image_compare.rust_build_identity(r[0]["build"])
             ub = image_compare.unity_build_identity(u[0])
             doc = self._doc(tmp, rb, ub, {"S02": "abc123"})
-            self.assertEqual(doc["schema_version"], "3.0.0")
-            self.assertEqual(doc["provenance"], {"rust_build": rb, "unity_build": ub})
+            self.assertEqual(doc["schema_version"], "3.1.0")
+            self.assertEqual(doc["provenance"], {"rust_build": rb, "unity_build": ub, "rust_capture": image_compare.rust_capture_identity(SYNTHETIC_RUST_CAPTURE)})
             self.assertEqual(doc["scenes"]["S02"]["scene_manifest_hash"], "abc123")
             self.assertEqual(image_compare.validate_equivalence_document(doc), [])
             gate = self._load(tmp, doc)

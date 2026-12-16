@@ -29,10 +29,13 @@ final class ShellModel: ObservableObject {
 
         DispatchQueue.main.async { [weak self] in
             let firstMainNs = DispatchTime.now().uptimeNanoseconds
-            let ms = Double(firstMainNs &- launchUptimeNs) / 1_000_000.0
             signposter.endInterval("s00-shell-startup", state)
-            self?.readyMs = ms
-            Self.exportResult(runId: runId, shellReadyMs: ms, launchWallMs: launchWallMs)
+            // From the process start (ProcessClock), as every startup time of the suite; the
+            // static-init origin of earlier records is kept as `startup_static_init_ms`.
+            let readyMs = ProcessClock.msSinceProcessStart(uptimeNs: firstMainNs)
+            let staticInitMs = ProcessClock.msSinceProcessStart(uptimeNs: launchUptimeNs)
+            self?.readyMs = readyMs
+            Self.exportResult(runId: runId, shellReadyMs: readyMs, staticInitMs: staticInitMs, launchWallMs: launchWallMs)
         }
     }
 
@@ -41,7 +44,7 @@ final class ShellModel: ObservableObject {
         return args[idx + 1]
     }
 
-    private static func exportResult(runId: String, shellReadyMs: Double, launchWallMs: Double) {
+    private static func exportResult(runId: String, shellReadyMs: Double?, staticInitMs: Double?, launchWallMs: Double) {
         let thermal: String = switch ProcessInfo.processInfo.thermalState {
         case .nominal: "nominal"
         case .fair: "fair"
@@ -50,9 +53,10 @@ final class ShellModel: ObservableObject {
         @unknown default: "unknown"
         }
         var metrics: [String: Any] = [
-            "startup_shell_ready_ms": shellReadyMs,
             "launch_wall_ms": launchWallMs,
         ]
+        if let shellReadyMs { metrics["startup_shell_ready_ms"] = shellReadyMs }
+        if let staticInitMs { metrics["startup_static_init_ms"] = staticInitMs }
         // One phys_footprint sample when the shell is ready, as Unity's ShellStartup does.
         if let footprint = ProcessMemory.physFootprintMB() {
             metrics["phys_footprint_peak_mb"] = footprint
@@ -62,8 +66,13 @@ final class ShellModel: ObservableObject {
             metrics["peak_rss_mb"] = rss
         }
         let payload: [String: Any] = [
-            "status": "PASS",
+            "status": shellReadyMs == nil ? "FAIL" : "PASS",
             "render_mode": "none",
+            "startup_clock": [
+                "source": ProcessClock.shellReadySource,
+                "origin": ProcessClock.origin,
+                "end": "first main-queue turn after the app's initialization",
+            ],
             "thermal_state": [
                 "initial": thermal,
                 "final": thermal,
@@ -71,7 +80,7 @@ final class ShellModel: ObservableObject {
             ],
             "affected_findings": [],
             "metrics": metrics,
-            "errors": [],
+            "errors": shellReadyMs == nil ? ["process start time unavailable (sysctl KERN_PROC_PID)"] : [],
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
               let jsonStr = String(data: data, encoding: .utf8)

@@ -24,6 +24,9 @@ final class BenchRunner: ObservableObject {
 
     @Published private(set) var finished = false
     @Published private(set) var statusText = "Initializing..."
+    /// Which checkpoint is on screen in `--mode checkpoints` (`checkpointSignalText`), exposed to
+    /// the UI test as an accessibility element (BenchApp.swift, CheckpointSignalView).
+    @Published private(set) var checkpointSignal = "W3D-CP state=starting"
 
     private var samples: [FrameSample] = []
     private var recordingFrames = false
@@ -42,6 +45,19 @@ final class BenchRunner: ObservableObject {
 
     private var firstPipelineNs: UInt64?
     private var firstPresentedNs: UInt64?
+    /// When the first frame of the loaded scene was submitted for presentation: the host's
+    /// present-call time of frame 1 (`HostStatus.lastPresentNanoseconds` while `presented == 1`),
+    /// on CLOCK_REALTIME so that it can be measured from the process start (ProcessClock). The
+    /// Unity app takes the same instant from a render-thread event just before its present.
+    private var firstPresentRealtimeNs: UInt64?
+    /// False if frame 1 was not observed (presented was already > 1): the time is then that of a
+    /// later present, an upper bound.
+    private var firstPresentExact = false
+    /// `presented` when the first present was noted (1 when frame 1 itself was observed).
+    private var presentedAtFirstObservation: UInt64 = 0
+    /// `startup_clock` of the run record (startup mode only).
+    private var startupClockRecord: [String: Any]?
+    /// When Swift initialized the app's globals (the clock origin before the common process clock).
     private let processStartUptimeNs: UInt64
     private var engineInitDoneNs: UInt64 = 0
     private var sceneLoadDoneNs: UInt64 = 0
@@ -81,6 +97,7 @@ final class BenchRunner: ObservableObject {
     }
 
     func onFrame(_ frame: FrameInfo) {
+        noteFirstPresent()
         if animationActive, let sceneController {
             let origin = animationOrigin ?? frame.timestamp
             animationOrigin = origin
@@ -121,6 +138,20 @@ final class BenchRunner: ObservableObject {
         if state.surfaceState == .running && firstPipelineNs == nil {
             firstPipelineNs = DispatchTime.now().uptimeNanoseconds
         }
+        noteFirstPresent()
+    }
+
+    /// Records the first present once the host reports one (called every display-link tick and
+    /// while waiting for the first frame, so frame 1 is normally still the last present).
+    private func noteFirstPresent() {
+        guard firstPresentRealtimeNs == nil else { return }
+        let status = EngineHost.status
+        guard status.presented >= 1, status.lastPresentNanoseconds > 0 else { return }
+        let hostNow = EngineHost.now
+        let realtimeNow = ProcessClock.realtimeNowNs()
+        firstPresentExact = status.presented == 1
+        presentedAtFirstObservation = status.presented
+        firstPresentRealtimeNs = ProcessClock.realtimeNs(of: status.lastPresentNanoseconds, clockNow: hostNow, realtimeNow: realtimeNow)
     }
 
     private func run() async {
@@ -132,8 +163,10 @@ final class BenchRunner: ObservableObject {
         do {
             // Wait until running and first frame presented
             try await waitUntil(timeoutSeconds: 20.0) {
-                EngineHost.status.state == .running && EngineHost.status.presented >= 1
+                self.noteFirstPresent()
+                return EngineHost.status.state == .running && EngineHost.status.presented >= 1
             }
+            noteFirstPresent()
             firstPresentedNs = DispatchTime.now().uptimeNanoseconds
             updateScreenPixelSize()
             try await verifyRenderFeatures(engine: engine)
@@ -165,21 +198,46 @@ final class BenchRunner: ObservableObject {
         let afterNudgeNs = DispatchTime.now().uptimeNanoseconds
         signposter.endInterval("startup-interactive-response", nudgeState)
 
-        let errs = engine.drainErrors()
+        var errs = engine.drainErrors()
         let stats = engine.stats
         let diag = EngineHost.diagnostics
-        let metrics: [String: Any] = [
-            "startup_engine_init_ms": Double(engineInitDoneNs &- processStartUptimeNs) / 1e6,
-            "startup_scene_load_ms": Double(sceneLoadDoneNs &- processStartUptimeNs) / 1e6,
-            "startup_first_running_ms": Double((firstPipelineNs ?? firstPresentedNs ?? sceneLoadDoneNs) &- processStartUptimeNs) / 1e6,
-            "startup_first_presented_ms": Double((firstPresentedNs ?? sceneLoadDoneNs) &- processStartUptimeNs) / 1e6,
+        // Every startup time is measured from the process start (ProcessClock), as in the Unity
+        // app; `startup_static_init_ms` is when Swift initialized the app's globals (the origin
+        // of the records before the common clock).
+        var metrics: [String: Any] = [
             "startup_interactive_response_ms": Double(afterNudgeNs &- startNudgeNs) / 1e6,
+            "startup_first_present_exact": firstPresentExact,
+            "startup_presented_at_first_observation": presentedAtFirstObservation,
             "upload_bytes_total": stats.uploadBytesTotal,
             "draw_calls": stats.drawCalls,
             "triangles": stats.triangles,
             "buffers_committed": diag?.buffersCommitted ?? 0,
         ].merging(Self.memoryMetrics(samples: [ProcessMemory.physFootprintMB()])) { a, _ in a }
-        exportSuccess(metrics: metrics, renderMode: "continuous", errors: errs, affectedFindings: [])
+        let marks: [(String, UInt64?)] = [
+            ("startup_static_init_ms", processStartUptimeNs),
+            ("startup_engine_init_ms", engineInitDoneNs),
+            ("startup_scene_load_ms", sceneLoadDoneNs),
+            ("startup_first_running_ms", firstPipelineNs ?? firstPresentedNs),
+        ]
+        for (key, uptime) in marks {
+            if let uptime, let ms = ProcessClock.msSinceProcessStart(uptimeNs: uptime) { metrics[key] = ms }
+        }
+        if let rt = firstPresentRealtimeNs, let ms = ProcessClock.msSinceProcessStart(realtimeNs: rt) {
+            metrics["startup_first_presented_ms"] = ms
+        } else {
+            errs.append(ProcessClock.processStartRealtimeNs == nil
+                ? "process start time unavailable (sysctl KERN_PROC_PID); startup not measured"
+                : "first present not observed; startup not measured")
+        }
+        // Frame 1 not observed (presented was already > 1): the time is a later present's, an
+        // upper bound, so the run is PROVISIONAL rather than wrong.
+        let status: String? = (errs.isEmpty && !firstPresentExact && EngineHost.status.halt == .none) ? "PROVISIONAL" : nil
+        startupClockRecord = [
+            "source": ProcessClock.firstPresentSource,
+            "origin": ProcessClock.origin,
+            "first_present": "HostStatus.lastPresentNanoseconds of frame 1 (host present call, render thread)",
+        ]
+        exportSuccess(metrics: metrics, renderMode: "continuous", errors: errs, status: status, affectedFindings: [])
     }
 
     private func runTimedBenchmark(engine: Engine, manifest: SceneManifest) async throws {
@@ -381,27 +439,59 @@ final class BenchRunner: ObservableObject {
         exportSuccess(metrics: metrics, renderMode: "onDemand", errors: engine.drainErrors(), status: status, affectedFindings: affected)
     }
 
+    /// Frames presented with a checkpoint's pose before it counts as held: as Unity's
+    /// `--mode checkpoints`, which reads the back buffer at the end of the third frame after
+    /// applying the pose (two `yield return null`, then `WaitForEndOfFrame`).
+    static let checkpointSettleFrames: UInt64 = 3
+
+    /// Steps through the manifest's checkpoints in order. Each pose is held for the dwell once it
+    /// has been presented, and `checkpointSignal` says which one is held (1-based, as the
+    /// screenshot names), so the UI test screenshots a checkpoint only while the app reports it
+    /// held, and checks that it still is afterwards (CheckpointCaptureUITests).
     private func runCheckpoints(manifest: SceneManifest) async throws {
         animationActive = false
         let dwellNs = UInt64(options.checkpointDwellSeconds * 1e9)
+        let count = manifest.checkpoints.count
+        var held: [Int] = []
         for index in manifest.checkpoints.indices {
+            publishCheckpoint(number: index + 1, count: count, state: "moving")
+            let before = EngineHost.status.presented
             try sceneController?.setCheckpoint(index)
+            try await waitUntil(timeoutSeconds: 5.0, waitingFor: "checkpoint \(index + 1) to be presented") {
+                EngineHost.status.presented >= before + Self.checkpointSettleFrames
+            }
+            publishCheckpoint(number: index + 1, count: count, state: "held")
+            held.append(index + 1)
             try await Task.sleep(nanoseconds: dwellNs)
         }
+        publishCheckpoint(number: count, count: count, state: "done")
+        let sequence: [String: Any] = ["checkpoints_presented": count, "checkpoint_sequence": held]
         exportSuccess(
-            metrics: ["checkpoints_presented": manifest.checkpoints.count]
-                .merging(Self.memoryMetrics(samples: [ProcessMemory.physFootprintMB()])) { a, _ in a },
+            metrics: sequence.merging(Self.memoryMetrics(samples: [ProcessMemory.physFootprintMB()])) { a, _ in a },
             renderMode: "continuous",
             errors: engine?.drainErrors() ?? [],
             affectedFindings: []
         )
     }
 
-    private func waitUntil(timeoutSeconds: Double, condition: () -> Bool) async throws {
+    /// The checkpoint signal the UI test reads (`checkpointSignal`), also written to stdout as
+    /// Unity logs its checkpoints (`W3D-PHASE0-CP`).
+    private func publishCheckpoint(number: Int, count: Int, state: String) {
+        checkpointSignal = Self.checkpointSignalText(scene: options.scene, density: options.density, number: number, count: count, state: state)
+        FileHandle.standardOutput.write(Data(("W3D-PHASE0-CP " + checkpointSignal + "\n").utf8))
+    }
+
+    /// `W3D-CP scene=S09 density=1x index=3 count=12 state=held`; parsed by
+    /// CheckpointCaptureUITests.CheckpointSignal.
+    static func checkpointSignalText(scene: String, density: String, number: Int, count: Int, state: String) -> String {
+        "W3D-CP scene=\(scene) density=\(density) index=\(number) count=\(count) state=\(state)"
+    }
+
+    private func waitUntil(timeoutSeconds: Double, waitingFor what: String = "host running", condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while !condition() {
             if Date() > deadline {
-                throw NSError(domain: "BenchRunner", code: 1, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for host running"])
+                throw NSError(domain: "BenchRunner", code: 1, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for \(what)"])
             }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
@@ -457,6 +547,7 @@ final class BenchRunner: ObservableObject {
         if let w = currentViewWidthPx { payload["width_px"] = w }
         if let h = currentViewHeightPx { payload["height_px"] = h }
         if let renderFeatureRecord { payload["render_features"] = renderFeatureRecord }
+        if let startupClockRecord { payload["startup_clock"] = startupClockRecord }
         payload["device_info"] = Self.deviceInfo()
         writeResultJSON(payload: payload)
         statusText = "\(finalStatus) (\(options.scene))"

@@ -301,8 +301,12 @@ def compare_images(
 
 EQUIVALENCE_SCHEMA = "w3d-unity-ios/visual-equivalence"
 # 3.0.0 binds the gate to the builds and scene bytes it was made from (`provenance`, each scene's
-# `scene_manifest_hash`). 2.x files have no binding and are rejected (re-run validate-images).
-EQUIVALENCE_SCHEMA_VERSION = "3.0.0"
+# `scene_manifest_hash`). 3.1.0 also binds the Rust screenshots to the app that captured them
+# (`provenance.rust_capture`, `rust_build.app_fingerprint`): the Release app the build made and the
+# runs measure. 2.x and 3.0.x files are rejected (re-capture and re-run validate-images).
+EQUIVALENCE_SCHEMA_VERSION = "3.1.0"
+# Rust checkpoint captures must come from the measured configuration.
+CAPTURE_CONFIGURATION = "Release"
 GATE_PASS = "PASS"
 # Statuses of a scene's gate as `load_visual_gate` reports it. Only PASS lets a comparison pass.
 GATE_STATUSES = {"PASS", "FAIL", "MISSING", "UNREADABLE", "SCHEMA_ERROR", "MISMATCH", "NOT_DEFINED"}
@@ -356,12 +360,29 @@ def rust_build_identity(build: dict[str, Any] | None) -> dict[str, Any]:
     dirty = b.get("git_dirty")
     verified = b.get("xcframework_provenance") in VERIFIED_XCFRAMEWORK
     exact = dirty is False and verified
+    fingerprint = str(b.get("app_fingerprint") or UNKNOWN)
     return {
         "git_sha": sha if re.fullmatch(r"[0-9a-f]{40}", sha) else UNKNOWN,
         "xcframework_profile": str(b.get("xcframework_profile") or UNKNOWN),
         "engine_dirty": dirty if isinstance(dirty, bool) else UNKNOWN,
         "xcframework_verified": verified,
         "build_instance": None if exact else str(b.get("built_utc") or UNKNOWN),
+        # The Release app itself (`build_rust_ios.app_fingerprint`): the same source can build to
+        # different apps (another configuration, the UI-test build), which the SHA cannot tell.
+        "app_fingerprint": fingerprint if re.fullmatch(r"[0-9a-f]{64}", fingerprint) else UNKNOWN,
+    }
+
+
+def rust_capture_identity(capture: dict[str, Any] | None) -> dict[str, Any]:
+    """Identity of the app that captured the Rust checkpoint screenshots, from the capture record
+    `benchmark capture-checkpoints` writes next to them (`capture.json`): how it captured, the
+    build configuration and the fingerprint of the app under test. Unknown values bind nothing."""
+    c = capture or {}
+    fingerprint = str(c.get("app_fingerprint") or UNKNOWN)
+    return {
+        "method": str(c.get("method") or UNKNOWN),
+        "configuration": str(c.get("configuration") or UNKNOWN),
+        "app_fingerprint": fingerprint if re.fullmatch(r"[0-9a-f]{64}", fingerprint) else UNKNOWN,
     }
 
 
@@ -419,6 +440,8 @@ def gate_binding_problems(
         # NOT_DEFINED for a scene without a gate has nothing to bind; a PASS must be bound.
         return [] if status == "NOT_DEFINED" else ["the gate records no build binding; re-run `benchmark validate-images`"]
     problems: list[str] = []
+    if status == GATE_PASS:
+        problems.extend(capture_binding_problems(binding))
     for label, expected, runs, identity_of in (
         ("Rust", binding.get("rust_build"), rust_runs, lambda r: rust_build_identity(r.get("build"))),
         ("Unity", binding.get("unity_build"), unity_runs, unity_build_identity),
@@ -448,6 +471,25 @@ def gate_binding_problems(
     return problems
 
 
+def capture_binding_problems(binding: dict[str, Any]) -> list[str]:
+    """Why the gate's Rust screenshots are not evidence for its Rust build; empty if they are: the
+    app that captured them must be identified, be a Release build and be the build's app."""
+    capture = binding.get("rust_capture")
+    if not isinstance(capture, dict):
+        return ["the gate does not record which app captured the Rust screenshots; capture them with `benchmark capture-checkpoints`"]
+    if capture.get("app_fingerprint", UNKNOWN) == UNKNOWN:
+        return ["the app that captured the Rust screenshots is not identified; capture them with `benchmark capture-checkpoints`"]
+    problems: list[str] = []
+    if capture.get("configuration") != CAPTURE_CONFIGURATION:
+        problems.append(f"the Rust screenshots were captured by a {capture.get('configuration')} app, not {CAPTURE_CONFIGURATION}")
+    build_fp = (binding.get("rust_build") or {}).get("app_fingerprint", UNKNOWN)
+    if build_fp != UNKNOWN and capture["app_fingerprint"] != build_fp:
+        problems.append(
+            f"the Rust screenshots were captured by app {str(capture['app_fingerprint'])[:12]}, not the gated build's app {str(build_fp)[:12]}"
+        )
+    return problems
+
+
 def validate_images(
     rust_dir: Path,
     unity_dir: Path,
@@ -458,6 +500,7 @@ def validate_images(
     rust_build: dict[str, Any] | None = None,
     unity_build: dict[str, Any] | None = None,
     manifest_hashes: dict[str, str] | None = None,
+    rust_capture: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Pair Rust and Unity checkpoint screenshots by (scene, density, checkpoint) and compare them.
 
@@ -468,7 +511,9 @@ def validate_images(
     `rust_build` / `unity_build` are the identities (`rust_build_identity`, `unity_build_identity`)
     of the builds that took the screenshots, `manifest_hashes` the scene manifest hash per gated
     scene. They are recorded so that the gate can only unlock comparisons of runs of those builds
-    and scenes; a missing one is recorded as unknown, which binds nothing.
+    and scenes; a missing one is recorded as unknown, which binds nothing. `rust_capture`
+    (`rust_capture_identity`) names the app that captured the Rust screenshots; it must be the
+    Rust build's own Release app (`capture_binding_problems`).
     """
     thresholds = {
         "min_ssim": float(gate_spec["min_ssim"]),
@@ -550,6 +595,7 @@ def validate_images(
         "provenance": {
             "rust_build": rust_build if rust_build is not None else rust_build_identity(None),
             "unity_build": unity_build if unity_build is not None else unity_build_identity(None),
+            "rust_capture": rust_capture if rust_capture is not None else rust_capture_identity(None),
         },
         "thresholds": thresholds,
         "scenes": scenes_out,
@@ -579,9 +625,15 @@ def validate_equivalence_document(doc: Any) -> list[str]:
         return errors
     if version.split(".")[0] != major:
         errors.append(f"schema_version {version!r} is not {major}.x")
+    elif version.split(".")[:2] == ["3", "0"]:
+        errors.append(
+            f"schema_version {version} predates capture binding (the Rust screenshots are not tied to the measured app) "
+            "and cannot be migrated; capture with `benchmark capture-checkpoints` and re-run `benchmark validate-images`"
+        )
+        return errors
     provenance = doc.get("provenance")
-    if not isinstance(provenance, dict) or not all(isinstance(provenance.get(k), dict) for k in ("rust_build", "unity_build")):
-        errors.append("provenance.rust_build / provenance.unity_build missing")
+    if not isinstance(provenance, dict) or not all(isinstance(provenance.get(k), dict) for k in ("rust_build", "unity_build", "rust_capture")):
+        errors.append("provenance.rust_build / provenance.unity_build / provenance.rust_capture missing")
     if doc.get("status") not in {"PASS", "FAIL"}:
         errors.append(f"status {doc.get('status')!r} is not PASS or FAIL")
     if not isinstance(doc.get("rust_baseline"), str):
@@ -665,6 +717,7 @@ def load_visual_gate(
         "binding": {
             "rust_build": doc["provenance"]["rust_build"],
             "unity_build": doc["provenance"]["unity_build"],
+            "rust_capture": doc["provenance"]["rust_capture"],
             "scene_manifest_hash": entry["scene_manifest_hash"],
             "density": gated_density,
         },
@@ -678,6 +731,20 @@ def load_visual_gate(
 def export_xcresult_checkpoints(xcresult: Path, out_dir: Path, work_dir: Path) -> list[str]:
     """Export the checkpoint screenshots of a `CheckpointCaptureUITests` result bundle into
     `out_dir` as `<scene>_<density>_CPnn.png` (xcresulttool export attachments)."""
+    return export_xcresult_capture(xcresult, out_dir, work_dir)[0]
+
+
+# The UI test's record of the checkpoint indices the app reported, one JSON attachment per scene
+# (`<scene>_<density>_checkpoints`, CheckpointCaptureUITests).
+_INDEX_ATTACHMENT_RE = re.compile(r"^(?P<scene>S\d\d)_(?P<density>[A-Za-z0-9]+)_checkpoints(?:_.*)?(?:\.json)?$")
+
+
+def export_xcresult_capture(xcresult: Path, out_dir: Path, work_dir: Path) -> tuple[list[str], dict[str, Any]]:
+    """Export a `CheckpointCaptureUITests` result bundle: the screenshots into `out_dir` as
+    `<scene>_<density>_CPnn.png`, and the checkpoint indices the app reported per scene
+    (`{"S09_1x": {"scene", "density", "count", "shots": [{"expected", "reported_before",
+    "reported_after", ...}]}}`; empty for a runner that predates them). A screenshot name exported
+    twice is an error, not an overwrite."""
     import shutil
     import subprocess
 
@@ -685,27 +752,88 @@ def export_xcresult_checkpoints(xcresult: Path, out_dir: Path, work_dir: Path) -
         shutil.rmtree(work_dir)
     work_dir.mkdir(parents=True)
     proc = subprocess.run(
-        ["xcrun", "xcresulttool", "export", "attachments", "--path", str(xcresult), "--output-path", str(work_dir), "--filter", "*.png"],
+        ["xcrun", "xcresulttool", "export", "attachments", "--path", str(xcresult), "--output-path", str(work_dir)],
         capture_output=True,
         text=True,
         check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"xcresulttool cannot export {xcresult.name}: {(proc.stderr or proc.stdout).strip()[:400]}")
+    try:
+        return collect_exported_attachments(work_dir, out_dir)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def collect_exported_attachments(work_dir: Path, out_dir: Path) -> tuple[list[str], dict[str, Any]]:
+    """The screenshots and checkpoint-index records of an `xcresulttool export attachments`
+    directory (its `manifest.json`); see `export_xcresult_capture`."""
+    import shutil
+
     manifest = json.loads((work_dir / "manifest.json").read_text(encoding="utf-8"))
     out_dir.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
+    indices: dict[str, Any] = {}
     for test in manifest:
         for att in test.get("attachments", []):
-            key = checkpoint_key(str(att.get("suggestedHumanReadableName", "")))
-            if key is None:
+            human = str(att.get("suggestedHumanReadableName", ""))
+            key = checkpoint_key(human)
+            if key is not None:
+                scene, density, cp = key
+                name = f"{scene}_{density}_CP{cp:02d}.png"
+                if name in written:
+                    raise RuntimeError(f"the result bundle has two screenshots named {name}")
+                shutil.copyfile(work_dir / att["exportedFileName"], out_dir / name)
+                written.append(name)
                 continue
-            scene, density, cp = key
-            name = f"{scene}_{density}_CP{cp:02d}.png"
-            shutil.copyfile(work_dir / att["exportedFileName"], out_dir / name)
-            written.append(name)
-    shutil.rmtree(work_dir)
-    return sorted(written)
+            m = _INDEX_ATTACHMENT_RE.match(human)
+            if m:
+                try:
+                    record = json.loads((work_dir / att["exportedFileName"]).read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise RuntimeError(f"unreadable checkpoint-index attachment {human}: {exc}") from exc
+                indices[f"{m.group('scene')}_{m.group('density')}"] = record
+    return sorted(written), indices
+
+
+def checkpoint_index_problems(gate_scenes: dict[str, Any], names: list[str], indices: dict[str, Any]) -> list[str]:
+    """Why a Rust capture does not hold exactly one screenshot of every gated checkpoint, each
+    taken while the app reported that checkpoint held; empty if it does.
+
+    `gate_scenes` is `visual_equivalence.scenes` of the suite spec, `names` the exported PNG names
+    and `indices` the UI test's records (`export_xcresult_capture`). Per scene, the app must have
+    reported every index 1..n held before and after its screenshot, none missing or repeated, and
+    the PNGs must be exactly CP01..CPnn."""
+    problems: list[str] = []
+    for scene, entry in sorted(gate_scenes.items()):
+        density = str(entry["density"])
+        n = int(entry["checkpoints"])
+        key = f"{scene}_{density}"
+        shots_seen = sorted(cp for s, d, cp in (checkpoint_key(nm) or ("", "", 0) for nm in names) if (s, d) == (scene, density))
+        record = indices.get(key)
+        if not isinstance(record, dict) or not isinstance(record.get("shots"), list):
+            problems.append(f"{scene} {density}: the UI test reported no checkpoint indices (a runner that predates the checkpoint signal)")
+            continue
+        reported: list[int] = []
+        for shot in record["shots"]:
+            exp, before, after = shot.get("expected"), shot.get("reported_before"), shot.get("reported_after")
+            if not (exp == before == after):
+                problems.append(f"{scene} {density}: shot {exp} was taken while the app reported {before} before and {after} after")
+            if isinstance(before, int):
+                reported.append(before)
+        missing = sorted(set(range(1, n + 1)) - set(reported))
+        repeated = sorted({i for i in reported if reported.count(i) > 1})
+        extra = sorted({i for i in reported if not 1 <= i <= n})
+        if missing:
+            problems.append(f"{scene} {density}: checkpoint(s) {', '.join(map(str, missing))} not reported held by the app")
+        if repeated:
+            problems.append(f"{scene} {density}: checkpoint(s) {', '.join(map(str, repeated))} reported more than once")
+        if extra:
+            problems.append(f"{scene} {density}: checkpoint(s) {', '.join(map(str, extra))} outside 1..{n}")
+        if shots_seen != list(range(1, n + 1)):
+            got = ", ".join(f"CP{cp:02d}" for cp in shots_seen) or "none"
+            problems.append(f"{scene} {density}: screenshots {got} exported, expected CP01..CP{n:02d}")
+    return problems
 
 
 def main() -> int:

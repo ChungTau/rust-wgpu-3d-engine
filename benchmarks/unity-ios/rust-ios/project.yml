@@ -86,6 +86,9 @@ schemes:
         WGPU3DBench: all
         WGPU3DBenchUITests: [test]
     test:
+      # Release, like the app the suite deploys and measures: `benchmark build rust-ios` builds this
+      # scheme for testing and `benchmark capture-checkpoints` runs the UI tests against that app.
+      config: Release
       targets:
         - WGPU3DBenchUITests
     run:

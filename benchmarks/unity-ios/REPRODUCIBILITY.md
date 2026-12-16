@@ -74,12 +74,13 @@ B0 (`bbfd94e`) predates these scripts' provenance recording; its records in `out
    ./benchmarks/unity-ios/benchmark build unity-ios
    ./benchmarks/unity-ios/benchmark deploy --engine unity
    ```
-2. Capture checkpoint screenshots. Rust, with the UI tests (whole-screen captures):
+2. Capture checkpoint screenshots. Rust, with the UI tests (whole-screen captures) run against the Release app that `build rust-ios` built and that you measure (`xcodebuild test-without-building` with its `.xctestrun`; the app's fingerprint is checked against the build summary before and after):
    ```sh
-   xcodebuild test -project benchmarks/unity-ios/rust-ios/WGPU3DBench.xcodeproj -scheme WGPU3DBench \
-     -destination 'platform=iOS,id=<device UDID>' DEVELOPMENT_TEAM=<team id> \
-     -resultBundlePath out/unity-ios-phase0/runs/checkpoints-b1/BenchUITests.xcresult
+   ./benchmarks/unity-ios/benchmark capture-checkpoints --baseline B1 --destination 'platform=iOS,id=<device UDID>'
    ```
+   It writes `out/unity-ios-phase0/runs/checkpoints-b1/` (`BenchUITests.xcresult`, `screenshots/` and `capture.json`, which identifies the app). Do not use `xcodebuild test`: it builds and tests a separate app, whose screenshots the gate does not accept.
+   The UI test screenshots a checkpoint only while the app reports it held, and checks that it still is afterwards; `capture.json` lists each screenshot with the checkpoint the app reported and its SHA-256. The directory is cleared before the tests run, and the screenshots are kept only if the capture passed (exit 0, the app unchanged, every gated checkpoint exactly once). A failed capture leaves no `screenshots/` and a `capture.json` with `"status": "FAIL"` and its `problems`; `validate-images` refuses it, and refuses PNGs that are not the ones `capture.json` lists.
+   Before the tests (and in `deploy`), installs of the suite's own bundle ids (the apps and `com.wgpu3d.bench.phase0.rust.uitests.xctrunner`) that are not known to be the current build are uninstalled with `devicectl` (`simctl` on a simulator) and logged: a runner left by another build makes the tests time out "while enabling automation mode". devicectl cannot tell which build an app is, so the suite records what it installed in `builds/device-installs.json` (device stored as a hash); anything not recorded there counts as stale. Other apps are never touched.
    Unity, in the app:
    ```sh
    ./benchmarks/unity-ios/benchmark run --engine unity --mode checkpoints --scene S09 --density 1x
@@ -88,10 +89,10 @@ B0 (`bbfd94e`) predates these scripts' provenance recording; its records in `out
    and collect both runs' `screenshots/` into one directory (default `out/unity-ios-phase0/runs/checkpoints-u0/screenshots`).
 3. Run the gate. It exports the Rust PNGs from the result bundle (as `S09_1x_CP01.png` and so on), compares every checkpoint and writes `comparisons/visual-equivalence-b1.json`:
    ```sh
-   ./benchmarks/unity-ios/benchmark validate-images --baseline B1 \
-     --rust-xcresult out/unity-ios-phase0/runs/checkpoints-b1/BenchUITests.xcresult
+   ./benchmarks/unity-ios/benchmark validate-images --baseline B1
    ```
-   It exits non-zero unless every gated scene passes; per-pair diff images are in `comparisons/diffs-b1/`. The gate file records the Rust build (from `builds/rust-build-summary.json`), the Unity build (`build_id`, the app fingerprint in `builds/unity-build-summary.json`) and the scene manifest hashes as they are when it runs, so run it right after capturing, before rebuilding either engine. `compare` and `report` accept a passing gate only for runs of exactly those builds and scenes; a gate file of schema 2.x is rejected (re-run this step).
+   (`--rust-xcresult <bundle>` exports from another result bundle; the capture record is read from `capture.json` next to the screenshots directory, or `--rust-capture`.)
+   It exits non-zero unless every gated scene passes; per-pair diff images are in `comparisons/diffs-b1/`. The gate file records the Rust build (from `builds/rust-build-summary.json`), the Unity build (`build_id`, the app fingerprint in `builds/unity-build-summary.json`) and the scene manifest hashes as they are when it runs, so run it right after capturing, before rebuilding either engine. `compare` and `report` accept a passing gate only for runs of exactly those builds and scenes; a gate file of schema 2.x or 3.0.x is rejected (re-run steps 2 and 3), as is a gate whose Rust screenshots were not taken by the measured Release app.
 4. Paired trials, alternating AB/BA with a pair id per pair:
    ```sh
    ./benchmarks/unity-ios/benchmark run-pairs --scene S09 --density 1x --trials 10 --metal-trace
@@ -99,7 +100,20 @@ B0 (`bbfd94e`) predates these scripts' provenance recording; its records in `out
    ./benchmarks/unity-ios/benchmark compare --scene S09 --density 1x --method xctrace_metal_system_trace
    ./benchmarks/unity-ios/benchmark report
    ```
-   `compare` is `INVALID` without a passing gate for the scene, and prints `NOT A HEADLINE RESULT` for anything but `PASS`.
+   `compare` is `INVALID` without a passing gate for the scene, and prints `NOT A HEADLINE RESULT` for anything but `PASS`. It takes only the records of the current builds (the app fingerprints in `builds/rust-build-summary.json` and `builds/unity-build-summary.json`), prints how many it excluded and why, and records that in `record_filter`; `--include-all-records` compares every record in `runs/` (records of other builds then make it `INVALID`).
+5. Startup, unpaired (each trial is a cold launch):
+   ```sh
+   ./benchmarks/unity-ios/benchmark startup --scene S09 --density 1x --engine rust --trials 10
+   ./benchmarks/unity-ios/benchmark startup --scene S09 --density 1x --engine unity --trials 10
+   ./benchmarks/unity-ios/benchmark compare --scene S09 --density 1x --kind startup
+   ```
+   It compares medians of `startup_first_presented_ms` and the footprint, and is `INVALID` unless both engines' records state the same `startup_clock.source` (records made before the common clock have none). Records without a clock source are excluded (and counted) unless `--include-all-records`.
+
+## Exit Codes and Launch Failures
+
+Every measuring command (`run`, `run-pairs`, `startup`, `idle`) exits non-zero when any record it wrote is not `PASS` or `PROVISIONAL`, so a script can stop on it.
+
+`devicectl device process launch` sometimes fails with `The application failed to launch. (com.apple.dt.CoreDeviceError error 10002)` caused by `Invalid argument (NSPOSIXErrorDomain error 22)`; the app never starts. The suite retries exactly that error chain, up to 4 attempts with 3, 6 and 12 s waits, and lists each attempt in the record's `launch_attempts` (the output of a failed attempt is kept in `logs/launch-attempt-<n>.log`); any other launch error fails the run at once. In the first device run these failures clustered in trials started from a detached `nohup` shell (no controlling terminal, launched while the device was locked or the session was in the background); run the suite from an interactive terminal with the device unlocked and awake. A run that still fails after 4 attempts is `FAIL`.
 
 ## Simulator Smoke Test (no measurements)
 
@@ -108,10 +122,16 @@ The apps build and run in the iOS Simulator against the current XCFramework (`bu
 ```sh
 cd benchmarks/unity-ios/rust-ios && xcodegen generate
 xcodebuild -project WGPU3DBench.xcodeproj -scheme WGPU3DBench -configuration Release \
-  -destination 'platform=iOS Simulator,id=<simulator UDID>' -derivedDataPath <scratch> CODE_SIGNING_ALLOWED=NO build
+  -destination 'platform=iOS Simulator,id=<simulator UDID>' -derivedDataPath <scratch> CODE_SIGNING_ALLOWED=NO build-for-testing
 xcrun simctl install <simulator UDID> <scratch>/Build/Products/Release-iphonesimulator/WGPU3DBench.app
 xcrun simctl launch --console-pty <simulator UDID> com.wgpu3d.bench.phase0.rust \
   --scene S09 --density 1x --mode idle --multi-engine-idle --run-id sim-idle
+xcrun simctl launch --console-pty --terminate-running-process <simulator UDID> com.wgpu3d.bench.phase0.rust \
+  --scene S09 --density 1x --mode startup --run-id sim-startup
+xcodebuild test-without-building -xctestrun <scratch>/Build/Products/WGPU3DBench_iphonesimulator*.xctestrun \
+  -destination 'platform=iOS Simulator,id=<simulator UDID>' -resultBundlePath <scratch>/BenchUITests.xcresult
 ```
+
+The startup line's `startup_clock` and `startup_first_presented_ms` (from the process start) can be checked in the simulator; the UI tests there exercise the Release capture path.
 
 Pass each launch argument as its own word (`--mode startup`, `--measure 3`); an unknown or merged argument silently falls back to the defaults (`--mode bench`, 6 s). The app prints one `W3D-PHASE0-DONE {json}` line when it is done; it does not exit by itself.

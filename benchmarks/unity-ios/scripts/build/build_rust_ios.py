@@ -324,12 +324,36 @@ def run_xcodegen() -> None:
     subprocess.run(["xcodegen", "generate"], cwd=RUST_IOS_DIR, check=True)
 
 
+def app_fingerprint(app_path: Path) -> str | None:
+    """SHA-256 over every file of a built .app (relative path and contents, in path order): the
+    identity of one app build. Runs record it (`build.app_fingerprint` for Rust, `build.build_id`
+    for Unity) and the visual-equivalence gate binds to it, so screenshots from another app (the
+    UI-test Debug build, an older build) are rejected."""
+    if not app_path.is_dir():
+        return None
+    h = hashlib.sha256()
+    for f in sorted(p for p in app_path.rglob("*") if p.is_file() and not p.is_symlink()):
+        h.update(str(f.relative_to(app_path)).encode("utf-8") + b"\0")
+        with f.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+# The scheme whose UI tests capture the Rust checkpoint screenshots. It is built for testing in the
+# same Release configuration, so `benchmark capture-checkpoints` runs the UI tests
+# (test-without-building) against exactly the app that `deploy` installs and the runs measure.
+UI_TEST_SCHEME = "WGPU3DBench"
+
+
 def build_and_archive(
     scheme: str,
     configuration: str = "Release",
     team_id: str | None = None,
     device_udid: str | None = None,
     archive: bool = True,
+    allow_provisioning_updates: bool = False,
 ) -> dict[str, Any]:
     derived = BUILDS_DIR / "DerivedData"
     derived.mkdir(parents=True, exist_ok=True)
@@ -352,17 +376,27 @@ def build_and_archive(
         common.extend([f"DEVELOPMENT_TEAM={team_id}"])
     else:
         common.extend(["CODE_SIGNING_ALLOWED=NO"])
+    if allow_provisioning_updates:
+        common.append("-allowProvisioningUpdates")
 
-    # Build .app for direct devicectl install
-    subprocess.run(common + ["build"], cwd=RUST_IOS_DIR, check=True)
-    app_path = derived / "Build" / "Products" / f"{configuration}-iphoneos" / f"{scheme}.app"
+    # Build .app for direct devicectl install. The UI-test scheme is built for testing: the same
+    # Release app plus the UI-test runner and an .xctestrun, so the checkpoint screenshots are
+    # captured by this app (not a separate Debug build).
+    action = "build-for-testing" if scheme == UI_TEST_SCHEME else "build"
+    subprocess.run(common + [action], cwd=RUST_IOS_DIR, check=True)
+    products = derived / "Build" / "Products"
+    app_path = products / f"{configuration}-iphoneos" / f"{scheme}.app"
 
     info: dict[str, Any] = {
         "scheme": scheme,
         "configuration": configuration,
+        "action": action,
         "app_path": str(app_path),
         "app_exists": app_path.exists(),
     }
+    if action == "build-for-testing":
+        runs = sorted(products.glob(f"{scheme}_iphoneos*.xctestrun"), key=lambda q: q.stat().st_mtime)
+        info["xctestrun"] = str(runs[-1]) if runs else None
 
     if archive and team_id:
         archive_path = BUILDS_DIR / "archives" / f"{scheme}.xcarchive"
@@ -456,6 +490,9 @@ def build_and_archive(
         info["thinning_report_path"] = str(thinning_report) if thinning_report.is_file() else None
         if exp_proc.returncode != 0:
             info["export_error"] = (exp_proc.stdout + "\n" + exp_proc.stderr)[-1200:]
+    # After every step (the archive builds elsewhere, but must not have touched this app): the
+    # identity of the app that deploy installs, the runs record and the gate binds to.
+    info["app_fingerprint"] = app_fingerprint(app_path)
     return info
 
 
@@ -529,6 +566,11 @@ def main() -> int:
     parser.add_argument("--no-archive", action="store_true")
     parser.add_argument("--profile", default=None, help="Cargo profile for build-xcframework.sh (default: --release)")
     parser.add_argument(
+        "--allow-provisioning-updates",
+        action="store_true",
+        help="Pass -allowProvisioningUpdates to xcodebuild (lets Xcode create the UI-test runner's profile)",
+    )
+    parser.add_argument(
         "--baseline-id",
         choices=["B0", "B1"],
         default=None,
@@ -573,6 +615,7 @@ def main() -> int:
                 team_id=team_id,
                 device_udid=device_udid,
                 archive=not args.no_archive,
+                allow_provisioning_updates=args.allow_provisioning_updates,
             )
         )
     summary_payload = {

@@ -39,13 +39,14 @@ All generated manifests, `.w3dbin` payloads, Cargo targets, Xcode DerivedData, a
 ./benchmarks/unity-ios/benchmark build unity-ios
 ./benchmarks/unity-ios/benchmark deploy --engine rust
 ./benchmarks/unity-ios/benchmark deploy --engine unity
-./benchmarks/unity-ios/benchmark validate-images --baseline B1 --rust-xcresult <UI-test result bundle> --unity-shots <Unity checkpoints run>/screenshots
+./benchmarks/unity-ios/benchmark capture-checkpoints --baseline B1 --destination 'platform=iOS,id=<device UDID>'
+./benchmarks/unity-ios/benchmark validate-images --baseline B1 --unity-shots <Unity checkpoints run>/screenshots
 ./benchmarks/unity-ios/benchmark run-pairs --scene S09 --density 1x --trials 10 --metal-trace
 ./benchmarks/unity-ios/benchmark compare --scene S09 --density 1x
 ./benchmarks/unity-ios/benchmark report
 ```
 
-`compare` and `report` fail closed: without a passing visual-equivalence result for the scene, a comparison is `INVALID` and the report marks its headline numbers invalid.
+`build rust-ios` builds the Rust apps for testing in Release, and `capture-checkpoints` runs the UI tests against that same app, so the gate's screenshots come from the measured binary. `compare` and `report` fail closed: without a passing visual-equivalence result for the scene, a comparison is `INVALID` and the report marks its headline numbers invalid.
 
 See [METHODOLOGY.md](METHODOLOGY.md), [REPRODUCIBILITY.md](REPRODUCIBILITY.md), and [LIMITATIONS.md](LIMITATIONS.md).
 

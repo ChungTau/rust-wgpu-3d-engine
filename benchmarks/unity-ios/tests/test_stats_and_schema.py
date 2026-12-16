@@ -21,7 +21,10 @@ SYNTHETIC_RUST_BUILD = {
     "xcframework_profile": "dist-naga-z",
     "xcframework_provenance": "built",
     "built_utc": "2026-01-01T00:00:00+00:00",
+    "app_fingerprint": "c" * 64,
 }
+# What `benchmark capture-checkpoints` records for screenshots taken by that Release app.
+SYNTHETIC_RUST_CAPTURE = {"method": "xcuitest-test-without-building", "configuration": "Release", "app_fingerprint": "c" * 64}
 SYNTHETIC_UNITY_BUILD = {"build_id": "f" * 64, "app": "UnityBench"}
 PASS_GATE = {
     "status": "PASS",
@@ -34,8 +37,10 @@ PASS_GATE = {
             "engine_dirty": False,
             "xcframework_verified": True,
             "build_instance": None,
+            "app_fingerprint": "c" * 64,
         },
         "unity_build": {"engine_version": "synthetic", "build_configuration": "Release", "build_id": "f" * 64},
+        "rust_capture": dict(SYNTHETIC_RUST_CAPTURE),
         "scene_manifest_hash": "abc123",
         "density": "10000",
     },

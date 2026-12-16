@@ -112,14 +112,32 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         if not targets:
             print("BLOCKED: Unity iOS apps not built yet. Run `benchmark build unity-ios` first.", file=sys.stderr)
             return 3
+        udid = deploy_ios.discover_available_device_udid()
         for label, app_path in targets:
-            deploy_ios.deploy_app(app_path)
+            bundle_id = deploy_ios.UNITY_SHELL_BUNDLE_ID if label == "UnityBenchShell" else deploy_ios.UNITY_BUNDLE_ID
+            deploy_ios.deploy_app(app_path, udid=udid, bundle_id=bundle_id)
             print(f"Deployed {label} ({app_path.name})")
         return 0
     derived = OUT_ROOT / "builds" / "DerivedData" / "Build" / "Products" / "Release-iphoneos"
     schemes = ["WGPU3DBenchShell", "WGPU3DBench"] if args.scheme == "all" else [args.scheme]
+    try:
+        summary = deploy_ios.load_rust_build_info()
+    except (RuntimeError, OSError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    udid = deploy_ios.discover_available_device_udid()
     for scheme in schemes:
-        deploy_ios.deploy_app(derived / f"{scheme}.app")
+        app_path = derived / f"{scheme}.app"
+        problem = deploy_ios.rust_app_mismatch(summary, scheme, app_path)
+        if problem:
+            # The runs are labelled with the summary's app fingerprint; installing another app
+            # would make the records (and the gate binding) name the wrong app.
+            print(f"ERROR: {problem}", file=sys.stderr)
+            return 2
+        bundle_id = deploy_ios.RUST_BUNDLE_ID if scheme == deploy_ios.RUST_BENCH_APP else deploy_ios.SHELL_BUNDLE_ID
+        # With the bench app, a UI-test runner of another build is stale too (it breaks capture).
+        runner = {deploy_ios.RUST_UITEST_RUNNER_BUNDLE_ID: build_rust_ios.app_fingerprint(derived / f"{deploy_ios.RUST_UITEST_RUNNER_APP}.app")} if bundle_id == deploy_ios.RUST_BUNDLE_ID else {}
+        deploy_ios.deploy_app(app_path, udid=udid, bundle_id=bundle_id, also_expected=runner)
         print(f"Deployed {scheme}.app")
     return 0
 
@@ -140,7 +158,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         trial=_trial_arg(args.pair_id, args.pair_order, args.engine),
     )
     print(json.dumps(rec, indent=2))
-    return 0 if rec["status"] in {"PASS", "PROVISIONAL"} else 1
+    return deploy_ios.record_exit_code([rec])
 
 
 def _trial_arg(pair_id: str | None, order: str | None, engine: str) -> dict | None:
@@ -155,7 +173,7 @@ def cmd_run_pairs(args: argparse.Namespace) -> int:
     """Paired trials in alternating AB/BA order (A = Rust, B = Unity), each pair with its own id."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     pairs = []
-    worst = 0
+    records: list[dict] = []
     for i in range(args.trials):
         order = "AB" if i % 2 == 0 else "BA"
         pair_id = f"{stamp}-{args.scene}-{args.density}-p{i + 1:02d}-{uuid.uuid4().hex[:4]}"
@@ -176,11 +194,10 @@ def cmd_run_pairs(args: argparse.Namespace) -> int:
                 with_time_profiler=args.time_profiler,
                 trial=_trial_arg(pair_id, order, engine),
             )
-            if recs[engine]["status"] not in {"PASS", "PROVISIONAL"}:
-                worst = 1
+            records.append(recs[engine])
         pairs.append({"pair_id": pair_id, "order": order, "rust": recs["rust"]["run_id"], "unity": recs["unity"]["run_id"]})
     print(json.dumps({"pairs": pairs}, indent=2))
-    return worst
+    return deploy_ios.record_exit_code(records)
 
 
 def gate_build_identities(
@@ -210,10 +227,43 @@ def gate_build_identities(
     return rust_build, unity_build, warnings
 
 
+def checkpoint_dir(baseline: str) -> Path:
+    """Where `capture-checkpoints` writes a Rust baseline's capture (and validate-images reads it)."""
+    return OUT_ROOT / "runs" / f"checkpoints-{baseline.lower()}"
+
+
+def cmd_capture_checkpoints(args: argparse.Namespace) -> int:
+    """Rust checkpoint screenshots from the UI tests, run against the Release app of the current
+    build (`deploy_ios.capture_rust_checkpoints`): `<dir>/screenshots` only if every gated
+    checkpoint was captured while the app reported it held, and `<dir>/capture.json` either way."""
+    out_dir = checkpoint_dir(args.baseline)
+    try:
+        summary = deploy_ios.load_rust_build_info()
+        if summary["baseline_id"] != args.baseline:
+            raise RuntimeError(f"the Rust build summary is for {summary['baseline_id']}, not --baseline {args.baseline}")
+        record = deploy_ios.capture_rust_checkpoints(
+            out_dir,
+            destination=args.destination,
+            derived=args.derived_data or (OUT_ROOT / "builds" / "DerivedData"),
+            sdk=args.sdk,
+            gate_scenes=load_suite_spec()["visual_equivalence"]["scenes"],
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps({k: v for k, v in record.items() if k != "screenshots"} | {"screenshots": len(record["screenshots"])}, indent=2))
+    if record["status"] != "PASS":
+        for problem in record["problems"]:
+            print(f"ERROR: {problem}", file=sys.stderr)
+        print(f"ERROR: capture FAILED; no screenshots kept ({out_dir.name}/capture.json records why)", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_validate_images(args: argparse.Namespace) -> int:
     spec = load_suite_spec()["visual_equivalence"]
     baseline = args.baseline
-    rust_dir = args.rust_shots or (OUT_ROOT / "runs" / f"checkpoints-{baseline.lower()}" / "screenshots")
+    rust_dir = args.rust_shots or (checkpoint_dir(baseline) / "screenshots")
     unity_dir = args.unity_shots or (OUT_ROOT / "runs" / "checkpoints-u0" / "screenshots")
     if args.rust_xcresult:
         names = image_compare.export_xcresult_checkpoints(args.rust_xcresult, rust_dir, OUT_ROOT / "comparisons" / ".xcresult-export")
@@ -224,7 +274,27 @@ def cmd_validate_images(args: argparse.Namespace) -> int:
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    for warning in warnings:
+    # Which app captured the Rust screenshots: the capture record `capture-checkpoints` wrote next
+    # to them. Without one (screenshots from elsewhere, e.g. a manual `xcodebuild test`, which
+    # builds a Debug app) the capture is unknown and the gate cannot unlock any comparison.
+    capture_path = args.rust_capture or (rust_dir.parent / "capture.json")
+    capture = deploy_ios.load_capture_record(capture_path)
+    if capture is None:
+        warnings.append(f"no Rust capture record ({capture_path.name}); the app that captured the Rust screenshots is unknown and this gate cannot unlock any comparison")
+    elif capture.get("baseline_id") not in (None, baseline):
+        print(f"ERROR: the Rust capture record is for {capture.get('baseline_id')}, not --baseline {baseline}", file=sys.stderr)
+        return 2
+    else:
+        # A failed capture (or screenshots that are not the ones it recorded) is no evidence.
+        refused = deploy_ios.capture_record_problems(capture, rust_dir)
+        if refused:
+            for problem in refused:
+                print(f"ERROR: {problem}", file=sys.stderr)
+            return 2
+        if capture.get("status") is None:
+            warnings.append("the Rust capture record predates checkpoint-index verification; re-capture with `benchmark capture-checkpoints`")
+    rust_capture = image_compare.rust_capture_identity(capture)
+    for warning in warnings + image_compare.capture_binding_problems({"rust_build": rust_build, "rust_capture": rust_capture}):
         print(f"WARNING: {warning}", file=sys.stderr)
     hashes = {
         scene: image_compare.scene_manifest_hash(OUT_ROOT / "manifests", scene, str(entry["density"]))
@@ -240,6 +310,7 @@ def cmd_validate_images(args: argparse.Namespace) -> int:
         rust_build=rust_build,
         unity_build=unity_build,
         manifest_hashes=hashes,
+        rust_capture=rust_capture,
     )
     errors = image_compare.validate_equivalence_document(doc)
     if errors:
@@ -253,7 +324,75 @@ def cmd_validate_images(args: argparse.Namespace) -> int:
     return 0 if doc["status"] == "PASS" else 1
 
 
+def current_build_fingerprints() -> dict[str, dict[str, str] | None]:
+    """App fingerprints of the current builds per engine, from the build summaries (None for an
+    engine whose summary is missing or records none)."""
+    out: dict[str, dict[str, str] | None] = {"rust": None, "unity": None}
+    for engine, path, key in (
+        ("rust", deploy_ios.BUILD_SUMMARY_PATH, "scheme"),
+        ("unity", deploy_ios.UNITY_SUMMARY_PATH, "name"),
+    ):
+        try:
+            summary = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        apps = {str(b[key]): str(b["app_fingerprint"]) for b in summary.get("builds") or [] if isinstance(b, dict) and b.get(key) and b.get("app_fingerprint")}
+        out[engine] = apps or None
+    return out
+
+
+def select_current_records(runs: list[dict], args: argparse.Namespace, startup: bool) -> tuple[list[dict], dict]:
+    """The records of the current builds (and, for startup, with a clock source), unless
+    `--include-all-records`; prints how many were excluded and why."""
+    if getattr(args, "include_all_records", False):
+        return runs, {"applied": False, "considered": len(runs), "kept": len(runs), "excluded": 0}
+    kept, report = compare.filter_current_records(runs, current_build_fingerprints(), startup=startup)
+    for engine in report["unfiltered_engines"]:
+        print(f"WARNING: no {engine} build summary with app fingerprints; {engine} records not filtered by build", file=sys.stderr)
+    if report["excluded"]:
+        print(f"Excluded {report['excluded']} of {report['considered']} records (--include-all-records keeps them):", file=sys.stderr)
+        for reason, n in report["excluded_by_reason"].items():
+            print(f"  {n} x {reason}", file=sys.stderr)
+    return kept, report
+
+
+def cmd_compare_startup(args: argparse.Namespace) -> int:
+    """Startup records (`benchmark startup`) of both engines for one scene, refused unless both
+    were measured with the same clock (compare.compare_startup_runs)."""
+    runs = [
+        r
+        for r in compare.load_runs(OUT_ROOT / "runs")
+        if r["status"] != "INVALID"
+        and r.get("measurement_method") == "app_startup"
+        and r["scenario"] == args.scene
+        and (args.density is None or r["scene_density"] == args.density)
+    ]
+    runs, record_filter = select_current_records(runs, args, startup=True)
+    rust_candidates = [r for r in runs if r["engine"] == "rust"]
+    chosen_baseline = args.baseline
+    if chosen_baseline == "auto":
+        chosen_baseline = "B1" if any(r.get("baseline_id") == "B1" for r in rust_candidates) else "B0"
+    rust_runs = [r for r in rust_candidates if r.get("baseline_id") == chosen_baseline]
+    unity_runs = [r for r in runs if r["engine"] == "unity" and r.get("baseline_id") == "U0"]
+    gate_spec = load_suite_spec()["visual_equivalence"]
+    eq_file = OUT_ROOT / "comparisons" / image_compare.equivalence_file_name(chosen_baseline)
+    gate = image_compare.load_visual_gate(eq_file, args.scene, args.density, chosen_baseline, gate_spec)
+    comp = compare.compare_startup_runs(rust_runs, unity_runs, visual_gate=gate)
+    comp["rust_baseline"] = chosen_baseline
+    comp["record_filter"] = record_filter
+    suffix = f"-{args.density}" if args.density else ""
+    out_path = OUT_ROOT / "comparisons" / f"compare-startup-{args.scene}{suffix}.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(comp, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(comp, indent=2))
+    if not comp["headline_valid"]:
+        print(f"NOT A HEADLINE RESULT: {comp['status']}: {comp['reason']}", file=sys.stderr)
+    return 0 if comp["status"] in {"PASS", "PROVISIONAL"} else (3 if comp["status"] == "BLOCKED" else 1)
+
+
 def cmd_compare(args: argparse.Namespace) -> int:
+    if args.kind == "startup":
+        return cmd_compare_startup(args)
     runs = [r for r in compare.load_runs(OUT_ROOT / "runs") if r["status"] != "INVALID"]
     non_render_methods = {"app_startup", "app_idle", "app_checkpoints"}
     rust_candidates = [
@@ -284,11 +423,15 @@ def cmd_compare(args: argparse.Namespace) -> int:
     if args.method:
         rust_runs = [r for r in rust_runs if r.get("measurement_method") == args.method]
         unity_runs = [r for r in unity_runs if r.get("measurement_method") == args.method]
+    kept, record_filter = select_current_records(rust_runs + unity_runs, args, startup=False)
+    rust_runs = [r for r in kept if r["engine"] == "rust"]
+    unity_runs = [r for r in kept if r["engine"] == "unity"]
     gate_spec = load_suite_spec()["visual_equivalence"]
     eq_file = OUT_ROOT / "comparisons" / image_compare.equivalence_file_name(chosen_baseline)
     gate = image_compare.load_visual_gate(eq_file, args.scene, args.density, chosen_baseline, gate_spec)
     comp = compare.compare_paired_runs(rust_runs, unity_runs, visual_gate=gate)
     comp["rust_baseline"] = chosen_baseline
+    comp["record_filter"] = record_filter
     comp["target_fps"] = args.target_fps
     suffix = f"-{args.density}" if args.density else ""
     fps_suffix = "" if args.target_fps == 60 else f"-{args.target_fps}fps"
@@ -316,8 +459,14 @@ def cmd_startup(args: argparse.Namespace) -> int:
                 measure_s=3.0,
             )
         )
-    print(json.dumps({"trials": len(results), "runs": [r["run_id"] for r in results]}, indent=2))
-    return 0
+    print(
+        json.dumps(
+            {"trials": len(results), "runs": [{"run_id": r["run_id"], "status": r["status"]} for r in results]},
+            indent=2,
+        )
+    )
+    # Non-zero if any trial did not produce a PASS/PROVISIONAL record (a failed launch included).
+    return deploy_ios.record_exit_code(results)
 
 
 def cmd_size(_args: argparse.Namespace) -> int:
@@ -339,11 +488,13 @@ def cmd_idle(args: argparse.Namespace) -> int:
     }
     if args.engine == "rust":
         kwargs["multi_engine_idle"] = True
-    elif args.metal_trace:
+    if args.metal_trace:
+        # Both engines: the trace's GPU work per idle window goes into the record
+        # (`idle_trace_*`, deploy_ios.idle_trace_metrics).
         kwargs["with_metal_trace"] = True
     rec = fn(**kwargs)  # type: ignore[arg-type]
     print(json.dumps(rec, indent=2))
-    return 0 if rec["status"] in {"PASS", "PROVISIONAL"} else 1
+    return deploy_ios.record_exit_code([rec])
 
 
 def cmd_energy(_args: argparse.Namespace) -> int:
@@ -445,11 +596,27 @@ def build_parser() -> argparse.ArgumentParser:
     rp2.add_argument("--time-profiler", action="store_true")
     rp2.set_defaults(func=cmd_run_pairs)
 
+    cc = sub.add_parser(
+        "capture-checkpoints",
+        help="Rust checkpoint screenshots: the UI tests run against the Release app of the current build",
+    )
+    cc.add_argument("--baseline", choices=["B0", "B1"], default="B1")
+    cc.add_argument("--destination", default=None, help="xcodebuild -destination (default: the paired device)")
+    cc.add_argument("--derived-data", type=Path, default=None, help="DerivedData of the build (default: the suite's)")
+    cc.add_argument("--sdk", choices=["iphoneos", "iphonesimulator"], default="iphoneos", help="iphonesimulator: smoke test only")
+    cc.set_defaults(func=cmd_capture_checkpoints)
+
     vi = sub.add_parser("validate-images", help="Cross-engine visual-equivalence gate from checkpoint screenshots")
     vi.add_argument("--baseline", choices=["B0", "B1"], default="B1")
     vi.add_argument("--rust-shots", type=Path, default=None, help="Rust checkpoint PNGs (default: runs/checkpoints-<baseline>/screenshots)")
     vi.add_argument("--unity-shots", type=Path, default=None, help="Unity checkpoint PNGs (default: runs/checkpoints-u0/screenshots)")
     vi.add_argument("--rust-xcresult", type=Path, default=None, help="Export the Rust PNGs from this CheckpointCaptureUITests result bundle first")
+    vi.add_argument(
+        "--rust-capture",
+        type=Path,
+        default=None,
+        help="Capture record of the Rust screenshots (default: capture.json next to the screenshots directory)",
+    )
     vi.set_defaults(func=cmd_validate_images)
 
     cp = sub.add_parser("compare")
@@ -458,6 +625,17 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--target-fps", type=int, choices=[60, 120], default=60)
     cp.add_argument("--baseline", choices=["auto", "B0", "B1"], default="auto")
     cp.add_argument("--method", default=None, help="Only runs of this measurement_method (e.g. xctrace_metal_system_trace)")
+    cp.add_argument(
+        "--kind",
+        choices=["render", "startup"],
+        default="render",
+        help="render: paired rendering trials (default); startup: `benchmark startup` records, refused unless both engines used the same startup clock",
+    )
+    cp.add_argument(
+        "--include-all-records",
+        action="store_true",
+        help="Compare every record in runs/, not only those of the current builds (and, for startup, with a clock source)",
+    )
     cp.set_defaults(func=cmd_compare)
 
     st = sub.add_parser("startup")
