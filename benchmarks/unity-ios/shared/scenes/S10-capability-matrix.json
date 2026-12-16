@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0.0",
+  "scenario": "S10",
+  "title": "Advanced Rendering Capability Matrix (Phase 0 Methodology Only)",
+  "scoring_policy": "Only execute comparative scoring where both rust-wgpu-3d-engine and Unity URP can produce visually equivalent output at matched quality settings. Do not expand engine production APIs during Phase 0.",
+  "capabilities": [
+    {
+      "feature": "PBR (Metallic-Roughness)",
+      "rust_engine_support": "Built-in PBR shader in engine-render (Scene::add_material); NOT yet exposed in C ABI / Swift Package (W3DMaterialKind only has Unlit and Lit/Lambert).",
+      "unity_urp_support": "URP/Lit shader built-in.",
+      "phase0_comparable": false,
+      "blocker": "C ABI (`include/w3d_engine.h`) lacks W3D_MATERIAL_KIND_PBR in B0."
+    },
+    {
+      "feature": "Directional Cascaded Shadows",
+      "rust_engine_support": "engine-render supports CSM; NOT exposed via C ABI / Swift Package.",
+      "unity_urp_support": "URP Main Light Shadows + Cascades.",
+      "phase0_comparable": false,
+      "blocker": "Not exposed in C ABI (`include/w3d_engine.h`) in B0."
+    },
+    {
+      "feature": "Local Light Shadows",
+      "rust_engine_support": "engine-render supports up to 16 layers; C ABI local lights have no shadow toggle.",
+      "unity_urp_support": "URP Additional Light Shadows.",
+      "phase0_comparable": false,
+      "blocker": "C ABI local lights lack shadows in B0."
+    },
+    {
+      "feature": "Screen-Space Ambient Occlusion (SSAO)",
+      "rust_engine_support": "Supported via `Engine.setAmbientOcclusion(_:)` (2 full-screen Rg16Float passes).",
+      "unity_urp_support": "URP ScreenSpaceAmbientOcclusion RendererFeature.",
+      "phase0_comparable": "provisional_visual_matching_required",
+      "blocker": "Kernel/radius/falloff visual equivalence not yet calibrated across engines."
+    },
+    {
+      "feature": "HDR + Tone Mapping + Bloom",
+      "rust_engine_support": "engine-render supports ToneMapping (Reinhard, ACES, Khronos PBR Neutral) + Bloom; NOT exposed in C ABI.",
+      "unity_urp_support": "URP HDR + Post-Processing Volume (ACES / Neutral, Bloom).",
+      "phase0_comparable": false,
+      "blocker": "Tone mapping and bloom are not exposed in C ABI (`include/w3d_engine.h`) in B0."
+    },
+    {
+      "feature": "Order-Independent Transparency (OIT)",
+      "rust_engine_support": "Experimental Apple-GPU tile-memory weighted blended OIT (`RenderFeatures.orderIndependentTransparency`).",
+      "unity_urp_support": "No built-in equivalent weighted blended OIT in standard URP without custom RenderPass.",
+      "phase0_comparable": false,
+      "blocker": "Distinct rendering technique; treat as separate capability when equivalent Unity pass is absent."
+    }
+  ]
+}

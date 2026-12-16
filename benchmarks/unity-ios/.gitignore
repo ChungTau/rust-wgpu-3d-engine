@@ -1,0 +1,35 @@
+# Generated Rust iOS project and staged assets
+rust-ios/*.xcodeproj/
+rust-ios/GeneratedAssets/
+rust-ios/build/
+rust-ios/DerivedData/
+rust-ios/*.xcworkspace/xcuserdata/
+*.dSYM/
+
+# Generated Unity intermediate and build directories
+unity/Library/
+unity/Temp/
+unity/Obj/
+unity/obj/
+unity/Logs/
+unity/UserSettings/
+unity/Builds/
+unity/*.csproj
+unity/*.sln
+unity/*.csproj.user
+unity/.vsconfig
+unity/MemoryCaptures/
+unity/Recordings/
+unity/Assets/StreamingAssets/Generated/
+unity/Assets/StreamingAssets/Generated.meta
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Archives, traces, and local environment config
+*.xcarchive
+*.ipa
+*.trace
+*.local.json

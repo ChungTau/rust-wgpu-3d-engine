@@ -1,0 +1,148 @@
+{
+  "suite_version": "0.1.0",
+  "phase": "phase0",
+  "reference_unity_version": "6000.7.0f1",
+  "target_fps_primary": 60,
+  "target_fps_secondary": 120,
+  "rust_baselines": {
+    "_comment": "Full git SHA of each registered Rust baseline. A build whose HEAD is not listed here has no baseline id unless one is given explicitly (benchmark build rust-ios --baseline-id), which the build summary records as unregistered.",
+    "B0": "bbfd94e18337cc26e3e1fea632f15121b745b45a",
+    "B1": "2b27ad8e2c4547505aa3024c1bfce54d6da0ce52"
+  },
+  "visual_equivalence": {
+    "_comment": "Image-equivalence gate (METHODOLOGY.md section 3). Unity U0 is the reference image, Rust the candidate. Scenarios not listed here have no gate; their comparisons are at most PROVISIONAL.",
+    "min_ssim": 0.99,
+    "min_tile_ssim": 0.95,
+    "max_coverage_delta": 0.05,
+    "scenes": {
+      "S02": {
+        "density": "default",
+        "checkpoints": 4
+      },
+      "S09": {
+        "density": "1x",
+        "checkpoints": 12
+      }
+    }
+  },
+  "scenarios": [
+    {
+      "id": "S00",
+      "name": "Empty Application",
+      "mvb": true,
+      "densities": [
+        "default"
+      ],
+      "purpose": "Minimum application shell overhead, startup decomposition, fixed binary size."
+    },
+    {
+      "id": "S01",
+      "name": "Initialized Empty Renderer",
+      "mvb": true,
+      "densities": [
+        "default"
+      ],
+      "purpose": "Device/surface init cost, minimum rendering overhead, idle behavior, baseline footprint."
+    },
+    {
+      "id": "S02",
+      "name": "Basic Rendering",
+      "mvb": true,
+      "densities": [
+        "default"
+      ],
+      "purpose": "Textured unlit geometry, basic draw submission, image equivalence validation."
+    },
+    {
+      "id": "S03",
+      "name": "Static Instancing",
+      "mvb": true,
+      "densities": [
+        "1000",
+        "10000",
+        "50000",
+        "100000"
+      ],
+      "purpose": "CPU submission, GPU instancing efficiency, instance buffer upload, batching."
+    },
+    {
+      "id": "S04",
+      "name": "Dynamic Instancing",
+      "mvb": false,
+      "densities": [
+        "10000_0pct",
+        "10000_1pct",
+        "10000_10pct",
+        "10000_100pct"
+      ],
+      "purpose": "CPU scene updates, transform processing, buffer upload efficiency, FFI overhead."
+    },
+    {
+      "id": "S05",
+      "name": "Geometry Throughput",
+      "mvb": false,
+      "densities": [
+        "100k",
+        "500k",
+        "1m",
+        "5m"
+      ],
+      "purpose": "Vertex processing, geometry throughput, rasterization, memory bandwidth."
+    },
+    {
+      "id": "S06",
+      "name": "Visibility and Occlusion",
+      "mvb": false,
+      "densities": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "purpose": "Frustum culling, occlusion culling efficiency, depth prepass overhead, LOD behavior."
+    },
+    {
+      "id": "S07",
+      "name": "Lighting",
+      "mvb": false,
+      "densities": [
+        "0",
+        "1",
+        "5",
+        "16",
+        "64"
+      ],
+      "purpose": "Equivalent Lambert shading across local light counts, Forward vs Tiled/Forward+."
+    },
+    {
+      "id": "S08",
+      "name": "Transparency",
+      "mvb": false,
+      "densities": [
+        "low",
+        "moderate",
+        "high"
+      ],
+      "purpose": "Controlled alpha-blended overdraw layers."
+    },
+    {
+      "id": "S09",
+      "name": "Representative 3D Application",
+      "mvb": true,
+      "densities": [
+        "1x",
+        "2x",
+        "4x"
+      ],
+      "purpose": "Primary architectural/city interactive 3D workload with 12 visual checkpoints and stationary inspection."
+    },
+    {
+      "id": "S10",
+      "name": "Advanced Rendering",
+      "mvb": false,
+      "densities": [
+        "capability_matrix_only"
+      ],
+      "purpose": "Methodology and capability matrix for PBR, shadows, SSAO, HDR, bloom, tone mapping, OIT."
+    }
+  ]
+}

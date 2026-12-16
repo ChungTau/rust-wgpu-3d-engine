@@ -1,0 +1,42 @@
+{
+  "unity_editor_version": "6000.7.0f1",
+  "urp_package_version": "17.0.3",
+  "profiles": {
+    "forward_baseline": {
+      "rendering_path": "Forward",
+      "srp_batcher": true,
+      "gpu_resident_drawer": "Disabled",
+      "msaa_sample_count": 4,
+      "render_scale": 1.0,
+      "supports_hdr": false,
+      "dynamic_resolution": false,
+      "main_light_shadows": false,
+      "additional_lights_mode": "PerPixel",
+      "max_additional_lights": 8
+    },
+    "forward_plus_high_lights": {
+      "rendering_path": "ForwardPlus",
+      "srp_batcher": true,
+      "gpu_resident_drawer": "InstancedDrawing",
+      "msaa_sample_count": 4,
+      "render_scale": 1.0,
+      "supports_hdr": false,
+      "dynamic_resolution": false,
+      "main_light_shadows": false,
+      "additional_lights_mode": "PerPixel"
+    }
+  },
+  "player_settings": {
+    "graphics_api": "Metal",
+    "color_space": "Linear",
+    "scripting_backend": "IL2CPP",
+    "architecture": "ARM64",
+    "development_build": false,
+    "script_debugging": false,
+    "autoconnect_profiler": false,
+    "deep_profiling": false,
+    "managed_stripping_level": "High",
+    "strip_engine_code": true,
+    "il2cpp_code_generation": "OptimizeSize"
+  }
+}
