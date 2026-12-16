@@ -41,8 +41,12 @@ final class BenchSceneController {
         let amb = manifest.lighting.ambient
         try engine.setAmbientLight(color: CameraReplay.vec3(amb.color), intensity: amb.intensity)
 
+        // Local-light colours are sRGB-encoded in the manifest (METHODOLOGY.md, "Light colour"):
+        // Unity assigns them to `Light.color` and URP shades with `color.linear`, so decode them
+        // the same way. Directional and ambient colours stay linear: Unity passes those as raw
+        // shader vectors.
         for light in manifest.lighting.local_lights {
-            let color = CameraReplay.vec3(light.color)
+            let color = ManifestColor.srgbToLinear(light.color)
             let pos = CameraReplay.vec3(light.position)
             if light.kind == "spot" {
                 let ldir = CameraReplay.vec3(light.direction ?? [0, -1, 0])
@@ -229,5 +233,20 @@ final class BenchSceneController {
         let pose = CameraReplay.evaluate(path: manifest.camera_path, timeSeconds: 0.0)
         let offset = SIMD3<Float>(sin(deltaYawRad) * 1.5, 0.15, (cos(deltaYawRad) - 1.0) * 1.5)
         try engine.lookAt(eye: pose.eye + offset, target: pose.target, up: pose.up)
+    }
+}
+
+/// Colour conversions for manifest values.
+enum ManifestColor {
+    /// IEC 61966-2-1 sRGB -> linear, the piecewise curve of Unity's `Mathf.GammaToLinearSpace`
+    /// (`Color.linear`) for values in [0, 1]. The manifest schema keeps light colours in [0, 1];
+    /// Unity's handling of HDR colours above 1 is not mirrored.
+    static func srgbToLinear(_ c: Float) -> Float {
+        c <= 0.04045 ? c / 12.92 : powf((c + 0.055) / 1.055, 2.4)
+    }
+
+    static func srgbToLinear(_ rgb: [Float]) -> SIMD3<Float> {
+        let c = CameraReplay.vec3(rgb)
+        return SIMD3<Float>(srgbToLinear(c.x), srgbToLinear(c.y), srgbToLinear(c.z))
     }
 }

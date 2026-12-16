@@ -332,4 +332,82 @@ mod tests {
         assert!(s.is_finite());
         assert!(!LocalLight::point(Vec3::NAN, Color::WHITE, 1.0).is_finite());
     }
+
+    /// The falloff is URP's (Unity 6000.7, URP `RealtimeLights.hlsl`
+    /// `DistanceAttenuation` with the default inverse-squared falloff, and
+    /// `UniversalRenderPipelineCore.cs`, which sets
+    /// `lightAttenuation.x = 1 / range²`), transcribed literally here. The GPU
+    /// tests tie the shaders to [`LocalLight::attenuation`], so this ties the
+    /// engine's lighting to URP's.
+    #[test]
+    fn attenuation_matches_urp() {
+        fn urp(distance: f32, range: f32) -> f32 {
+            let distance_sqr = distance * distance;
+            let light_atten = 1.0 / distance_sqr; // rcp(distanceSqr)
+            let one_over_range_sqr = 1.0 / (range * range).max(0.0001);
+            let factor = distance_sqr * one_over_range_sqr;
+            let smooth = (1.0 - factor * factor).clamp(0.0, 1.0); // saturate
+            light_atten * smooth * smooth
+        }
+        for range in [0.5_f32, 1.0, 6.5, 14.0, 100.0] {
+            let light = LocalLight::point(Vec3::ZERO, Color::WHITE, 1.0).with_range(range);
+            for step in 1..=120 {
+                let x = step as f32 / 100.0; // distance / range, 0.01 ..= 1.2
+                let d = x * range;
+                if d < LOCAL_LIGHT_MIN_DISTANCE {
+                    // The one difference: URP does not clamp below 1 cm.
+                    continue;
+                }
+                let (engine, reference) = (light.attenuation(d), urp(d, range));
+                if x >= 1.0 {
+                    assert_eq!(engine, 0.0, "range {range}, d/range {x}");
+                    assert_eq!(reference, 0.0, "range {range}, d/range {x}");
+                } else {
+                    // Same polynomial; only the f32 rounding differs. Close
+                    // to the range `1 - x` cancels, so there the window (the
+                    // attenuation times d²) is held to an absolute 1e-7.
+                    let err = (engine - reference).abs();
+                    assert!(
+                        err < 1e-5 * reference || err * d * d < 1e-7,
+                        "range {range}, d/range {x}: engine {engine}, URP {reference}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The spot cone is URP's: `UniversalRenderPipelineCore.cs` sets
+    /// `spotAttenuation = (invAngleRange, -cosOuter × invAngleRange)` with
+    /// `invAngleRange = 1 / max(0.001, cosInner - cosOuter)`, and
+    /// `AngleAttenuation` returns `saturate(SdotL × x + y)²` as
+    /// [`LocalLight::cone_factor`] does. Unity's spot angles are full angles,
+    /// the engine's half-angles.
+    #[test]
+    fn cone_scale_offset_matches_urp() {
+        fn urp(spot_angle_deg: f32, inner_spot_angle_deg: f32) -> (f32, f32) {
+            let cos_outer = (spot_angle_deg.to_radians() * 0.5).cos();
+            let cos_inner = (inner_spot_angle_deg.to_radians() * 0.5).cos();
+            let inv_angle_range = 1.0 / (cos_inner - cos_outer).max(0.001);
+            (inv_angle_range, -cos_outer * inv_angle_range)
+        }
+        for (inner, outer) in [
+            (0.35_f32, 0.6_f32),
+            (0.2, 0.4),
+            (0.0, 1.2),
+            (0.5, 0.5),
+            (0.7, 0.701),
+        ] {
+            let s = LocalLight::spot(Vec3::ZERO, Vec3::NEG_Y, Color::WHITE, 1.0, inner, outer);
+            let (scale, offset) = s.cone_scale_offset();
+            let (x, y) = urp(outer.to_degrees() * 2.0, inner.to_degrees() * 2.0);
+            assert!(
+                (scale - x).abs() <= 1e-4 * x,
+                "({inner}, {outer}): scale {scale}, URP {x}"
+            );
+            assert!(
+                (offset - y).abs() <= 1e-4 * x,
+                "({inner}, {outer}): offset {offset}, URP {y}"
+            );
+        }
+    }
 }

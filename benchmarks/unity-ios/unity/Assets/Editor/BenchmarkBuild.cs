@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using UnityEditor;
 using UnityEditor.Build;
 using UnityEditor.Build.Reporting;
+using UnityEditor.Rendering;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -26,12 +28,20 @@ namespace WGPU3DBench.Editor
 
         public static void BuildBenchmarkIOS()
         {
-            ExportIOS(useForwardPlus: false, bundleId: "com.wgpu3d.bench.phase0.unity", scenes: new[] { BenchMainScenePath });
+            ExportIOS(useForwardPlus: false, bundleId: BenchBundleId("com.wgpu3d.bench.phase0.unity"), scenes: new[] { BenchMainScenePath });
         }
 
         public static void BuildForwardPlusVariant()
         {
-            ExportIOS(useForwardPlus: true, bundleId: "com.wgpu3d.bench.phase0.unity.fplus", scenes: new[] { BenchMainScenePath });
+            ExportIOS(useForwardPlus: true, bundleId: BenchBundleId("com.wgpu3d.bench.phase0.unity.fplus"), scenes: new[] { BenchMainScenePath });
+        }
+
+        // build_unity_ios.py passes each renderer variant's bundle id from the suite spec
+        // (unity_renderer.variants) and checks the built app's; the defaults are the spec's.
+        private static string BenchBundleId(string fallback)
+        {
+            string fromSuite = Environment.GetEnvironmentVariable("BENCH_UNITY_BUNDLE_ID");
+            return string.IsNullOrEmpty(fromSuite) ? fallback : fromSuite;
         }
 
         public static void BuildShellS00()
@@ -302,6 +312,36 @@ namespace WGPU3DBench.Editor
                 throw new Exception($"Unity iOS build failed: {report.summary.result} (errors={report.summary.totalErrors})");
             }
             Debug.Log($"Unity iOS export succeeded ({(useForwardPlus ? "Forward+" : "Forward")}): {outDir}");
+        }
+    }
+
+    // Logs the keywords of every fragment variant of the bench lit shader that the build keeps
+    // (after URP's stripping, which runs at callbackOrder 0). build_unity_ios.py reads these
+    // lines from the export log and fails a Forward+ build that kept no _CLUSTER_LIGHT_LOOP
+    // variant, or a Forward build that kept no _ADDITIONAL_LIGHTS one: either app would shade
+    // fewer lights than its renderer allows without any error.
+    internal sealed class BenchShaderVariantLog : IPreprocessShaders
+    {
+        internal const string LitShaderName = "WGPU3DBench/Lambert";
+
+        public int callbackOrder => int.MaxValue;
+
+        public void OnProcessShader(Shader shader, ShaderSnippetData snippet, IList<ShaderCompilerData> data)
+        {
+            if (shader == null || shader.name != LitShaderName || snippet.shaderType != UnityEditor.Rendering.ShaderType.Fragment)
+            {
+                return;
+            }
+            foreach (var variant in data)
+            {
+                var names = new List<string>();
+                foreach (var keyword in variant.shaderKeywordSet.GetShaderKeywords())
+                {
+                    names.Add(keyword.name);
+                }
+                names.Sort(StringComparer.Ordinal);
+                Debug.Log($"W3D-SHADER-VARIANT shader={shader.name} pass={snippet.passName} stage=fragment api={variant.shaderCompilerPlatform} keywords=[{string.Join(" ", names)}]");
+            }
         }
     }
 }

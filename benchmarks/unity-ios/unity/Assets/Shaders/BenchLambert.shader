@@ -27,8 +27,14 @@ Shader "WGPU3DBench/Lambert"
             #pragma vertex vert
             #pragma fragment frag
             #pragma multi_compile_instancing
-            #pragma multi_compile _ _ADDITIONAL_LIGHTS
-            #pragma multi_compile _ _FORWARD_PLUS
+            // Additional (point/spot) lights, declared as URP 17.x's own Lit/SimpleLit do:
+            // Forward sets _ADDITIONAL_LIGHTS and shades at most the per-object limit (8);
+            // Forward+ sets _CLUSTER_LIGHT_LOOP (Core.hlsl then defines _ADDITIONAL_LIGHTS and
+            // USE_CLUSTER_LIGHT_LOOP) and shades every light of the pixel's cluster. _FORWARD_PLUS
+            // is deprecated since 6.1 (ForwardPlusKeyword.deprecated.hlsl) and is not declared.
+            // Each renderer's build strips the other's variants (ShaderScriptableStripper).
+            #pragma multi_compile_fragment _ _ADDITIONAL_LIGHTS
+            #pragma multi_compile_fragment _ _CLUSTER_LIGHT_LOOP
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
@@ -104,6 +110,11 @@ Shader "WGPU3DBench/Lambert"
                 float3 lightAcc = _BenchAmbientColor.rgb + _BenchDirLightColor.rgb * nDotL;
 
                 #if defined(_ADDITIONAL_LIGHTS)
+                // Cluster loop: GetAdditionalLightsCount() is 0 and LIGHT_LOOP_BEGIN walks the
+                // cluster's lights (it needs inputData.positionWS and normalizedScreenSpaceUV);
+                // indices start after URP_FP_DIRECTIONAL_LIGHTS_COUNT. The bench scenes have no
+                // Unity directional light (_BenchDirLight* above), so none are skipped.
+                // Per-object loop: GetAdditionalLightsCount() lights, mapped by GetAdditionalLight.
                 uint pixelLightCount = GetAdditionalLightsCount();
                 InputData inputData = (InputData)0;
                 inputData.positionWS = IN.positionWS;

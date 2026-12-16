@@ -41,7 +41,7 @@
         "depth_range": { "type": "string", "const": "0..1" },
         "winding": { "type": "string", "const": "CCW" },
         "uv_origin": { "type": "string", "const": "top_left" },
-        "color_space": { "type": "string", "const": "linear" }
+        "color_space": { "type": "string", "const": "linear", "description": "Colours are linear, except lighting.local_lights[].color, which is sRGB-encoded (see that field)." }
       }
     },
     "render_config": {
@@ -115,7 +115,13 @@
               "kind": { "type": "string", "enum": ["point", "spot"] },
               "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
               "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-              "color": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+              "color": {
+                "type": "array",
+                "items": { "type": "number", "minimum": 0, "maximum": 1 },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "sRGB-encoded, as Unity's Light.color: Unity assigns it to Light.color and URP shades with color.linear, so the Rust app decodes it with the IEC 61966-2-1 curve before Engine.makeLight (BenchSceneBuilder.swift ManifestColor). Directional and ambient colours are linear. METHODOLOGY.md, Light colour."
+              },
               "intensity": { "type": "number", "minimum": 0 },
               "range": { "type": "number", "exclusiveMinimum": 0 },
               "inner_angle_rad": { "type": "number", "minimum": 0 },

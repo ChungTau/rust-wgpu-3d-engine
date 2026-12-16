@@ -770,6 +770,8 @@ def build_s07(out_dir: Path, density: str, light_count: int) -> dict[str, Any]:
         angle = (i / max(1, light_count)) * 2.0 * math.pi
         rad = 2.0 + (i % 4) * 2.1
         pos = [math.cos(angle) * rad, 1.6 + (i % 3) * 0.4, math.sin(angle) * rad]
+        # Local-light colours are sRGB-encoded (Unity Light.color; METHODOLOGY.md "Light colour"):
+        # the Rust app decodes them, so these values are not used as linear despite the name.
         col = list(hue_linear(i / max(1, light_count))[:3])
         m["lighting"]["local_lights"].append(
             {
@@ -856,7 +858,7 @@ def build_s09(out_dir: Path, density: str, multiplier: int) -> dict[str, Any]:
         ]
     )
 
-    # Local street lights along central avenue (within 16-light Forward budget)
+    # Local street lights along central avenue (within 16-light Forward budget); colour sRGB-encoded
     for k, z_pos in enumerate([-24.0, -8.0, 8.0, 24.0]):
         m["lighting"]["local_lights"].append(
             {

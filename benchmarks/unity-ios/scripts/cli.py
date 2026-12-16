@@ -453,9 +453,8 @@ def current_build_fingerprints() -> dict[str, dict[str, str] | None]:
             continue
         # Unity: one app per renderer variant (compare.unity_build_key), not one per name, or the
         # last variant built would be "current" for every scene. Variant as deploy_ios.unity_build_info.
-        frozen_variant = (summary.get("frozen_config") or {}).get("renderer_variant")
         apps = {
-            (compare.unity_build_key(str(b[key]), b.get("renderer_variant") or frozen_variant) if engine == "unity" else str(b[key])): str(b["app_fingerprint"])
+            (compare.unity_build_key(str(b[key]), unity_variants.entry_variant(b)) if engine == "unity" else str(b[key])): str(b["app_fingerprint"])
             for b in summary.get("builds") or []
             if isinstance(b, dict) and b.get(key) and b.get("app_fingerprint")
         }
