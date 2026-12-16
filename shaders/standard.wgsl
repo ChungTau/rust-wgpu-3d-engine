@@ -513,6 +513,23 @@ fn plain_local_lights() -> bool {
     return frame.local_light_count.y == 0u && frame.local_shadow_params.w == 0.0;
 }
 
+// Whether `shade` may skip `light` at `world_position` before any of its
+// maths: the light has a range (> 0; 0 is unbounded) and the fragment is
+// beyond it, grown by 0.1% so that rounding in `light_sample` (whose
+// distance / range is then still > 1) cannot matter. There the range window
+// clamp(1 - (d / range)^4, 0, 1)^2 is exactly 0, so the light's radiance is
+// exactly 0, and so is everything `shade` would add for it (the diffuse,
+// specular and shadowed terms all multiply the radiance by finite
+// factors): skipping it changes no pixel. Written as one comparison of
+// min(d^2 - reach^2, range) with 0, which is the cheapest form measured.
+// The result can differ between neighbouring fragments: a SIMD group
+// straddling a range's edge still runs the light for all of them.
+fn beyond_light_range(light: LocalLight, world_position: vec3<f32>) -> bool {
+    let to_light = light.position_range.xyz - world_position;
+    let reach = light.position_range.w * 1.001;
+    return min(dot(to_light, to_light) - reach * reach, light.position_range.w) > 0.0;
+}
+
 // The fragment's linear colour (straight alpha).
 fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     let texel = textureSample(base_texture, base_sampler, in.uv);
@@ -531,7 +548,11 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     var light = ambient + frame.light_color.rgb * (n_dot_l * shadow);
     if plain_local_lights() {
         for (var i = 0u; i < local_light_count(); i++) {
-            let sample = local_light_sample(i, in.world_position);
+            let local = frame.local_lights[i];
+            if beyond_light_range(local, in.world_position) {
+                continue;
+            }
+            let sample = light_sample(local, in.world_position);
             light += sample.radiance * max(dot(n, sample.direction), 0.0);
         }
     } else {
@@ -541,7 +562,11 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             while bits != 0u {
                 let i = w * 32u + countTrailingZeros(bits);
                 bits &= bits - 1u;
-                let sample = light_sample(shaded_light(i), in.world_position);
+                let local = shaded_light(i);
+                if beyond_light_range(local, in.world_position) {
+                    continue;
+                }
+                let sample = light_sample(local, in.world_position);
                 light += sample.radiance
                     * (max(dot(n, sample.direction), 0.0)
                         * local_light_shadow(i, in.world_position, n));
