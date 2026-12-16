@@ -13,8 +13,8 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(SCRIPTS_DIR / "analysis") not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR / "analysis"))
 
-from compare import MEMORY_METRIC, load_runs, startup_clock_source  # noqa: E402
-from image_compare import equivalence_file_name, gate_binding_problems, load_visual_gate  # noqa: E402
+from compare import SAME_ENGINE, MEMORY_METRIC, load_runs, pair_kinds, run_pair_kind, startup_clock_source  # noqa: E402
+from image_compare import capture_method_kind, equivalence_file_name, gate_binding_problems, load_visual_gate  # noqa: E402
 from stats import relative_improvement, summarize_samples  # noqa: E402
 
 BENCH_ROOT = Path(__file__).resolve().parents[2]
@@ -151,6 +151,34 @@ def _idle_rows(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
+def active_rust_baseline(out_root: Path, rust_runs: list[dict[str, Any]]) -> str | None:
+    """The Rust baseline the report is about: the current build summary's
+    (`builds/rust-build-summary.json`) if it has runs, else that of the newest Rust run (run ids
+    start with their UTC time). Other baselines' runs get their own tables."""
+    present = {str(r.get("baseline_id")) for r in rust_runs}
+    try:
+        current = json.loads((out_root / "builds" / "rust-build-summary.json").read_text(encoding="utf-8")).get("baseline_id")
+    except (OSError, json.JSONDecodeError, AttributeError):
+        current = None
+    if current in present:
+        return str(current)
+    newest = max(rust_runs, key=lambda r: str(r["run_id"]), default=None)
+    return str(newest["baseline_id"]) if newest else (str(current) if current else None)
+
+
+def _engine_vs_engine_files(out_root: Path) -> list[dict[str, Any]]:
+    """`comparisons/compare-<engine>-<id>-vs-<engine>-<id>-*.json` (`compare --a ... --b ...`)."""
+    out: list[dict[str, Any]] = []
+    for path in sorted((out_root / "comparisons").glob("compare-*-vs-*.json")):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(doc, dict) and doc.get("kind") == "engine_vs_engine":
+            out.append({"file": path.name, **doc})
+    return out
+
+
 def generate_report(out_root: Path = OUT_ROOT, allow_synthetic: bool = False) -> dict[str, Any]:
     env_file = out_root / "environment" / "doctor.json"
     doctor = json.loads(env_file.read_text(encoding="utf-8")) if env_file.is_file() else {}
@@ -163,31 +191,39 @@ def generate_report(out_root: Path = OUT_ROOT, allow_synthetic: bool = False) ->
     valid_runs = [r for r in all_runs if r["status"] != "INVALID"]
 
     all_rust_runs = [r for r in valid_runs if r["engine"] == "rust"]
-    b1_rust_runs = [r for r in all_rust_runs if r.get("baseline_id") == "B1"]
-    b0_rust_runs = [r for r in all_rust_runs if r.get("baseline_id") == "B0"]
-    active_baseline = "B1" if b1_rust_runs else "B0"
+    # No baseline id is special: the report is about the current build's baseline (or the newest
+    # run's), every other baseline or candidate with runs gets its own tables.
+    active_baseline = active_rust_baseline(out_root, all_rust_runs) or "none"
+    other_baselines = sorted({str(r.get("baseline_id")) for r in all_rust_runs} - {active_baseline})
+    other_rust_runs = {b: [r for r in all_rust_runs if r.get("baseline_id") == b] for b in other_baselines}
     veq_file = out_root / "comparisons" / equivalence_file_name(active_baseline)
 
     def gate(scene: str, density: str | None) -> dict[str, Any]:
         return load_visual_gate(veq_file, scene, density, active_baseline, gate_spec)
 
     gated_scenes = {sc: gate(sc, None) for sc in sorted(gate_spec["scenes"])}
-    rust_runs = b1_rust_runs if b1_rust_runs else all_rust_runs
+    rust_runs = [r for r in all_rust_runs if r.get("baseline_id") == active_baseline]
     unity_runs = [r for r in valid_runs if r["engine"] == "unity"]
 
     runs_by_id = {r["run_id"]: r for r in valid_runs}
     rust_summary_rows = _group_engine_runs(rust_runs)
-    b0_summary_rows = _group_engine_runs(b0_rust_runs) if b1_rust_runs and b0_rust_runs else []
+    other_summary_rows = {b: _group_engine_runs(runs) for b, runs in other_rust_runs.items()}
+    other_startup_rows = {b: _startup_rows(runs) for b, runs in other_rust_runs.items()}
     unity_summary_rows = _group_engine_runs(unity_runs)
     rust_startup_rows = _startup_rows(rust_runs)
-    b0_startup_rows = _startup_rows(b0_rust_runs) if b1_rust_runs and b0_rust_runs else []
     unity_startup_rows = _startup_rows(unity_runs)
     idle_rows = _idle_rows(rust_runs + unity_runs)
 
-    # Paired render comparison (matched scenario, density, target_fps, measurement_method)
-    u_by_key = {(r["scenario"], r["density"], r["target_fps"], r["method"]): r for r in unity_summary_rows}
+    # Paired render comparison (matched scenario, density, target_fps, measurement_method). Records
+    # of same-engine pairs (Rust vs Rust, `run --pair-kind same-engine`) are not part of it, as in
+    # `benchmark compare`; they are in section 1b.
+    kinds = pair_kinds(all_runs)
+    same_engine_ids = {r["run_id"] for r in valid_runs if run_pair_kind(r, kinds) == SAME_ENGINE}
+    cross_rust_rows = _group_engine_runs([r for r in rust_runs if r["run_id"] not in same_engine_ids])
+    cross_unity_rows = _group_engine_runs([r for r in unity_runs if r["run_id"] not in same_engine_ids])
+    u_by_key = {(r["scenario"], r["density"], r["target_fps"], r["method"]): r for r in cross_unity_rows}
     paired_rows: list[dict[str, Any]] = []
-    for r_row in rust_summary_rows:
+    for r_row in cross_rust_rows:
         if r_row["method"] in {"app_startup", "app_idle"}:
             continue
         key = (r_row["scenario"], r_row["density"], r_row["target_fps"], r_row["method"])
@@ -243,21 +279,26 @@ def generate_report(out_root: Path = OUT_ROOT, allow_synthetic: bool = False) ->
             }
         )
 
+    engine_vs_engine = _engine_vs_engine_files(out_root)
     report = {
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "synthetic_included": allow_synthetic,
         "active_rust_baseline": active_baseline,
+        "other_rust_baselines": {b: len(runs) for b, runs in other_rust_runs.items()},
+        "same_engine_pair_run_count": len(same_engine_ids),
         "rust_run_count": len(rust_runs),
-        "rust_b0_run_count": len(b0_rust_runs),
         "unity_run_count": len(unity_runs),
         "invalid_run_count": len(invalid_runs),
         "invalid_run_ids": [r["run_id"] for r in invalid_runs],
         "rust_summary_rows": rust_summary_rows,
-        "rust_b0_summary_rows": b0_summary_rows,
+        "other_rust_summary_rows": other_summary_rows,
+        "engine_vs_engine_comparisons": [
+            {k: c.get(k) for k in ("file", "a", "b", "scenario", "scene_density", "status", "headline_valid", "reason", "n_pairs")} for c in engine_vs_engine
+        ],
         "unity_summary_rows": unity_summary_rows,
         "paired_render_rows": paired_rows,
         "startup_summary_rows": rust_startup_rows,
-        "b0_startup_summary_rows": b0_startup_rows,
+        "other_startup_summary_rows": other_startup_rows,
         "unity_startup_summary_rows": unity_startup_rows,
         "idle_runs": idle_rows,
         "size_report": size_data,
@@ -276,7 +317,8 @@ def generate_report(out_root: Path = OUT_ROOT, allow_synthetic: bool = False) ->
         "",
         f"Generated: `{report['generated_utc']}`",
         f"- Rust (`{active_baseline}`) valid/provisional runs: `{len(rust_runs)}`",
-        f"- Rust (`B0`) historical runs: `{len(b0_rust_runs)}`",
+        *[f"- Rust (`{b}`) other-baseline runs: `{len(runs)}`" for b, runs in other_rust_runs.items()],
+        f"- Rust same-engine pair records (section 1b, not in section 1): `{len(same_engine_ids)}`",
         f"- Unity (`U0`) valid/provisional runs: `{len(unity_runs)}`",
         f"- Invalidated/superseded runs: `{len(invalid_runs)}`",
         "",
@@ -311,6 +353,33 @@ def generate_report(out_root: Path = OUT_ROOT, allow_synthetic: bool = False) ->
     if not paired_rows:
         md.append("| _none_ | - | - | - | - | 0/0 | - | - | - | - | NOT_MEASURED | - | - | - |")
 
+    md.extend(
+        [
+            "",
+            "## 1b. Engine vs Engine (same engine, two builds)",
+            "",
+            "Paired trials of two builds of one engine (`benchmark run --pair-kind same-engine`, `benchmark compare --a rust:<id> --b rust:<id>`). "
+            "Not a Rust-vs-Unity result: there is no image gate between two builds of one engine. Improvement is B's against A.",
+            "",
+            "| A | B | Scenario | Density | Pairs | Status | GPU A / B med (ms) | GPU Improvement of B | FPS A / B med | Reason | File |",
+            "|---|---|---|---|---:|---|---|---:|---|---|---|",
+        ]
+    )
+    for c in engine_vs_engine:
+        gpu = (c.get("metrics") or {}).get("gpu_busy_per_frame_ms") or {}
+        fps = (c.get("metrics") or {}).get("delivered_fps") or {}
+        imp = gpu.get("improvement")
+        imp_s = f"{imp * 100:+.1f}%" if isinstance(imp, (int, float)) else "-"
+        if c.get("status") != "PASS" and imp_s != "-":
+            imp_s = f"{imp_s} ({c.get('status')}, not a result)"
+        md.append(
+            f"| `{c.get('a')}` | `{c.get('b')}` | {c.get('scenario', '-')} | {c.get('scene_density', '-')} | {c.get('n_pairs', 0)} | {c.get('status')} | "
+            f"{_fmt(gpu.get('a_median'), digits=3)} / {_fmt(gpu.get('b_median'), digits=3)} | {imp_s} | "
+            f"{_fmt(fps.get('a_median'), digits=2)} / {_fmt(fps.get('b_median'), digits=2)} | {c.get('reason')} | `{c['file']}` |"
+        )
+    if not engine_vs_engine:
+        md.append("| _none_ | - | - | - | 0 | NOT_MEASURED | - | - | - | - | - |")
+
     def _emit_engine_table(title: str, rows: list[dict[str, Any]]) -> None:
         md.extend(
             [
@@ -334,8 +403,8 @@ def generate_report(out_root: Path = OUT_ROOT, allow_synthetic: bool = False) ->
             md.append("| _none_ | - | - | - | 0 | NOT_MEASURED | - | - | - | - | - | - |")
 
     _emit_engine_table(f"2. Rust {active_baseline} Rendering Performance", rust_summary_rows)
-    if b0_summary_rows:
-        _emit_engine_table("2b. Rust B0 Historical Rendering Performance", b0_summary_rows)
+    for b, rows in other_summary_rows.items():
+        _emit_engine_table(f"2b. Rust {b} Rendering Performance (other baseline)", rows)
     _emit_engine_table("3. Unity U0 Rendering Performance", unity_summary_rows)
 
     md.extend(
@@ -354,8 +423,9 @@ def generate_report(out_root: Path = OUT_ROOT, allow_synthetic: bool = False) ->
         ]
     )
     startup_groups = [(f"Rust {active_baseline}", rust_startup_rows)]
-    if b0_startup_rows:
-        startup_groups.append(("Rust B0", b0_startup_rows))
+    for b, srows in other_startup_rows.items():
+        if srows:
+            startup_groups.append((f"Rust {b}", srows))
     startup_groups.append(("Unity U0", unity_startup_rows))
     for eng_label, srows in startup_groups:
         for sr in srows:
@@ -430,9 +500,11 @@ def generate_report(out_root: Path = OUT_ROOT, allow_synthetic: bool = False) ->
                 f"scene manifest `{str(b.get('scene_manifest_hash'))[:12]}`; runs of other builds or scenes are not covered"
             )
             cap = b.get("rust_capture") or {}
+            ucap = b.get("unity_capture") or {}
             md.append(
-                f"  - Rust screenshots captured by `{cap.get('method', 'unknown')}` ({cap.get('configuration', 'unknown')}) app "
-                f"`{str(cap.get('app_fingerprint', 'unknown'))[:12]}`; gated Rust app `{str(rb.get('app_fingerprint', 'unknown'))[:12]}`"
+                f"  - Rust screenshots captured by `{cap.get('method', 'unknown')}` (`{cap.get('method_kind') or capture_method_kind(cap.get('method'))}`, "
+                f"{cap.get('configuration', 'unknown')}) app `{str(cap.get('app_fingerprint', 'unknown'))[:12]}`; gated Rust app "
+                f"`{str(rb.get('app_fingerprint', 'unknown'))[:12]}`; Unity screenshots by `{ucap.get('method', 'unknown')}` (`{ucap.get('method_kind', 'unknown')}`)"
             )
 
     if invalid_runs:

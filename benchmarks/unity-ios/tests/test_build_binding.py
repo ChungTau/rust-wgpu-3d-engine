@@ -119,8 +119,17 @@ class TestGateBinding(unittest.TestCase):
             rb = image_compare.rust_build_identity(r[0]["build"])
             ub = image_compare.unity_build_identity(u[0])
             doc = self._doc(tmp, rb, ub, {"S02": "abc123"})
-            self.assertEqual(doc["schema_version"], "3.1.0")
-            self.assertEqual(doc["provenance"], {"rust_build": rb, "unity_build": ub, "rust_capture": image_compare.rust_capture_identity(SYNTHETIC_RUST_CAPTURE)})
+            self.assertEqual(doc["schema_version"], "3.2.0")
+            self.assertEqual(
+                doc["provenance"],
+                {
+                    "rust_build": rb,
+                    "unity_build": ub,
+                    "unity_builds": {"forward": ub},
+                    "rust_capture": image_compare.rust_capture_identity(SYNTHETIC_RUST_CAPTURE),
+                    "unity_capture": image_compare.unity_capture_identity(),
+                },
+            )
             self.assertEqual(doc["scenes"]["S02"]["scene_manifest_hash"], "abc123")
             self.assertEqual(image_compare.validate_equivalence_document(doc), [])
             gate = self._load(tmp, doc)
@@ -354,7 +363,10 @@ class TestEngineInputs(unittest.TestCase):
                 build_rust_ios.resolve_build_baseline(merged, None, spec, changes)
             self.assertIn("--baseline-id B1", str(err.exception))
             label = build_rust_ios.resolve_build_baseline(merged, "B1", spec, changes)
-            self.assertEqual(label, {"baseline_id": "B1", "baseline_registered": False, "baseline_sha": b1, "engine_inputs_identical_to_baseline": True})
+            self.assertEqual(
+            label,
+            {"baseline_id": "B1", "baseline_registered": False, "baseline_sha": b1, "baseline_source": "suite-spec", "engine_inputs_identical_to_baseline": True},
+        )
             # B0 is not in this clone: cannot be verified, refused.
             with self.assertRaises(RuntimeError):
                 build_rust_ios.resolve_build_baseline(merged, "B0", spec, changes)
@@ -365,7 +377,7 @@ class TestEngineInputs(unittest.TestCase):
             self.assertIn("crates/a.rs", str(err.exception))
             with self.assertRaises(RuntimeError) as err:
                 build_rust_ios.resolve_build_baseline(changed, None, spec, changes)
-            self.assertIn("register a new one", str(err.exception))
+            self.assertIn("register-baseline", str(err.exception))
 
     def test_unverified_baseline_label_is_provisional(self) -> None:
         info = deploy_ios.rust_build_info(_summary(baseline_registered=False, engine_inputs_identical_to_baseline=False))

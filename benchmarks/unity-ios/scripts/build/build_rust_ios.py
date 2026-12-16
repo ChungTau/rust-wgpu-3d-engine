@@ -16,6 +16,11 @@ from typing import Any
 
 BENCH_ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = BENCH_ROOT.parents[1]
+if str(BENCH_ROOT / "scripts" / "analysis") not in sys.path:
+    sys.path.insert(0, str(BENCH_ROOT / "scripts" / "analysis"))
+
+import baselines  # noqa: E402
+
 RUST_IOS_DIR = BENCH_ROOT / "rust-ios"
 OUT_ROOT = REPO_ROOT / "out" / "unity-ios-phase0"
 BUILDS_DIR = OUT_ROOT / "builds"
@@ -162,13 +167,14 @@ def engine_input_changes(base_sha: str, head: str = "HEAD", repo: Path = REPO_RO
 
 
 def registered_baselines(spec_path: Path = SUITE_SPEC) -> dict[str, str]:
-    registered = json.loads(spec_path.read_text(encoding="utf-8")).get("rust_baselines", {})
-    return {k: v for k, v in registered.items() if not k.startswith("_")}
+    """`{id: full sha}` of the registry (`baselines.py`: the suite spec's official entries and the
+    local registry next to it)."""
+    return baselines.registered_baselines(spec_path)
 
 
 def resolve_baseline(sha: str, explicit: str | None, spec_path: Path = SUITE_SPEC) -> tuple[str | None, bool]:
-    """(baseline id, registered) of a full SHA: the `rust_baselines` entry of suite-spec.json whose
-    SHA it is. An unregistered SHA has no baseline id unless one is given explicitly."""
+    """(baseline id, registered) of a full SHA: the registered baseline whose SHA it is. An
+    unregistered SHA has no baseline id unless one is given explicitly."""
     for baseline, full_sha in registered_baselines(spec_path).items():
         if full_sha == sha:
             if explicit is not None and explicit != baseline:
@@ -186,9 +192,14 @@ def check_unregistered_baseline(
     after the suite was merged on top of B1) is accepted only if HEAD's engine inputs are identical
     to the registered commit's. Returns the record for the build summary; raises otherwise, so a
     build is never labelled with a baseline whose engine it is not."""
-    base_sha = registered_baselines(spec_path).get(baseline_id)
+    registry = registered_baselines(spec_path)
+    base_sha = registry.get(baseline_id)
     if not base_sha:
-        raise RuntimeError(f"{baseline_id} has no registered SHA in suite-spec.json rust_baselines")
+        known = ", ".join(sorted(registry)) or "none"
+        raise RuntimeError(
+            f"{baseline_id} is not a registered baseline (registered: {known}); "
+            "register a commit with `benchmark register-baseline`, or measure an uncommitted change with --candidate"
+        )
     changed = changes(base_sha)
     if changed is None:
         raise RuntimeError(f"cannot compare HEAD with {baseline_id} ({base_sha[:12]}): is that commit in this clone?")
@@ -196,7 +207,7 @@ def check_unregistered_baseline(
         shown = ", ".join(changed[:10]) + (" ..." if len(changed) > 10 else "")
         raise RuntimeError(
             f"HEAD is not {baseline_id}: its engine inputs differ from {base_sha[:12]} ({shown}). "
-            "Register a new baseline (shared/manifests/suite-spec.json rust_baselines) for this engine."
+            "Register HEAD as a new baseline (`benchmark register-baseline --id <id> --sha HEAD`), or measure it with --candidate <label>."
         )
     return {"baseline_sha": base_sha, "engine_inputs_identical_to_baseline": True}
 
@@ -207,6 +218,67 @@ def suggest_baseline(spec_path: Path = SUITE_SPEC, changes: Any = engine_input_c
         if changes(sha) == []:
             return baseline
     return None
+
+
+# Pathspecs of the engine inputs (`is_engine_input`), for `git diff` and `git ls-files`.
+ENGINE_INPUT_PATHSPECS = (*(d.rstrip("/") for d in ENGINE_INPUT_DIRS), *ENGINE_INPUT_FILES, ":(glob)rust-toolchain*")
+
+
+def engine_diff_sha256(repo: Path = REPO_ROOT) -> str:
+    """SHA-256 of the uncommitted engine change: `git diff --binary HEAD` of the engine inputs
+    (staged and unstaged) plus every untracked, not ignored engine input (path and bytes). Two
+    candidate builds with the same base SHA and this hash were built from the same engine source."""
+    h = hashlib.sha256()
+    diff = subprocess.run(
+        ["git", "diff", "--binary", "--no-ext-diff", "--no-color", "HEAD", "--", *ENGINE_INPUT_PATHSPECS],
+        cwd=repo, capture_output=True, check=False,
+    ).stdout
+    h.update(b"diff\0" + diff)
+    untracked = _git("ls-files", "--others", "--exclude-standard", "-z", "--", *ENGINE_INPUT_PATHSPECS, repo=repo)
+    for rel in sorted(p for p in untracked.split("\0") if p and is_engine_input(p)):
+        path = repo / rel
+        h.update(b"untracked\0" + rel.encode("utf-8") + b"\0")
+        if path.is_file():
+            h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def candidate_record(
+    label: str,
+    git: dict[str, Any],
+    spec_path: Path = SUITE_SPEC,
+    changes: Any = engine_input_changes,
+    diff_hash: Any = engine_diff_sha256,
+) -> dict[str, Any]:
+    """The baseline fields of a candidate build (`--candidate <label>`): an engine that is not a
+    registered baseline, typically an uncommitted change on top of HEAD. It is labelled
+    `candidate-<label>` and records its base commit, the registered baseline whose engine inputs
+    that commit has (if any) and the hash of the uncommitted engine diff; its runs are
+    PROVISIONAL (`provisional_reasons`), never headline. No tracked file is touched."""
+    try:
+        cid = baselines.candidate_id(label)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    base = suggest_baseline(spec_path, changes)
+    diff = diff_hash()
+    record = {
+        "label": label,
+        "base_sha": git["sha"],
+        "base_baseline": base,
+        "engine_dirty": git["engine_dirty"],
+        "engine_dirty_paths": git["engine_dirty_paths"],
+        "engine_diff_sha256": diff,
+    }
+    what = f"uncommitted engine change on {git['sha'][:12]}" if git["engine_dirty"] else f"commit {git['sha'][:12]}, not a registered baseline"
+    return {
+        "baseline_id": cid,
+        "baseline_registered": False,
+        "baseline_source": "candidate",
+        "baseline_sha": None,
+        "engine_inputs_identical_to_baseline": False,
+        "candidate": record,
+        "candidate_reason": f"candidate build {cid}: {what} (engine diff {diff[:12]}); never a headline result",
+    }
 
 
 def file_sha256(path: Path) -> str:
@@ -501,6 +573,8 @@ def resolve_build_baseline(
     explicit: str | None,
     spec_path: Path = SUITE_SPEC,
     changes: Any = engine_input_changes,
+    engine_dirty: bool = False,
+    dirty_paths: list[str] | None = None,
 ) -> dict[str, Any]:
     """The baseline a build of HEAD is labelled with, or RuntimeError.
 
@@ -508,17 +582,29 @@ def resolve_build_baseline(
     - HEAD is not registered: refused unless --baseline-id is given AND HEAD's engine inputs are
       identical to that baseline's commit (`check_unregistered_baseline`); recorded as
       `baseline_registered: false` with the registered `baseline_sha`.
+    - The engine tree has uncommitted changes (`engine_dirty`): refused. A baseline is a commit;
+      an uncommitted change is measured with --candidate (`candidate_record`).
     """
+    if engine_dirty:
+        shown = ", ".join((dirty_paths or [])[:10]) or "engine inputs"
+        raise RuntimeError(
+            f"the engine tree has uncommitted changes ({shown}): a baseline is a committed, engine-clean build. "
+            "Measure the change as a candidate (--candidate <label>), or commit it and register the commit (`benchmark register-baseline`)."
+        )
     baseline_id, registered = resolve_baseline(sha, explicit, spec_path)
     if baseline_id is None:
         hint = suggest_baseline(spec_path, changes)
-        msg = f"HEAD {sha} is not a registered Rust baseline (shared/manifests/suite-spec.json rust_baselines)"
+        msg = f"HEAD {sha} is not a registered Rust baseline"
         if hint:
             msg += f"; its engine inputs are identical to {hint}'s commit: pass --baseline-id {hint} to label the build {hint}"
         else:
-            msg += "; its engine differs from every registered baseline: register a new one"
+            msg += "; its engine differs from every registered baseline: register it (`benchmark register-baseline --id <id> --sha HEAD`) or measure it with --candidate <label>"
         raise RuntimeError(msg)
-    out: dict[str, Any] = {"baseline_id": baseline_id, "baseline_registered": registered}
+    out: dict[str, Any] = {
+        "baseline_id": baseline_id,
+        "baseline_registered": registered,
+        "baseline_source": baselines.baseline_source(baseline_id, spec_path),
+    }
     if registered:
         out.update({"baseline_sha": sha, "engine_inputs_identical_to_baseline": True})
     else:
@@ -570,17 +656,26 @@ def main() -> int:
         action="store_true",
         help="Pass -allowProvisioningUpdates to xcodebuild (lets Xcode create the UI-test runner's profile)",
     )
-    parser.add_argument(
+    label = parser.add_mutually_exclusive_group()
+    label.add_argument(
         "--baseline-id",
-        choices=["B0", "B1"],
         default=None,
-        help="Label a HEAD that is not the registered commit; accepted only if its engine inputs are identical to that commit's",
+        help="Label a HEAD that is not the registered commit (any registered id); accepted only if its engine inputs are identical to that commit's",
+    )
+    label.add_argument(
+        "--candidate",
+        default=None,
+        metavar="LABEL",
+        help="Build an engine that is not a registered baseline (e.g. an uncommitted change) as candidate-LABEL: base SHA and engine-diff hash recorded, every comparison PROVISIONAL",
     )
     args = parser.parse_args()
 
     git = git_provenance()
     try:
-        baseline = resolve_build_baseline(git["sha"], args.baseline_id)
+        if args.candidate is not None:
+            baseline = candidate_record(args.candidate, git)
+        else:
+            baseline = resolve_build_baseline(git["sha"], args.baseline_id, engine_dirty=git["engine_dirty"], dirty_paths=git["engine_dirty_paths"])
         if args.skip_xcframework:
             xcf = reused_xcframework(git, read_xcframework_stamp(), xcframework_archive_hashes(), args.allow_unverified_xcframework)
     except RuntimeError as exc:
@@ -618,6 +713,7 @@ def main() -> int:
                 allow_provisioning_updates=args.allow_provisioning_updates,
             )
         )
+    candidate_reason = baseline.pop("candidate_reason", None)
     summary_payload = {
         "built_utc": datetime.now(timezone.utc).isoformat(),
         **baseline,
@@ -625,7 +721,7 @@ def main() -> int:
         "git": git,
         "xcframework": xcf,
         # Non-empty: the runs of this build are PROVISIONAL (compare reads build.provisional).
-        "provisional_reasons": list(xcf["problems"]),
+        "provisional_reasons": list(xcf["problems"]) + ([candidate_reason] if candidate_reason else []),
         "builds": results,
     }
     BUILD_SUMMARY_PATH.parent.mkdir(parents=True, exist_ok=True)

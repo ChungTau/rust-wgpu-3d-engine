@@ -5,12 +5,37 @@
   "target_fps_primary": 60,
   "target_fps_secondary": 120,
   "rust_baselines": {
-    "_comment": "Full git SHA of each registered Rust baseline. A build whose HEAD is not listed here has no baseline id unless one is given explicitly (benchmark build rust-ios --baseline-id), which the build summary records as unregistered.",
-    "B0": "bbfd94e18337cc26e3e1fea632f15121b745b45a",
-    "B1": "2b27ad8e2c4547505aa3024c1bfce54d6da0ce52"
+    "_comment": "Official Rust baselines: id -> full git SHA of a commit and what it is. Only a committed, registered SHA can label a build (benchmark build rust-ios); a local, gitignored registry (shared/manifests/rust-baselines.local.json, written by `benchmark register-baseline` without --official) adds ids without editing this file. An uncommitted engine change is measured as a candidate (--candidate <label>), never as a baseline.",
+    "B0": {
+      "sha": "bbfd94e18337cc26e3e1fea632f15121b745b45a",
+      "description": "Before the technical review's 16 findings were fixed (built with --no-strip; see METHODOLOGY.md)."
+    },
+    "B1": {
+      "sha": "2b27ad8e2c4547505aa3024c1bfce54d6da0ce52",
+      "description": "main with the 16 findings remediated and the December 2026 performance work (see METHODOLOGY.md)."
+    }
+  },
+  "unity_renderer": {
+    "_comment": "Which URP renderer the Unity reference uses per scene (METHODOLOGY.md section 1). URP Forward shades at most forward_max_local_lights_per_object local lights per object (it picks them by importance and drops the rest), so a scene with more local lights is run on the Forward+ app, which shades all of them as the engine does (out/unity-ios-phase0/s07-investigation.md). Scenes and densities not listed use default. Each variant is a separate app (bundle_id) built with `benchmark build unity-ios --renderer-variant <variant>`; compare refuses a Unity run of another variant than its scene's.",
+    "default": "forward",
+    "forward_max_local_lights_per_object": 8,
+    "variants": {
+      "forward": {
+        "bundle_id": "com.wgpu3d.bench.phase0.unity"
+      },
+      "forward_plus": {
+        "bundle_id": "com.wgpu3d.bench.phase0.unity.fplus"
+      }
+    },
+    "scenes": {
+      "S07": {
+        "16": "forward_plus",
+        "64": "forward_plus"
+      }
+    }
   },
   "visual_equivalence": {
-    "_comment": "Image-equivalence gate (METHODOLOGY.md section 3). Unity U0 is the reference image, Rust the candidate. Scenarios not listed here have no gate; their comparisons are at most PROVISIONAL.",
+    "_comment": "Image-equivalence gate (METHODOLOGY.md section 3). Unity U0 is the reference image, Rust the candidate. Scenarios not listed here have no gate; their comparisons are at most PROVISIONAL. S07 is gated at 16 local lights (the Unity Forward+ app, unity_renderer).",
     "min_ssim": 0.99,
     "min_tile_ssim": 0.95,
     "max_coverage_delta": 0.05,
@@ -22,6 +47,10 @@
       "S09": {
         "density": "1x",
         "checkpoints": 12
+      },
+      "S07": {
+        "density": "16",
+        "checkpoints": 1
       }
     }
   },

@@ -28,8 +28,16 @@ if str(SCRIPTS_DIR / "build") not in sys.path:
 
 from build_rust_ios import BUILD_SUMMARY_PATH, app_fingerprint, discover_available_device_udid  # noqa: E402
 from compare import SCHEMA_VERSION  # noqa: E402
-from image_compare import checkpoint_index_problems, export_xcresult_capture  # noqa: E402
+from image_compare import (  # noqa: E402
+    CAPTURE_KIND_IN_APP,
+    RUST_CAPTURE_IN_APP,
+    RUST_CAPTURE_XCUITEST,
+    capture_method_kind,
+    checkpoint_index_problems,
+    export_xcresult_capture,
+)
 from parse_xctrace import parse_metal_trace, parse_time_profile  # noqa: E402
+import unity_variants  # noqa: E402
 from stats import analyze_frame_intervals  # noqa: E402
 
 BENCH_ROOT = Path(__file__).resolve().parents[2]
@@ -41,7 +49,9 @@ RUNS_DIR = OUT_ROOT / "runs"
 
 RUST_BUNDLE_ID = "com.wgpu3d.bench.phase0.rust"
 SHELL_BUNDLE_ID = "com.wgpu3d.bench.phase0.shell"
-UNITY_BUNDLE_ID = "com.wgpu3d.bench.phase0.unity"
+# The Forward app's; each renderer variant's is in the suite spec (unity_variants.bundle_id) and
+# in the Unity build summary (`builds[].bundle_id`).
+UNITY_BUNDLE_ID = unity_variants.bundle_id(unity_variants.FORWARD)
 UNITY_SHELL_BUNDLE_ID = "com.wgpu3d.bench.phase0.unity.shell"
 
 
@@ -239,8 +249,45 @@ def idle_trace_disagreement(engine: str, app_metrics: dict[str, Any], idle_trace
 UNKNOWN_CLOCK = "unknown"
 
 
-def discover_unity_app(shell: bool = False) -> Path | None:
-    derived_name = "DerivedData-unity-shell" if shell else "DerivedData-unity"
+def unity_summary_entry(
+    shell: bool, variant: str | None = None, summary_path: Path | None = None
+) -> dict[str, Any] | None:
+    """The Unity build summary's entry of the shell, or of the benchmark app of `variant` (default
+    forward); an entry without a variant is a Forward build (older summaries). None if not built."""
+    try:
+        summary = json.loads((summary_path or UNITY_SUMMARY_PATH).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    name = "UnityBenchShell" if shell else "UnityBench"
+    want = variant or unity_variants.FORWARD
+    for entry in summary.get("builds") or []:
+        if not isinstance(entry, dict) or entry.get("name") != name:
+            continue
+        if shell or str(entry.get("renderer_variant") or (summary.get("frozen_config") or {}).get("renderer_variant") or unity_variants.FORWARD) == want:
+            return entry
+    return None
+
+
+def unity_bench_bundle_id(variant: str | None = None, summary_path: Path | None = None) -> str:
+    """The bundle id of the Unity benchmark app of `variant`: the build summary's, else the spec's."""
+    entry = unity_summary_entry(False, variant, summary_path)
+    return str((entry or {}).get("bundle_id") or unity_variants.bundle_id(variant or unity_variants.FORWARD))
+
+
+def built_unity_variants(summary_path: Path | None = None) -> list[str]:
+    """The renderer variants whose Unity benchmark app the build summary records."""
+    return [v for v in unity_variants.variants() if unity_summary_entry(False, v, summary_path)]
+
+
+def discover_unity_app(shell: bool = False, variant: str | None = None) -> Path | None:
+    """The built Unity app: the shell, or the benchmark app of `variant` (default forward)."""
+    if not shell and variant not in (None, unity_variants.FORWARD):
+        entry = unity_summary_entry(False, variant)
+        if entry and entry.get("app_path") and Path(entry["app_path"]).is_dir():
+            return Path(entry["app_path"])
+        derived_name = unity_variants.VARIANT_DIRS[variant][1]
+    else:
+        derived_name = "DerivedData-unity-shell" if shell else "DerivedData-unity"
     products_dir = BUILDS_DIR / derived_name / "Build" / "Products" / "Release-iphoneos"
     if not products_dir.is_dir():
         return None
@@ -269,10 +316,13 @@ def deploy_app(
     run: Any = None,
     ledger_path: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Install an app on the device. With `bundle_id` (one of the suite's own), stale installs are
-    removed first (`remove_stale_installs`: that app and `also_expected`, e.g. the UI-test runner,
-    when what is installed is not known to be this build) and the install is recorded in the
-    install ledger. Returns the stale-install report, None without `bundle_id`."""
+    """Install an app on the device. With `bundle_id` (one of the suite's own), stale installs of
+    `also_expected` (e.g. the UI-test runner) are removed first (`remove_stale_installs`); the app
+    itself is never uninstalled, even if the ledger does not know it (e.g. installed from another
+    checkout): `devicectl install` replaces it in place (listed under "replaced"). Uninstalling
+    and reinstalling can leave the device refusing every launch of the team's apps ("profile not
+    explicitly trusted"). The install is recorded in the install ledger. Returns the stale-install
+    report, None without `bundle_id`."""
     run = run or subprocess.run
     target = udid or discover_available_device_udid()
     if not target:
@@ -282,7 +332,9 @@ def deploy_app(
     report = None
     fingerprint = app_fingerprint(app_path) if bundle_id else None
     if bundle_id:
-        report = remove_stale_installs("device", target, {bundle_id: fingerprint, **(also_expected or {})}, run=run, ledger_path=ledger_path)
+        report = remove_stale_installs(
+            "device", target, {bundle_id: fingerprint, **(also_expected or {})}, run=run, ledger_path=ledger_path, reinstall={bundle_id}
+        )
     run(["xcrun", "devicectl", "device", "install", "app", "--device", target, str(app_path)], check=True)
     if bundle_id:
         record_installs("device", target, {bundle_id: fingerprint}, ledger_path=ledger_path)
@@ -635,10 +687,12 @@ def read_device_facts(udid: str) -> dict[str, str]:
     return parse_device_details(details)
 
 
-def load_rust_build_info(summary_path: Path = BUILD_SUMMARY_PATH) -> dict[str, Any]:
+def load_rust_build_info(summary_path: Path | None = None) -> dict[str, Any]:
     """What `benchmark build rust-ios` recorded about the installed apps: baseline, full SHA,
     dirtiness and XCFramework profile. Runs take their labels from here, not from the current HEAD,
-    which may have moved since the build."""
+    which may have moved since the build. `summary_path` defaults to BUILD_SUMMARY_PATH as it is
+    when called."""
+    summary_path = summary_path or BUILD_SUMMARY_PATH
     if not summary_path.is_file():
         raise RuntimeError(f"{summary_path} not found: build the Rust apps with `benchmark build rust-ios` first.")
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -646,7 +700,7 @@ def load_rust_build_info(summary_path: Path = BUILD_SUMMARY_PATH) -> dict[str, A
         if key not in summary:
             raise RuntimeError(f"{summary_path} has no '{key}': it predates provenance recording; rebuild the Rust apps.")
     if summary["baseline_id"] is None:
-        raise RuntimeError(f"{summary_path}: the build's HEAD is not a registered baseline; rebuild with --baseline-id.")
+        raise RuntimeError(f"{summary_path}: the build's HEAD is not a registered baseline; rebuild with --baseline-id or --candidate.")
     return summary
 
 
@@ -703,6 +757,8 @@ def rust_build_info(summary: dict[str, Any], app: str = RUST_BENCH_APP) -> dict[
         "suite_dirty": git["suite_dirty"],
         "baseline_registered": summary["baseline_registered"],
         "baseline_sha": summary.get("baseline_sha"),
+        # suite-spec (official), local (gitignored registry) or candidate; absent in older summaries.
+        "baseline_source": summary.get("baseline_source"),
         "xcframework_profile": xcf["profile"],
         "xcframework_profile_source": xcf["profile_source"],
         "xcframework_provenance": provenance,
@@ -713,6 +769,7 @@ def rust_build_info(summary: dict[str, Any], app: str = RUST_BENCH_APP) -> dict[
         "app_fingerprint": rust_app_fingerprint(summary, app),
         "provisional": bool(reasons),
         "provisional_reasons": reasons,
+        **({"candidate": summary["candidate"]} if summary.get("candidate") else {}),
     }
 
 
@@ -720,6 +777,10 @@ def rust_engine_version(summary: dict[str, Any]) -> str:
     git = summary["git"]
     provenance = summary["xcframework"].get("provenance", "unrecorded")
     suffix = ("-dirty" if git["engine_dirty"] else "") + ("" if provenance in VERIFIED_XCFRAMEWORK else "-unverified")
+    candidate = summary.get("candidate") or {}
+    if candidate.get("engine_diff_sha256"):
+        # Two candidates on one base differ by their engine diff.
+        suffix += f"-candidate-{str(candidate['engine_diff_sha256'])[:12]}"
     return f"{summary.get('engine_crate_version', 'unknown')}-{git['sha'][:12]}{suffix}"
 
 
@@ -728,10 +789,12 @@ UNITY_DEFAULT_ENGINE_VERSION = "6000.7.0f1-urp17.7.0"
 UNITY_BUILD_CONFIGURATION = "Release-IL2CPP-ARM64"
 
 
-def unity_build_info(shell: bool, summary_path: Path = UNITY_SUMMARY_PATH) -> dict[str, Any]:
+def unity_build_info(shell: bool, summary_path: Path = UNITY_SUMMARY_PATH, variant: str | None = None) -> dict[str, Any]:
     """Engine version, build configuration and `build` block of a Unity run, from the Unity build
     summary. `build.build_id` is the fingerprint of the built app (`build_unity_ios.app_fingerprint`),
-    "unknown" for a summary that predates it; the visual-equivalence gate binds to it."""
+    "unknown" for a summary that predates it; the visual-equivalence gate binds to it.
+    `build.renderer_variant` is that of the app (`variant`, default forward); compare refuses a
+    run whose variant is not its scene's (unity_variants.variant_problems)."""
     try:
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -743,15 +806,26 @@ def unity_build_info(shell: bool, summary_path: Path = UNITY_SUMMARY_PATH) -> di
         else UNITY_DEFAULT_ENGINE_VERSION
     )
     name = "UnityBenchShell" if shell else "UnityBench"
-    entry = next((b for b in summary.get("builds") or [] if isinstance(b, dict) and b.get("name") == name), {})
+    want = variant or unity_variants.FORWARD
+    entry = next(
+        (
+            b
+            for b in summary.get("builds") or []
+            if isinstance(b, dict)
+            and b.get("name") == name
+            and (shell or str(b.get("renderer_variant") or frozen.get("renderer_variant") or unity_variants.FORWARD) == want)
+        ),
+        {},
+    )
     return {
         "engine_version": version,
         "build_configuration": UNITY_BUILD_CONFIGURATION,
         "build": {
             "build_id": entry.get("app_fingerprint") or "unknown",
             "app": name,
-            "built_utc": summary.get("built_utc"),
-            "renderer_variant": frozen.get("renderer_variant"),
+            "built_utc": entry.get("built_utc") or summary.get("built_utc"),
+            "renderer_variant": (entry.get("renderer_variant") or frozen.get("renderer_variant") or unity_variants.FORWARD) if entry else want,
+            "bundle_id": entry.get("bundle_id") or (UNITY_SHELL_BUNDLE_ID if shell else unity_variants.bundle_id(want)),
         },
     }
 
@@ -812,18 +886,28 @@ def run_unity_device(
     with_time_profiler: bool = False,
     udid: str | None = None,
     trial: dict[str, Any] | None = None,
+    renderer_variant: str | None = None,
 ) -> dict[str, Any]:
+    """A Unity run on the app of the renderer variant the scene requires (suite spec
+    `unity_renderer`), or of `renderer_variant` (such a run is refused by compare if it is not the
+    scene's). RuntimeError if that app was not built."""
     is_shell = scenario == "S00"
-    app_path = discover_unity_app(shell=is_shell)
+    variant = renderer_variant or unity_variants.required_variant(scenario, density)
+    app_path = discover_unity_app(shell=is_shell, variant=None if is_shell else variant)
+    if app_path is None and not is_shell and variant != unity_variants.FORWARD:
+        raise RuntimeError(
+            f"{scenario} {density} runs on the Unity {variant} app, which is not built: "
+            f"`benchmark build unity-ios --renderer-variant {variant}`"
+        )
     proc_name = _bundle_process_name(app_path, "WGPU3D")
-    unity = unity_build_info(shell=is_shell)
+    unity = unity_build_info(shell=is_shell, variant=None if is_shell else variant)
     return _run_device(
         engine="unity",
         baseline_id="U0",
         engine_version=unity["engine_version"],
         build_configuration=unity["build_configuration"],
         build_info=unity["build"],
-        bundle_id=UNITY_SHELL_BUNDLE_ID if is_shell else UNITY_BUNDLE_ID,
+        bundle_id=UNITY_SHELL_BUNDLE_ID if is_shell else str(unity["build"]["bundle_id"]),
         process_name=proc_name,
         scenario=scenario,
         density=density,
@@ -854,7 +938,9 @@ def run_unity_device(
 
 RUST_UITEST_RUNNER_APP = "WGPU3DBenchUITests-Runner"
 RUST_UITEST_RUNNER_BUNDLE_ID = f"{RUST_BUNDLE_ID}.uitests.xctrunner"
-OWN_BUNDLE_IDS = frozenset({RUST_BUNDLE_ID, SHELL_BUNDLE_ID, UNITY_BUNDLE_ID, UNITY_SHELL_BUNDLE_ID, RUST_UITEST_RUNNER_BUNDLE_ID})
+OWN_BUNDLE_IDS = frozenset(
+    {RUST_BUNDLE_ID, SHELL_BUNDLE_ID, UNITY_SHELL_BUNDLE_ID, RUST_UITEST_RUNNER_BUNDLE_ID} | unity_variants.all_bundle_ids()
+)
 INSTALL_LEDGER_PATH = BUILDS_DIR / "device-installs.json"
 INSTALL_LEDGER_SCHEMA = "w3d-unity-ios/device-installs"
 
@@ -965,17 +1051,20 @@ def remove_stale_installs(
     run: Any = None,
     ledger_path: Path | None = None,
     log: Any = None,
+    reinstall: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Uninstall each of `expected`'s bundle ids that is installed but not recorded in the ledger
     as the app with the expected fingerprint (None: no current build of it, so any install is
-    stale). Only the suite's own bundle ids may be named. Returns `{"checked", "removed": [{bundle_id,
-    reason}], "kept": [...], "failed": [...]}` (no device id), and logs each removal to stderr."""
+    stale). Only the suite's own bundle ids may be named. Bundle ids in `reinstall` are about to be
+    installed over by the caller and are not uninstalled (listed under "replaced"). Returns
+    `{"checked", "removed": [{bundle_id, reason}], "replaced": [...], "kept": [...], "failed": [...]}`
+    (no device id), and logs each removal to stderr."""
     unknown = sorted(set(expected) - OWN_BUNDLE_IDS)
     if unknown:
         raise ValueError(f"not the suite's bundle ids: {unknown}")
     run = run or subprocess.run
     say = log or (lambda msg: print(msg, file=sys.stderr))
-    report: dict[str, Any] = {"target": kind, "checked": False, "removed": [], "kept": [], "failed": []}
+    report: dict[str, Any] = {"target": kind, "checked": False, "removed": [], "replaced": [], "kept": [], "failed": []}
     installed = installed_bundle_ids(kind, udid, set(expected), run=run)
     if installed is None:
         say(f"WARNING: cannot list the apps installed on the {kind}; stale installs not checked")
@@ -995,6 +1084,10 @@ def remove_stale_installs(
             reason = f"installed build {have[:12]}; the current build has no such app"
         else:
             reason = f"installed build {have[:12]} is not the current build {want[:12]}"
+        if bundle_id in reinstall:
+            report["replaced"].append({"bundle_id": bundle_id, "reason": reason})
+            say(f"Installing over {bundle_id} on the {kind} (not uninstalled): {reason}")
+            continue
         ok, err = _uninstall(kind, udid, bundle_id, run)
         if ok:
             report["removed"].append({"bundle_id": bundle_id, "reason": reason})
@@ -1021,7 +1114,13 @@ def remove_stale_installs(
 # screenshots and a `capture.json` with status FAIL, which `validate-images` refuses.
 
 CAPTURE_RECORD_SCHEMA = "w3d-unity-ios/rust-checkpoint-capture"
-CAPTURE_METHOD = "xcuitest-test-without-building"
+# The default: the app reads back the drawable it rendered each checkpoint into, as Unity reads
+# its back buffer (`capture_rust_checkpoints_in_app`). The UI tests' whole-screen screenshots
+# (`capture_rust_checkpoints`) are a fallback for diagnosis: they also show system overlays, and a
+# gate refuses to compare them with Unity's back buffer (image_compare.capture_kind_problems).
+IN_APP_CAPTURE_METHOD = RUST_CAPTURE_IN_APP
+XCUITEST_CAPTURE_METHOD = RUST_CAPTURE_XCUITEST
+CAPTURE_METHOD = IN_APP_CAPTURE_METHOD
 
 
 def xctestrun_ui_target(xctestrun: Path) -> str | None:
@@ -1071,8 +1170,10 @@ def capture_rust_checkpoints(
     device_tool: Any = None,
     ledger_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Run CheckpointCaptureUITests against the Release app of the current Rust build and write
-    `out_dir/capture.json` (also returned) and, if the capture passed, `out_dir/screenshots`.
+    """Fallback capture (`capture-checkpoints --method xcuitest`): run CheckpointCaptureUITests
+    against the Release app of the current Rust build and write `out_dir/capture.json` (also
+    returned) and, if the capture passed, `out_dir/screenshots`. Its screenshots are of the whole
+    screen (`method_kind` screen): the gate refuses to compare them with Unity's back buffer.
 
     Raises RuntimeError, before touching `out_dir` or running anything, if the app on disk is not
     the one the build summary records or the .xctestrun drives another app. Otherwise the previous
@@ -1186,7 +1287,8 @@ def capture_rust_checkpoints(
         "schema": CAPTURE_RECORD_SCHEMA,
         "status": "PASS" if not problems else "FAIL",
         "problems": problems,
-        "method": CAPTURE_METHOD,
+        "method": XCUITEST_CAPTURE_METHOD,
+        "method_kind": capture_method_kind(XCUITEST_CAPTURE_METHOD),
         "configuration": configuration,
         "sdk": sdk,
         "app": RUST_BENCH_APP,
@@ -1208,6 +1310,249 @@ def capture_rust_checkpoints(
         # Each screenshot with the checkpoint the app reported held while it was taken; empty
         # unless the capture passed.
         "screenshots": shots,
+    }
+    (out_dir / "capture.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return record
+
+
+# In-app capture. The app (`--mode checkpoints --capture-frames`) steps through the checkpoints
+# like Unity's: it applies a pose, waits until 3 frames were presented with it, then reads back the
+# drawable the engine rendered the next frame into (a native Metal hook blits it into a buffer;
+# BenchApp/DrawableCapture.swift) and writes `bench-runs/<run id>/screenshots/<scene>_<density>_CPnn.png`
+# in its container, with a record of every shot in its DONE payload (`checkpoint_capture`). Nothing
+# outside the app's own frame is in the image: no status bar, home indicator or system overlay.
+
+IN_APP_CAPTURE_DWELL_S = 0.25  # as Unity's checkpoint dwell (capped at 0.25 s in BenchRunner.cs)
+IN_APP_CAPTURE_TIMEOUT_S = 180.0
+
+
+def _install_app(kind: str, udid: str, app_path: Path, run: Any) -> None:
+    cmd = (
+        ["xcrun", "simctl", "install", udid, str(app_path)]
+        if kind == "simulator"
+        else ["xcrun", "devicectl", "device", "install", "app", "--device", udid, str(app_path)]
+    )
+    proc = run(cmd, capture_output=True, text=True, check=False)
+    if getattr(proc, "returncode", 1) != 0:
+        raise RuntimeError(f"cannot install {app_path.name} on the {kind}: {((proc.stderr or proc.stdout or '') if proc else '').strip()[:300]}")
+
+
+def _pull_run_dir(kind: str, udid: str, run_id: str, dest: Path, run: Any) -> None:
+    """Copy the app container's `Documents/bench-runs/<run_id>` to `dest` (devicectl or simctl)."""
+    if kind == "simulator":
+        proc = run(["xcrun", "simctl", "get_app_container", udid, RUST_BUNDLE_ID, "data"], capture_output=True, text=True, check=False)
+        container = Path((proc.stdout or "").strip()) if getattr(proc, "returncode", 1) == 0 else None
+        src = container / "Documents" / "bench-runs" / run_id if container else None
+        if src is not None and src.is_dir():
+            shutil.copytree(src, dest, dirs_exist_ok=True)
+        return
+    dest.mkdir(parents=True, exist_ok=True)
+    run(
+        [
+            "xcrun", "devicectl", "device", "copy", "from", "--device", udid,
+            "--domain-type", "appDataContainer", "--domain-identifier", RUST_BUNDLE_ID,
+            "--source", f"Documents/bench-runs/{run_id}", "--destination", str(dest),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+
+
+def _done_payload(text: str) -> dict[str, Any]:
+    for line in text.splitlines():
+        if DONE_MARKER in line:
+            try:
+                payload = json.loads(line.split(DONE_MARKER, 1)[1].strip())
+            except json.JSONDecodeError:
+                continue
+            if isinstance(payload, dict):
+                return payload
+    return {}
+
+
+def in_app_shot_problems(scene: str, density: str, capture: Any, shots_dir: Path) -> list[str]:
+    """Why one scene's in-app capture record (`checkpoint_capture` of the app's DONE payload) does
+    not match the PNGs it wrote; empty if it does: the in-app method, one record per PNG with the
+    PNG's SHA-256, and one frame size for all."""
+    if not isinstance(capture, dict) or not isinstance(capture.get("shots"), list):
+        return [f"{scene} {density}: the app reported no in-app capture (an app that predates --capture-frames?)"]
+    problems: list[str] = []
+    if capture.get("method") != IN_APP_CAPTURE_METHOD:
+        problems.append(f"{scene} {density}: the app captured with {capture.get('method')!r}, not {IN_APP_CAPTURE_METHOD}")
+    on_disk = {p.name: p for p in shots_dir.glob(f"{scene}_{density}_CP*.png")} if shots_dir.is_dir() else {}
+    listed = {str(s.get("file")): s for s in capture["shots"] if isinstance(s, dict)}
+    for name in sorted(set(on_disk) ^ set(listed)):
+        problems.append(f"{scene} {density}: {name} is {'not in the app record' if name in on_disk else 'missing'}")
+    for name in sorted(set(on_disk) & set(listed)):
+        if _sha256_file(on_disk[name]) != listed[name].get("sha256"):
+            problems.append(f"{scene} {density}: {name} differs from the file the app wrote (SHA-256)")
+    sizes = sorted({(s.get("width"), s.get("height")) for s in listed.values()})
+    if len(sizes) > 1:
+        problems.append(f"{scene} {density}: shots of different sizes {sizes}")
+    return problems
+
+
+def capture_rust_checkpoints_in_app(
+    out_dir: Path,
+    destination: str | None = None,
+    derived: Path = BUILDS_DIR / "DerivedData",
+    configuration: str = "Release",
+    sdk: str = "iphoneos",
+    summary_path: Path | None = None,
+    gate_scenes: dict[str, Any] | None = None,
+    device_tool: Any = None,
+    launcher: Any = None,
+    ledger_path: Path | None = None,
+    dwell_s: float = IN_APP_CAPTURE_DWELL_S,
+    timeout_s: float = IN_APP_CAPTURE_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Capture the gated checkpoints in the Release app of the current Rust build, from its own
+    rendered frames, and write `out_dir/capture.json` (also returned) and, if the capture passed,
+    `out_dir/screenshots` (same layout and checks as `capture_rust_checkpoints`).
+
+    RuntimeError, before touching `out_dir`, if the app on disk is not the build summary's. Then
+    the previous capture is cleared, a stale install is removed and this app installed, and for
+    each gated scene the app is launched with `--mode checkpoints --capture-frames`; its PNGs and
+    record are pulled from its container. The capture passes only if every launch reported PASS,
+    every gated checkpoint has exactly one PNG taken while the app held it
+    (`checkpoint_index_problems`), the PNGs are the bytes the app recorded, and the app did not
+    change meanwhile. `device_tool` runs devicectl/simctl; `launcher` is `_launch_with_console`."""
+    summary = load_rust_build_info(summary_path or BUILD_SUMMARY_PATH)
+    expected = rust_app_fingerprint(summary, RUST_BENCH_APP)
+    app_path = derived / "Build" / "Products" / f"{configuration}-{sdk}" / f"{RUST_BENCH_APP}.app"
+    if expected is None:
+        raise RuntimeError("the Rust build summary records no app fingerprint (it predates them); rebuild with `benchmark build rust-ios`")
+    before = app_fingerprint(app_path)
+    if before != expected:
+        raise RuntimeError(
+            f"{app_path.name} ({configuration}-{sdk}) is not the app the build summary records "
+            f"({(before or 'missing')[:12]} vs {expected[:12]}); rebuild with `benchmark build rust-ios`"
+        )
+    if destination is None:
+        if sdk != "iphoneos":
+            raise RuntimeError("a simulator capture needs --destination 'platform=iOS Simulator,id=<simulator UDID>'")
+        udid = discover_available_device_udid()
+        if not udid:
+            raise RuntimeError("No available paired physical iOS device found via devicectl.")
+        destination = f"platform=iOS,id={udid}"
+    target = install_target(destination)
+    if target is None:
+        raise RuntimeError(f"the destination {destination.split(',')[0]} names no device id; the in-app capture launches the app itself and needs one")
+    kind, udid = target
+    run = device_tool or subprocess.run
+    launch = launcher or _launch_with_console
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    clear_capture_dir(out_dir)
+    staging = out_dir / f".staging-{uuid.uuid4().hex[:8]}"
+    staged_shots = staging / "screenshots"
+    staged_shots.mkdir(parents=True)
+    started = datetime.now(timezone.utc).isoformat()
+    problems: list[str] = []
+    stale = remove_stale_installs(kind, udid, {RUST_BUNDLE_ID: before}, run=run, ledger_path=ledger_path)
+    if RUST_BUNDLE_ID not in stale.get("kept", []):
+        try:
+            _install_app(kind, udid, app_path, run)
+            record_installs(kind, udid, {RUST_BUNDLE_ID: before}, ledger_path=ledger_path)
+        except RuntimeError as exc:
+            problems.append(str(exc))
+
+    scenes = gate_scenes or {}
+    names: list[str] = []
+    indices: dict[str, Any] = {}
+    launches: list[dict[str, Any]] = []
+    frame_info: dict[str, Any] = {}
+    for scene, entry in ([] if problems else sorted(scenes.items())):
+        density = str(entry["density"])
+        run_id = f"checkpoints-{scene}-{density}-{uuid.uuid4().hex[:6]}"
+        args = [
+            "--scene", scene, "--density", density, "--mode", "checkpoints", "--capture-frames",
+            "--checkpoint-dwell", str(dwell_s), "--run-id", run_id,
+        ]
+        if kind == "simulator":
+            cmd = ["xcrun", "simctl", "launch", "--console-pty", "--terminate-running-process", udid, RUST_BUNDLE_ID, *args]
+            output, returncode = launch(cmd, timeout_s)
+            attempts = [{"attempt": 1, "returncode": returncode, "outcome": "launched" if DONE_MARKER in output else "failed"}]
+            run(["xcrun", "simctl", "terminate", udid, RUST_BUNDLE_ID], capture_output=True, text=True, check=False)
+        else:
+            cmd = ["xcrun", "devicectl", "device", "process", "launch", "--terminate-existing", "--console", "--device", udid, RUST_BUNDLE_ID, *args]
+            output, attempts = launch_with_retry(cmd, timeout_s, log_dir=staging / "logs", launcher=launch)
+        pulled = staging / run_id
+        _pull_run_dir(kind, udid, run_id, pulled, run)
+        payload = {}
+        if (pulled / "measurements.json").is_file():
+            try:
+                payload = json.loads((pulled / "measurements.json").read_text(encoding="utf-8-sig"))
+            except json.JSONDecodeError:
+                payload = {}
+        payload = payload or _done_payload(output)
+        capture = (payload.get("metrics") or {}).get("checkpoint_capture") if payload else None
+        launches.append({"scene": scene, "density": density, "run_id": run_id, "status": payload.get("status", "NO_PAYLOAD"), "launch_attempts": attempts})
+        if payload.get("status") != "PASS":
+            why = "; ".join(str(e) for e in payload.get("errors") or []) or "no DONE payload"
+            problems.append(f"{scene} {density}: the app reported {payload.get('status', 'nothing')} ({why})")
+            continue
+        problems.extend(in_app_shot_problems(scene, density, capture, pulled / "screenshots"))
+        for png in sorted((pulled / "screenshots").glob(f"{scene}_{density}_CP*.png")):
+            shutil.copyfile(png, staged_shots / png.name)
+            names.append(png.name)
+        shots = [s for s in (capture or {}).get("shots") or [] if isinstance(s, dict)]
+        indices[f"{scene}_{density}"] = {
+            "scene": scene, "density": density, "count": int(entry["checkpoints"]),
+            "shots": [{k: s.get(k) for k in ("expected", "reported_before", "reported_after")} for s in shots],
+        }
+        frame_info[f"{scene}_{density}"] = {
+            k: (capture or {}).get(k) for k in ("pixel_format", "framebuffer_only_overridden", "completion_evidence")
+        } | {"shots": [{k: s.get(k) for k in ("file", "checkpoint", "frame_index", "width", "height", "presented_at_request", "presented_at_capture")} for s in shots]}
+    after = app_fingerprint(app_path)
+    if after != before:
+        problems.append("the app under test changed while the checkpoints were captured")
+    expected_count = sum(int(e["checkpoints"]) for e in scenes.values())
+    names = sorted(names)
+    if not problems:
+        problems.extend(checkpoint_index_problems(scenes, names, indices))
+        if len(names) != expected_count:
+            problems.append(f"{len(names)} screenshots captured, expected {expected_count}")
+
+    shots_out: list[dict[str, Any]] = []
+    if not problems:
+        os.replace(staged_shots, out_dir / "screenshots")
+        reported = {
+            (key, int(s.get("expected", 0))): s.get("reported_before")
+            for key, rec in indices.items()
+            for s in (rec.get("shots") or [])
+        }
+        for name in names:
+            scene, density, cp = (name[:-4].rsplit("_", 2)[0], name[:-4].rsplit("_", 2)[1], int(name[-6:-4]))
+            shots_out.append({
+                "file": name, "scene": scene, "density": density, "checkpoint": cp,
+                "reported_checkpoint": reported.get((f"{scene}_{density}", cp)),
+                "sha256": _sha256_file(out_dir / "screenshots" / name),
+            })
+    shutil.rmtree(staging, ignore_errors=True)
+    record = {
+        "schema": CAPTURE_RECORD_SCHEMA,
+        "status": "PASS" if not problems else "FAIL",
+        "problems": problems,
+        "method": IN_APP_CAPTURE_METHOD,
+        "method_kind": CAPTURE_KIND_IN_APP,
+        "configuration": configuration,
+        "sdk": sdk,
+        "app": RUST_BENCH_APP,
+        "bundle_id": RUST_BUNDLE_ID,
+        "app_fingerprint": after if after == before else None,
+        "app_fingerprint_before": before,
+        "app_fingerprint_after": after,
+        "runner_fingerprint": None,
+        "baseline_id": summary.get("baseline_id"),
+        "git_sha": (summary.get("git") or {}).get("sha"),
+        "destination_platform": destination.split(",")[0],
+        "started_utc": started,
+        "returncode": 0 if not problems else 1,
+        "stale_installs": stale,
+        "launches": launches,
+        "frames": frame_info,
+        "expected_screenshots": expected_count,
+        "screenshots": shots_out,
     }
     (out_dir / "capture.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return record

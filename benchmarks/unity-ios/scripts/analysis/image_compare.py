@@ -19,8 +19,15 @@ import re
 import struct
 import zlib
 from datetime import datetime, timezone
+import sys
 from pathlib import Path
 from typing import Any
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from baselines import is_valid_record_baseline  # noqa: E402
+import unity_variants  # noqa: E402
 
 try:
     import numpy as np
@@ -303,8 +310,12 @@ EQUIVALENCE_SCHEMA = "w3d-unity-ios/visual-equivalence"
 # 3.0.0 binds the gate to the builds and scene bytes it was made from (`provenance`, each scene's
 # `scene_manifest_hash`). 3.1.0 also binds the Rust screenshots to the app that captured them
 # (`provenance.rust_capture`, `rust_build.app_fingerprint`): the Release app the build made and the
-# runs measure. 2.x and 3.0.x files are rejected (re-capture and re-run validate-images).
-EQUIVALENCE_SCHEMA_VERSION = "3.1.0"
+# runs measure. 2.x and 3.0.x files are rejected (re-capture and re-run validate-images). 3.2.0
+# records how each engine's screenshots were taken (`provenance.rust_capture.method_kind`,
+# `provenance.unity_capture`): a gate whose two capture methods differ in kind (the app's own
+# back buffer vs a screenshot of the screen) is not evidence. 3.1.x files are read with the kinds
+# derived from their methods (their UI-test screenshots are `screen`, so they no longer bind).
+EQUIVALENCE_SCHEMA_VERSION = "3.2.0"
 # Rust checkpoint captures must come from the measured configuration.
 CAPTURE_CONFIGURATION = "Release"
 GATE_PASS = "PASS"
@@ -373,17 +384,65 @@ def rust_build_identity(build: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+# How checkpoint screenshots are taken, by kind. Only screenshots of the same kind are compared:
+# a screenshot of the screen also shows what the system draws over the app (status bar, home
+# indicator, edge tabs, picture-in-picture), the app's own back buffer never does.
+CAPTURE_KIND_IN_APP = "in_app_back_buffer"
+CAPTURE_KIND_SCREEN = "screen"
+# Rust: the app reads back the drawable the engine rendered the checkpoint frame into
+# (`benchmark capture-checkpoints`, default), or the UI tests' XCUIScreen screenshot (fallback,
+# `--method xcuitest`). Unity: the app's `ReadPixels` of its back buffer at the end of the frame.
+RUST_CAPTURE_IN_APP = "in-app-drawable-readback"
+RUST_CAPTURE_XCUITEST = "xcuitest-test-without-building"
+UNITY_CAPTURE_READPIXELS = "unity-readpixels-back-buffer"
+CAPTURE_METHOD_KINDS = {
+    RUST_CAPTURE_IN_APP: CAPTURE_KIND_IN_APP,
+    RUST_CAPTURE_XCUITEST: CAPTURE_KIND_SCREEN,
+    UNITY_CAPTURE_READPIXELS: CAPTURE_KIND_IN_APP,
+}
+
+
+def capture_method_kind(method: Any) -> str:
+    """`in_app_back_buffer`, `screen` or `unknown` for a capture method name."""
+    return CAPTURE_METHOD_KINDS.get(str(method), UNKNOWN)
+
+
 def rust_capture_identity(capture: dict[str, Any] | None) -> dict[str, Any]:
     """Identity of the app that captured the Rust checkpoint screenshots, from the capture record
-    `benchmark capture-checkpoints` writes next to them (`capture.json`): how it captured, the
-    build configuration and the fingerprint of the app under test. Unknown values bind nothing."""
+    `benchmark capture-checkpoints` writes next to them (`capture.json`): how it captured (method
+    and its kind), the build configuration and the fingerprint of the app under test. Unknown
+    values bind nothing."""
     c = capture or {}
     fingerprint = str(c.get("app_fingerprint") or UNKNOWN)
+    method = str(c.get("method") or UNKNOWN)
     return {
-        "method": str(c.get("method") or UNKNOWN),
+        "method": method,
+        "method_kind": capture_method_kind(method),
         "configuration": str(c.get("configuration") or UNKNOWN),
         "app_fingerprint": fingerprint if re.fullmatch(r"[0-9a-f]{64}", fingerprint) else UNKNOWN,
     }
+
+
+def unity_capture_identity(method: str = UNITY_CAPTURE_READPIXELS) -> dict[str, Any]:
+    """How the Unity checkpoint screenshots were taken: the app's `--mode checkpoints`, which
+    reads its back buffer (`ReadPixels`) at the end of the third frame of each pose."""
+    return {"method": method, "method_kind": capture_method_kind(method)}
+
+
+def capture_kind_problems(rust_capture: dict[str, Any] | None, unity_capture: dict[str, Any] | None) -> list[str]:
+    """Why the two engines' screenshots were not taken the same way; empty if they were (both
+    in-app back buffers, or both screen captures)."""
+    rust_kind = (rust_capture or {}).get("method_kind") or capture_method_kind((rust_capture or {}).get("method"))
+    unity_kind = (unity_capture or unity_capture_identity()).get("method_kind") or UNKNOWN
+    if UNKNOWN in (rust_kind, unity_kind):
+        return [f"the capture method is unknown (Rust {rust_kind}, Unity {unity_kind}); capture with `benchmark capture-checkpoints`"]
+    if rust_kind != unity_kind:
+        return [
+            f"the capture methods differ in kind: Rust {(rust_capture or {}).get('method')} ({rust_kind}), "
+            f"Unity {(unity_capture or unity_capture_identity()).get('method')} ({unity_kind}); a screen capture also shows system overlays. "
+            "Re-capture with `benchmark capture-checkpoints` (in-app, the default)"
+        ]
+    return []
 
 
 def unity_build_identity(run_or_info: dict[str, Any] | None) -> dict[str, Any]:
@@ -442,10 +501,21 @@ def gate_binding_problems(
     problems: list[str] = []
     if status == GATE_PASS:
         problems.extend(capture_binding_problems(binding))
-    for label, expected, runs, identity_of in (
+    # Unity: each run against the gate's build of its renderer variant (a gate records every
+    # variant's app, `unity_builds`; an older one only `unity_build`, the Forward app's).
+    unity_builds = binding.get("unity_builds")
+    by_variant: dict[str, list[dict[str, Any]]] = {}
+    for r in unity_runs:
+        by_variant.setdefault(unity_variants.run_variant(r) or unity_variants.FORWARD, []).append(r)
+    unity_checks = (
+        [(f"Unity {v}", (unity_builds or {}).get(v), runs, unity_build_identity) for v, runs in sorted(by_variant.items())]
+        if isinstance(unity_builds, dict)
+        else [("Unity", binding.get("unity_build"), unity_runs, unity_build_identity)]
+    )
+    for label, expected, runs, identity_of in [
         ("Rust", binding.get("rust_build"), rust_runs, lambda r: rust_build_identity(r.get("build"))),
-        ("Unity", binding.get("unity_build"), unity_runs, unity_build_identity),
-    ):
+        *unity_checks,
+    ]:
         if not isinstance(expected, dict):
             problems.append(f"the gate records no {label} build")
             continue
@@ -473,13 +543,15 @@ def gate_binding_problems(
 
 def capture_binding_problems(binding: dict[str, Any]) -> list[str]:
     """Why the gate's Rust screenshots are not evidence for its Rust build; empty if they are: the
-    app that captured them must be identified, be a Release build and be the build's app."""
+    app that captured them must be identified, be a Release build and be the build's app, and the
+    two engines' screenshots must have been taken the same way (`capture_kind_problems`; a gate
+    without `unity_capture`, schema 3.1, had Unity's in-app back buffer)."""
     capture = binding.get("rust_capture")
     if not isinstance(capture, dict):
         return ["the gate does not record which app captured the Rust screenshots; capture them with `benchmark capture-checkpoints`"]
     if capture.get("app_fingerprint", UNKNOWN) == UNKNOWN:
         return ["the app that captured the Rust screenshots is not identified; capture them with `benchmark capture-checkpoints`"]
-    problems: list[str] = []
+    problems: list[str] = list(capture_kind_problems(capture, binding.get("unity_capture")))
     if capture.get("configuration") != CAPTURE_CONFIGURATION:
         problems.append(f"the Rust screenshots were captured by a {capture.get('configuration')} app, not {CAPTURE_CONFIGURATION}")
     build_fp = (binding.get("rust_build") or {}).get("app_fingerprint", UNKNOWN)
@@ -501,6 +573,8 @@ def validate_images(
     unity_build: dict[str, Any] | None = None,
     manifest_hashes: dict[str, str] | None = None,
     rust_capture: dict[str, Any] | None = None,
+    unity_capture: dict[str, Any] | None = None,
+    unity_builds: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Pair Rust and Unity checkpoint screenshots by (scene, density, checkpoint) and compare them.
 
@@ -513,8 +587,13 @@ def validate_images(
     scene. They are recorded so that the gate can only unlock comparisons of runs of those builds
     and scenes; a missing one is recorded as unknown, which binds nothing. `rust_capture`
     (`rust_capture_identity`) names the app that captured the Rust screenshots; it must be the
-    Rust build's own Release app (`capture_binding_problems`).
+    Rust build's own Release app (`capture_binding_problems`). `unity_builds` are the identities
+    of every Unity renderer variant's app (suite spec `unity_renderer`); each scene's Unity
+    screenshots come from the app of its variant (`unity_renderer_variant` of the scene entry).
     """
+    unity_builds = dict(unity_builds or {})
+    if unity_build is not None:
+        unity_builds.setdefault(unity_variants.FORWARD, unity_build)
     thresholds = {
         "min_ssim": float(gate_spec["min_ssim"]),
         "min_tile_ssim": float(gate_spec["min_tile_ssim"]),
@@ -569,6 +648,7 @@ def validate_images(
             "reason": "; ".join(reasons) if reasons else "equivalent",
             "density": density,
             "scene_manifest_hash": str((manifest_hashes or {}).get(scene) or UNKNOWN),
+            "unity_renderer_variant": unity_variants.required_variant(scene, density),
             "expected_checkpoints": expected,
             "count": len(pairs),
             "passed": len(pairs) - len(failed),
@@ -595,7 +675,12 @@ def validate_images(
         "provenance": {
             "rust_build": rust_build if rust_build is not None else rust_build_identity(None),
             "unity_build": unity_build if unity_build is not None else unity_build_identity(None),
+            "unity_builds": {
+                v: unity_builds.get(v) or unity_build_identity(None)
+                for v in sorted(set(unity_builds) | {unity_variants.required_variant(s, str(e["density"])) for s, e in gate_spec["scenes"].items()})
+            },
             "rust_capture": rust_capture if rust_capture is not None else rust_capture_identity(None),
+            "unity_capture": unity_capture if unity_capture is not None else unity_capture_identity(),
         },
         "thresholds": thresholds,
         "scenes": scenes_out,
@@ -634,10 +719,14 @@ def validate_equivalence_document(doc: Any) -> list[str]:
     provenance = doc.get("provenance")
     if not isinstance(provenance, dict) or not all(isinstance(provenance.get(k), dict) for k in ("rust_build", "unity_build", "rust_capture")):
         errors.append("provenance.rust_build / provenance.unity_build / provenance.rust_capture missing")
+    elif version.split(".")[:2] != ["3", "1"] and not isinstance(provenance.get("unity_capture"), dict):
+        errors.append("provenance.unity_capture missing")
     if doc.get("status") not in {"PASS", "FAIL"}:
         errors.append(f"status {doc.get('status')!r} is not PASS or FAIL")
     if not isinstance(doc.get("rust_baseline"), str):
         errors.append("rust_baseline missing")
+    elif not is_valid_record_baseline(doc["rust_baseline"]):
+        errors.append(f"rust_baseline {doc['rust_baseline']!r} is not a baseline id")
     scenes = doc.get("scenes")
     if not isinstance(scenes, dict) or not scenes:
         errors.append("scenes missing or empty")
@@ -716,8 +805,14 @@ def load_visual_gate(
         # What the gate is evidence for; compare and report check it with gate_binding_problems.
         "binding": {
             "rust_build": doc["provenance"]["rust_build"],
-            "unity_build": doc["provenance"]["unity_build"],
+            # The Unity app of the scene's renderer variant, and every variant's (schema 3.2).
+            "unity_build": (doc["provenance"].get("unity_builds") or {}).get(entry.get("unity_renderer_variant") or unity_variants.FORWARD)
+            or doc["provenance"]["unity_build"],
+            **({"unity_builds": doc["provenance"]["unity_builds"]} if isinstance(doc["provenance"].get("unity_builds"), dict) else {}),
+            "unity_renderer_variant": entry.get("unity_renderer_variant") or unity_variants.FORWARD,
             "rust_capture": doc["provenance"]["rust_capture"],
+            # 3.1.x files predate it; their Unity screenshots were the in-app back buffer.
+            "unity_capture": doc["provenance"].get("unity_capture") or unity_capture_identity(),
             "scene_manifest_hash": entry["scene_manifest_hash"],
             "density": gated_density,
         },

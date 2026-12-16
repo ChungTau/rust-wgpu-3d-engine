@@ -390,7 +390,10 @@ class TestReportAndCli(unittest.TestCase):
         args = parser.parse_args(["validate-images", "--baseline", "B0"])
         self.assertEqual(args.baseline, "B0")
         args = parser.parse_args(["run", "--scene", "S09", "--engine", "rust", "--pair-id", "p1", "--pair-order", "BA"])
-        self.assertEqual(cli._trial_arg(args.pair_id, args.pair_order, "unity"), {"pair_id": "p1", "order": "BA", "position": 1})
+        self.assertEqual(
+            cli._trial_arg(args.pair_id, args.pair_order, "unity"),
+            {"pair_id": "p1", "order": "BA", "position": 1, "kind": "cross_engine", "side": "B"},
+        )
         self.assertIsNone(cli._trial_arg(None, None, "rust"))
         self.assertEqual(parser.parse_args(["deploy", "--engine", "unity", "--scheme", "UnityBench"]).scheme, "UnityBench")
 

@@ -437,7 +437,7 @@ class TestCaptureBinding(unittest.TestCase):
             tmp = Path(t)
             self._gate(tmp, SYNTHETIC_RUST_CAPTURE)
             doc = json.loads((tmp / "visual-equivalence-b1.json").read_text(encoding="utf-8"))
-            self.assertEqual(doc["schema_version"], "3.1.0")
+            self.assertEqual(doc["schema_version"], "3.2.0")
             old = dict(doc, schema_version="3.0.0")
             del old["provenance"]["rust_capture"]
             (tmp / "old.json").write_text(json.dumps(old), encoding="utf-8")
@@ -484,12 +484,16 @@ class TestCaptureBinding(unittest.TestCase):
             self.assertEqual(calls[0][:2], ["xcodebuild", "test-without-building"])
             self.assertIn("-xctestrun", calls[0])
             self.assertEqual(rec["app_fingerprint"], build_rust_ios.app_fingerprint(app))
-            self.assertEqual((rec["configuration"], rec["method"]), ("Release", deploy_ios.CAPTURE_METHOD))
+            self.assertEqual((rec["configuration"], rec["method"]), ("Release", deploy_ios.XCUITEST_CAPTURE_METHOD))
+            self.assertEqual(rec["method_kind"], "screen")
             self.assertEqual(deploy_ios.load_capture_record(tmp / "cap" / "capture.json"), rec)
             self.assertNotIn("id=X", json.dumps(rec))  # no device id in the record
             ident = image_compare.rust_capture_identity(rec)
             build = image_compare.rust_build_identity(deploy_ios.rust_build_info(json.loads(summary_path.read_text())))
-            self.assertEqual(image_compare.capture_binding_problems({"rust_build": build, "rust_capture": ident}), [])
+            # Bound to the build, but a screen capture: not comparable with Unity's back buffer.
+            problems = image_compare.capture_binding_problems({"rust_build": build, "rust_capture": ident})
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn("differ in kind", problems[0])
 
             # The app changed while the tests ran: the capture is not bound to any build.
             def mutating(cmd: list[str], check: bool = False) -> subprocess.CompletedProcess:
