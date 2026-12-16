@@ -1320,3 +1320,191 @@ fn a_new_epoch_clears_the_report() {
     let backoff = Duration::from_nanos(NoDrawablePolicy::BACKOFF_NS);
     assert!(matches!(rig.turn(501.0), Pause::For(pause) if pause <= backoff));
 }
+
+/// `ms` milliseconds, as a pause.
+fn wait(ms: u64) -> Pause {
+    Pause::For(Duration::from_millis(ms))
+}
+
+/// A change of the attached painter (it wants a frame) or of another one (it does not), and the
+/// render thread's pass that the wake makes.
+fn change(rig: &mut Rig, attached: bool, ms: f64) -> Pause {
+    if attached {
+        rig.brush.borrow_mut().wants = true;
+    }
+    rig.ui.changed();
+    rig.turn(ms)
+}
+
+#[test]
+fn continuous_changes_between_two_ticks_are_drawn_by_the_next_ticks_one_frame() {
+    let mut rig = Rig::running();
+    let presented = rig.presented();
+    for tick in 1..=10u32 {
+        let ms = 16.0 * f64::from(tick);
+        rig.frame(ms);
+        assert_eq!(
+            rig.presented(),
+            presented + u64::from(tick),
+            "the tick's frame"
+        );
+        rig.finish(ms + 1.0);
+        rig.calls();
+        // Changes of the attached painter and of others: applied, and drawn by no frame of their
+        // own; each waits for the next tick, expected 50 ms after this one.
+        for (step, attached) in [true, false, true, true, false].into_iter().enumerate() {
+            let after = 2 + 2 * step as u64;
+            let pause = change(&mut rig, attached, ms + after as f64);
+            assert_eq!(pause, wait(50 - after));
+        }
+        assert_eq!(rig.calls(), [""; 0], "no frame between the ticks");
+    }
+    assert_eq!(rig.presented(), presented + 10, "one frame per tick");
+    assert!(!rig.mail.take_change());
+}
+
+#[test]
+fn continuous_a_change_that_no_tick_draws_is_drawn_after_the_grace() {
+    let mut rig = Rig::running();
+    rig.frame(16.0);
+    rig.finish(17.0);
+    let presented = rig.presented();
+    rig.calls();
+    // The ticks stop: the change waits until 50 ms after the last one.
+    assert_eq!(change(&mut rig, true, 20.0), wait(46));
+    assert_eq!(rig.turn(40.0), wait(26));
+    assert_eq!(rig.presented(), presented);
+    rig.turn(66.0);
+    assert_eq!(rig.calls(), FRAME, "then drawn by the render thread itself");
+    assert_eq!(rig.presented(), presented + 1);
+    rig.finish(67.0);
+    assert_eq!(rig.turn(68.0), Pause::UntilWoken, "once");
+    // Long after the last tick a change is drawn at once.
+    change(&mut rig, true, 500.0);
+    assert_eq!(rig.presented(), presented + 2);
+    rig.finish(501.0);
+    // A painter that is not attached changed nothing here: no frame, also past the grace.
+    rig.calls();
+    assert_eq!(change(&mut rig, false, 600.0), Pause::UntilWoken);
+    assert_eq!(rig.turn(700.0), Pause::UntilWoken);
+    assert_eq!(rig.calls(), [""; 0]);
+    assert_eq!(rig.presented(), presented + 2);
+}
+
+#[test]
+fn continuous_slow_ticks_draw_every_change_and_the_grace_adds_no_frame() {
+    let mut rig = Rig::running();
+    let presented = rig.presented();
+    // 10 Hz, changes all through: once two intervals say so, the next tick is expected one and
+    // a half periods after each, so the changes later than 50 ms after a tick wait for the next
+    // one too.
+    for tick in 1..=10u32 {
+        let ms = 100.0 * f64::from(tick);
+        rig.frame(ms);
+        assert_eq!(rig.presented(), presented + u64::from(tick));
+        rig.finish(ms + 1.0);
+        if tick == 1 {
+            continue;
+        }
+        for after in [10u64, 55, 90, 99] {
+            let pause = change(&mut rig, true, ms + after as f64);
+            assert_eq!(pause, wait(150 - after));
+        }
+    }
+    rig.frame(1_100.0);
+    rig.finish(1_101.0);
+    assert_eq!(
+        rig.presented(),
+        presented + 11,
+        "one frame per tick, no more"
+    );
+    // The ticks stop: a change is drawn one and a half periods after the last one, not before.
+    assert_eq!(change(&mut rig, true, 1_110.0), wait(140));
+    assert_eq!(rig.turn(1_249.0), wait(1));
+    assert_eq!(rig.presented(), presented + 11);
+    rig.turn(1_250.0);
+    assert_eq!(rig.presented(), presented + 12);
+}
+
+#[test]
+fn continuous_a_change_noted_during_a_frame_is_not_lost() {
+    let mut rig = Rig::running();
+    rig.frame(16.0);
+    rig.finish(17.0);
+    let presented = rig.presented();
+    // A change arrives while the tick's frame is submitted: that frame did not apply it.
+    let (brush, mail) = (Rc::clone(&rig.brush), rig.mail);
+    rig.before("submit", move || {
+        brush.borrow_mut().wants = true;
+        mail.note_change();
+    });
+    rig.frame(32.0);
+    assert_eq!(rig.presented(), presented + 1);
+    let pause = rig.turn(32.5);
+    assert_eq!(
+        pause,
+        Pause::For(LOOK_AGAIN),
+        "work in flight is looked at soon"
+    );
+    rig.finish(33.0);
+    assert_eq!(rig.turn(34.0), wait(48), "it waits for the next tick");
+    rig.turn(82.0);
+    assert_eq!(rig.presented(), presented + 2, "and is drawn without one");
+}
+
+#[test]
+fn on_demand_a_change_is_drawn_at_once_and_waits_for_no_tick() {
+    let config = HostConfig {
+        render_mode: RenderMode::OnDemand,
+        ..HostConfig::default()
+    };
+    let mut rig = Rig::with(config);
+    rig.frame(0.0);
+    rig.finish(1.0);
+    let presented = rig.presented();
+    for tick in 1..=3u32 {
+        let ms = 16.0 * f64::from(tick);
+        rig.frame(ms);
+        assert_eq!(
+            rig.presented(),
+            presented + 2 * u64::from(tick - 1),
+            "a tick draws nothing"
+        );
+        // Two changes of the attached painter between two ticks: two frames, at once.
+        for after in [2.0, 6.0] {
+            change(&mut rig, true, ms + after);
+            rig.finish(ms + after + 1.0);
+        }
+        // Another painter's: none.
+        assert_eq!(change(&mut rig, false, ms + 10.0), Pause::UntilWoken);
+    }
+    assert_eq!(rig.presented(), presented + 6);
+    assert!(!rig.mail.take_change(), "nothing noted on demand");
+}
+
+#[test]
+fn continuous_without_ticks_changes_are_drawn_as_on_demand_once_past_the_grace() {
+    let mut rig = Rig::running();
+    rig.frame(16.0);
+    rig.finish(17.0);
+    let presented = rig.presented();
+    // The ticks stop; the attached painter changes every 5 ms. Up to the grace after the last
+    // tick the changes wait; then each is drawn at once, as on demand.
+    let mut drawn = Vec::new();
+    for step in 0..14u32 {
+        let ms = 20.0 + 5.0 * f64::from(step);
+        let before = rig.presented();
+        change(&mut rig, true, ms);
+        if rig.presented() > before {
+            drawn.push(ms);
+        }
+        rig.finish(ms + 1.0);
+    }
+    assert_eq!(drawn, [70.0, 75.0, 80.0, 85.0]);
+    assert_eq!(rig.presented(), presented + 4);
+    // A tick ends that: changes wait for the next one again.
+    rig.frame(90.0);
+    rig.finish(91.0);
+    assert_eq!(change(&mut rig, true, 92.0), wait(48));
+    assert_eq!(rig.presented(), presented + 5);
+}

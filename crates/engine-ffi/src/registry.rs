@@ -49,9 +49,10 @@ impl Engine {
     /// After a change was sent: on Apple platforms the render thread is woken. On demand, the
     /// painter of this engine's scene decides whether it needs a frame (only if it is attached
     /// and the change altered what it drew), and the host's global frame request is left alone,
-    /// so editing one engine never makes another engine's idle view draw. In continuous mode a
-    /// frame is requested, as before ([`engine_ios::wake`]). Elsewhere the change is applied at
-    /// once.
+    /// so editing one engine never makes another engine's idle view draw. In continuous mode the
+    /// change is noted and drawn by the next tick's frame, or, if no tick of the attached view
+    /// comes in time (50 ms, or one and a half periods of steady ticks slower than 30 Hz), as on
+    /// demand ([`engine_ios::wake`]). Elsewhere the change is applied at once.
     pub(crate) fn changed(&mut self) {
         #[cfg(target_vendor = "apple")]
         engine_ios::wake();

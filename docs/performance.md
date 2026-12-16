@@ -12,7 +12,9 @@ This document lists the design decisions in the renderer that matter for perform
 
 **Frustum culling.** Before a node becomes a draw item, its mesh's bounds, transformed by the node's transform, are tested against the six planes of the camera's view volume (`engine_core::Frustum`); a node entirely outside is skipped and counted in `RenderStats::nodes_culled`. The test is conservative (a box that only grazes the volume near an edge or corner is drawn), so culling never changes a pixel. It applies only where the bounds are known to be right: nodes drawn with a built-in shader, not instanced, whose mesh is `MeshUsage::Static`. Custom shaders can place vertices anywhere, instanced nodes would need the union of every instance, and dynamic meshes change vertices without updating their bounds, so those are always drawn. `RenderSettings::frustum_culling` (on by default) and `Node::cull` turn it off.
 
-**Sorting and batching.** Visible nodes become draw items. Opaque items are sorted by pipeline, then material, then mesh, to minimise state changes. Blended items follow, sorted back to front by the distance to the centre of their bounds (the node's origin where the bounds are not used, as above). Neighbours with the same pipeline, material and mesh are merged into one instanced draw call, so the draw-call count depends on the number of distinct (pipeline, material, mesh) combinations, not on the number of nodes. In the benchmark below, 1 000 static nodes become 24 draw calls.
+**Sorting and batching.** Visible nodes become draw items. Opaque items are sorted by pipeline, then material, then mesh, to minimise state changes. Blended items follow, sorted back to front by the distance to the centre of their bounds (the node's origin where the bounds are not used, as above). Neighbours with the same pipeline, material and mesh are merged into one instanced draw call, so the draw-call count depends on the number of distinct (pipeline, material, mesh) combinations, not on the number of nodes. In the benchmark below, 1 000 static nodes become 24 draw calls. The sort runs on compact keys: only the bits of the sort key that differ within the frame, plus the item's position, packed into 64 or 128 bits and radix-sorted over the bytes that vary; the 48-byte items are then moved once. The order is exactly that of a comparison sort by (key, immediates, submission order), and the sort buffers are reused across frames (`Renderer::scratch_growth_events` counts their growth).
+
+**Shadow casters are written once.** A caster's instance record is written to the frame's instance buffer once, however many cascades or local shadow layers draw it; each layer draws runs of those shared records, grouped by pipeline and mesh. Casters are ordered so that cascade masks, which are nested, stay together: directional shadows need no more draw calls than before. Local shadow layers (cube faces and spot lights, whose masks are not nested) may need more: at most one draw per distinct set of layers its casters are drawn into, per pipeline and mesh.
 
 **Opaque pipelines carry no blend state.** `BlendMode::Opaque` creates pipelines without a blend state, because on tile-based GPUs any blend state, even "replace", disables hidden-surface removal. Blended modes are drawn after opaque draws with depth writes off.
 
@@ -22,11 +24,15 @@ This document lists the design decisions in the renderer that matter for perform
 
 **Pipeline cache.** Pipelines are cached per shader, mesh layout, render state, bind-group-2 layout and target (formats and sample count). Each material also caches its pipeline per mesh layout and target, so the per-node lookup in the steady state is a short linear scan, not a hash. A pipeline that fails to build is cached as failed and reported once, not every frame.
 
+**New pipelines are compiled in parallel.** A frame that meets pipelines the cache lacks (in practice the first frame, and the first after new materials or passes) first walks the scene to collect their keys, then compiles them together on up to 4 threads (`min(available_parallelism, 4)`, the encoding thread included) before it walks the scene again to build the draws; built-in passes needed for the first time (tone mapping, bloom, ambient occlusion, occlusion culling, light tiles) create their pipelines on threads of their own at the same time. Entries, statistics and errors (each reported once, in node order) are the same as compiling one by one. Metal compiles shaders in a separate service process, so these threads mostly wait for it; how far it scales depends on the machine (on an M5 Pro, about 2.7x for 4 shaders and 3.8x for 8). The two sets of threads do not share a cap (up to 7 threads on a frame that creates both), because a shared cap of 4 made the first frame with every pass about 15% slower on the M5 Pro. The helper threads are a small pool the renderer keeps (started on first need, reused, stopped with the renderer), because wgpu keeps error-scope state for every thread that ever compiled, so a new thread per batch would grow it for the device's life; handing a batch to a parked thread costs microseconds, not a thread start, so two new pipelines are enough to use them. Warm frames walk the scene once and wake no thread. `Renderer::set_compile_threads(1)` (hidden, for hosts) compiles everything on the calling thread; `Renderer::set_compile_thread_setup` runs a function first on each compile thread, which the Apple host uses to give them the render thread's QoS.
+
 **Deferred uploads without copies.** `Renderer::encode` stages writes. Mesh, texture and storage-buffer bytes are not copied: the upload queue holds reference-counted handles to the scene's CPU copies until the flush. Partial updates (`update_mesh_vertices`, `update_buffer`) write only the changed byte range. Per-frame data (frame globals, instance records, hook writes) goes into one arena whose capacity is reused. See [resource-lifecycle.md](resource-lifecycle.md).
 
-**On-demand rendering.** In `RenderMode::OnDemand`, an unchanged scene with no pending request makes `Engine::render_frame` return before touching the GPU: no acquire, no encode, no submit. This is the largest saving for static or interaction-driven content, because the frame costs nothing instead of a few hundred microseconds. The Apple host has the same mode, where an idle scene acquires no drawable and commits nothing.
+**On-demand rendering.** In `RenderMode::OnDemand`, an unchanged scene with no pending request makes `Engine::render_frame` return before touching the GPU: no acquire, no encode, no submit. This is the largest saving for static or interaction-driven content, because the frame costs nothing instead of a few hundred microseconds. The Apple host has the same mode, where an idle scene acquires no drawable and commits nothing; it is the Swift package's default render mode. In the host's continuous mode a scene change requests no frame of its own: the next display-link tick's frame draws every change made since the previous one, so changes between ticks no longer add frames (before, an iPhone 18 Pro ticking at 30 Hz presented 1.85 to 2.03 frames per tick while a scene was edited; now 1.00). If ticks stop, a change is drawn after at most 50 ms (one and a half tick periods for steady ticks slower than 30 Hz).
 
 **Mipmaps are generated on the CPU, at texture creation.** `add_texture` builds the full chain on the calling thread (box filter, sRGB images filtered in linear space), so the first frame that uses a texture only uploads. The cost moves to creation time (see the 1024x1024 row below); create textures off the render path, and pass `mipmaps: false` if you do not need them.
+
+**Static library size.** The XCFramework's archives are built with fat LTO and one codegen unit (`tools/build/build-xcframework.sh --release`, which uses the shipping `dist-*` profile of the root `Cargo.toml`; the script's `default_profile` names it and `--help` prints it). The script builds the static library alone (`cargo rustc --crate-type staticlib`), because with `engine-ffi`'s second crate type, `rlib`, Cargo silently drops a profile's LTO, and it fails if LTO did not take effect. Opt-level `"z"` on the per-frame code costs too much CPU (encode and submit 1.5 to 2.9 times slower), while naga, which only runs when shader modules are created, can be size-optimised at no per-frame cost. The archives are not stripped; apps link with `-dead_strip` (Xcode's Release default) and strip their executable. The shipping profile is `dist-naga-z`; measured sizes and the choice are [below](#performance-work-december-2026).
 
 **Shader guidance.** Avoid module-scope `var<private>` in WGSL: some backends copy it per invocation. The engine's source records it as a measured hazard on Metal; `engine_render::shader::contains_private_var` detects it, and lookup tables belong in `const` declarations. No numbers about this are published here.
 
@@ -126,6 +132,54 @@ The main pass itself costs the same at this resolution; the tone-mapping pass, w
 
 Example windows, run with `--frames 120` in a 1920x1280 window on a 120 Hz display, showed about 8.1-8.3 ms between presents. That is the display refresh interval: those runs are display-bound, and say nothing about the renderer's own cost.
 
+#### Performance work, December 2026
+
+Before (`main` at 0b772a0) against after, both rebuilt and run on the same day, the two builds alternated run by run, the first processes discarded: on the same M5 Pro (macOS 27.3) with the machine otherwise idle (1-minute load 1.0 to 2.4, the desktop's floor), and on an iPhone 18 Pro (iOS 27.2.1; thermal state and battery not controlled). Times are medians over runs; byte and frame counts are exact.
+
+Encode and submit CPU per frame, `probe_instances` (scenes of the `benchmark` family, headless, MSAA 4; 15 processes per cell, each the median of 60 frames), before → after the shadow and sort changes:
+
+| Scene | Encode + submit | Sort | Bytes staged per frame |
+|---|---:|---:|---:|
+| 1 000 nodes | 88 → 77 µs (−13%) | 16 → 4 µs | 80 768 (unchanged) |
+| 10 000 nodes | 506 → 366 µs (−28%) | 176 → 49 µs | 773 488 (unchanged) |
+| 1 000 nodes, 3 shadow cascades | 208 → 167 µs (−20%) | 16 → 4 µs | 320 560 → 160 960 |
+| 10 000 nodes, 3 shadow cascades | 1 155 → 844 µs (−27%) | 183 → 48 µs | 2 469 200 → 1 573 680 |
+| 10 000 nodes, shadows and occlusion culling | 1 290 → 987 µs (−24%) | 184 → 50 µs | 2 511 000 → 1 615 524 |
+| 1 node, 10 000 instances | 123 → 123 µs | 0 | 802 848 (unchanged) |
+| 1 node, 10 000 instances, shadows | 407 → 248 µs (−39%) | 0 | 3 203 040 → 1 603 040 |
+
+Directional shadow draw calls were unchanged in every scene (9 and 3). With a moving camera (1% of nodes per frame) the numbers are the same within 1%.
+
+First frame after start, through the C ABI (`b3_start`, 1170 × 2532), release profile; "source missed" salts the generated MSL so Metal compiles every shader from source, "fully missed" also misses the compiled GPU binaries; medians of 17 runs (12 fully missed):
+
+| Scene | First encode, before → after | Start to first present, before → after |
+|---|---:|---:|
+| Lit (2 material pipelines), source missed | 323 → 224 ms | 438 → 338 ms |
+| Lit, fully missed | 379 → 267 ms | 506 → 393 ms |
+| Every pass (tone mapping, bloom, ambient occlusion, occlusion culling, tiled lighting, depth prepass), source missed | 1 054 → 308 ms | 1 172 → 425 ms |
+| Every pass, fully missed | 1 229 → 345 ms | 1 359 → 475 ms |
+| Lit, warm (caches hit) | 4.4 → 4.0 ms | 72 → 72 ms |
+| Every pass, warm | 12.0 → 7.2 ms | 82 → 78 ms |
+
+The lit scene's floor is its slowest pipeline, about 220 ms here, whose vertex and fragment stages wgpu-hal compiles one after the other. On the iPhone (Release app, first launch after install, 6 runs) the time from process start to the first present went from 1 118 to 861 ms (847 ms with the shipping `dist-naga-z` library), −23%; the part from activation to the first present that is not the settle interval or opening the device, 586 → 317 ms. Warm launches are unchanged (381 ms).
+
+Static library and app size (arm64 iOS; an app linking every C function with `-dead_strip`, then stripped; the minimal client of the link matrix), and encode + submit CPU against `release` on the four gate scenes (1 000 and 10 000 nodes, 10 000 nodes with shadows, 10 000 instances with shadows; worst scene, over three batches of 9, 21 and 21 runs):
+
+| Profile | `ios-arm64` archive | App, all functions | Minimal client | Encode + submit, worst scene |
+|---|---:|---:|---:|---:|
+| `release` (no LTO; the archives before this work) | 37.8 MiB | 5.85 MB | 4.11 MB | (reference) |
+| `dist-o3`: fat LTO, opt-level 3 | 12.9 MiB | 4.57 MB | 3.34 MB | +4.1 to +4.4% |
+| **`dist-naga-z`**: as `dist-o3`, naga at `"z"` (shipping) | 12.7 MiB | 4.07 MB | 2.95 MB | +3.6 to +4.8% |
+| `dist-hybrid`: dependencies `"z"`, engine and glam 3 | 12.3 MiB | 3.34 MB | 2.43 MB | +10.6 to +11.2% |
+| `dist-s`: `"s"` everywhere | 11.5 MiB | 3.64 MB | 2.67 MB | +12.4 to +12.8% |
+| `dist-z`: `"z"` everywhere | 11.4 MiB | about 2.70 MB | | +45 to +185% |
+
+(0.1.1's app with every function was 5.75 MB; this work adds about 0.1 MB of code. The table was measured before the last review fixes, which add a few kB: the final `ios-arm64` slice is 12.8 MiB.) The rule was "the smallest profile whose encode + submit stays within 5% of `release`", which picks `dist-naga-z`: 30% smaller than `release`, 11% smaller than `dist-o3`. Its margin is thin (0.2 to 1.4 points on the 10 000-node scene, where LTO itself costs about 4%), and naga at `"z"` makes the first frame of a warm start 2 to 3 ms slower (shader translation runs at size-optimised speed; cold starts are dominated by Metal's compiler and unchanged). `dist-o3` is the alternative if either matters more than 0.5 MB: the same CPU time, no warm-start cost. With `dist-naga-z` the XCFramework's slices are 12.8 MiB (`ios-arm64`), 24.8 MiB (simulator, two architectures) and 12.7 MiB (`macos-arm64`), 51 MiB in all, about a third of the `release` archives (37.5 to 37.8 MiB per architecture, about 149 MiB in all); a four-slice build takes about 1.5 to 2.5 minutes instead of about 1.
+
+Continuous rendering on the Apple host (`host_wake`, a windowless layer; another engine edited every 1 to 15 ms; 5 runs): presented frames per tick went from 1.30 to 2.14 to 1.00 (1.01 with edits of the attached engine, the one frame the 50 ms fallback draws after the last tick of a phase), with 8 command buffers per frame before and after; on-demand counts are unchanged. On the iPhone, continuous mode at a 30 Hz tick with edits every 1 to 8 ms went from 1.85 to 2.03 frames per tick to 1.00; at 120 Hz it was 1.00 before and after.
+
+Encode CPU of the C ABI grid scenes on the iPhone (12 runs per build): 1 000 nodes 849 → 802 µs and one node with 10 000 instances 1 013 → 1 004 µs, both within the noise. For 10 000 nodes the median over launches is higher after (about 1 250 → 1 550 µs in three interleaved batches), but that comes from core placement, not from the change: the device runs the render thread mostly on efficiency or mostly on performance cores, chosen per launch, and that moves every section of the frame, including code the change does not touch, by about 60%; more of the after launches ran in the slow placement. At equal placement after is as fast or faster: windows in the fast state 1 224 → 1 096 µs (−10%, sort 398 → 272 µs), and under System Trace, with the thread mostly on performance cores, 1 300 µs before against 1 293 to 1 344 µs after. Whether the cheaper frame makes the scheduler pick the efficiency cores more often is not proven; on the Mac the governor clocks the thread lower (about 2.9 → 2.5 GHz) when the sort got cheaper. Method, numbers and what is open: [verification.md](verification.md#device-b1-at-10-000-nodes-core-placement); how to measure on the phone: [below](#measuring-on-the-iphone).
+
 ### How to read the table
 
 - **"GPU submission" includes a blocking wait.** It is `RenderStats::submit_time` (`flush` and `submit`) plus a blocking `poll(Wait)`, so it contains the CPU-GPU round trip as well as GPU execution. It is the latency of one frame in isolation, not the GPU's busy time.
@@ -157,6 +211,15 @@ These are observations from the demo app's diagnostics log on one iPhone 18 Pro 
 - In a session of about 4.3 minutes (recorded on `wgpu` 30.0.2, 7 command buffers per frame) that included app switches, a lock and unlock and a rotation, 26 018 frames were presented and 182 126 command buffers were committed, with none ending in an error.
 
 > **8 command buffers per presented frame.** The Apple host commits 8 Metal command buffers for every presented frame on `wgpu` 31.0.1 (measured on the physical device; `wgpu` 30.0.2 committed 7). All eight are created by wgpu 31.0.1 for one render pass, one set of uploads, one submit and one present: the render pass itself, wgpu-core's barrier buffer inserted before a pass, one buffer for all of the frame's queue writes (however many there are), wgpu-core's hoisted-barrier buffer (`(wgpu internal) PendingWrites Transit`) placed ahead of pending writes, a transition buffer per submitted command buffer, a signal buffer that ends the submit, a second empty submit made at present time for the surface texture's transition, and the buffer that presents the drawable. None is created by this engine beyond the single render pass and the single upload step, so the count cannot be reduced without changing wgpu. Its cost was not measured.
+
+#### Measuring on the iPhone
+
+The render thread's CPU time on an iPhone depends on where the system runs it, and that is decided per launch. On the iPhone 18 Pro the same build ran the 10 000-node grid's frame in about 1.3 ms when mostly on performance cores and about 2.1 ms when mostly on efficiency cores (render thread time per frame under System Trace), and every section of the frame moved together ([verification.md](verification.md#device-b1-at-10-000-nodes-core-placement)). A median of raw CPU µs across launches therefore measures that lottery as much as the code.
+
+- Interleave the builds launch by launch in rotating order, with pauses between launches and an idle phone before the first; use many launches per build.
+- Classify every window by its placement before comparing: either by a section the change does not touch (in the grid, `select_lods` below 35 µs is the fast state), or by the core type of the render thread in Instruments' System Trace. Compare builds only within the same state, and report how often each build reached it.
+- Alternatively measure what the user sees: frame pacing (presents per display tick, missed deadlines) and wall time per frame, rather than CPU µs.
+- Tracing changes the scheduling: a pattern seen untraced may not reproduce under System Trace, and the reverse.
 
 #### GPU time of the optional passes (iPhone 18 Pro)
 

@@ -37,6 +37,8 @@ use crate::postfx::ComputeTask;
 use crate::uniforms::INSTANCE_STRIDE;
 use crate::upload::UploadQueue;
 
+use super::{FeatureJobs, FeatureResults, FeatureTask, TaskJob};
+
 /// Most Hi-Z levels (a 32 768-texel side).
 const MAX_LEVELS: usize = 16;
 /// `u32` words per batch in the batch buffer: three sets of five indirect
@@ -479,8 +481,29 @@ pub(super) struct Occlusion {
     words: Vec<u32>,
 }
 
+/// An [`Occlusion`] whose pipelines are being created
+/// ([`super::Renderer::with_feature_passes`]).
+pub(super) struct OcclusionPlan {
+    build_layouts: [wgpu::BindGroupLayout; 3],
+    cull_layout: wgpu::BindGroupLayout,
+    build: [TaskJob; 3],
+    halves: [TaskJob; 2],
+    first: TaskJob,
+    second: TaskJob,
+}
+
 impl Occlusion {
-    pub(super) fn new(device: &wgpu::Device) -> Result<Self, ShaderError> {
+    /// The passes, created one after the other on the calling thread.
+    #[cfg(test)]
+    fn new(device: &wgpu::Device) -> Result<Self, ShaderError> {
+        let mut jobs = super::FeatureJobs::default();
+        let plan = Self::plan(device, &mut jobs);
+        plan.finish(device, &mut jobs.create_all(device))
+    }
+
+    /// Makes the bind group layouts and describes the pipelines (made by
+    /// [`OcclusionPlan::finish`]).
+    pub(super) fn plan(device: &wgpu::Device, jobs: &mut FeatureJobs) -> OcclusionPlan {
         let sources = [
             BuildSource::Depth,
             BuildSource::DepthMultisampled,
@@ -509,45 +532,6 @@ impl Occlusion {
                 ],
             })
         });
-        let build = [
-            ComputeTask::new(
-                device,
-                "engine hi-z build",
-                &sources[0].wgsl(),
-                "build",
-                Some(&[&build_layouts[0]]),
-            )?,
-            ComputeTask::new(
-                device,
-                "engine hi-z build",
-                &sources[1].wgsl(),
-                "build",
-                Some(&[&build_layouts[1]]),
-            )?,
-            ComputeTask::new(
-                device,
-                "engine hi-z build",
-                &sources[2].wgsl(),
-                "build",
-                Some(&[&build_layouts[2]]),
-            )?,
-        ];
-        let halves = [
-            ComputeTask::new(
-                device,
-                "engine hi-z build",
-                &sources[0].wgsl(),
-                "build_halves",
-                Some(&[&build_layouts[0]]),
-            )?,
-            ComputeTask::new(
-                device,
-                "engine hi-z build",
-                &sources[1].wgsl(),
-                "build_halves",
-                Some(&[&build_layouts[1]]),
-            )?,
-        ];
         let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -585,22 +569,56 @@ impl Occlusion {
                 },
             ],
         });
-        let first = ComputeTask::new(
-            device,
-            "engine occlusion culling",
-            CULL_WGSL,
-            "first_phase",
-            Some(&[&cull_layout]),
-        )?;
-        let second = ComputeTask::new(
-            device,
-            "engine occlusion culling",
-            CULL_WGSL,
-            "second_phase",
-            Some(&[&cull_layout]),
-        )?;
+        let mut task = |label, wgsl: String, entry_point, layout: &wgpu::BindGroupLayout| {
+            jobs.task(FeatureTask {
+                label,
+                wgsl,
+                entry_point,
+                layouts: vec![layout.clone()],
+            })
+        };
+        let hi_z = "engine hi-z build";
+        let build = [0, 1, 2].map(|i| task(hi_z, sources[i].wgsl(), "build", &build_layouts[i]));
+        let halves =
+            [0, 1].map(|i| task(hi_z, sources[i].wgsl(), "build_halves", &build_layouts[i]));
+        let cull = "engine occlusion culling";
+        let first = task(cull, CULL_WGSL.to_owned(), "first_phase", &cull_layout);
+        let second = task(cull, CULL_WGSL.to_owned(), "second_phase", &cull_layout);
+        OcclusionPlan {
+            build_layouts,
+            cull_layout,
+            build,
+            halves,
+            first,
+            second,
+        }
+    }
+}
+
+impl OcclusionPlan {
+    /// The passes, once their pipelines were created: the first error in
+    /// the order the three level builds, the two half builds, the two cull
+    /// phases.
+    pub(super) fn finish(
+        self,
+        device: &wgpu::Device,
+        created: &mut FeatureResults,
+    ) -> Result<Occlusion, ShaderError> {
+        let (hi_z, cull) = ("engine hi-z build", "engine occlusion culling");
+        let build = [
+            created.task(self.build[0], hi_z)?,
+            created.task(self.build[1], hi_z)?,
+            created.task(self.build[2], hi_z)?,
+        ];
+        let halves = [
+            created.task(self.halves[0], hi_z)?,
+            created.task(self.halves[1], hi_z)?,
+        ];
+        let first = created.task(self.first, cull)?;
+        let second = created.task(self.second, cull)?;
+        let (build_layouts, cull_layout) = (self.build_layouts, self.cull_layout);
         let storage_usage = wgpu::BufferUsages::STORAGE;
-        Ok(Self {
+        Ok(Occlusion {
             build,
             halves,
             build_layouts,
@@ -630,7 +648,9 @@ impl Occlusion {
             words: Vec::new(),
         })
     }
+}
 
+impl Occlusion {
     /// Forgets the history (every instance counts as visible next frame).
     pub(super) fn reset(&mut self) {
         self.layout.clear();

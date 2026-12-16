@@ -6,10 +6,13 @@ import WGPU3DEngineFFI
 
 /// When frames are drawn. Process-wide; see ``EngineHost/renderMode``.
 public enum RenderMode: String, Sendable, Codable, CaseIterable {
-    /// One frame per display refresh while a surface is open.
+    /// One frame per display refresh while a surface is open. Scene changes between two
+    /// refreshes are drawn by the next refresh's frame and cost no frame of their own; if the
+    /// display link stops, a change of the attached engine is drawn 50 ms after the last
+    /// refresh (one and a half refresh periods below 30 Hz), and then at once, as on demand.
     case continuous
     /// A frame only when the scene changed or one was requested. An idle scene submits nothing
-    /// and the display link pauses.
+    /// and the display link pauses. The default.
     case onDemand
 
     var cValue: W3DRenderMode {

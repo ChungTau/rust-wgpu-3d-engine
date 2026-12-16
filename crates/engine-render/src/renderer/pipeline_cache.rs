@@ -1,16 +1,33 @@
 //! The render pipeline cache: interned mesh layouts, pipeline layouts,
 //! storage-buffer bind group layouts and the pipelines themselves
 //! (failures included).
+//!
+//! A frame that needs new pipelines compiles them together, on up to
+//! [`MAX_COMPILE_THREADS`] threads ([`prepare_pipelines`]), before it gives
+//! them their entries in the order the sequential search would have
+//! created them ([`resolve_pipeline`]): entry indices, error order and
+//! statistics do not depend on the number of threads. The threads that
+//! help are a pool the renderer keeps ([`WorkerPool`]).
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::thread;
 
 use super::mirrors::{lookup, ShaderMirror};
 use super::shared::Core;
-use super::RenderStats;
+use super::workers::{run_jobs, WorkerPool};
+use super::{RenderStats, Renderer};
 use crate::error::{RenderError, ShaderError};
 use crate::material::BlendMode;
-use crate::pipeline::{self, Group2Key, MeshLayoutKey, PipelineDesc, PipelineKey};
+use crate::pipeline::{self, Group2Key, MeshLayoutKey, PipelineDesc, PipelineKey, VertexPlan};
 use crate::scope;
+use crate::shader::ShaderInfo;
+
+/// Most threads (the calling one included) that compile one frame's new
+/// pipelines. Metal's shader compiler scales to about 4 (2.7x for 4
+/// sources, 3.8x for 8 on an M5 Pro); more only adds threads.
+pub(super) const MAX_COMPILE_THREADS: usize = 4;
 
 pub(super) struct PipelineEntry {
     pub(super) pipeline: Option<wgpu::RenderPipeline>,
@@ -65,6 +82,29 @@ pub(super) struct Pipelines {
     mesh_layout_list: Vec<MeshLayoutKey>,
     pub(super) buffer_layouts: [Option<wgpu::BindGroupLayout>; 5],
     pub(super) epoch: u64,
+    /// Pipelines compiled by [`prepare_pipelines`] that have no entry yet:
+    /// [`resolve_pipeline`] takes them in the order it meets their keys.
+    prepared: HashMap<PipelineKey, Prepared>,
+    /// Threads that compile a frame's new pipelines (0: automatic).
+    compile_threads: usize,
+    /// Run first on every thread started to compile pipelines.
+    compile_setup: Option<fn()>,
+    /// The threads that help compile material pipelines.
+    pool: WorkerPool,
+    /// The threads that help create feature passes
+    /// (`Renderer::with_feature_passes`): a pool of their own, because the
+    /// material pipelines are compiled while those are created.
+    pub(super) feature_pool: WorkerPool,
+}
+
+/// A pipeline compiled (or failed) before it was given an entry.
+#[derive(Default)]
+struct Prepared {
+    pipeline: Option<wgpu::RenderPipeline>,
+    /// Reported when the entry is made.
+    error: Option<RenderError>,
+    needs_defaults: bool,
+    immediate_size: u32,
 }
 
 impl Pipelines {
@@ -96,12 +136,100 @@ impl Pipelines {
     pub(super) fn clear_pipelines(&mut self) {
         self.map.clear();
         self.entries.clear();
+        self.prepared.clear();
         self.epoch += 1;
+    }
+
+    /// The entry of `key` if it has one: `Some(Some(index))` for a
+    /// pipeline, `Some(None)` for a cached failure.
+    pub(super) fn find(&self, key: &PipelineKey) -> Option<Option<u32>> {
+        let &index = self.map.get(key)?;
+        Some(
+            self.entries[index as usize]
+                .pipeline
+                .as_ref()
+                .map(|_| index),
+        )
+    }
+
+    /// Drops everything made for a device (after `invalidate_device`). The
+    /// compile settings and the threads stay: the threads hold nothing of
+    /// a device between batches.
+    pub(super) fn reset(&mut self) {
+        *self = Self {
+            epoch: self.epoch + 1,
+            compile_threads: self.compile_threads,
+            compile_setup: self.compile_setup,
+            pool: std::mem::take(&mut self.pool),
+            feature_pool: std::mem::take(&mut self.feature_pool),
+            ..Self::default()
+        };
+    }
+
+    /// Drops the prepared pipelines no entry took: speculative depth-only
+    /// variants of pipelines that failed (see `Renderer::build_draws`), or
+    /// what a build that panicked left.
+    pub(super) fn discard_prepared(&mut self) {
+        if !self.prepared.is_empty() {
+            self.prepared.clear();
+        }
+    }
+
+    /// Threads that compile one batch of new pipelines (also the feature
+    /// passes' pipelines, see `Renderer::with_feature_passes`).
+    pub(super) fn threads(&self) -> usize {
+        match self.compile_threads {
+            0 => thread::available_parallelism()
+                .map_or(1, NonZeroUsize::get)
+                .min(MAX_COMPILE_THREADS),
+            n => n,
+        }
+    }
+
+    /// The function run first on every thread started to compile.
+    pub(super) fn compile_setup(&self) -> Option<fn()> {
+        self.compile_setup
     }
 }
 
-/// Finds or creates the pipeline for `key`. Failures are cached too, so a
-/// broken pipeline is reported once rather than every frame.
+impl Renderer {
+    /// Sets how many threads compile the new material pipelines of a frame
+    /// together: `0` (the default) uses up to 4 (fewer on a device with
+    /// fewer cores), `1` compiles them one after the other on the calling
+    /// thread. The result does not depend on it: pipelines, their order,
+    /// the errors and the statistics are the same.
+    ///
+    /// The calling thread compiles too and waits for the others before the
+    /// frame goes on (no work outlives the call). The others are threads
+    /// the renderer keeps: started the first time a frame has two or more
+    /// new pipelines, reused by later frames (so their number stays
+    /// bounded: at most `threads - 1` for material pipelines and as many
+    /// for feature passes), and stopped when the renderer is dropped. They
+    /// get the system's default priority; see
+    /// [`Renderer::set_compile_thread_setup`].
+    #[doc(hidden)]
+    pub fn set_compile_threads(&mut self, threads: usize) {
+        self.pipelines.compile_threads = threads;
+    }
+
+    /// Sets a function run first on every thread started to compile
+    /// pipelines (once per thread: the threads are reused), for instance to
+    /// give it the calling thread's priority (`pthread_set_qos_class_self_np`
+    /// on Apple platforms, which new threads do not inherit). Threads
+    /// started before stop, so every thread that compiles has run it. A
+    /// panic in it reaches the caller of the encode.
+    #[doc(hidden)]
+    pub fn set_compile_thread_setup(&mut self, setup: Option<fn()>) {
+        self.pipelines.compile_setup = setup;
+        self.pipelines.pool = WorkerPool::default();
+        self.pipelines.feature_pool = WorkerPool::default();
+    }
+}
+
+/// Finds the pipeline for `key`, or gives it an entry: the pipeline
+/// [`prepare_pipelines`] compiled for it, else one compiled now on this
+/// thread. Failures are cached too, so a broken pipeline is reported once
+/// rather than every frame.
 pub(super) fn resolve_pipeline(
     device: &wgpu::Device,
     core: &Core,
@@ -111,101 +239,216 @@ pub(super) fn resolve_pipeline(
     stats: &mut RenderStats,
     errors: &mut Vec<RenderError>,
 ) -> Option<u32> {
-    if let Some(&index) = pipelines.map.get(&key) {
-        return pipelines.entries[index as usize]
-            .pipeline
-            .as_ref()
-            .map(|_| index);
+    if let Some(found) = pipelines.find(&key) {
+        return found;
     }
+    let prepared = match pipelines.prepared.remove(&key) {
+        Some(prepared) => prepared,
+        None => {
+            let mut one = prepare(
+                device,
+                core,
+                shaders,
+                pipelines,
+                std::slice::from_ref(&key),
+                1,
+            );
+            one.pop().unwrap_or_default()
+        }
+    };
     let index = pipelines.entries.len() as u32;
     let oit_entry = oit_entry(&key);
-    let mut entry = PipelineEntry {
-        pipeline: None,
-        needs_defaults: false,
-        immediate_size: 0,
-        stage: match (oit_entry, key.state.blend) {
-            (Some(_), _) => DrawStage::Accumulate,
-            (None, blend) if blend.is_blended() => DrawStage::Sorted,
-            (None, _) => DrawStage::Opaque,
-        },
+    let stage = match (oit_entry, key.state.blend) {
+        (Some(_), _) => DrawStage::Accumulate,
+        (None, blend) if blend.is_blended() => DrawStage::Sorted,
+        (None, _) => DrawStage::Opaque,
     };
-    let shader = lookup(shaders, key.shader.index(), key.shader.generation(), |m| {
-        m.generation
+    if let Some(error) = prepared.error {
+        errors.push(error);
+    }
+    let ok = prepared.pipeline.is_some();
+    if ok {
+        stats.pipelines_created += 1;
+    }
+    pipelines.entries.push(PipelineEntry {
+        pipeline: prepared.pipeline,
+        needs_defaults: prepared.needs_defaults,
+        immediate_size: prepared.immediate_size,
+        stage,
     });
-    let mesh = pipelines
-        .mesh_layout_list
-        .get(key.mesh_layout as usize)
-        .cloned();
-    if let (Some(shader), Some(module), Some(mesh)) =
-        (shader, shader.and_then(|s| s.module.as_ref()), mesh)
-    {
+    pipelines.map.insert(key, index);
+    ok.then_some(index)
+}
+
+/// Compiles the pipelines of `keys` (none of which has an entry), together,
+/// for [`resolve_pipeline`] to take.
+pub(super) fn prepare_pipelines(
+    device: &wgpu::Device,
+    core: &Core,
+    shaders: &[Option<ShaderMirror>],
+    pipelines: &mut Pipelines,
+    keys: Vec<PipelineKey>,
+) {
+    let threads = pipelines.threads();
+    let prepared = prepare(device, core, shaders, pipelines, &keys, threads);
+    pipelines.prepared.extend(keys.into_iter().zip(prepared));
+}
+
+/// One pipeline to compile: everything [`pipeline::create_render_pipeline`]
+/// needs, made on the calling thread (and owned, for a pool thread).
+struct Job {
+    /// Index into the batch.
+    slot: usize,
+    key: PipelineKey,
+    info: Arc<ShaderInfo>,
+    module: wgpu::ShaderModule,
+    msl_fragment: Option<wgpu::ShaderModule>,
+    layout: wgpu::PipelineLayout,
+    mesh: MeshLayoutKey,
+    plan: VertexPlan,
+}
+
+impl Job {
+    /// Creates the pipeline inside error scopes of the calling thread
+    /// (wgpu's error scopes are per thread): its validation error is
+    /// returned, never raised to the device.
+    fn compile(&self, device: &wgpu::Device) -> (wgpu::RenderPipeline, Option<String>) {
+        let key = &self.key;
+        scope::capture(device, || {
+            pipeline::create_render_pipeline(
+                device,
+                &PipelineDesc {
+                    label: &self.info.name,
+                    module: &self.module,
+                    msl_fragment: self.msl_fragment.as_ref(),
+                    info: &self.info,
+                    layout: &self.layout,
+                    mesh: &self.mesh,
+                    plan: &self.plan,
+                    state: &key.state,
+                    target: &key.target,
+                    depth_only: key.depth_only,
+                    oit_entry: oit_entry(key),
+                },
+            )
+        })
+    }
+}
+
+/// The pipelines of `keys`, in order. What needs `pipelines` (pipeline
+/// and bind group layouts) and every error before compilation is done
+/// here, in order; only [`Job::compile`] runs on other threads.
+fn prepare(
+    device: &wgpu::Device,
+    core: &Core,
+    shaders: &[Option<ShaderMirror>],
+    pipelines: &mut Pipelines,
+    keys: &[PipelineKey],
+    threads: usize,
+) -> Vec<Prepared> {
+    let mut out: Vec<Prepared> = Vec::with_capacity(keys.len());
+    let mut jobs = Vec::new();
+    for (slot, key) in keys.iter().enumerate() {
+        out.push(Prepared::default());
+        let shader = lookup(shaders, key.shader.index(), key.shader.generation(), |m| {
+            m.generation
+        });
+        let mesh = pipelines
+            .mesh_layout_list
+            .get(key.mesh_layout as usize)
+            .cloned();
+        let (Some(shader), Some(module), Some(mesh)) =
+            (shader, shader.and_then(|s| s.module.as_ref()), mesh)
+        else {
+            continue;
+        };
         // Shaders whose block the device cannot hold have no module (see
         // `sync_shaders`), so this fits.
         let immediate_size = shader.info.immediate_size.unwrap_or(0);
-        match pipeline::plan_vertex_inputs(&mesh.layout, &shader.info) {
-            Err(message) => errors.push(RenderError::Shader(ShaderError::Interface {
+        let plan = match pipeline::plan_vertex_inputs(&mesh.layout, &shader.info) {
+            Ok(plan) => plan,
+            Err(message) => {
+                out[slot].error = Some(RenderError::Shader(ShaderError::Interface {
+                    name: shader.info.name.clone(),
+                    message,
+                }));
+                continue;
+            }
+        };
+        let group2_layout = match &key.group2 {
+            Group2Key::None => None,
+            Group2Key::Buffers(n) => Some(pipelines.buffer_layout(device, *n).clone()),
+            Group2Key::Raw(layout) => Some(layout.clone()),
+        };
+        // In a scope: a raw bind group layout of another (lost) device
+        // fails here. A failed layout stays cached, as it always has: the
+        // pipelines made with it fail in turn.
+        let (layout, error) = scope::capture(device, || {
+            pipelines
+                .layouts
+                .entry((key.group2.clone(), immediate_size))
+                .or_insert_with(|| {
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("engine material pipeline"),
+                        bind_group_layouts: &[
+                            Some(&core.frame_layout),
+                            Some(&core.material_layout),
+                            group2_layout.as_ref(),
+                            Some(&core.shadow_layout),
+                        ],
+                        immediate_size,
+                    })
+                })
+                .clone()
+        });
+        if let Some(message) = error {
+            out[slot].error = Some(RenderError::Shader(ShaderError::Device {
                 name: shader.info.name.clone(),
                 message,
-            })),
-            Ok(plan) => {
-                let group2_layout = match &key.group2 {
-                    Group2Key::None => None,
-                    Group2Key::Buffers(n) => Some(pipelines.buffer_layout(device, *n).clone()),
-                    Group2Key::Raw(layout) => Some(layout.clone()),
-                };
-                let (pipeline, error) = scope::capture(device, || {
-                    // In the scope too: a raw bind group layout of another
-                    // (lost) device fails here.
-                    let layout = pipelines
-                        .layouts
-                        .entry((key.group2.clone(), immediate_size))
-                        .or_insert_with(|| {
-                            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                                label: Some("engine material pipeline"),
-                                bind_group_layouts: &[
-                                    Some(&core.frame_layout),
-                                    Some(&core.material_layout),
-                                    group2_layout.as_ref(),
-                                    Some(&core.shadow_layout),
-                                ],
-                                immediate_size,
-                            })
-                        })
-                        .clone();
-                    pipeline::create_render_pipeline(
-                        device,
-                        &PipelineDesc {
-                            label: &shader.info.name,
-                            module,
-                            msl_fragment: shader.msl_fragment.as_ref(),
-                            info: &shader.info,
-                            layout: &layout,
-                            mesh: &mesh,
-                            plan: &plan,
-                            state: &key.state,
-                            target: &key.target,
-                            depth_only: key.depth_only,
-                            oit_entry,
-                        },
-                    )
-                });
-                match error {
-                    None => {
-                        entry.pipeline = Some(pipeline);
-                        entry.needs_defaults = !plan.defaults.is_empty();
-                        entry.immediate_size = immediate_size;
-                        stats.pipelines_created += 1;
-                    }
-                    Some(message) => errors.push(RenderError::Shader(ShaderError::Device {
-                        name: shader.info.name.clone(),
+            }));
+            continue;
+        }
+        out[slot].needs_defaults = !plan.defaults.is_empty();
+        out[slot].immediate_size = immediate_size;
+        jobs.push(Job {
+            slot,
+            key: key.clone(),
+            info: shader.info.clone(),
+            module: module.clone(),
+            msl_fragment: shader.msl_fragment.clone(),
+            layout,
+            mesh,
+            plan,
+        });
+    }
+    let named: Vec<(usize, Arc<ShaderInfo>)> = jobs
+        .iter()
+        .map(|job| (job.slot, job.info.clone()))
+        .collect();
+    let setup = pipelines.compile_setup;
+    let worker_device = device.clone();
+    let ((), compiled) = run_jobs(
+        &mut pipelines.pool,
+        jobs,
+        threads,
+        setup,
+        move |job: &Job| job.compile(&worker_device),
+        || (),
+    );
+    for ((slot, info), (pipeline, error)) in named.into_iter().zip(compiled) {
+        let prepared = &mut out[slot];
+        match error {
+            None => prepared.pipeline = Some(pipeline),
+            Some(message) => {
+                *prepared = Prepared {
+                    error: Some(RenderError::Shader(ShaderError::Device {
+                        name: info.name.clone(),
                         message,
                     })),
+                    ..Prepared::default()
                 }
             }
         }
     }
-    let ok = entry.pipeline.is_some();
-    pipelines.entries.push(entry);
-    pipelines.map.insert(key, index);
-    ok.then_some(index)
+    out
 }

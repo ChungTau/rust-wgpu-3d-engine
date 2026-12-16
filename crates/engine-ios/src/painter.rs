@@ -35,7 +35,11 @@ impl PainterId {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum RenderMode {
-    /// One frame per display-link tick, while an epoch is open.
+    /// One frame per display-link tick, while an epoch is open. A change of a painter
+    /// ([`wake`](crate::wake)) requests no frame of its own: the next tick's frame draws it, with
+    /// every other change made since the last one. If no tick comes in time (50 ms after the
+    /// last one, or one and a half tick periods for steady ticks slower than 30 Hz), the attached
+    /// painter is asked as on demand, and draws the change if it wants a frame.
     #[default]
     Continuous = 1,
     /// A frame only when the painter wants one, an epoch begins, the view's size changes, or the
@@ -451,8 +455,10 @@ mod apple {
         /// per process.
         fn device_lost(&mut self);
 
-        /// In [`RenderMode::OnDemand`](crate::RenderMode::OnDemand): whether the scene changed and
-        /// a frame should be drawn. Not asked in continuous mode.
+        /// Whether the scene changed and a frame should be drawn. Asked at every pass of the
+        /// render thread in [`RenderMode::OnDemand`](crate::RenderMode::OnDemand); in continuous
+        /// mode only for a change that no tick drew in time (see
+        /// [`RenderMode::Continuous`](crate::RenderMode::Continuous)).
         fn wants_frame(&mut self) -> bool;
 
         /// Encodes one frame: its command buffers (usually one), recorded with

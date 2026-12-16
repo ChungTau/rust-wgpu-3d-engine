@@ -138,8 +138,9 @@ pub(super) fn plan(
 
 impl super::Renderer {
     /// Prepares the local lights' shadow map for the frame's `lights`:
-    /// plans the layers, (re)creates the map and collects each layer's
-    /// casters into `local_shadow_draws`. `None` (and no local shadows)
+    /// plans the layers, (re)creates the map, collects the casters into
+    /// `local_shadow_draws` (each node once, with the layers it casts into)
+    /// and plans the map's draw calls. `None` (and no local shadows)
     /// when the map size is 0 or no light casts.
     pub(super) fn prepare_local_shadows(
         &mut self,

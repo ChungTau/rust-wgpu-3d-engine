@@ -40,6 +40,7 @@ final class TypesTests: XCTestCase {
         XCTAssertEqual(EpochCloseReason(diagnosticsValue: 2), .background)
         XCTAssertEqual(EpochCloseReason(diagnosticsValue: 3), .detach)
         XCTAssertEqual(RenderMode.onDemand.cValue, W3D_RENDER_MODE_ON_DEMAND)
+        XCTAssertEqual(HostConfiguration().renderMode, .onDemand, "the default from the next release (was .continuous up to 0.1.x)")
         XCTAssertEqual(MeshUsage.dynamic.cValue, W3D_MESH_USAGE_DYNAMIC)
         XCTAssertEqual(VertexFormat.float16x4.rawValue, W3D_VERTEX_FORMAT_FLOAT16X4.rawValue)
         XCTAssertEqual(Topology.triangleStrip.rawValue, W3D_TOPOLOGY_TRIANGLE_STRIP.rawValue)

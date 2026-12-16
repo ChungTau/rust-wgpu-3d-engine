@@ -8,6 +8,8 @@
 //! contiguously in sorted order). A node with its own immediate data is
 //! never merged with other nodes, since the data is set once per draw.
 
+use std::cell::Cell;
+
 /// One drawable before batching.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DrawItem {
@@ -105,10 +107,260 @@ pub(crate) fn unordered_blended_key(pipeline: u32, material: u32, mesh: u32) -> 
     BLENDED_BIT | state_bits(pipeline, material, mesh)
 }
 
-/// Sorts in place (no allocation). Among draws with equal keys, nodes
-/// without immediate data come first so they can merge.
-pub(crate) fn sort(items: &mut [DrawItem]) {
+thread_local! {
+    /// Whether this thread encodes with the reference implementations
+    /// ([`set_reference`]).
+    static REFERENCE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Makes this thread sort draws and lay out shadow casters with the
+/// reference implementations: [`sort_reference`] and one shadow record per
+/// caster and layer. Only for differential tests
+/// (`Renderer::set_reference_draw_streams`).
+pub(crate) fn set_reference(enabled: bool) {
+    REFERENCE.with(|r| r.set(enabled));
+}
+
+/// Whether [`set_reference`] is on for this thread.
+pub(crate) fn reference() -> bool {
+    REFERENCE.with(Cell::get)
+}
+
+/// Sorts in place by `(key, immediates, seq)` (no allocation in the steady
+/// state). Among draws with equal keys, nodes without immediate data come
+/// first so they can merge.
+///
+/// The position in `items` stands in for `seq`, which is the same order
+/// when `seq` strictly increases along `items` (as `build_draws` pushes
+/// them): the list is sorted stably by `key | immediates` with
+/// [`sort_stable_by_key`]. Any other list is sorted by [`sort_reference`].
+/// Either way the result is the order of [`sort_reference`]. `scratch` is
+/// the caller's, kept between frames.
+pub(crate) fn sort(items: &mut [DrawItem], scratch: &mut SortScratch<DrawItem>) {
+    if reference() {
+        sort_reference(items);
+        return;
+    }
+    sort_with(items, scratch);
+}
+
+/// The comparison sort [`sort`] must match.
+pub(crate) fn sort_reference(items: &mut [DrawItem]) {
     items.sort_unstable_by_key(|d| (d.key, d.immediates, d.seq));
+}
+
+/// The 65-bit sort key `key | immediates` of an item.
+fn sort_key(item: &DrawItem) -> u128 {
+    (u128::from(item.key) << 1) | u128::from(item.immediates)
+}
+
+/// [`sort`] with its scratch.
+fn sort_with(items: &mut [DrawItem], scratch: &mut SortScratch<DrawItem>) {
+    let mut previous: Option<u32> = None;
+    let ascending = items.iter().all(|item| {
+        let ascending = previous.is_none_or(|p| p < item.seq);
+        previous = Some(item.seq);
+        ascending
+    });
+    if ascending {
+        sort_stable_by_key(items, sort_key, scratch);
+    } else {
+        sort_reference(items);
+    }
+}
+
+/// Buffers [`sort_stable_by_key`] reuses: compact keys and the radix
+/// sort's other buffer of each width, and the items in sorted order.
+pub(crate) struct SortScratch<T> {
+    narrow: (Vec<u64>, Vec<u64>),
+    wide: (Vec<u128>, Vec<u128>),
+    items: Vec<T>,
+}
+
+impl<T> SortScratch<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            narrow: (Vec::new(), Vec::new()),
+            wide: (Vec::new(), Vec::new()),
+            items: Vec::new(),
+        }
+    }
+
+    /// The capacities of the buffers, to tell whether any grew.
+    pub(crate) fn capacities(&self) -> [usize; 5] {
+        [
+            self.narrow.0.capacity(),
+            self.narrow.1.capacity(),
+            self.wide.0.capacity(),
+            self.wide.1.capacity(),
+            self.items.capacity(),
+        ]
+    }
+}
+
+/// A compact key: the item's position in its low 32 bits, the bits of its
+/// sort key that differ between items above them.
+trait CompactKey: Copy + Ord + Default {
+    /// Byte `digit` of the sort key.
+    fn digit(self, digit: u32) -> usize;
+    /// The position.
+    fn position(self) -> usize;
+}
+
+impl CompactKey for u64 {
+    fn digit(self, digit: u32) -> usize {
+        ((self >> (32 + 8 * digit)) & 0xFF) as usize
+    }
+    fn position(self) -> usize {
+        self as u32 as usize
+    }
+}
+
+impl CompactKey for u128 {
+    fn digit(self, digit: u32) -> usize {
+        ((self >> (32 + 8 * digit)) & 0xFF) as usize
+    }
+    fn position(self) -> usize {
+        self as u32 as usize
+    }
+}
+
+/// Widest sort key [`sort_stable_by_key`] takes, in bits.
+pub(crate) const MAX_SORT_KEY_BITS: u32 = 96;
+
+/// Sorts by at most this many bytes of the sort key with a radix sort;
+/// keys that differ in more bytes are sorted by comparison.
+const MAX_RADIX_DIGITS: usize = 5;
+
+/// Sorts `items` stably by `key` (below 2^[`MAX_SORT_KEY_BITS`]), with no
+/// allocation in the steady state.
+///
+/// Sorts compact keys `key | position` (8 or 16 bytes) and then moves each
+/// item once, instead of moving the items while sorting. Bits equal in
+/// every key are left out of the compact keys; keys that differ in few
+/// bytes (few pipelines, materials and meshes) are sorted by a radix sort
+/// over those bytes.
+pub(crate) fn sort_stable_by_key<T: Copy>(
+    items: &mut [T],
+    key: impl Fn(&T) -> u128,
+    scratch: &mut SortScratch<T>,
+) {
+    if items.len() < 2 {
+        return;
+    }
+    // Bits of the keys set in any key and in every key.
+    let (mut any, mut every) = (0u128, u128::MAX);
+    for item in items.iter() {
+        let key = key(item);
+        any |= key;
+        every &= key;
+    }
+    let varying = any ^ every;
+    if varying == 0 {
+        // Equal keys: already in order.
+        return;
+    }
+    // The bits that differ, from the lowest to the highest: comparing them
+    // compares the whole keys.
+    let low = varying.trailing_zeros();
+    let width = 128 - varying.leading_zeros() - low;
+    if width > MAX_SORT_KEY_BITS || items.len() > u32::MAX as usize {
+        items.sort_by_key(key);
+        return;
+    }
+    let window = |item: &T| (key(item) >> low) & ((1u128 << width) - 1);
+    let SortScratch {
+        narrow,
+        wide,
+        items: sorted,
+    } = scratch;
+    if width <= 32 {
+        narrow.0.clear();
+        narrow.0.extend(
+            items
+                .iter()
+                .enumerate()
+                .map(|(position, item)| ((window(item) as u64) << 32) | position as u64),
+        );
+        sort_compact(items, varying >> low, narrow, sorted);
+    } else {
+        wide.0.clear();
+        wide.0.extend(
+            items
+                .iter()
+                .enumerate()
+                .map(|(position, item)| (window(item) << 32) | position as u128),
+        );
+        sort_compact(items, varying >> low, wide, sorted);
+    }
+}
+
+/// Sorts the compact keys in `buffer` (one per item, in order) and moves
+/// the items into their order. `varying`: the bits of the sort keys that
+/// differ.
+fn sort_compact<T: Copy, K: CompactKey>(
+    items: &mut [T],
+    varying: u128,
+    (buffer, spare): &mut (Vec<K>, Vec<K>),
+    sorted: &mut Vec<T>,
+) {
+    let n = buffer.len();
+    // The bytes of the sort keys that differ.
+    let mut digits = [0u32; MAX_RADIX_DIGITS];
+    let mut count = 0;
+    for digit in 0..u128::BITS.div_ceil(8) {
+        if (varying >> (8 * digit)) & 0xFF != 0 {
+            if let Some(d) = digits.get_mut(count) {
+                *d = digit;
+            }
+            count += 1;
+        }
+    }
+    let order: &[K] = if count <= MAX_RADIX_DIGITS {
+        if spare.len() < n {
+            spare.resize(n, K::default());
+        }
+        radix_sort(buffer, &mut spare[..n], &digits[..count])
+    } else {
+        // Positions make every key distinct: the order is stable.
+        buffer.sort_unstable();
+        buffer
+    };
+    sorted.clear();
+    sorted.extend(order.iter().map(|k| items[k.position()]));
+    items.copy_from_slice(sorted);
+}
+
+/// Stable least-significant-digit radix sort of compact keys by the bytes
+/// `digits` (ascending) of their sort key: keys equal in those bytes keep
+/// their order. `spare` (as long as `keys`) is the other buffer; returns
+/// the one holding the result.
+fn radix_sort<'a, K: CompactKey>(
+    mut keys: &'a mut [K],
+    mut spare: &'a mut [K],
+    digits: &[u32],
+) -> &'a [K] {
+    let mut counts = [[0u32; 256]; MAX_RADIX_DIGITS];
+    for key in keys.iter() {
+        for (count, digit) in counts.iter_mut().zip(digits) {
+            count[key.digit(*digit)] += 1;
+        }
+    }
+    for (count, digit) in counts.iter_mut().zip(digits) {
+        let mut next = 0;
+        for c in count.iter_mut() {
+            let here = *c;
+            *c = next;
+            next += here;
+        }
+        for key in keys.iter() {
+            let slot = &mut count[key.digit(*digit)];
+            spare[*slot as usize] = *key;
+            *slot += 1;
+        }
+        std::mem::swap(&mut keys, &mut spare);
+    }
+    keys
 }
 
 /// Iterates over the batches of a sorted list. Instance ranges are assigned
@@ -152,6 +404,17 @@ pub(crate) fn batches(items: &[DrawItem]) -> impl Iterator<Item = Batch> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SCRATCH: RefCell<SortScratch<DrawItem>> = const { RefCell::new(SortScratch::new()) };
+    }
+
+    /// [`super::sort`] with one scratch reused by every call of the test
+    /// (as a renderer reuses its own).
+    fn sort(items: &mut [DrawItem]) {
+        SCRATCH.with(|scratch| super::sort(items, &mut scratch.borrow_mut()));
+    }
 
     fn opaque(seq: u32, pipeline: u32, material: u32, mesh: u32) -> DrawItem {
         DrawItem {
@@ -348,5 +611,209 @@ mod tests {
         let batches: Vec<Batch> = batches(&masks).collect();
         assert_eq!(batches.len(), 2);
         assert_eq!((batches[0].material, batches[0].instance_count), (2, 2));
+    }
+
+    /// A small deterministic generator (xorshift64*).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u32 {
+            (self.next() % n) as u32
+        }
+    }
+
+    /// `n` draws of every kind (opaque, depth masks, blended at few
+    /// distinct distances, order-independent; with and without immediate
+    /// data) from few pipelines, materials and meshes, so many keys are
+    /// equal, with strictly increasing `seq` (gaps included).
+    fn random_draws(rng: &mut Rng, n: usize) -> Vec<DrawItem> {
+        random_draws_of(rng, n, 6, 5, 4)
+    }
+
+    /// [`random_draws`] of the first `kinds` of: depth mask, blended,
+    /// order-independent, opaque (three times as likely); with immediate
+    /// data one time in `immediates`, from `pipelines` pipelines.
+    fn random_draws_of(
+        rng: &mut Rng,
+        n: usize,
+        kinds: u64,
+        immediates: u64,
+        pipelines: u64,
+    ) -> Vec<DrawItem> {
+        let mut seq = 0;
+        (0..n)
+            .map(|i| {
+                seq += 1 + rng.below(3);
+                let (pipeline, material, mesh) = (rng.below(pipelines), rng.below(5), rng.below(3));
+                let kind = match kinds {
+                    1 => 3,
+                    k => rng.below(k),
+                };
+                let (key, blended) = match kind {
+                    0 => (opaque_key(pipeline, material, mesh, true), false),
+                    1 => (blended_key(rng.below(4) as f32 - 1.5, pipeline), true),
+                    2 => (unordered_blended_key(pipeline, material, mesh), true),
+                    _ => (opaque_key(pipeline, material, mesh, false), false),
+                };
+                DrawItem {
+                    key,
+                    seq,
+                    pipeline,
+                    material,
+                    mesh,
+                    node: i as u32,
+                    instances: 1 + rng.below(3),
+                    blended,
+                    immediates: rng.below(immediates) == 0,
+                    prepass: (rng.below(2) == 0).then_some(pipeline),
+                    cull: rng.below(2) == 0,
+                }
+            })
+            .collect()
+    }
+
+    /// Which way [`sort_with`] sorts `items`: (narrow keys, radix sort).
+    fn path(items: &[DrawItem]) -> (bool, bool) {
+        let (any, every) = items.iter().fold((0, u128::MAX), |(a, e), d| {
+            (a | sort_key(d), e & sort_key(d))
+        });
+        let varying = any ^ every;
+        if varying == 0 {
+            return (true, true);
+        }
+        let low = varying.trailing_zeros();
+        let width = 128 - varying.leading_zeros() - low;
+        let digits = (0..16)
+            .filter(|d| (varying >> low) >> (8 * d) & 0xFF != 0)
+            .count();
+        (width <= 32, digits <= MAX_RADIX_DIGITS)
+    }
+
+    #[test]
+    fn compact_sort_matches_the_comparison_sort() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut paths = std::collections::HashMap::new();
+        for round in 0..600 {
+            let n = match round {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                _ => rng.below(400) as usize,
+            };
+            // Opaque only (one pipeline); with depth masks; blended; every
+            // kind.
+            let (kinds, immediates, pipelines) = match round % 4 {
+                0 => (1, 4, 1),
+                1 => (4, 5, 4),
+                2 => (2, 1000, 4),
+                _ => (6, 5, 4),
+            };
+            let mut draws = random_draws_of(&mut rng, n, kinds, immediates, pipelines);
+            match round % 8 {
+                // Opaque draws and depth masks only.
+                1 => draws.retain(|d| !d.blended),
+                // Blended only.
+                2 => draws.retain(|d| d.blended),
+                _ => {}
+            }
+            *paths.entry(path(&draws)).or_insert(0) += 1;
+            let mut compact = draws.clone();
+            let mut reference = draws.clone();
+            sort(&mut compact);
+            sort_reference(&mut reference);
+            assert_eq!(compact, reference, "round {round}, {n} draws");
+            let a: Vec<Batch> = batches(&compact).collect();
+            let b: Vec<Batch> = batches(&reference).collect();
+            assert_eq!(a, b, "round {round}");
+        }
+        // Narrow keys sorted by radix, wide keys by radix and by
+        // comparison were all covered.
+        for p in [(true, true), (false, true), (false, false)] {
+            assert!(paths.get(&p).copied().unwrap_or(0) >= 20, "{paths:?}");
+        }
+        // Already sorted and reversed inputs (long cycles and fixed points).
+        let mut sorted = random_draws(&mut rng, 1000);
+        sort_reference(&mut sorted);
+        for (seq, item) in sorted.iter_mut().enumerate() {
+            item.seq = seq as u32;
+        }
+        let mut again = sorted.clone();
+        sort(&mut again);
+        assert_eq!(again, sorted);
+        let mut reversed: Vec<DrawItem> = sorted.iter().rev().copied().collect();
+        for (seq, item) in reversed.iter_mut().enumerate() {
+            item.seq = seq as u32;
+        }
+        let mut expected = reversed.clone();
+        sort_reference(&mut expected);
+        sort(&mut reversed);
+        assert_eq!(reversed, expected);
+    }
+
+    #[test]
+    fn the_compact_sort_is_stable_for_any_key_up_to_96_bits() {
+        let mut rng = Rng(42);
+        let mut scratch = SortScratch::new();
+        for round in 0..400u64 {
+            let n = rng.below(300) as usize;
+            // Few distinct values in few bytes, up to many in all 96 bits.
+            let bits: u32 = [3, 8, 20, 33, 64, 96][(round % 6) as usize];
+            let spread = |rng: &mut Rng| {
+                let v = (u128::from(rng.next()) << 64) | u128::from(rng.next());
+                let v = v & ((1u128 << bits) - 1);
+                if round % 2 == 0 {
+                    // A handful of values.
+                    v & !((1u128 << bits.saturating_sub(2)) - 1)
+                } else {
+                    v
+                }
+            };
+            let base = (u128::from(rng.next()) << 32) & ((1u128 << 96) - 1);
+            let items: Vec<(u128, usize)> = (0..n).map(|i| (base ^ spread(&mut rng), i)).collect();
+            let mut compact = items.clone();
+            let mut expected = items;
+            sort_stable_by_key(&mut compact, |item| item.0, &mut scratch);
+            expected.sort_by_key(|item| item.0);
+            assert_eq!(compact, expected, "round {round}");
+        }
+    }
+
+    #[test]
+    fn lists_without_increasing_seq_fall_back_to_the_comparison_sort() {
+        let mut rng = Rng(7);
+        for _ in 0..50 {
+            let mut draws = random_draws(&mut rng, 200);
+            // Shuffle the seqs, with repeats.
+            for item in &mut draws {
+                item.seq = rng.below(150);
+            }
+            let mut compact = draws.clone();
+            let mut reference = draws;
+            sort(&mut compact);
+            sort_reference(&mut reference);
+            let key = |d: &DrawItem| (d.key, d.immediates, d.seq);
+            assert_eq!(
+                compact.iter().map(key).collect::<Vec<_>>(),
+                reference.iter().map(key).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn the_reference_switch_is_per_thread() {
+        set_reference(true);
+        assert!(reference());
+        std::thread::spawn(|| assert!(!reference()))
+            .join()
+            .expect("thread");
+        set_reference(false);
+        assert!(!reference());
     }
 }

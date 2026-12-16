@@ -6,19 +6,17 @@ use std::time::Instant;
 use engine_core::color::linear_to_srgb;
 use engine_core::{Color, Frustum};
 
-use super::bloom::Bloomer;
 use super::features::{self, FeatureInputs, FeatureStatus};
-use super::light_tiles::{self, LightTiles};
+use super::light_tiles;
 use super::mirrors::{Group2Bind, MeshMirror};
-use super::occlusion::{self, List, Occlusion};
+use super::occlusion::{self, List};
 use super::oit;
 use super::pipeline_cache::DrawStage;
 use super::samples::SampleKey;
 use super::shared::{create_buffer, instance_capacity};
-use super::ssao::Ssao;
-use super::tone_map::{BloomInput, ToneMapper};
+use super::tone_map::BloomInput;
 use super::{lights, shadows};
-use super::{RenderStats, Renderer, ToneMapping};
+use super::{FeatureNeeds, RenderStats, Renderer, ToneMapping};
 use crate::draw_list;
 use crate::error::{RenderError, SceneError};
 use crate::ext;
@@ -120,6 +118,16 @@ fn draw_mesh(
 }
 
 impl Renderer {
+    /// Not part of the API; for differential tests only. While enabled,
+    /// every renderer encoding on the calling thread sorts the draw list
+    /// with a plain comparison sort and writes one shadow instance record
+    /// per caster and layer (the layouts before the compact sort and the
+    /// shadow caster deduplication). Frames must look the same either way.
+    #[doc(hidden)]
+    pub fn set_reference_draw_streams(enabled: bool) {
+        draw_list::set_reference(enabled);
+    }
+
     /// Encodes one frame of `scene` into `target`.
     ///
     /// Resources that changed since the last call are (re)created and
@@ -281,7 +289,12 @@ impl Renderer {
         }
         // Taken now, so a failed encode drops the request.
         let timestamp_destination = self.timestamp_destination.take();
-        let capacities_before = (self.draws.capacity(), uploads.capacities());
+        let capacities_before = (
+            self.draws.capacity(),
+            self.sort_scratch.capacities(),
+            uploads.capacities(),
+            self.shadow_scratch_capacities(),
+        );
         let staged_before = uploads.pending_bytes();
 
         // From here on this frame's writes are a batch: if this encode fails
@@ -407,27 +420,21 @@ impl Renderer {
         };
         let aspect = target.width as f32 / target.height as f32;
         self.select_lods(scene);
-        self.build_draws(device, scene, target_key, aspect, prepass_on, &mut stats);
-        draw_list::sort(&mut self.draws);
-
-        if tone_mapping != ToneMapping::None && self.tone_mapper.is_none() {
-            self.tone_mapper =
-                Some(ToneMapper::new(device, target.format).map_err(RenderError::Shader)?);
-        }
         // Bloom needs the floating-point scene colour of tone mapping.
         let bloom = scene_bloom.filter(|_| features.bloom.is_effective());
-        if bloom.is_some() && self.bloomer.is_none() {
-            self.bloomer = Some(Bloomer::new(device).map_err(RenderError::Shader)?);
-        }
-        if occlusion.is_some() && self.ssao.is_none() {
-            self.ssao = Some(Ssao::new(device).map_err(RenderError::Shader)?);
-        }
-        if culling && self.occlusion.is_none() {
-            self.occlusion = Some(Occlusion::new(device).map_err(RenderError::Shader)?);
-        }
-        if tiled && self.light_tiles.is_none() {
-            self.light_tiles = Some(LightTiles::new(device).map_err(RenderError::Shader)?);
-        }
+        let needs = FeatureNeeds {
+            tone_mapping: (tone_mapping != ToneMapping::None).then_some(target.format),
+            bloom: bloom.is_some(),
+            ambient_occlusion: occlusion.is_some(),
+            occlusion_culling: culling,
+            light_tiles: tiled,
+        };
+        // The passes this frame needs and does not have yet are created
+        // while the draws are built.
+        self.with_feature_passes(device, needs, |renderer| {
+            renderer.build_draws(device, scene, target_key, aspect, prepass_on, &mut stats);
+            draw_list::sort(&mut renderer.draws, &mut renderer.sort_scratch);
+        })?;
 
         let shadow = self.prepare_shadows(device, scene, aspect, &mut stats);
         let camera = scene.camera();
@@ -472,7 +479,8 @@ impl Renderer {
         };
 
         // Instance data: the main pass's in sorted draw order, then the
-        // shadow casters'.
+        // shadow casters' and the local shadow casters', each caster once
+        // however many layers draw it (`shadows::plan_runs`).
         let total_instances: u64 = self.draws.iter().map(|d| u64::from(d.instances)).sum();
         let main_instance_bytes = total_instances * INSTANCE_STRIDE;
         let instances_of = |draws: &[shadows::ShadowDraw]| -> u64 {
@@ -661,7 +669,6 @@ impl Renderer {
                     &mut encoder,
                     uploads,
                     &view_proj[..cascades.count],
-                    &self.shadow_draws,
                     &self.mirrors,
                     &core.instances,
                     main_instance_bytes..shadow_instance_bytes,
@@ -676,7 +683,6 @@ impl Renderer {
                     &mut encoder,
                     uploads,
                     &plan.view_proj,
-                    &self.local_shadow_draws,
                     &self.mirrors,
                     &core.instances,
                     shadow_instance_bytes..instance_bytes,
@@ -1190,7 +1196,13 @@ impl Renderer {
         }
 
         stats.upload_bytes = uploads.pending_bytes().saturating_sub(staged_before);
-        if (self.draws.capacity(), uploads.capacities()) != capacities_before {
+        let capacities = (
+            self.draws.capacity(),
+            self.sort_scratch.capacities(),
+            uploads.capacities(),
+            self.shadow_scratch_capacities(),
+        );
+        if capacities != capacities_before {
             self.scratch_growth += 1;
         }
         self.frame_index += 1;

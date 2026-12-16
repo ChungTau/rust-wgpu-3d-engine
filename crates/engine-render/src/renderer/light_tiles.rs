@@ -30,6 +30,8 @@ use crate::postfx::ComputeTask;
 use crate::uniforms::{LocalLightRecord, MAX_TILED_LIGHTS};
 use bytemuck::{Pod, Zeroable};
 
+use super::{FeatureJobs, FeatureResults, FeatureTask, TaskJob};
+
 /// The width and height of a light tile, in pixels.
 pub(crate) const LIGHT_TILE_SIZE: u32 = 16;
 /// Texels per tile in the tile texture.
@@ -276,8 +278,17 @@ pub(crate) struct LightTiles {
     next_id: u64,
 }
 
+/// A [`LightTiles`] whose pipelines are being created
+/// ([`super::Renderer::with_feature_passes`]).
+pub(crate) struct LightTilesPlan {
+    layouts: [wgpu::BindGroupLayout; 2],
+    tasks: [TaskJob; 2],
+}
+
 impl LightTiles {
-    pub(crate) fn new(device: &wgpu::Device) -> Result<Self, ShaderError> {
+    /// Makes the bind group layouts and describes the culling pipelines
+    /// (made by [`LightTilesPlan::finish`]).
+    pub(super) fn plan(device: &wgpu::Device, jobs: &mut FeatureJobs) -> LightTilesPlan {
         let layout = |multisampled| {
             let uniform = |binding, size: usize| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -318,22 +329,33 @@ impl LightTiles {
             })
         };
         let layouts = [layout(false), layout(true)];
+        let mut task = |multisampled: bool, layout: &wgpu::BindGroupLayout| {
+            jobs.task(FeatureTask {
+                label: "engine light tiles",
+                wgsl: tile_wgsl(multisampled),
+                entry_point: "build",
+                layouts: vec![layout.clone()],
+            })
+        };
+        let tasks = [task(false, &layouts[0]), task(true, &layouts[1])];
+        LightTilesPlan { layouts, tasks }
+    }
+}
+
+impl LightTilesPlan {
+    /// The culling pass, once its pipelines were created: the first error
+    /// in the order single-sampled, multisampled depth.
+    pub(super) fn finish(
+        self,
+        device: &wgpu::Device,
+        created: &mut FeatureResults,
+    ) -> Result<LightTiles, ShaderError> {
+        let label = "engine light tiles";
         let tasks = [
-            ComputeTask::new(
-                device,
-                "engine light tiles",
-                &tile_wgsl(false),
-                "build",
-                Some(&[&layouts[0]]),
-            )?,
-            ComputeTask::new(
-                device,
-                "engine light tiles",
-                &tile_wgsl(true),
-                "build",
-                Some(&[&layouts[1]]),
-            )?,
+            created.task(self.tasks[0], label)?,
+            created.task(self.tasks[1], label)?,
         ];
+        let layouts = self.layouts;
         let buffer = |label, size: usize| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -342,7 +364,7 @@ impl LightTiles {
                 mapped_at_creation: false,
             })
         };
-        Ok(Self {
+        Ok(LightTiles {
             tasks,
             layouts,
             params: buffer(
@@ -355,7 +377,9 @@ impl LightTiles {
             next_id: 1,
         })
     }
+}
 
+impl LightTiles {
     /// Makes sure the tile texture fits `size` and returns its id.
     pub(crate) fn prepare(&mut self, device: &wgpu::Device, size: (u32, u32)) -> u64 {
         if let Some(tiles) = self.tiles.as_ref().filter(|t| t.size == size) {

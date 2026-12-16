@@ -457,17 +457,100 @@ fn a_wake_sets_no_frame_request() {
     rig.ui.request_frame();
     assert!(woken());
     assert!(rig.mail.take_request(), "the host's own request");
-    // A change: on demand only a wake, continuous (painters are not asked) a frame.
+    // A change: in either mode only a wake. On demand the painter decides; in continuous mode
+    // the change is noted, for the next tick's frame.
     rig.ui.set_render_mode(crate::RenderMode::OnDemand);
     assert!(woken());
     rig.ui.changed();
     assert!(woken());
     assert!(!rig.mail.take_request(), "the painter decides");
+    assert!(!rig.mail.take_change(), "on demand nothing is noted");
     rig.ui.set_render_mode(crate::RenderMode::Continuous);
     assert!(woken());
     rig.ui.changed();
+    rig.ui.changed();
     assert!(woken());
-    assert!(rig.mail.take_request(), "continuous: a frame");
+    assert!(!rig.mail.take_request(), "continuous: no frame of its own");
+    assert!(rig.mail.take_change(), "but a change, for the next tick");
+    assert!(!rig.mail.take_change(), "two changes are one");
+}
+
+#[test]
+fn the_grace_is_50_ms_down_to_30_hz_and_one_and_a_half_periods_below() {
+    assert_eq!(tick_grace(0), CHANGE_GRACE_NS);
+    assert_eq!(tick_grace(8 * MS), CHANGE_GRACE_NS);
+    assert_eq!(tick_grace(16_666_667), CHANGE_GRACE_NS);
+    assert_eq!(tick_grace(33_333_333), CHANGE_GRACE_NS, "30 Hz");
+    assert_eq!(tick_grace(40 * MS), 60 * MS);
+    assert_eq!(tick_grace(100 * MS), 150 * MS);
+    assert_eq!(tick_grace(MAX_TICK_PERIOD_NS), 1_500 * MS);
+    assert_eq!(tick_grace(u64::MAX), u64::MAX);
+}
+
+#[test]
+fn the_period_is_that_of_two_like_intervals() {
+    assert_eq!(tick_period(16 * MS, 0), 0, "one interval is no period");
+    assert_eq!(tick_period(0, 16 * MS), 0);
+    assert_eq!(tick_period(16 * MS, 17 * MS), 17 * MS, "the longer");
+    assert_eq!(tick_period(66 * MS, 33 * MS), 66 * MS, "a tick missed");
+    assert_eq!(tick_period(33 * MS, 99 * MS), 99 * MS, "two missed");
+    assert_eq!(
+        tick_period(100 * MS, 33 * MS),
+        0,
+        "more than three times: a pause"
+    );
+    assert_eq!(tick_period(600 * MS, 16 * MS), 0);
+    assert_eq!(
+        tick_period(MAX_TICK_PERIOD_NS, MAX_TICK_PERIOD_NS),
+        MAX_TICK_PERIOD_NS
+    );
+    assert_eq!(tick_period(MAX_TICK_PERIOD_NS + 1, MAX_TICK_PERIOD_NS), 0);
+}
+
+#[test]
+fn a_continuous_tick_of_the_owner_says_when_the_next_is_expected() {
+    let mut rig = Rig::active();
+    assert_eq!(rig.mail.next_tick(), Nanos::UNSET);
+    rig.tick(10);
+    assert_eq!(
+        rig.mail.next_tick(),
+        Nanos::UNSET,
+        "no epoch: no frame asked"
+    );
+    // The first: no period yet.
+    assert_eq!(rig.tick(50).opened, 1);
+    assert_eq!(rig.mail.next_tick(), at(100));
+    let expected = [
+        (66, 116, "one interval: no period"),
+        (82, 132, "60 Hz: 50 ms"),
+        (182, 232, "a pause is no period"),
+        (282, 432, "10 Hz: one and a half periods"),
+        (372, 522, "a little early: the longer interval"),
+        (1_372, 1_422, "a pause"),
+        (2_372, 3_872, "1 Hz"),
+        (4_000, 4_050, "a longer interval is no period"),
+    ];
+    for (ms, next, what) in expected {
+        rig.tick(ms);
+        assert_eq!(rig.mail.next_tick(), at(next), "{what}");
+    }
+    // Another layer's tick, or another painter's, is not the owner's: it expects nothing.
+    let other = FakeLayer::new();
+    rig.tick_with(&other, VIEW, 4_016);
+    rig.tick_as(Some(&rig.layer.clone()), VIEW, PainterId(2), 3.0, 4_032);
+    assert_eq!(rig.mail.next_tick(), at(4_050));
+    // On demand a tick asks for nothing and expects nothing.
+    rig.ui.set_render_mode(crate::RenderMode::OnDemand);
+    let _ = rig.mail.take_request();
+    rig.tick(4_040);
+    assert!(!rig.mail.take_request());
+    assert_eq!(rig.mail.next_tick(), at(4_050));
+    // Nor a tick of a closed epoch.
+    rig.ui.set_render_mode(crate::RenderMode::Continuous);
+    rig.ui.phase(Phase::Inactive, at(4_044));
+    rig.tick(4_048);
+    assert!(!rig.mail.take_request());
+    assert_eq!(rig.mail.next_tick(), at(4_050));
 }
 
 #[test]

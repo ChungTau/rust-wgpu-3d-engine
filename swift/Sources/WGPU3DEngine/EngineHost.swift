@@ -7,13 +7,14 @@ public struct HostConfiguration: Equatable, Sendable {
     /// nil uses the library's default (50 ms). The interval outlasts the brief spurious
     /// activation that locking a device can produce.
     public var settleInterval: TimeInterval?
-    /// The initial render mode.
+    /// The initial render mode. Default: ``RenderMode/onDemand``, which draws nothing for an
+    /// idle scene; choose ``RenderMode/continuous`` for a frame at every display refresh.
     public var renderMode: RenderMode
     /// Bytes of per-draw immediate data (`var<immediate>` in WGSL) the device enables: 0 (off,
     /// the default) or a multiple of 4 up to 256. See ``Engine/setImmediates(_:of:)``.
     public var immediateSize: Int
 
-    public init(settleInterval: TimeInterval? = nil, renderMode: RenderMode = .continuous,
+    public init(settleInterval: TimeInterval? = nil, renderMode: RenderMode = .onDemand,
                 immediateSize: Int = 0) {
         self.settleInterval = settleInterval
         self.renderMode = renderMode
@@ -118,7 +119,7 @@ public enum EngineHost {
     // MARK: Configuration
 
     private static var configured = false
-    private static var currentRenderMode = RenderMode.continuous
+    private static var currentRenderMode = RenderMode.onDemand
 
     /// Sets the host's configuration, once per process. Optional; call it before the package
     /// reports the first phase or ticks the first engine, which configure the defaults
@@ -165,6 +166,7 @@ public enum EngineHost {
     }
 
     /// When frames are drawn, for every view. Setting it resumes every view's display link.
+    /// Default: ``RenderMode/onDemand``, or what ``configure(_:)`` chose.
     public static var renderMode: RenderMode {
         get { currentRenderMode }
         set {

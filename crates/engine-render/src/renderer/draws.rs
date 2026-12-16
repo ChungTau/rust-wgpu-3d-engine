@@ -2,7 +2,7 @@
 //! resolved through the per-material and global pipeline caches.
 
 use super::mirrors::lookup;
-use super::pipeline_cache::{resolve_pipeline, DrawStage};
+use super::pipeline_cache::{prepare_pipelines, resolve_pipeline, DrawStage};
 use super::{RenderStats, Renderer};
 use engine_core::{Aabb, Frustum};
 
@@ -11,10 +11,25 @@ use crate::error::RenderError;
 use crate::pipeline::{PipelineKey, TargetKey};
 use crate::scene::{MeshUsage, Scene};
 
+/// Stands for a pipeline without an entry in the first pass of
+/// [`Renderer::build_draws`]; never drawn.
+const NEW_PIPELINE: u32 = u32::MAX;
+
 impl Renderer {
     /// Builds the unsorted draw list (one item per visible node in view),
     /// for a target of `aspect` (width / height), with the depth-only
     /// pipelines of the depth prepass when `prepass` is set.
+    ///
+    /// A first pass resolves every pipeline that already has an entry.
+    /// If none is new (every frame but the first few), that pass is the
+    /// draw list. Otherwise it noted the new keys, as if each new pipeline
+    /// worked (so the depth-only variant of a new pipeline is noted too);
+    /// they are compiled together, on several threads, and a second pass
+    /// gives them their entries in the order the first one met them:
+    /// entry indices (and so sort keys and batches), errors and statistics
+    /// are those of creating each pipeline when it is first needed. A
+    /// depth-only variant whose pipeline failed is dropped unused, as it
+    /// would never have been created.
     pub(super) fn build_draws(
         &mut self,
         device: &wgpu::Device,
@@ -23,6 +38,51 @@ impl Renderer {
         aspect: f32,
         prepass: bool,
         stats: &mut RenderStats,
+    ) {
+        // Whatever an earlier build left (it panicked between compiling and
+        // taking its pipelines) is not taken by this one.
+        self.pipelines.discard_prepared();
+        let before = *stats;
+        let mut new_keys = Vec::new();
+        self.collect_draws(
+            device,
+            scene,
+            target,
+            aspect,
+            prepass,
+            stats,
+            Some(&mut new_keys),
+        );
+        if new_keys.is_empty() {
+            return;
+        }
+        if let Some(core) = self.core.as_ref() {
+            prepare_pipelines(
+                device,
+                core,
+                &self.mirrors.shaders,
+                &mut self.pipelines,
+                new_keys,
+            );
+        }
+        *stats = before;
+        self.collect_draws(device, scene, target, aspect, prepass, stats, None);
+        self.pipelines.discard_prepared();
+    }
+
+    /// One pass of [`Renderer::build_draws`]. With `new_keys`, a pipeline
+    /// without an entry is not created: its key is added to `new_keys`
+    /// (once) and the pass goes on as if it worked, without drawing.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_draws(
+        &mut self,
+        device: &wgpu::Device,
+        scene: &Scene,
+        target: TargetKey,
+        aspect: f32,
+        prepass: bool,
+        stats: &mut RenderStats,
+        mut new_keys: Option<&mut Vec<PipelineKey>>,
     ) {
         self.draws.clear();
         let camera = scene.camera();
@@ -122,30 +182,38 @@ impl Renderer {
                         *layout == mesh_layout && *t == target && *d == depth_only
                     })
                     .map(|(_, _, _, p)| *p);
-                match cached {
-                    Some(p) => p,
-                    None => {
-                        let key = PipelineKey {
-                            shader: gpu.shader,
-                            mesh_layout,
-                            state: gpu.state,
-                            group2: gpu.group2_key.clone(),
-                            target,
-                            depth_only,
-                        };
-                        let p = resolve_pipeline(
-                            device,
-                            core,
-                            &mirrors.shaders,
-                            pipelines,
-                            key,
-                            stats,
-                            &mut new_errors,
-                        );
-                        gpu.pipelines.push((mesh_layout, target, depth_only, p));
-                        p
-                    }
+                if let Some(p) = cached {
+                    return p;
                 }
+                let key = PipelineKey {
+                    shader: gpu.shader,
+                    mesh_layout,
+                    state: gpu.state,
+                    group2: gpu.group2_key.clone(),
+                    target,
+                    depth_only,
+                };
+                let p = match (pipelines.find(&key), new_keys.as_deref_mut()) {
+                    (Some(found), _) => found,
+                    (None, Some(new_keys)) => {
+                        if !new_keys.contains(&key) {
+                            new_keys.push(key);
+                        }
+                        // Not cached: the second pass resolves it.
+                        return Some(NEW_PIPELINE);
+                    }
+                    (None, None) => resolve_pipeline(
+                        device,
+                        core,
+                        &mirrors.shaders,
+                        pipelines,
+                        key,
+                        stats,
+                        &mut new_errors,
+                    ),
+                };
+                gpu.pipelines.push((mesh_layout, target, depth_only, p));
+                p
             };
             let Some(pipeline) = pipeline_for(false) else {
                 stats.nodes_skipped += 1;
@@ -158,6 +226,11 @@ impl Renderer {
             } else {
                 None
             };
+            // A pass that found new pipelines is done over: the rest only
+            // matters for the draw list.
+            if new_keys.as_ref().is_some_and(|keys| !keys.is_empty()) {
+                continue;
+            }
             // Immediate data must fit the shader's block (a shader without
             // one has room for none).
             let immediate_room = pipelines

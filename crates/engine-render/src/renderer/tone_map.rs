@@ -2,10 +2,11 @@
 //! maps the floating-point scene colour into the frame's output.
 
 use crate::error::{RenderError, ShaderError};
-use crate::postfx::{FullscreenPass, FullscreenPassDesc};
+use crate::postfx::FullscreenPass;
 use crate::upload::UploadQueue;
 
 use super::shared::create_buffer;
+use super::{FeatureJobs, FeaturePass, FeatureResults, PassJob};
 
 /// Format of the scene colour while tone mapping is on.
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -170,24 +171,37 @@ pub(crate) struct ToneMapper {
     group: Option<((u64, u64), wgpu::BindGroup)>,
 }
 
+/// A [`ToneMapper`] whose pipeline is being created
+/// ([`super::Renderer::with_feature_passes`]).
+pub(crate) struct ToneMapPlan {
+    pass: PassJob,
+}
+
 impl ToneMapper {
-    /// Creates the pass with a pipeline for `format`.
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-    ) -> Result<Self, ShaderError> {
-        let source = format!("{TONE_MAPPING_WGSL}\n{PASS_WGSL}");
-        let pass = FullscreenPass::new(
-            device,
-            &FullscreenPassDesc {
+    /// Describes the pass with a pipeline for `format` (made by
+    /// [`ToneMapPlan::finish`]).
+    pub(super) fn plan(jobs: &mut FeatureJobs, format: wgpu::TextureFormat) -> ToneMapPlan {
+        ToneMapPlan {
+            pass: jobs.pass(FeaturePass {
                 label: "engine tone mapping",
-                fragment_wgsl: &source,
+                fragment_wgsl: format!("{TONE_MAPPING_WGSL}\n{PASS_WGSL}"),
                 fragment_entry: None,
                 format,
                 blend: None,
-                bind_group_layouts: None,
-            },
-        )?;
+                layouts: None,
+            }),
+        }
+    }
+}
+
+impl ToneMapPlan {
+    /// The pass, once its pipeline was created.
+    pub(super) fn finish(
+        self,
+        device: &wgpu::Device,
+        created: &mut FeatureResults,
+    ) -> Result<ToneMapper, ShaderError> {
+        let pass = created.pass(self.pass, "engine tone mapping")?;
         let params = create_buffer(
             device,
             "engine tone mapping params",
@@ -217,7 +231,7 @@ impl ToneMapper {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Ok(Self {
+        Ok(ToneMapper {
             pass,
             params,
             sampler,
@@ -225,7 +239,9 @@ impl ToneMapper {
             group: None,
         })
     }
+}
 
+impl ToneMapper {
     /// Stages this frame's parameters and records the pass from `scene_hdr`
     /// (identified by `generation`, see
     /// [`FrameContext::scene_color_generation`](crate::FrameContext::scene_color_generation))

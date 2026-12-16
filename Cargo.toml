@@ -23,6 +23,7 @@ pollster = "1.0.1"
 png = "0.18.1"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
 libc = "0.2.191"
+log = "0.4.35"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -35,3 +36,65 @@ all = { level = "warn", priority = -1 }
 # Remove once a crates.io release contains it; see vendor/README.md.
 [patch.crates-io]
 wgpu-hal = { path = "vendor/wgpu-hal" }
+
+# Profiles of the shipped static library (tools/build/build-xcframework.sh --profile NAME; its
+# --release uses the default chosen there). `dev`, `release` and `test` are untouched, so tests,
+# examples and benchmarks build and measure as before.
+#
+# All of them: fat LTO over the whole program (engine, wgpu, naga, std) and one codegen unit.
+# LTO only takes effect when engine-ffi is built as a staticlib alone: with its two crate types
+# (staticlib + rlib) Cargo passes no `-C lto`. The build script therefore uses
+# `cargo rustc -p engine-ffi --lib --crate-type staticlib --profile NAME`.
+# `panic` stays `unwind`: the C ABI catches panics (`catch_unwind`) and both engine-ffi and
+# engine-ios refuse to build with `panic = "abort"`. No `strip`: the archives ship unstripped
+# and the app strips its own executable.
+#
+# dist-o3: LTO only, speed-optimised code (reference point).
+[profile.dist-o3]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
+# dist-s: everything optimised for size.
+[profile.dist-s]
+inherits = "dist-o3"
+opt-level = "s"
+
+# dist-z: everything optimised for size, more aggressively (no loop vectorisation).
+[profile.dist-z]
+inherits = "dist-o3"
+opt-level = "z"
+
+# dist-hybrid: the dependencies (naga, wgpu-core, wgpu-hal, ...) at "z", the engine's own crates
+# and glam (vector maths in the per-frame paths) at 3. The LTO pipeline runs at the opt-level of
+# the crate being linked (engine-ffi; engine-examples for the benchmark probes), so those stay
+# at 3; functions of "z" crates keep their size attributes through LTO.
+[profile.dist-hybrid]
+inherits = "dist-o3"
+opt-level = "z"
+
+[profile.dist-hybrid.package.engine-core]
+opt-level = 3
+
+[profile.dist-hybrid.package.engine-render]
+opt-level = 3
+
+[profile.dist-hybrid.package.engine-ios]
+opt-level = 3
+
+[profile.dist-hybrid.package.engine-ffi]
+opt-level = 3
+
+[profile.dist-hybrid.package.engine-examples]
+opt-level = 3
+
+[profile.dist-hybrid.package.glam]
+opt-level = 3
+
+# dist-naga-z: 3 everywhere except naga (shader translation: runs when a shader module is
+# created, not per frame) at "z".
+[profile.dist-naga-z]
+inherits = "dist-o3"
+
+[profile.dist-naga-z.package.naga]
+opt-level = "z"

@@ -26,6 +26,16 @@
 //! call that could reach the GPU. Every pass, and every frame within it, runs inside an
 //! autorelease pool. A panic poisons the thread: everything it held is kept as it was, and it
 //! never passes again.
+//!
+//! # Which pass draws
+//!
+//! A frame is due at a new epoch, a resize, the host's request and a memory warning. On demand
+//! the attached painter is also asked at every pass. In continuous mode every tick of the owner
+//! requests a frame, and a change of a painter only wakes this thread: its commands are applied
+//! at once and drawn by the next tick's frame, so that any number of changes between two ticks
+//! cost one frame. Only if the next tick does not come in time (the UI thread says when it
+//! expects it) is the attached painter asked, and a frame drawn if it wants one: without ticks,
+//! changes are drawn as on demand.
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::NonNull;
@@ -146,6 +156,10 @@ pub(crate) struct Owner<G: Gpu, L> {
     epoch: u64,
     /// A frame is due whatever the mode: a new epoch, a resize, a request or a memory warning.
     due: bool,
+    /// In continuous mode: a painter was changed after the last frame drawn began (or has more
+    /// waiting). The next tick's frame draws it; past the expected tick, the attached painter is
+    /// asked.
+    change: bool,
     /// The loss of the current device was counted.
     lost: bool,
     no_drawable: NoDrawablePolicy,
@@ -172,6 +186,7 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
             id: 0,
             epoch: 0,
             due: false,
+            change: false,
             lost: false,
             no_drawable: NoDrawablePolicy::default(),
             blocked_until: Nanos::UNSET,
@@ -196,8 +211,13 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         // The word before anything else: a pass begins nothing in an epoch opened after it.
         let word = self.mail.gate.word();
         let phase = self.mail.app.read().phase;
+        // Before the painters apply what was sent: a change noted after this is looked at by
+        // the next pass, so no frame that misses it can clear it.
+        self.change |= self.mail.take_change();
         self.painters.receive();
         let backlog = self.service();
+        // What is left waits like a change.
+        self.change |= backlog;
         self.barrier.finish(self.gpu.now(), phase, &mut self.ledger);
         if self.mail.take_trim() {
             self.trim();
@@ -396,16 +416,45 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
             return Pause::UntilWoken;
         }
         self.due |= self.mail.take_request();
-        let wanted = self.due || {
-            let on_demand = self.mail.render_mode() == RenderMode::OnDemand;
-            let Self { painters, gpu, .. } = self;
-            let slot = painters.get_mut(painter);
-            on_demand && slot.is_some_and(|slot| gpu.wants_frame(&mut slot.painter))
+        let mut pause = Pause::UntilWoken;
+        let wanted = if self.due {
+            true
+        } else {
+            match self.mail.render_mode() {
+                RenderMode::OnDemand => {
+                    self.change = false;
+                    self.wants_frame(painter)
+                }
+                RenderMode::Continuous if self.change => {
+                    // Drawn by the next tick, if it comes in time; else by this thread, if the
+                    // attached painter wants it (one that is not attached changed nothing here):
+                    // past it, as on demand.
+                    let deadline = self.mail.next_tick();
+                    if now < deadline {
+                        pause = Pause::For(Duration::from_nanos(deadline.since(now)));
+                        false
+                    } else {
+                        let wanted = self.wants_frame(painter);
+                        self.change = wanted;
+                        wanted
+                    }
+                }
+                RenderMode::Continuous => false,
+            }
         };
         if wanted && self.draw(painter) {
-            self.due = false;
+            // Whatever was applied before it, it drew.
+            (self.due, self.change) = (false, false);
         }
-        Pause::UntilWoken
+        pause
+    }
+
+    /// Whether the painter wants a frame (asked on demand, and in continuous mode for a change
+    /// that no tick drew).
+    fn wants_frame(&mut self, painter: PainterId) -> bool {
+        let Self { painters, gpu, .. } = self;
+        let slot = painters.get_mut(painter);
+        slot.is_some_and(|slot| gpu.wants_frame(&mut slot.painter))
     }
 
     /// Tells the painter about the device, if it was not told about this one. False if there is
@@ -705,11 +754,15 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
             .report(self.barrier.halt(), self.barrier.closed_out());
     }
 
-    /// Looks again soon while anything is waited for; the UI thread's wake needs no look.
+    /// Looks again soon while anything is waited for, also when a change waits for a tick; the
+    /// UI thread's wake needs no look.
     fn rest(&self, pause: Pause, phase: Phase) -> Pause {
+        if !self.barrier.is_waiting(phase) {
+            return pause;
+        }
         match pause {
-            Pause::UntilWoken if self.barrier.is_waiting(phase) => Pause::For(LOOK_AGAIN),
-            pause => pause,
+            Pause::UntilWoken => Pause::For(LOOK_AGAIN),
+            Pause::For(duration) => Pause::For(duration.min(LOOK_AGAIN)),
         }
     }
 }

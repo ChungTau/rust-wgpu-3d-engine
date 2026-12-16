@@ -24,15 +24,17 @@ mod stats;
 mod sync;
 mod timestamps;
 mod tone_map;
+mod workers;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::draw_list::DrawItem;
-use crate::error::RenderError;
+use crate::draw_list::{DrawItem, SortScratch};
+use crate::error::{RenderError, ShaderError};
 use crate::ext;
 #[cfg(doc)]
 use crate::hooks::FrameContext;
+use crate::postfx::{ComputeTask, FullscreenPass, FullscreenPassDesc};
 #[cfg(doc)]
 use crate::scene::Scene;
 use crate::target::Attachments;
@@ -103,6 +105,8 @@ pub struct Renderer {
     samplers: HashMap<SamplerDesc, wgpu::Sampler>,
     attachments: Attachments,
     draws: Vec<DrawItem>,
+    /// The buffers sorting [`Renderer::draws`](Self) reuses.
+    sort_scratch: SortScratch<DrawItem>,
     errors: Vec<RenderError>,
     dropped_errors: u64,
     synced_revision: u64,
@@ -141,6 +145,13 @@ pub struct Renderer {
     timestamp_destination: Option<Destination>,
     /// The built-in tone-mapping pass, created when first needed.
     tone_mapper: Option<tone_map::ToneMapper>,
+    /// Whether creating the feature passes failed in the last frame that
+    /// tried: they are then created one after the other until all exist
+    /// (see [`Renderer::with_feature_passes`]).
+    feature_passes_failed: bool,
+    /// Feature-pass pipelines created so far (tests only).
+    #[cfg(test)]
+    feature_jobs: usize,
     bloomer: Option<bloom::Bloomer>,
     /// Each node's level of detail this frame (and the previous level, for
     /// the hysteresis).
@@ -204,6 +215,7 @@ impl Renderer {
             samplers: HashMap::new(),
             attachments: Attachments::default(),
             draws: Vec::new(),
+            sort_scratch: SortScratch::new(),
             errors: Vec::new(),
             dropped_errors: 0,
             synced_revision: 0,
@@ -223,6 +235,9 @@ impl Renderer {
             scene_color_generation: 0,
             timestamp_destination: None,
             tone_mapper: None,
+            feature_passes_failed: false,
+            #[cfg(test)]
+            feature_jobs: 0,
             bloomer: None,
             lod_levels: Vec::new(),
             ssao: None,
@@ -394,10 +409,38 @@ impl Renderer {
     }
 
     /// Number of frames in which any of the renderer's scratch buffers
-    /// (draw list, upload arena, upload lists) had to grow. Stays constant
-    /// in the steady state.
+    /// (draw list and its sort buffers, shadow casters with their draw
+    /// calls and sort buffers, upload arena, upload lists) had to grow.
+    /// Stays constant in the steady state.
     pub fn scratch_growth_events(&self) -> u64 {
         self.scratch_growth
+    }
+
+    /// The capacities of the shadow passes' scratch buffers: casters, then
+    /// each map's draw calls and sort buffers.
+    fn shadow_scratch_capacities(&self) -> [usize; 14] {
+        let map = |map: &Option<shadows::ShadowMap>| {
+            map.as_ref()
+                .map_or((0, [0; 5]), shadows::ShadowMap::scratch_capacities)
+        };
+        let (runs, sort) = map(&self.shadow_map);
+        let (local_runs, local_sort) = map(&self.local_shadow_map);
+        [
+            self.shadow_draws.capacity(),
+            self.local_shadow_draws.capacity(),
+            runs,
+            sort[0],
+            sort[1],
+            sort[2],
+            sort[3],
+            sort[4],
+            local_runs,
+            local_sort[0],
+            local_sort[1],
+            local_sort[2],
+            local_sort[3],
+            local_sort[4],
+        ]
     }
 
     /// Live GPU object counts.
@@ -446,7 +489,7 @@ impl Renderer {
         self.device = None;
         self.core = None;
         self.mirrors = Mirrors::default();
-        self.pipelines = Pipelines::default();
+        self.pipelines.reset();
         self.samplers.clear();
         self.attachments.clear();
         self.synced_revision = 0;
@@ -463,6 +506,7 @@ impl Renderer {
         self.resolved_samples = None;
         self.timestamp_destination = None;
         self.tone_mapper = None;
+        self.feature_passes_failed = false;
         self.shadow_map = None;
         self.local_shadow_map = None;
         self.ibl = None;
@@ -512,6 +556,9 @@ impl Renderer {
         self.environment = None;
         self.group3 = None;
         self.draws = Vec::new();
+        self.sort_scratch = SortScratch::new();
+        self.shadow_draws = Vec::new();
+        self.local_shadow_draws = Vec::new();
     }
 
     /// The colour format the main pass renders in for a target of
@@ -541,6 +588,335 @@ impl Renderer {
     fn record(&mut self, error: RenderError) {
         record_into(&mut self.errors, &mut self.dropped_errors, error);
     }
+
+    /// Runs `first` on this thread while the feature passes in `needs` that
+    /// do not exist yet are created on other threads, then keeps them.
+    ///
+    /// Their bind group layouts are made first, here. Their pipelines are
+    /// created on [`Renderer::set_compile_threads`] threads (as many as
+    /// there are pipelines at most; the helpers are a pool the renderer
+    /// keeps, see [`workers`]): the calling thread runs `first` (which
+    /// builds the draws, and compiles new material pipelines with its own
+    /// pool), then takes pipelines too until none is left. With one
+    /// thread, or one pipeline, no other thread takes part: `first`, then
+    /// the pipelines in order. A frame whose passes all exist creates
+    /// nothing and wakes no thread.
+    ///
+    /// The two thread sets do not share a cap: on a frame that creates
+    /// both kinds, up to `2 * threads - 1` threads compile at once (7 with
+    /// the automatic 4). That is deliberate. The threads mostly wait for
+    /// Metal's compiler service (the compile runs out of process), the
+    /// material pipelines are the frame's critical path, and a shared cap
+    /// that let them go first still made the first frame with every pass
+    /// about 15% slower on an M5 Pro (cold, 307 → 355 ms). Only frames
+    /// that create both kinds overlap, every job has ended before the
+    /// encode returns, and `set_compile_threads(1)` turns both off.
+    ///
+    /// The passes are kept in the order tone mapping, bloom, ambient
+    /// occlusion, occlusion culling, light tiles, up to the first that
+    /// failed, whose error (the first in the order of its pipelines) is
+    /// returned: the passes and the error that creating them one after the
+    /// other after `first` gives. Each pipeline is created inside error
+    /// scopes of the thread that creates it (wgpu's are per thread), so its
+    /// errors are returned, never raised to the device.
+    ///
+    /// After a failure, later frames create the missing passes one after
+    /// the other (each pass's pipelines still together), stopping at the
+    /// first that fails, as the sequential constructors did: a pass that
+    /// keeps failing costs its own pipelines each frame, not those of every
+    /// pass after it. Once all exist, frames go back to creating them
+    /// together.
+    pub(super) fn with_feature_passes<R>(
+        &mut self,
+        device: &wgpu::Device,
+        needs: FeatureNeeds,
+        first: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, RenderError> {
+        if !self.feature_passes_failed {
+            let (result, created) = self.create_feature_passes(device, needs, first);
+            if created.is_err() {
+                self.feature_passes_failed = true;
+            }
+            return created.map(|()| result);
+        }
+        let result = first(self);
+        for step in needs.one_by_one() {
+            let ((), created) = self.create_feature_passes(device, step, |_| ());
+            created?;
+        }
+        self.feature_passes_failed = false;
+        Ok(result)
+    }
+
+    /// The body of [`Renderer::with_feature_passes`]: `first`'s result, and
+    /// whether every pass in `needs` exists now (else the first error).
+    fn create_feature_passes<R>(
+        &mut self,
+        device: &wgpu::Device,
+        needs: FeatureNeeds,
+        first: impl FnOnce(&mut Self) -> R,
+    ) -> (R, Result<(), RenderError>) {
+        let mut jobs = FeatureJobs::default();
+        // Bind group layouts are made here, in the order of the passes.
+        let tone_map = needs
+            .tone_mapping
+            .filter(|_| self.tone_mapper.is_none())
+            .map(|format| tone_map::ToneMapper::plan(&mut jobs, format));
+        let bloom = (needs.bloom && self.bloomer.is_none())
+            .then(|| bloom::Bloomer::plan(device, &mut jobs));
+        let ssao = (needs.ambient_occlusion && self.ssao.is_none())
+            .then(|| ssao::Ssao::plan(device, &mut jobs));
+        let occlusion = (needs.occlusion_culling && self.occlusion.is_none())
+            .then(|| occlusion::Occlusion::plan(device, &mut jobs));
+        let light_tiles = (needs.light_tiles && self.light_tiles.is_none())
+            .then(|| light_tiles::LightTiles::plan(device, &mut jobs));
+        #[cfg(test)]
+        {
+            self.feature_jobs += jobs.jobs.len();
+        }
+        let threads = self.pipelines.threads();
+        let setup = self.pipelines.compile_setup();
+        // The pool is lent out while `first` has the renderer (the material
+        // pipelines use the other one). A panic loses it: a new one starts
+        // on next need.
+        let mut pool = std::mem::take(&mut self.pipelines.feature_pool);
+        let worker_device = device.clone();
+        let (result, created) = workers::run_jobs(
+            &mut pool,
+            jobs.jobs,
+            threads,
+            setup,
+            move |job: &FeatureJob| job.create(&worker_device),
+            || first(self),
+        );
+        self.pipelines.feature_pool = pool;
+        let mut created = FeatureResults(created.into_iter().map(Some).collect());
+        let plans = FeaturePlans {
+            tone_map,
+            bloom,
+            ssao,
+            occlusion,
+            light_tiles,
+        };
+        let finished = self
+            .finish_feature_passes(device, plans, &mut created)
+            .map_err(RenderError::Shader);
+        (result, finished)
+    }
+
+    /// Keeps the passes of `plans` in order, up to the first that failed.
+    fn finish_feature_passes(
+        &mut self,
+        device: &wgpu::Device,
+        plans: FeaturePlans,
+        created: &mut FeatureResults,
+    ) -> Result<(), ShaderError> {
+        if let Some(plan) = plans.tone_map {
+            self.tone_mapper = Some(plan.finish(device, created)?);
+        }
+        if let Some(plan) = plans.bloom {
+            self.bloomer = Some(plan.finish(device, created)?);
+        }
+        if let Some(plan) = plans.ssao {
+            self.ssao = Some(plan.finish(device, created)?);
+        }
+        if let Some(plan) = plans.occlusion {
+            self.occlusion = Some(plan.finish(device, created)?);
+        }
+        if let Some(plan) = plans.light_tiles {
+            self.light_tiles = Some(plan.finish(device, created)?);
+        }
+        Ok(())
+    }
+}
+
+/// The plans of the passes a frame creates (see
+/// [`Renderer::with_feature_passes`]).
+struct FeaturePlans {
+    tone_map: Option<tone_map::ToneMapPlan>,
+    bloom: Option<bloom::BloomPlan>,
+    ssao: Option<ssao::SsaoPlan>,
+    occlusion: Option<occlusion::OcclusionPlan>,
+    light_tiles: Option<light_tiles::LightTilesPlan>,
+}
+
+/// The feature passes a frame runs (see [`Renderer::with_feature_passes`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FeatureNeeds {
+    /// Tone mapping into a target of this format.
+    pub(super) tone_mapping: Option<wgpu::TextureFormat>,
+    pub(super) bloom: bool,
+    pub(super) ambient_occlusion: bool,
+    pub(super) occlusion_culling: bool,
+    pub(super) light_tiles: bool,
+}
+
+impl FeatureNeeds {
+    /// `self` split into one pass each, in the order of creation.
+    fn one_by_one(self) -> [FeatureNeeds; 5] {
+        let none = FeatureNeeds::default();
+        [
+            FeatureNeeds {
+                tone_mapping: self.tone_mapping,
+                ..none
+            },
+            FeatureNeeds {
+                bloom: self.bloom,
+                ..none
+            },
+            FeatureNeeds {
+                ambient_occlusion: self.ambient_occlusion,
+                ..none
+            },
+            FeatureNeeds {
+                occlusion_culling: self.occlusion_culling,
+                ..none
+            },
+            FeatureNeeds {
+                light_tiles: self.light_tiles,
+                ..none
+            },
+        ]
+    }
+}
+
+/// A [`FullscreenPass`] to create (its first format's pipeline).
+pub(super) struct FeaturePass {
+    pub(super) label: &'static str,
+    pub(super) fragment_wgsl: String,
+    pub(super) fragment_entry: Option<&'static str>,
+    pub(super) format: wgpu::TextureFormat,
+    pub(super) blend: Option<wgpu::BlendState>,
+    /// `None` derives them from the shader.
+    pub(super) layouts: Option<Vec<wgpu::BindGroupLayout>>,
+}
+
+/// A [`ComputeTask`] to create.
+pub(super) struct FeatureTask {
+    pub(super) label: &'static str,
+    pub(super) wgsl: String,
+    pub(super) entry_point: &'static str,
+    pub(super) layouts: Vec<wgpu::BindGroupLayout>,
+}
+
+/// A pipeline of a feature pass, described on the encoding thread and
+/// created by [`FeatureJob::create`] on any thread.
+enum FeatureJob {
+    Pass(FeaturePass),
+    Task(FeatureTask),
+}
+
+/// What a [`FeatureJob`] created.
+enum FeatureCreated {
+    Pass(Result<FullscreenPass, ShaderError>),
+    Task(Result<ComputeTask, ShaderError>),
+}
+
+impl FeatureJob {
+    /// Creates the pipeline. Every device call it makes is inside error
+    /// scopes of the calling thread ([`FullscreenPass::new`],
+    /// [`ComputeTask::new`]): an error is returned, not raised.
+    fn create(&self, device: &wgpu::Device) -> FeatureCreated {
+        match self {
+            Self::Pass(pass) => {
+                let layouts: Option<Vec<&wgpu::BindGroupLayout>> =
+                    pass.layouts.as_ref().map(|l| l.iter().collect());
+                FeatureCreated::Pass(FullscreenPass::new(
+                    device,
+                    &FullscreenPassDesc {
+                        label: pass.label,
+                        fragment_wgsl: &pass.fragment_wgsl,
+                        fragment_entry: pass.fragment_entry,
+                        format: pass.format,
+                        blend: pass.blend,
+                        bind_group_layouts: layouts.as_deref(),
+                    },
+                ))
+            }
+            Self::Task(task) => {
+                let layouts: Vec<&wgpu::BindGroupLayout> = task.layouts.iter().collect();
+                FeatureCreated::Task(ComputeTask::new(
+                    device,
+                    task.label,
+                    &task.wgsl,
+                    task.entry_point,
+                    Some(&layouts),
+                ))
+            }
+        }
+    }
+}
+
+/// The pipelines a frame's new feature passes need, in the order their
+/// constructors would create them.
+#[derive(Default)]
+pub(super) struct FeatureJobs {
+    jobs: Vec<FeatureJob>,
+}
+
+/// A [`FeaturePass`] in [`FeatureJobs`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PassJob(usize);
+
+/// A [`FeatureTask`] in [`FeatureJobs`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TaskJob(usize);
+
+impl FeatureJobs {
+    /// Adds a fullscreen pass.
+    pub(super) fn pass(&mut self, pass: FeaturePass) -> PassJob {
+        self.jobs.push(FeatureJob::Pass(pass));
+        PassJob(self.jobs.len() - 1)
+    }
+
+    /// Adds a compute task.
+    pub(super) fn task(&mut self, task: FeatureTask) -> TaskJob {
+        self.jobs.push(FeatureJob::Task(task));
+        TaskJob(self.jobs.len() - 1)
+    }
+
+    /// Creates every job on the calling thread, in order.
+    #[cfg(test)]
+    pub(super) fn create_all(self, device: &wgpu::Device) -> FeatureResults {
+        FeatureResults(
+            self.jobs
+                .iter()
+                .map(|job| Some(job.create(device)))
+                .collect(),
+        )
+    }
+}
+
+/// The results of [`FeatureJobs`], taken once each.
+pub(super) struct FeatureResults(Vec<Option<FeatureCreated>>);
+
+impl FeatureResults {
+    fn missing(label: &str) -> ShaderError {
+        ShaderError::Device {
+            name: label.to_owned(),
+            message: "pipeline not created".to_owned(),
+        }
+    }
+
+    /// The fullscreen pass of `job`.
+    pub(super) fn pass(
+        &mut self,
+        job: PassJob,
+        label: &str,
+    ) -> Result<FullscreenPass, ShaderError> {
+        match self.0.get_mut(job.0).and_then(Option::take) {
+            Some(FeatureCreated::Pass(pass)) => pass,
+            _ => Err(Self::missing(label)),
+        }
+    }
+
+    /// The compute task of `job`.
+    pub(super) fn task(&mut self, job: TaskJob, label: &str) -> Result<ComputeTask, ShaderError> {
+        match self.0.get_mut(job.0).and_then(Option::take) {
+            Some(FeatureCreated::Task(task)) => task,
+            _ => Err(Self::missing(label)),
+        }
+    }
 }
 
 /// [`Renderer::record`] for callers that hold other fields of the renderer.
@@ -549,5 +925,345 @@ fn record_into(errors: &mut Vec<RenderError>, dropped: &mut u64, error: RenderEr
         errors.push(error);
     } else {
         *dropped += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A compute shader that reads a uniform at `@group(0) @binding(0)`:
+    /// valid WGSL, but a pipeline with a storage-buffer layout there fails.
+    const UNIFORM_TASK_WGSL: &str = "
+@group(0) @binding(0) var<uniform> v: vec4<f32>;
+@compute @workgroup_size(1)
+fn main() { _ = v; }
+";
+
+    const FRAGMENT_WGSL: &str = "
+@fragment
+fn fs_main(input: FullscreenVertex) -> @location(0) vec4<f32> {
+    return fullscreen_output(vec4<f32>(input.uv, 0.0, 1.0));
+}
+";
+
+    fn context() -> Option<crate::GpuContext> {
+        match crate::GpuContext::new_headless(&crate::GpuConfig::default()) {
+            Ok(context) => Some(context),
+            Err(error) => {
+                if std::env::var("W3D_REQUIRE_GPU").is_ok_and(|v| v == "1") {
+                    panic!("W3D_REQUIRE_GPU=1 but no GPU is available: {error}");
+                }
+                eprintln!("SKIPPED (no GPU adapter): {error}");
+                None
+            }
+        }
+    }
+
+    fn storage_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("storage"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        })
+    }
+
+    /// A task the device rejects (named `label`).
+    fn bad_task(device: &wgpu::Device, label: &'static str) -> FeatureJob {
+        FeatureJob::Task(FeatureTask {
+            label,
+            wgsl: UNIFORM_TASK_WGSL.to_owned(),
+            entry_point: "main",
+            layouts: vec![storage_layout(device)],
+        })
+    }
+
+    /// A fullscreen pass into `format` (rejected for an integer format).
+    fn pass(label: &'static str, format: wgpu::TextureFormat) -> FeatureJob {
+        FeatureJob::Pass(FeaturePass {
+            label,
+            fragment_wgsl: FRAGMENT_WGSL.to_owned(),
+            fragment_entry: None,
+            format,
+            blend: None,
+            layouts: None,
+        })
+    }
+
+    fn good_task(label: &'static str) -> FeatureJob {
+        FeatureJob::Task(FeatureTask {
+            label,
+            wgsl: "@compute @workgroup_size(1)\nfn main() {}".to_owned(),
+            entry_point: "main",
+            layouts: Vec::new(),
+        })
+    }
+
+    /// What each job gave: `Ok(label)` or the error's text.
+    fn outcome(created: &FeatureCreated) -> Result<String, String> {
+        match created {
+            FeatureCreated::Pass(Ok(pass)) => Ok(pass.label().to_owned()),
+            FeatureCreated::Task(Ok(task)) => Ok(task.label().to_owned()),
+            FeatureCreated::Pass(Err(e)) | FeatureCreated::Task(Err(e)) => Err(e.to_string()),
+        }
+    }
+
+    /// Tone mapping into an integer target fails (it is the first pass);
+    /// every other pass would succeed.
+    #[test]
+    fn a_pass_that_keeps_failing_costs_only_its_own_pipelines() {
+        use crate::{
+            AmbientOcclusion, Bloom, EngineConfig, GpuConfig, Material, Node, OffscreenTarget,
+            ToneMapping,
+        };
+        use engine_core::prelude::*;
+        let render = RenderSettings {
+            tone_mapping: ToneMapping::Aces,
+            occlusion_culling: true,
+            tiled_lighting: true,
+            ..RenderSettings::default()
+        };
+        let config = EngineConfig {
+            render,
+            mode: crate::RenderMode::OnDemand,
+            headless_size: (32, 32),
+            ..EngineConfig::default()
+        };
+        let mut engine = match crate::Engine::new_headless(&GpuConfig::default(), config) {
+            Ok(engine) => engine,
+            Err(error) => {
+                if std::env::var("W3D_REQUIRE_GPU").is_ok_and(|v| v == "1") {
+                    panic!("W3D_REQUIRE_GPU=1 but no GPU is available: {error}");
+                }
+                eprintln!("SKIPPED (no GPU adapter): {error}");
+                return;
+            }
+        };
+        engine.renderer_mut().set_compile_threads(4);
+        let scene = engine.scene_mut();
+        scene.set_camera(Camera::default().looking_at(
+            Vec3::new(0.0, 1.0, 3.0),
+            Vec3::ZERO,
+            Vec3::Y,
+        ));
+        let cube = scene.add_mesh(primitives::cube(1.0)).expect("mesh");
+        let lit = scene
+            .add_material(Material::lit(Color::rgb(0.8, 0.5, 0.2)))
+            .expect("material");
+        scene.add_node(Node::new(cube, lit));
+        scene.add_light(LocalLight::point(
+            Vec3::new(0.0, 1.5, 1.0),
+            Color::WHITE,
+            3.0,
+        ));
+        scene.set_ambient_occlusion(Some(AmbientOcclusion::default()));
+        assert!(scene.set_bloom(Some(Bloom::default())));
+        let target = |engine: &crate::Engine, format| {
+            OffscreenTarget::new(engine.device(), 32, 32, format).expect("target")
+        };
+        let bad = target(&engine, wgpu::TextureFormat::R8Uint);
+        let good = target(&engine, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let jobs = |engine: &crate::Engine| engine.renderer().feature_jobs;
+        let fail = |engine: &mut crate::Engine| match engine.render_to(&bad) {
+            Err(RenderError::Shader(ShaderError::Device { name, .. })) => name,
+            other => panic!("unexpected: {other:?}"),
+        };
+
+        // The first try creates every pass together.
+        assert_eq!(fail(&mut engine), "engine tone mapping");
+        let all = jobs(&engine);
+        assert!(all > 8, "{all}");
+        assert!(engine.renderer().bloomer.is_none(), "kept as sequentially");
+        // Later tries stop at the failing pass, as the sequential
+        // constructors did: only tone mapping's pipeline again.
+        for _ in 0..3 {
+            let before = jobs(&engine);
+            assert_eq!(fail(&mut engine), "engine tone mapping");
+            assert_eq!(jobs(&engine) - before, 1);
+            assert!(engine.renderer().bloomer.is_none());
+        }
+        // A target tone mapping can write: every pass is created, and then
+        // nothing more.
+        let before = jobs(&engine);
+        engine.render_to(&good).expect("render");
+        assert_eq!(jobs(&engine) - before, all);
+        let renderer = engine.renderer();
+        assert!(renderer.bloomer.is_some() && renderer.ssao.is_some());
+        assert!(!renderer.feature_passes_failed);
+        let before = jobs(&engine);
+        engine.render_to(&good).expect("render");
+        assert_eq!(jobs(&engine), before);
+        assert!(engine.take_errors().is_empty());
+    }
+
+    #[test]
+    fn jobs_give_the_same_results_in_order_on_any_number_of_threads() {
+        let Some(context) = context() else {
+            return;
+        };
+        let device = context.device();
+        let jobs = || -> Vec<FeatureJob> {
+            (0..3)
+                .flat_map(|_| {
+                    [
+                        pass("good pass", wgpu::TextureFormat::Rgba8Unorm),
+                        bad_task(device, "bad task a"),
+                        good_task("good task"),
+                        pass("bad pass b", wgpu::TextureFormat::R8Uint),
+                        bad_task(device, "bad task c"),
+                    ]
+                })
+                .collect()
+        };
+        let run = |threads| {
+            let worker_device = device.clone();
+            let ((), created) = workers::run_jobs(
+                &mut workers::WorkerPool::default(),
+                jobs(),
+                threads,
+                None,
+                move |job: &FeatureJob| job.create(&worker_device),
+                || (),
+            );
+            created.iter().map(outcome).collect::<Vec<_>>()
+        };
+        let one = run(1);
+        let four = run(4);
+        assert_eq!(one, four);
+        let pattern: Vec<bool> = one.iter().map(Result::is_ok).collect();
+        assert_eq!(
+            pattern,
+            [true, false, true, false, false].repeat(3),
+            "{one:?}"
+        );
+        for (result, name) in one.iter().zip(
+            [
+                "good pass",
+                "bad task a",
+                "good task",
+                "bad pass b",
+                "bad task c",
+            ]
+            .iter()
+            .cycle(),
+        ) {
+            match result {
+                Ok(label) => assert_eq!(label, name),
+                Err(text) => assert!(text.contains(name), "{text}"),
+            }
+        }
+        // Each error was caught on the thread that made it.
+        assert!(context.errors().take().is_empty());
+    }
+
+    /// Plans `make` into fresh jobs, replaces the jobs at the positions in
+    /// `failing` by rejected ones, creates the jobs on four threads and
+    /// finishes the plan.
+    fn finish_with<T>(
+        device: &wgpu::Device,
+        make: impl FnOnce(&mut FeatureJobs) -> T,
+        failing: Vec<(usize, FeatureJob)>,
+        finish: impl FnOnce(T, &mut FeatureResults) -> Result<(), ShaderError>,
+    ) -> Result<(), ShaderError> {
+        let mut jobs = FeatureJobs::default();
+        let plan = make(&mut jobs);
+        for (index, job) in failing {
+            jobs.jobs[index] = job;
+        }
+        let worker_device = device.clone();
+        let ((), created) = workers::run_jobs(
+            &mut workers::WorkerPool::default(),
+            jobs.jobs,
+            4,
+            None,
+            move |job: &FeatureJob| job.create(&worker_device),
+            || (),
+        );
+        let mut created = FeatureResults(created.into_iter().map(Some).collect());
+        finish(plan, &mut created)
+    }
+
+    #[test]
+    fn a_pass_reports_the_first_of_its_failed_pipelines() {
+        let Some(context) = context() else {
+            return;
+        };
+        let device = context.device();
+        let name = |result: Result<(), ShaderError>| match result {
+            Err(ShaderError::Device { name, .. }) => name,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let task = |index, label| (index, bad_task(device, label));
+        let pass = |index, label| (index, pass(label, wgpu::TextureFormat::R8Uint));
+        // Occlusion culling: 3 level builds, 2 half builds, 2 cull phases.
+        let occlusion = |failing| {
+            finish_with(
+                device,
+                |jobs| occlusion::Occlusion::plan(device, jobs),
+                failing,
+                |plan, created| plan.finish(device, created).map(drop),
+            )
+        };
+        assert!(occlusion(vec![]).is_ok());
+        assert_eq!(
+            name(occlusion(vec![task(6, "second"), task(2, "level")])),
+            "level"
+        );
+        assert_eq!(
+            name(occlusion(vec![task(6, "second"), task(4, "half")])),
+            "half"
+        );
+        assert_eq!(name(occlusion(vec![task(6, "second")])), "second");
+        // Light tiles: single-sampled, then multisampled.
+        let tiles = |failing| {
+            finish_with(
+                device,
+                |jobs| light_tiles::LightTiles::plan(device, jobs),
+                failing,
+                |plan, created| plan.finish(device, created).map(drop),
+            )
+        };
+        assert!(tiles(vec![]).is_ok());
+        assert_eq!(
+            name(tiles(vec![task(1, "multi"), task(0, "single")])),
+            "single"
+        );
+        // Ambient occlusion: two occlusion passes, then the blur.
+        let ssao = |failing| {
+            finish_with(
+                device,
+                |jobs| ssao::Ssao::plan(device, jobs),
+                failing,
+                |plan, created| plan.finish(device, created).map(drop),
+            )
+        };
+        assert!(ssao(vec![]).is_ok());
+        assert_eq!(name(ssao(vec![pass(2, "blur"), pass(1, "multi")])), "multi");
+        assert_eq!(name(ssao(vec![pass(2, "blur")])), "blur");
+        // Bloom: prefilter, downsample, upsample.
+        let bloom = |failing| {
+            finish_with(
+                device,
+                |jobs| bloom::Bloomer::plan(device, jobs),
+                failing,
+                |plan, created| plan.finish(device, created).map(drop),
+            )
+        };
+        assert!(bloom(vec![]).is_ok());
+        assert_eq!(name(bloom(vec![pass(2, "up"), pass(1, "down")])), "down");
+        // A job of the wrong kind is reported, not a panic.
+        assert_eq!(
+            name(ssao(vec![task(0, "a task")])),
+            "engine ambient occlusion"
+        );
+        assert!(context.errors().take().is_empty());
     }
 }

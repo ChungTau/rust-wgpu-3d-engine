@@ -32,11 +32,12 @@ Options (`tools/build/build-xcframework.sh --help` prints them):
 
 | Option | Effect |
 |---|---|
-| `--release` | Optimised build (default). |
-| `--debug` | Debug build. |
+| `--release` | Optimised build with the shipping profile (default): `dist-naga-z` of the root `Cargo.toml`, fat LTO and one codegen unit, naga optimised for size. It is set in one place, `default_profile` near the top of `tools/build/build-xcframework.sh`; `--help` prints it. |
+| `--profile NAME` | Optimised build with another Cargo profile: one of the `dist-*` profiles (they differ in opt-level; `--help` lists them), or `release` (no LTO, the archive of earlier versions; for comparisons, such as per-crate size attribution from a link map). |
+| `--debug` | Debug build (the `dev` profile). |
 | `--ios-only` | Skip the macOS slice. Without the macOS slice, `swift build` and `swift test` cannot run on the Mac. |
 | `--deployment-target X.Y` | Minimum iOS version of the Rust code (default 15.0, or `IPHONEOS_DEPLOYMENT_TARGET`). |
-| `--strip` | Strip debug symbols from the archives of a release build (`strip -S`). Opt-in: with Xcode 27.2 a stripped archive did not link into apps (duplicate symbols). The link matrix still decides; it cannot be skipped with `--strip`. |
+| `--strip` | Strip debug symbols from the archives of an optimised build (`strip -S`). Opt-in: with Xcode 27.2 a stripped archive of the non-LTO `release` profile did not link into apps (duplicate symbols); stripped LTO archives have passed. The link matrix still decides; it cannot be skipped with `--strip`. |
 | `--no-strip` | Keep debug symbols (the default; kept for compatibility). |
 | `--skip-link-check` | Do not run `tools/build/link-matrix.sh` on the result. For quick local iterations only; not with `--strip` or `--zip`. |
 | `--zip` | Also write `build/WGPU3DEngineFFI.xcframework.zip` and print its SwiftPM checksum. |
@@ -45,13 +46,13 @@ Environment: `CARGO_TARGET_DIR` (default `<repo>/target`) and `MACOSX_DEPLOYMENT
 
 The script checks that the tools and Rust targets exist and tells you what to install if not. It ends with `tools/build/link-matrix.sh`, which checks the final XCFramework the way an app consumes it: for every architecture of every slice, the slice's `w3d_engine.h` and module map must be identical to the repository's, the archive must export exactly the functions the header declares, and a minimal C, C++ and Swift client (`tools/build/fixtures/`) must link against it with default flags, without duplicate-symbol or deployment-target warnings. `tools/release/prepare-release.sh` runs it again on the unzipped release archive and `tools/release/verify-release.sh` on the downloaded asset. Slices of the result:
 
-| Slice | Contents | Size (release, not stripped) |
+| Slice | Contents | Size (`--release`, not stripped) |
 |---|---|---:|
-| `ios-arm64` | iOS devices | 37.0 MiB |
-| `ios-arm64_x86_64-simulator` | iOS simulator, arm64 and x86_64 | 72.5 MiB |
-| `macos-arm64` | macOS on Apple silicon, for `swift build` / `swift test` rather than for shipping Mac apps | 37.3 MiB |
+| `ios-arm64` | iOS devices | 12.8 MiB |
+| `ios-arm64_x86_64-simulator` | iOS simulator, arm64 and x86_64 | 24.8 MiB |
+| `macos-arm64` | macOS on Apple silicon, for `swift build` / `swift test` rather than for shipping Mac apps | 12.7 MiB |
 
-The archives are not stripped by default, so each slice is about 1.75 times the size of the stripped archives of earlier releases (the release zip is 42.1 MiB); the linker of an app drops what it does not use. These sizes were measured for this change with Xcode 27.2 and are not a guarantee for other toolchains.
+Optimised builds compile the static library alone (`cargo rustc --crate-type staticlib`) with fat LTO and one codegen unit, and fail if LTO did not take effect (with `engine-ffi`'s second crate type, `rlib`, Cargo would silently drop it). Without LTO (`--profile release`, as the archives of 0.1.x, which were 37.0, 72.5 and 37.3 MiB) the slices are about three times larger. The archives are not stripped by default; apps should link with dead-code stripping (`DEAD_CODE_STRIPPING = YES`, Xcode's default for Release) and strip their executable (the default for App Store archives). An arm64 iOS app that links every C function then carries about 4.07 MB of the engine (5.85 MB without LTO; 5.75 MB with 0.1.1), a minimal client about 2.95 MB. A four-slice LTO build takes about 1.5 to 2.5 minutes on an M5 Pro, up to twice the non-LTO build. These sizes were measured with Xcode 27.2 and `dist-naga-z`; they are not a guarantee for other toolchains or profiles. See [performance.md](performance.md#performance-work-december-2026) for the other profiles.
 
 The `x86_64` simulator slice is built; it has not been run (see [verification.md](verification.md)). Each XCFramework also carries `LICENSES/` (`LICENSE-MIT`, `LICENSE-APACHE` and `THIRD-PARTY-LICENSES.txt`).
 
@@ -315,7 +316,7 @@ try engine.destroy(torch)
 
 **Lights and background.** `setDirectionalLight(direction:color:intensity:)`, `setAmbientLight(color:intensity:)`, `setClearColor(_:)`. Colours are linear.
 
-**Render modes.** `EngineHost.renderMode` is `.continuous` (a frame per display refresh) or `.onDemand` (a frame only when the scene changed or `requestFrame()` was called; an idle scene submits nothing and the display link pauses). It is process-wide. Choose the initial one with `HostConfiguration(renderMode:)`.
+**Render modes.** `EngineHost.renderMode` is `.onDemand` (the default: a frame only when the scene changed or `requestFrame()` was called; an idle scene submits nothing and the display link pauses) or `.continuous` (a frame per display refresh). It is process-wide. Choose the initial one with `HostConfiguration(renderMode:)`; up to 0.1.x the default was `.continuous` (it changes in the next release, see the [changelog](../CHANGELOG.md)), so an app that needs a frame at every refresh without changing the scene (a time-driven shader, a native hook that animates) must now ask for `.continuous`. In continuous mode, changes made between two ticks are drawn together by the next tick's frame rather than each by a frame of its own; if the display link stops ticking, a change is drawn on its own at most 50 ms after the last tick (one and a half tick periods for steady ticks slower than 30 Hz).
 
 **Per-frame updates.** `EngineView.onFrame { frame in ... }` and `EngineUIView.onFrame` run on the main thread once per tick, before the engine is ticked, so changes made there are drawn in that tick's frame. `FrameInfo` has `index`, `timestamp`, `targetTimestamp`, `deltaTime` and `hostTime`. In on-demand mode the display link pauses while the scene is idle, so a callback that animates must change the scene (which resumes it) or call `requestFrame()`.
 

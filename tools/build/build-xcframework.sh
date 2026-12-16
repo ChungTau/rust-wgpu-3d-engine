@@ -16,22 +16,30 @@ usage() {
 Usage: tools/build/build-xcframework.sh [options]
 
 Options:
-  --release                 Optimised build (default).
-  --debug                   Debug build.
+  --release                 Optimised build with the shipping profile (default; currently
+                            `dist-naga-z`, see Profiles below).
+  --profile NAME            Optimised build with the Cargo profile NAME instead: one of the
+                            `dist-*` profiles of the root Cargo.toml, or `release` (no LTO,
+                            the profile tests and benchmarks use; for comparisons only).
+  --debug                   Debug build (the `dev` profile).
   --ios-only                Skip the macOS slice. Without it, `swift build` and `swift test`
                             cannot run on the Mac.
   --deployment-target X.Y   Minimum iOS version of the Rust code (default 15.0, or the value of
                             IPHONEOS_DEPLOYMENT_TARGET).
-  --strip                   Strip debug symbols from the archives of a release build
-                            (strip -S). Opt-in: with Xcode 27.2 a stripped archive no longer
-                            links into an app (duplicate symbols). The link matrix decides; it
-                            cannot be skipped with --strip.
+  --strip                   Strip debug symbols from the archives of an optimised build
+                            (strip -S). Opt-in: with Xcode 27.2 a stripped archive of the
+                            non-LTO `release` profile no longer links into an app (duplicate
+                            symbols); stripped `dist-*` archives have passed. The link matrix
+                            decides; it cannot be skipped with --strip.
   --no-strip                Keep debug symbols (the default; kept for compatibility).
   --skip-link-check         Do not run tools/build/link-matrix.sh on the result. For quick
                             local iterations only; not with --strip or --zip.
   --zip                     Also write build/WGPU3DEngineFFI.xcframework.zip and print its
                             SwiftPM checksum. The archive holds the one .xcframework
                             directory, with fixed file order, times and permissions.
+  --check-lto ARCHIVE       Only run the LTO check of `dist-*` builds (see Profiles) on
+                            ARCHIVE and exit: 0 if it passes, 1 if not. Builds nothing; for
+                            testing the check itself (a `--profile release` archive must fail).
   -h, --help                Show this help.
 
 Output:
@@ -46,32 +54,91 @@ Environment:
   CARGO_TARGET_DIR          Cargo's target directory (default: <repo>/target).
   MACOSX_DEPLOYMENT_TARGET  Minimum macOS version of the macOS slice (default 12.0).
   RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS
-                            Kept. Release builds add --remap-path-prefix options so that no
+                            Kept. Optimised builds add --remap-path-prefix options so that no
                             absolute path of this machine (the repository, the target
                             directory, Cargo's home) is embedded in the library.
+
+Profiles:
+  Optimised builds compile the static library alone (`cargo rustc --crate-type staticlib`):
+  with engine-ffi's second crate type (rlib) Cargo would silently drop the profile's LTO. A
+  `dist-*` build checks that LTO took effect and fails otherwise: `ar t` must list the archive,
+  no per-crate object of naga or wgpu may be left, and exactly one Rust object besides
+  compiler_builtins' must remain, engine_ffi's (fat LTO merges every crate into it). All `dist-*` profiles use fat LTO, one codegen unit and
+  panic = unwind; they differ in opt-level:
+    dist-o3       3 everywhere (speed; LTO only)
+    dist-s        "s" everywhere
+    dist-z        "z" everywhere (smallest)
+    dist-hybrid   "z" for the dependencies (naga, wgpu-core, ...), 3 for the engine crates
+                  and glam
+    dist-naga-z   3 everywhere except naga (shader translation) at "z"
+  The archives are not stripped: an app links them with -dead_strip (Xcode's default for
+  Release, DEAD_CODE_STRIPPING = YES) and strips its own executable.
 
 The macOS slice is arm64 only: it exists so that `swift build` / `swift test` work on Apple
 silicon Macs, not for shipping macOS apps.
 EOF
 }
 
-profile="release"
+# The profile --release selects, the shipping profile: dist-naga-z, the smallest dist-* profile
+# whose encode + submit CPU time stays within 5% of the `release` profile (no LTO). Measured on
+# an M5 Pro (docs/performance.md): worst row +3.6 to +4.8%, -30% app size against `release`.
+# dist-o3 is the alternative if a warm first frame matters more than 0.5 MB: same CPU time
+# (+4.1 to +4.4%), about 2 to 3 ms less on the warm first frame, about 0.5 MB larger.
+default_profile="dist-naga-z"
+profile="$default_profile"
 ios_only=0
 zip=0
 strip_symbols=0
 link_check=1
 ios_deployment="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
 macos_deployment="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
+check_lto_only=""
+
+# LTO check of a `dist-*` archive; fails closed. Without LTO the archive holds one object per
+# crate and codegen unit (`naga-<hash>.naga.<cgu>.rcgu.o`, ...); fat LTO merges them into one,
+# engine_ffi's. Prints the reason and returns 1 unless `ar t` lists the archive, no per-crate
+# object of the big dependencies is left, and exactly one Rust object besides compiler_builtins'
+# (kept apart by rustc) remains, engine_ffi's.
+check_lto() {
+    local archive="$1" members rust_objects count
+    if ! members="$(ar t "$archive")" || [[ -z "$members" ]]; then
+        echo "error: cannot list the members of $archive (ar t); the LTO check fails closed" >&2
+        return 1
+    fi
+    if grep -Eq "^(naga|wgpu_core|wgpu_hal|wgpu)-" <<<"$members"; then
+        echo "error: $archive was not built with LTO (it still holds per-crate objects of" \
+            "naga / wgpu); the profile must set lto and be built as a staticlib alone" >&2
+        return 1
+    fi
+    rust_objects="$(grep -E '\.rcgu\.o$' <<<"$members" | grep -Ev '^compiler_builtins-' || true)"
+    count="$(grep -c . <<<"$rust_objects" || true)"
+    if [[ "$count" -ne 1 ]] || ! grep -Eq '^engine_ffi-[0-9a-f]+\.engine_ffi\.' <<<"$rust_objects"; then
+        echo "error: $archive does not look like a fat-LTO build: expected one Rust object" \
+            "(engine_ffi's) besides compiler_builtins', found $count" >&2
+        return 1
+    fi
+}
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --release) profile="release" ;;
-        --debug) profile="debug" ;;
+        --release) profile="$default_profile" ;;
+        --debug) profile="dev" ;;
+        --profile)
+            [[ $# -ge 2 ]] || { echo "error: --profile needs a value" >&2; exit 2; }
+            profile="$2"
+            shift
+            ;;
+        --profile=*) profile="${1#*=}" ;;
         --ios-only) ios_only=1 ;;
         --zip) zip=1 ;;
         --strip) strip_symbols=1 ;;
         --no-strip) strip_symbols=0 ;;
         --skip-link-check) link_check=0 ;;
+        --check-lto)
+            [[ $# -ge 2 ]] || { echo "error: --check-lto needs an archive" >&2; exit 2; }
+            check_lto_only="$2"
+            shift
+            ;;
         --deployment-target)
             [[ $# -ge 2 ]] || { echo "error: --deployment-target needs a value" >&2; exit 2; }
             ios_deployment="$2"
@@ -84,12 +151,32 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
+if [[ -n "$check_lto_only" ]]; then
+    check_lto "$check_lto_only" || exit 1
+    echo "LTO check passed: $check_lto_only"
+    exit 0
+fi
+
 if ! [[ "$ios_deployment" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
     echo "error: invalid deployment target: $ios_deployment" >&2
     exit 2
 fi
-if [[ $strip_symbols -eq 1 && "$profile" != "release" ]]; then
-    echo "error: --strip applies to release builds only" >&2
+if [[ "$profile" == "debug" ]]; then
+    profile="dev"
+fi
+if ! [[ "$profile" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo "error: invalid profile name: $profile" >&2
+    exit 2
+fi
+if [[ "$profile" == "test" || "$profile" == "bench" ]]; then
+    echo "error: --profile $profile is not a profile to ship" >&2
+    exit 2
+fi
+# Every profile but `dev` is an optimised build.
+optimised=1
+[[ "$profile" == "dev" ]] && optimised=0
+if [[ $strip_symbols -eq 1 && $optimised -eq 0 ]]; then
+    echo "error: --strip applies to optimised builds only" >&2
     exit 2
 fi
 if [[ $link_check -eq 0 && ($strip_symbols -eq 1 || $zip -eq 1) ]]; then
@@ -150,11 +237,10 @@ fi
 # ---------------------------------------------------------------------------------------------
 # Build
 
-cargo_profile_args=()
-profile_dir="debug"
-if [[ "$profile" == "release" ]]; then
-    cargo_profile_args=(--release)
-    profile_dir="release"
+# Cargo's output directory of the profile.
+profile_dir="$profile"
+[[ "$profile" == "dev" ]] && profile_dir="debug"
+if [[ $optimised -eq 1 ]]; then
 
     # Panic locations and similar strings carry the absolute paths of the sources: those of
     # the dependencies point into Cargo's home, which names the user. Remap them, appending to
@@ -177,20 +263,33 @@ if [[ "$profile" == "release" ]]; then
     export CARGO_ENCODED_RUSTFLAGS
 fi
 
-echo "==> Building engine-ffi ($profile; iOS $ios_deployment; macOS $macos_deployment)"
+# Optimised builds: the static library alone. engine-ffi's crate types are staticlib and rlib
+# (the rlib is for its tests and Rust users); with both, Cargo passes no `-C lto`, so the
+# profile's LTO would silently not happen. `cargo rustc --crate-type` overrides the crate types
+# of this one build (Rust 1.64+) without changing the manifest. Debug builds stay as they were.
+if [[ $optimised -eq 1 ]]; then
+    cargo_build=(cargo rustc -p engine-ffi --lib --locked --profile "$profile" --crate-type staticlib)
+else
+    cargo_build=(cargo build -p engine-ffi --locked)
+fi
+
+echo "==> Building engine-ffi (profile $profile; iOS $ios_deployment; macOS $macos_deployment)"
 for target in "${targets[@]}"; do
     echo "--> $target"
     if [[ "$target" == "$macos" ]]; then
-        MACOSX_DEPLOYMENT_TARGET="$macos_deployment" \
-            cargo build -p engine-ffi --locked --target "$target" ${cargo_profile_args[@]+"${cargo_profile_args[@]}"}
+        MACOSX_DEPLOYMENT_TARGET="$macos_deployment" "${cargo_build[@]}" --target "$target"
     else
-        IPHONEOS_DEPLOYMENT_TARGET="$ios_deployment" \
-            cargo build -p engine-ffi --locked --target "$target" ${cargo_profile_args[@]+"${cargo_profile_args[@]}"}
+        IPHONEOS_DEPLOYMENT_TARGET="$ios_deployment" "${cargo_build[@]}" --target "$target"
     fi
     built="$target_dir/$target/$profile_dir/libengine_ffi.a"
     if [[ ! -f "$built" ]]; then
         echo "error: cargo did not produce $built" >&2
         exit 1
+    fi
+    # LTO guard (see check_lto): LTO can be silently skipped, for example when the library is
+    # built together with its rlib again.
+    if [[ "$profile" == dist* ]]; then
+        check_lto "$built" || exit 1
     fi
     # Not `nm | grep -q`: with pipefail, grep's early exit would fail the pipeline.
     exported="$(nm -gU "$built" 2>/dev/null || true)"
@@ -240,7 +339,7 @@ human() {
     awk -v b="$1" 'BEGIN { split("B KiB MiB GiB", u); i = 1; while (b >= 1024 && i < 4) { b /= 1024; i++ } printf "%.1f %s", b, u[i] }'
 }
 
-if [[ "$profile" == "release" && $strip_symbols -eq 1 ]]; then
+if [[ $optimised -eq 1 && $strip_symbols -eq 1 ]]; then
     echo "==> Stripping debug symbols (--strip; copies only; cargo's outputs are untouched)"
     for lib in "${staged[@]}"; do
         before="$(size_of "$lib")"
@@ -250,10 +349,10 @@ if [[ "$profile" == "release" && $strip_symbols -eq 1 ]]; then
     done
 fi
 
-# Release archives keep their debug information, so it must not name this machine: the
+# Optimised archives keep their symbols, so they must not name this machine: the
 # --remap-path-prefix options above replace these prefixes. (The Rust toolchain's own
 # prebuilt objects carry paths of the machines that built it; those are not checked.)
-if [[ "$profile" == "release" ]]; then
+if [[ $optimised -eq 1 ]]; then
     local_prefixes=("$root" "$target_dir" "$cargo_home")
     if [[ -n "${HOME:-}" && "$HOME" != "/" ]]; then
         local_prefixes+=("$HOME")

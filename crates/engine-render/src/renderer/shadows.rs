@@ -16,6 +16,7 @@ use engine_core::{Aabb, Camera, Frustum, Projection};
 
 use super::mirrors::Mirrors;
 use super::shared::create_buffer;
+use crate::draw_list::{self, sort_stable_by_key, SortScratch};
 use crate::material::{CullMode, FrontFace, RenderState};
 use crate::pipeline::{self, MeshLayoutKey};
 use crate::scene::{MeshUsage, Scene, ShadowSettings};
@@ -224,15 +225,131 @@ fn light_view(direction: Vec3) -> Mat4 {
     )
 }
 
-/// One shadow draw: a node's instances in one layer of a shadow map (a
-/// cascade of the directional light's, or a face of a local light's).
-#[derive(Clone, Copy, Debug)]
+/// One shadow caster: a node whose instances are drawn into the layers of
+/// `mask` of a shadow map (cascades of the directional light's, or faces of
+/// the local lights'). Its instance records are written once, whatever the
+/// number of layers; each layer's [`ShadowRun`]s point into them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ShadowDraw {
-    pub cascade: u32,
+    /// Bit `i` set: the node is drawn into layer `i`.
+    pub mask: u32,
     pub pipeline: u32,
     pub mesh: u32,
     pub node: u32,
     pub instances: u32,
+}
+
+/// One shadow draw call: `instance_count` records from `first_instance`
+/// (counted from the start of the map's casters' records) drawn into
+/// `layer` with one pipeline and mesh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ShadowRun {
+    pub layer: u32,
+    pub pipeline: u32,
+    pub mesh: u32,
+    pub first_instance: u32,
+    pub instance_count: u32,
+}
+
+/// The position of `mask` in the binary reflected Gray code sequence (the
+/// inverse of `n ^ (n >> 1)`). Neighbouring masks in that order differ in
+/// one layer, so fewer of a layer's runs are cut by casters that do not
+/// draw into it than in numeric order. Nested masks keep their nesting:
+/// each layer's masks stay together.
+fn gray_rank(mask: u32) -> u32 {
+    let mut rank = mask;
+    let mut shift = 1;
+    while shift < u32::BITS {
+        rank ^= rank >> shift;
+        shift <<= 1;
+    }
+    rank
+}
+
+/// Layers a caster's mask can name.
+const MAX_MASK_LAYERS: usize = u32::BITS as usize;
+
+/// Orders `casters` (each node once) and fills `runs` with the draw calls
+/// of every layer, sorted by layer, pipeline, mesh and first instance.
+///
+/// Casters (given in node order) are sorted stably by pipeline, mesh and
+/// mask (in Gray code order, see [`gray_rank`]), so by node last, and
+/// their records follow one another in that order; a layer's run grows while the next caster that draws into the
+/// layer has the same pipeline and mesh and its records follow on. A layer
+/// thus gets at most one run per mask of its casters for each pipeline and
+/// mesh, and one in all when its casters' masks are nested (as cascades'
+/// usually are: a far cascade holds the casters of the nearer ones).
+///
+/// `reference` lays the records out as one per caster and layer instead,
+/// sorted by layer, pipeline, mesh and node: every caster is split into
+/// one caster per layer. Each layer draws the same instances either way, so
+/// the depth-only passes write the same map.
+pub(super) fn plan_runs(
+    casters: &mut Vec<ShadowDraw>,
+    runs: &mut Vec<ShadowRun>,
+    scratch: &mut SortScratch<ShadowDraw>,
+    reference: bool,
+) {
+    runs.clear();
+    if reference {
+        let count = casters.len();
+        for i in 0..count {
+            let caster = casters[i];
+            let mut rest = caster.mask & caster.mask.wrapping_sub(1);
+            casters[i].mask = caster.mask & !rest;
+            while rest != 0 {
+                let bit = rest & rest.wrapping_neg();
+                rest &= !bit;
+                casters.push(ShadowDraw {
+                    mask: bit,
+                    ..caster
+                });
+            }
+        }
+        casters.sort_unstable_by_key(|c| (c.mask.trailing_zeros(), c.pipeline, c.mesh, c.node));
+    } else {
+        sort_stable_by_key(
+            casters,
+            |c| {
+                (u128::from(c.pipeline) << 64)
+                    | (u128::from(c.mesh) << 32)
+                    | u128::from(gray_rank(c.mask))
+            },
+            scratch,
+        );
+    }
+    // The run of each layer the next caster may extend.
+    let mut open = [usize::MAX; MAX_MASK_LAYERS];
+    let mut first = 0u32;
+    for caster in casters.iter() {
+        let mut bits = caster.mask;
+        while bits != 0 {
+            let layer = bits.trailing_zeros();
+            bits &= bits - 1;
+            let slot = &mut open[layer as usize];
+            match runs.get_mut(*slot) {
+                Some(run)
+                    if run.pipeline == caster.pipeline
+                        && run.mesh == caster.mesh
+                        && run.first_instance + run.instance_count == first =>
+                {
+                    run.instance_count += caster.instances;
+                }
+                _ => {
+                    *slot = runs.len();
+                    runs.push(ShadowRun {
+                        layer,
+                        pipeline: caster.pipeline,
+                        mesh: caster.mesh,
+                        first_instance: first,
+                        instance_count: caster.instances,
+                    });
+                }
+            }
+        }
+        first += caster.instances;
+    }
+    runs.sort_unstable_by_key(|r| (r.layer, r.pipeline, r.mesh, r.first_instance));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -256,6 +373,10 @@ pub(super) struct ShadowMap {
     pub(super) view: wgpu::TextureView,
     /// Unique per map, for the `@group(3)` bind group cache.
     pub(super) id: u64,
+    /// The frame's draw calls ([`plan_runs`]), sorted by layer.
+    runs: Vec<ShadowRun>,
+    /// The casters' sort scratch.
+    sort: SortScratch<ShadowDraw>,
 }
 
 struct ShadowLayer {
@@ -347,7 +468,15 @@ impl ShadowMap {
             pipelines: Vec::new(),
             view,
             id,
+            runs: Vec::new(),
+            sort: SortScratch::new(),
         }
+    }
+
+    /// The capacities of its per-frame buffers (draw calls, sort
+    /// scratch), to tell whether any grew.
+    pub(super) fn scratch_capacities(&self) -> (usize, [usize; 5]) {
+        (self.runs.capacity(), self.sort.capacities())
     }
 
     /// Whether the map has this size and number of layers.
@@ -425,24 +554,22 @@ impl ShadowMap {
     }
 
     /// Records one shadow pass per layer in use (one per matrix of
-    /// `view_proj`): clears the layer and draws its `draws` (sorted by layer,
-    /// pipeline and mesh), whose instances follow one another from the start
-    /// of `instance_bytes` in `instances`. Returns the number of draw calls.
-    #[allow(clippy::too_many_arguments)]
+    /// `view_proj`): clears the layer and draws its runs of the frame
+    /// ([`collect_casters`]), whose instances are counted from the start of
+    /// `instance_bytes` in `instances`. Returns the number of draw calls.
     pub(super) fn encode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         uploads: &mut UploadQueue,
         view_proj: &[Mat4],
-        draws: &[ShadowDraw],
         mirrors: &Mirrors,
         instances: &wgpu::Buffer,
         instance_bytes: std::ops::Range<u64>,
     ) -> Result<u32, crate::error::RenderError> {
+        let runs = &self.runs;
         let mut calls = 0;
-        let mut first = 0u32;
         let mut i = 0;
-        for (cascade, (layer, matrix)) in self.layers.iter().zip(view_proj).enumerate() {
+        for (index, (layer, matrix)) in self.layers.iter().zip(view_proj).enumerate() {
             uploads.stage_buffer(
                 &layer.uniform,
                 0,
@@ -463,35 +590,32 @@ impl ShadowMap {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let cascade = cascade as u32;
-            if draws.get(i).is_none_or(|d| d.cascade != cascade) {
+            let index = index as u32;
+            if runs.get(i).is_none_or(|r| r.layer != index) {
                 continue;
             }
             pass.set_bind_group(0, Some(&layer.group), &[]);
             pass.set_vertex_buffer(1, instances.slice(instance_bytes.clone()));
-            while i < draws.len() && draws[i].cascade == cascade {
-                let (pipeline, mesh) = (draws[i].pipeline, draws[i].mesh);
-                let mut count = 0;
-                while i < draws.len()
-                    && draws[i].cascade == cascade
-                    && draws[i].pipeline == pipeline
-                    && draws[i].mesh == mesh
-                {
-                    count += draws[i].instances;
-                    i += 1;
-                }
-                let range = first..first + count;
-                first += count;
+            // The pipeline and mesh bound last in this pass.
+            let mut bound = None;
+            while let Some(run) = runs.get(i).filter(|r| r.layer == index) {
+                i += 1;
                 let (Some(p), Some(Some(m))) = (
-                    self.pipelines.get(pipeline as usize),
-                    mirrors.meshes.get(mesh as usize),
+                    self.pipelines.get(run.pipeline as usize),
+                    mirrors.meshes.get(run.mesh as usize),
                 ) else {
                     continue;
                 };
-                pass.set_pipeline(p);
-                pass.set_vertex_buffer(0, m.vertex.slice(..));
-                if let Some((buffer, format)) = &m.index {
-                    pass.set_index_buffer(buffer.slice(..), *format);
+                if bound != Some((run.pipeline, run.mesh)) {
+                    pass.set_pipeline(p);
+                    pass.set_vertex_buffer(0, m.vertex.slice(..));
+                    if let Some((buffer, format)) = &m.index {
+                        pass.set_index_buffer(buffer.slice(..), *format);
+                    }
+                    bound = Some((run.pipeline, run.mesh));
+                }
+                let range = run.first_instance..run.first_instance + run.instance_count;
+                if m.index.is_some() {
                     pass.draw_indexed(0..m.element_count, 0, range);
                 } else {
                     pass.draw(0..m.element_count, range);
@@ -703,11 +827,13 @@ pub(super) fn node_bounds(
         .then(|| entry.info.bounds.transformed(&node.transform))
 }
 
-/// Appends a draw for every node that casts into each of `frusta` (layer i
-/// for frustum i) to `draws` and returns the number of distinct casters:
-/// visible nodes with `cast_shadows`, a built-in, unblended material and a
-/// triangle mesh, whose bounds (when known) reach the layer. Nodes cast
-/// with the level of detail the main view draws them with (`lods`).
+/// Appends a caster to `draws` for every node that casts into any of
+/// `frusta` (layer i for frustum i, at most 32), with the layers it casts
+/// into as its mask, plans the map's runs ([`plan_runs`]) and returns the
+/// number of casters: visible nodes with `cast_shadows`, a built-in,
+/// unblended material and a triangle mesh, whose bounds (when known) reach
+/// the layer. Nodes cast with the level of detail the main view draws them
+/// with (`lods`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_casters(
     device: &wgpu::Device,
@@ -720,6 +846,7 @@ pub(super) fn collect_casters(
     draws: &mut Vec<ShadowDraw>,
 ) -> u32 {
     let mut casters = 0;
+    let frusta = &frusta[..frusta.len().min(MAX_MASK_LAYERS)];
     for (index, _generation, node) in scene.nodes.iter() {
         let instances = node.instance_count() as u32;
         if !node.visible || !node.cast_shadows || instances == 0 {
@@ -764,30 +891,32 @@ pub(super) fn collect_casters(
             continue;
         };
         let bounds = node_bounds(scene, node, mesh_handle);
-        let mut cast = false;
+        let mut mask = 0u32;
         for (layer, frustum) in frusta.iter().enumerate() {
             if may_cast(frustum, bounds.as_ref()) {
-                cast = true;
-                draws.push(ShadowDraw {
-                    cascade: layer as u32,
-                    pipeline,
-                    mesh: mesh_handle.index(),
-                    node: index,
-                    instances,
-                });
+                mask |= 1 << layer;
             }
         }
-        casters += u32::from(cast);
+        if mask != 0 {
+            casters += 1;
+            draws.push(ShadowDraw {
+                mask,
+                pipeline,
+                mesh: mesh_handle.index(),
+                node: index,
+                instances,
+            });
+        }
     }
-    draws.sort_by_key(|d| (d.cascade, d.pipeline, d.mesh));
+    plan_runs(draws, &mut map.runs, &mut map.sort, draw_list::reference());
     casters
 }
 
 impl super::Renderer {
     /// Prepares the frame's shadow map: fits the cascades, (re)creates the
-    /// map at the requested size and number of layers and collects each
-    /// cascade's casters into `shadow_draws`, sorted by cascade, pipeline and
-    /// mesh. `None` (and no shadows) when
+    /// map at the requested size and number of layers, collects the casters
+    /// into `shadow_draws` (each node once, with the cascades it casts
+    /// into) and plans the map's draw calls. `None` (and no shadows) when
     /// [`RenderSettings::shadow_map_size`](crate::RenderSettings) is 0 or
     /// the view cannot be fitted.
     pub(super) fn prepare_shadows(
@@ -890,6 +1019,197 @@ mod tests {
             .view_matrix()
             .inverse()
             .transform_point3(Vec3::new(sx * h * aspect, sy * h, -z))
+    }
+
+    /// What each layer draws: `(layer, pipeline, mesh, node, instance)`,
+    /// sorted, from the records the stream writes for `casters` (in order,
+    /// each caster's instances) and the runs pointing into them.
+    fn drawn(casters: &[ShadowDraw], runs: &[ShadowRun]) -> Vec<(u32, u32, u32, u32, u32)> {
+        let records: Vec<(u32, u32, u32, u32)> = casters
+            .iter()
+            .flat_map(|c| (0..c.instances).map(move |i| (c.pipeline, c.mesh, c.node, i)))
+            .collect();
+        let mut out = Vec::new();
+        for run in runs {
+            let range =
+                run.first_instance as usize..(run.first_instance + run.instance_count) as usize;
+            for &(pipeline, mesh, node, i) in &records[range] {
+                assert_eq!((pipeline, mesh), (run.pipeline, run.mesh), "{run:?}");
+                out.push((run.layer, pipeline, mesh, node, i));
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Casters of `n` nodes over `layers` layers with few pipelines and
+    /// meshes; masks are intervals of layers (like cascades) or any set.
+    fn random_casters(seed: &mut u64, n: u32, layers: u32) -> Vec<ShadowDraw> {
+        let mut next = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        (0..n)
+            .map(|node| {
+                let r = next();
+                let mask = if r % 3 == 0 {
+                    (next() as u32) & ((1u64 << layers) - 1) as u32
+                } else {
+                    let a = (next() % u64::from(layers)) as u32;
+                    let b = a + (next() % u64::from(layers - a)) as u32;
+                    ((1u64 << (b + 1)) - (1u64 << a)) as u32
+                };
+                ShadowDraw {
+                    mask: mask.max(1),
+                    pipeline: (next() % 2) as u32,
+                    mesh: (next() % 3) as u32,
+                    node: node * 2 + 1,
+                    instances: 1 + (next() % 3) as u32,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_caster_is_written_once_and_each_layer_draws_the_same_instances() {
+        let mut seed = 0x1234_5678_9ABC_DEF1;
+        for round in 0..200 {
+            let layers = [1, 3, 4, 6, 16, 32][round % 6];
+            let casters = random_casters(&mut seed, (round as u32 * 7) % 120, layers);
+            let (mut deduplicated, mut reference) = (casters.clone(), casters.clone());
+            let (mut runs, mut reference_runs) = (Vec::new(), Vec::new());
+            plan_runs(&mut deduplicated, &mut runs, &mut SortScratch::new(), false);
+            plan_runs(
+                &mut reference,
+                &mut reference_runs,
+                &mut SortScratch::new(),
+                true,
+            );
+            let instances = |c: &[ShadowDraw]| c.iter().map(|c| c.instances).sum::<u32>();
+            // One record per caster instance; per caster, layer and
+            // instance in the reference layout.
+            assert_eq!(instances(&deduplicated), instances(&casters));
+            let per_layer: u32 = casters
+                .iter()
+                .map(|c| c.instances * c.mask.count_ones())
+                .sum();
+            assert_eq!(instances(&reference), per_layer);
+            // Every layer draws the same instances with the same pipeline
+            // and mesh.
+            let expected: Vec<_> = {
+                let mut v: Vec<_> = casters
+                    .iter()
+                    .flat_map(|c| {
+                        (0..32)
+                            .filter(move |l| c.mask & (1 << l) != 0)
+                            .flat_map(move |l| {
+                                (0..c.instances).map(move |i| (l, c.pipeline, c.mesh, c.node, i))
+                            })
+                    })
+                    .collect();
+                v.sort_unstable();
+                v
+            };
+            assert_eq!(drawn(&deduplicated, &runs), expected, "round {round}");
+            assert_eq!(
+                drawn(&reference, &reference_runs),
+                expected,
+                "round {round}"
+            );
+            // Runs are sorted by layer, pipeline and mesh; the reference
+            // has one per (layer, pipeline, mesh), the deduplicated layout
+            // at most one per mask of that group.
+            for r in [&runs, &reference_runs] {
+                assert!(r.windows(2).all(|w| (
+                    w[0].layer,
+                    w[0].pipeline,
+                    w[0].mesh,
+                    w[0].first_instance
+                ) < (
+                    w[1].layer,
+                    w[1].pipeline,
+                    w[1].mesh,
+                    w[1].first_instance
+                )));
+            }
+            let mut groups: Vec<_> = reference_runs
+                .iter()
+                .map(|r| (r.layer, r.pipeline, r.mesh))
+                .collect();
+            let count = groups.len();
+            groups.dedup();
+            assert_eq!(groups.len(), count, "one reference run per group");
+            for (layer, pipeline, mesh) in groups {
+                let mut masks: Vec<u32> = casters
+                    .iter()
+                    .filter(|c| c.pipeline == pipeline && c.mesh == mesh)
+                    .filter(|c| c.mask & (1 << layer) != 0)
+                    .map(|c| c.mask)
+                    .collect();
+                masks.sort_unstable();
+                masks.dedup();
+                let runs_of = runs
+                    .iter()
+                    .filter(|r| (r.layer, r.pipeline, r.mesh) == (layer, pipeline, mesh))
+                    .count();
+                assert!(
+                    runs_of >= 1 && runs_of <= masks.len(),
+                    "{runs_of} > {masks:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gray_rank_inverts_the_gray_code() {
+        for n in (0..5000u32).chain([u32::MAX, u32::MAX - 7, 1 << 31]) {
+            assert_eq!(gray_rank(n ^ (n >> 1)), n);
+        }
+        // Nested (suffix) masks of three cascades stay together per layer.
+        let mut masks = [0b100, 0b110, 0b111];
+        masks.sort_unstable_by_key(|m| gray_rank(*m));
+        for layer in 0..3 {
+            let with: Vec<usize> = (0..3).filter(|&i| masks[i] & (1 << layer) != 0).collect();
+            assert!(with.windows(2).all(|w| w[1] == w[0] + 1), "{masks:?}");
+        }
+    }
+
+    #[test]
+    fn casters_in_every_layer_draw_one_run_per_layer() {
+        let casters: Vec<ShadowDraw> = (0..10)
+            .map(|node| ShadowDraw {
+                mask: 0b111,
+                pipeline: 0,
+                mesh: node % 2,
+                node,
+                instances: 2,
+            })
+            .collect();
+        let mut deduplicated = casters.clone();
+        let mut runs = Vec::new();
+        plan_runs(&mut deduplicated, &mut runs, &mut SortScratch::new(), false);
+        let shape: Vec<_> = runs
+            .iter()
+            .map(|r| (r.layer, r.mesh, r.first_instance, r.instance_count))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (0, 0, 0, 10),
+                (0, 1, 10, 10),
+                (1, 0, 0, 10),
+                (1, 1, 10, 10),
+                (2, 0, 0, 10),
+                (2, 1, 10, 10)
+            ]
+        );
+        // Planning again (the next frame) gives the same result.
+        let mut again = casters;
+        let mut runs_again = vec![runs[0]; 3];
+        plan_runs(&mut again, &mut runs_again, &mut SortScratch::new(), false);
+        assert_eq!((again, runs_again), (deduplicated, runs));
     }
 
     #[test]
