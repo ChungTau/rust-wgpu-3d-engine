@@ -75,6 +75,7 @@ mod native;
 mod read;
 mod registry;
 mod scene;
+mod source_fingerprint;
 mod types;
 
 pub use camera::*;

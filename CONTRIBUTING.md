@@ -29,6 +29,7 @@ Notes:
 - If you change a snippet in the documentation, make sure it still compiles against the current API.
 - The `GPU tests (Metal)` CI job is required: it sets `W3D_REQUIRE_GPU=1`, so a missing Metal device fails it. Only if the hosted runner image has no Metal device, set the repository variable `W3D_GPU_OPTIONAL` to `true`; GPU failures (there and in the Swift tests of the XCFramework job) are then reported without blocking.
 - Changes to the C ABI, the build scripts or the Swift package: build the XCFramework with `tools/build/build-xcframework.sh`, which ends with `tools/build/link-matrix.sh` (every slice must link into a minimal C, C++ and Swift client with default flags, carry the repository's header and export exactly its functions), then run `swift test`. The archives are not stripped by default; `--strip` opts in and must still pass the matrix. `--skip-link-check` is for quick local iterations only (not with `--strip` or `--zip`); CI and `tools/release/prepare-release.sh` always run the matrix. The engine-ffi crate must also pass without its default features (`cargo test -p engine-ffi --no-default-features --lib --test header_conformance --test painter_cleanup`), as CI checks.
+- Use one Cargo target directory per checkout; the build script cleans the engine's crates when it finds another checkout's output.
 
 ## Code and documentation style
 

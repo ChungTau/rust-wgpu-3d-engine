@@ -27,6 +27,7 @@ use std::thread::Thread;
 use crate::barrier::{
     may_open, Diagnostics, Halt, OpenConditions, Refusal, SurfaceRetries, View, SURFACE_RETRIES,
 };
+use crate::frame_times::{pack, unpack, FrameTimes};
 use crate::gate::{AppPhase, CloseReason, Gate, Phase, Settle, DEFAULT_SETTLE_NS};
 use crate::painter::{PainterId, RenderMode};
 use crate::time::{AtomicNanos, Nanos, MILLISECOND};
@@ -196,6 +197,10 @@ pub struct Status {
     /// retries once a second. Cleared when a drawable is acquired, the size changes or a new
     /// epoch opens.
     pub drawable_unavailable: bool,
+    /// Median and 95th percentile of the CPU time and the GPU time of the last
+    /// [`FrameTimes::SAMPLES`] presented frames, in the process; 0 before the first. The render
+    /// thread publishes them every few frames.
+    pub frame_times: FrameTimes,
 }
 
 /// What one tick did.
@@ -254,6 +259,11 @@ pub(crate) struct Mailbox {
     surface_presented: AtomicU64,
     last_present: AtomicNanos,
     drawable_unavailable: AtomicBool,
+    /// Frame CPU times, median and 95th percentile, packed into one word
+    /// ([`pack`](crate::frame_times::pack)) so that a reader sees a consistent pair.
+    frame_cpu: AtomicU64,
+    /// Frame GPU times, likewise.
+    frame_gpu: AtomicU64,
     diagnostics: Mutex<Option<Diagnostics>>,
 }
 
@@ -290,6 +300,8 @@ impl Mailbox {
             surface_presented: AtomicU64::new(0),
             last_present: AtomicNanos::new(),
             drawable_unavailable: AtomicBool::new(false),
+            frame_cpu: AtomicU64::new(0),
+            frame_gpu: AtomicU64::new(0),
             diagnostics: Mutex::new(None),
         }
     }
@@ -481,6 +493,27 @@ impl Mailbox {
 
     pub(crate) fn presented(&self) -> u64 {
         self.presented.load(Ordering::Acquire)
+    }
+
+    /// Render thread: the frame-time statistics. Each pair is one store; the two pairs are not
+    /// published together, and need not be.
+    pub(crate) fn publish_frame_times(&self, times: FrameTimes) {
+        let cpu = pack((times.cpu_p50_us, times.cpu_p95_us));
+        let gpu = pack((times.gpu_p50_us, times.gpu_p95_us));
+        self.frame_cpu.store(cpu, Ordering::Relaxed);
+        self.frame_gpu.store(gpu, Ordering::Relaxed);
+    }
+
+    /// The last published frame-time statistics.
+    pub(crate) fn frame_times(&self) -> FrameTimes {
+        let (cpu_p50_us, cpu_p95_us) = unpack(self.frame_cpu.load(Ordering::Relaxed));
+        let (gpu_p50_us, gpu_p95_us) = unpack(self.frame_gpu.load(Ordering::Relaxed));
+        FrameTimes {
+            cpu_p50_us,
+            cpu_p95_us,
+            gpu_p50_us,
+            gpu_p95_us,
+        }
     }
 
     /// The current generation's presents. Read after [`Mailbox::presented`], whose acquire
@@ -841,6 +874,7 @@ impl<R: Layer> Ui<R> {
             live: self.entry.is_some() || self.mail.closed_out() != self.mail.gate.word().epoch(),
             admitted: self.mail.gate.word().is_open(),
             drawable_unavailable: self.mail.drawable_unavailable(),
+            frame_times: self.mail.frame_times(),
         }
     }
 

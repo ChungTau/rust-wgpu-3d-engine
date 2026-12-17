@@ -179,6 +179,7 @@ final class DemoModel: ObservableObject {
 
     private func logPeriodic() {
         guard UIApplication.shared.applicationState == .active else { return }
-        log?.periodic(stats: engine?.stats ?? .zero)
+        log?.periodic(stats: engine?.stats ?? .zero,
+                      renderStats: engine?.renderStats ?? .zero)
     }
 }

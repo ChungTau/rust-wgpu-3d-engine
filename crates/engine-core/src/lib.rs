@@ -65,6 +65,7 @@ pub mod mesh;
 pub mod orbit;
 pub mod primitives;
 pub mod ray;
+mod source_fingerprint;
 pub mod transform;
 
 /// Re-exports of the [`glam`] math types used throughout the engine.

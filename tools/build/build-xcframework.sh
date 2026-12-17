@@ -52,14 +52,33 @@ Output:
   build/WGPU3DEngineFFI.stamp                 key=value lines: the fingerprint of the sources
                                               it was built from (tools/build/
                                               source-fingerprint.sh), the profile, the commit
-                                              and whether it is iOS only. Written last, when
+                                              whether it is iOS only, and markers=1 (every
+                                              slice carries the fingerprint). Written last, when
                                               the build has succeeded;
                                               tools/build/check-xcframework.sh compares it with
                                               the sources. Not part of the XCFramework or its
                                               archive.
 
+Source fingerprint in the library:
+  The script exports W3D_SOURCE_FINGERPRINT (the fingerprint above) to Cargo. Each workspace
+  crate (engine-core, engine-render, engine-ios, engine-ffi) embeds it as the private marker
+  `w3d-source-fingerprint:<crate>=<fingerprint>;` (crates/*/src/source_fingerprint.rs; not a
+  C symbol, no function), and Cargo rebuilds the four crates when it changes. The script checks
+  each target's library and every architecture of the finished XCFramework. A target that
+  fails its fingerprint check is cleaned (the four crates and vendor/wgpu-hal) and rebuilt
+  once; a second failure is an error.
+
+  Each target and profile directory records the checkout that last verified its library in
+  <target dir>/<target>/<profile dir>/.w3d-xcframework-owner (dev uses debug). When the
+  directory exists and has a different or missing owner, the script prints a notice and
+  cleans the five crates for that target and profile. Cargo checks those path crates by
+  modification time, so another checkout's output can look up to date. Shared target directories
+  support serial builds only. Use one target directory per checkout to avoid the rebuild.
+
 Environment:
-  CARGO_TARGET_DIR          Cargo's target directory (default: <repo>/target).
+  CARGO_TARGET_DIR          Cargo's target directory (default: <repo>/target). Shared with
+                            another checkout, it costs a rebuild of the engine's crates (see
+                            Source fingerprint in the library).
   MACOSX_DEPLOYMENT_TARGET  Minimum macOS version of the macOS slice (default 12.0).
   RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS
                             Kept. Optimised builds add --remap-path-prefix options so that no
@@ -218,7 +237,7 @@ fi
 # Tools
 
 missing_tools=()
-required_tools=(cargo rustup xcodebuild xcrun lipo strip python3)
+required_tools=(cargo rustup xcodebuild xcrun lipo strip python3 grep sort)
 if [[ $zip -eq 1 ]]; then
     required_tools+=(zip swift)
 fi
@@ -252,6 +271,11 @@ fi
 rm -f "$stamp"
 fingerprint="$("$root/tools/build/source-fingerprint.sh")"
 commit="$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)"
+verify="$root/tools/build/verify-slice-fingerprint.sh"
+# Each workspace crate embeds this value (crates/*/src/source_fingerprint.rs). Cargo records the
+# variable in the crates' dep-info, so a new fingerprint rebuilds them even when the modification
+# times say they are up to date (another checkout's output in a shared target directory).
+export W3D_SOURCE_FINGERPRINT="$fingerprint"
 
 # Cargo's output directory of the profile.
 profile_dir="$profile"
@@ -289,18 +313,78 @@ else
     cargo_build=(cargo build -p engine-ffi --locked)
 fi
 
-echo "==> Building engine-ffi (profile $profile; iOS $ios_deployment; macOS $macos_deployment)"
+# The crates whose outputs Cargo checks by modification time only: the workspace crates and the
+# path dependency vendor/wgpu-hal. Registry crates are immutable per version.
+engine_crates=(engine-core engine-render engine-ios engine-ffi wgpu-hal)
+
+# clean_engine_crates TARGET: removes the five crates' outputs of this profile for TARGET.
+clean_engine_crates() {
+    local args=() crate
+    for crate in "${engine_crates[@]}"; do
+        args+=(-p "$crate")
+    done
+    cargo clean --locked "${args[@]}" --target "$1" --profile "$profile" 2>&1 | sed 's/^/    /'
+}
+
+# indent: standard input, each line indented by four spaces.
+indent() {
+    local line
+    while IFS= read -r line; do
+        printf '    %s\n' "$line"
+    done
+}
+
+# build_target TARGET: one target's library.
+build_target() {
+    if [[ "$1" == "$macos" ]]; then
+        MACOSX_DEPLOYMENT_TARGET="$macos_deployment" "${cargo_build[@]}" --target "$1"
+    else
+        IPHONEOS_DEPLOYMENT_TARGET="$ios_deployment" "${cargo_build[@]}" --target "$1"
+    fi
+}
+
+echo "==> Building engine-ffi (profile $profile; iOS $ios_deployment; macOS $macos_deployment;" \
+    "source fingerprint ${fingerprint:0:12})"
 for target in "${targets[@]}"; do
     echo "--> $target"
-    if [[ "$target" == "$macos" ]]; then
-        MACOSX_DEPLOYMENT_TARGET="$macos_deployment" "${cargo_build[@]}" --target "$target"
-    else
-        IPHONEOS_DEPLOYMENT_TARGET="$ios_deployment" "${cargo_build[@]}" --target "$target"
+    # Cargo can reuse another checkout's path crates on modification time alone. The
+    # fingerprint catches stale workspace crates, and this guard also covers vendor/wgpu-hal.
+    slot_dir="$target_dir/$target/$profile_dir"
+    owner_file="$slot_dir/.w3d-xcframework-owner"
+    owner=""
+    [[ -f "$owner_file" ]] && owner="$(head -n 1 "$owner_file")"
+    # Invalidate ownership before Cargo can change anything. A failed build or clean must
+    # leave the slot unowned, even if this checkout previously owned it.
+    rm -f "$owner_file"
+    if [[ -d "$slot_dir" && "$owner" != "$root" ]]; then
+        echo "notice: the target directory $slot_dir was last used by" \
+            "${owner:-a checkout that left no record}, not by $root; cleaning" \
+            "${engine_crates[*]} (target $target, profile $profile)." \
+            "Use one Cargo target directory per checkout to avoid this rebuild."
+        clean_engine_crates "$target"
     fi
-    built="$target_dir/$target/$profile_dir/libengine_ffi.a"
+    build_target "$target"
+    built="$slot_dir/libengine_ffi.a"
     if [[ ! -f "$built" ]]; then
         echo "error: cargo did not produce $built" >&2
         exit 1
+    fi
+    # The library must carry this build's fingerprint in all four crates. If not, Cargo reused
+    # stale output: clean the engine's crates for this target and build it once more.
+    if ! problems="$("$verify" "$built" "$fingerprint" 2>&1)"; then
+        echo "notice: $target: the library was not built from these sources" \
+            "(${problems//$'\n'/; }); cleaning" \
+            "${engine_crates[*]} for $target and building it again"
+        clean_engine_crates "$target"
+        build_target "$target"
+        if ! problems="$("$verify" "$built" "$fingerprint" 2>&1)"; then
+            echo "error: $target: $built was not built from these sources, even after" \
+                "cleaning the engine's crates:" >&2
+            indent <<<"$problems" >&2
+            echo "Use one Cargo target directory (CARGO_TARGET_DIR) per checkout, or remove" \
+                "$target_dir/$target/$profile_dir." >&2
+            exit 1
+        fi
     fi
     # LTO guard (see check_lto): LTO can be silently skipped, for example when the library is
     # built together with its rlib again.
@@ -311,6 +395,12 @@ for target in "${targets[@]}"; do
     exported="$(nm -gU "$built" 2>/dev/null || true)"
     if ! grep -q " _w3d_abi_version$" <<<"$exported"; then
         echo "error: $built does not export w3d_abi_version" >&2
+        exit 1
+    fi
+    # Publish only a verified target, in a single rename within its profile directory.
+    owner_tmp="$(mktemp "$owner_file.XXXXXX")"
+    if ! printf '%s\n' "$root" >"$owner_tmp" || ! mv -f "$owner_tmp" "$owner_file"; then
+        rm -f "$owner_tmp"
         exit 1
     fi
 done
@@ -395,6 +485,7 @@ for lib in "${staged[@]}"; do
     create_args+=(-library "$lib" -headers "$stage/headers")
 done
 xcodebuild -create-xcframework "${create_args[@]}" -output "$xcframework" >/dev/null
+"$root/tools/build/verify-xcframework-fingerprints.sh" "$xcframework" "$fingerprint" "$ios_only"
 # xcodebuild lists the libraries in no fixed order; sort them so the file is reproducible.
 python3 -I - "$xcframework/Info.plist" <<'PYTHON'
 import plistlib
@@ -447,7 +538,8 @@ else
 fi
 
 # The stamp, once the XCFramework is complete and has passed the link matrix (if it ran).
-printf 'fingerprint=%s\nprofile=%s\ncommit=%s\nios_only=%s\n' \
+# markers=1: every slice carries the fingerprint (checked above, and by check-xcframework.sh).
+printf 'fingerprint=%s\nprofile=%s\ncommit=%s\nios_only=%s\nmarkers=1\n' \
     "$fingerprint" "$profile" "$commit" "$ios_only" >"$stamp.tmp"
 mv -f "$stamp.tmp" "$stamp"
 echo "==> Stamp: ${stamp#"$root/"} (fingerprint ${fingerprint:0:12})"

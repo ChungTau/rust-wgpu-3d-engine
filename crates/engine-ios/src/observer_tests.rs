@@ -19,6 +19,10 @@ const PANICS: usize = 99;
 
 struct BufferIvars {
     status: Cell<usize>,
+    /// It answers `GPUStartTime` and `GPUEndTime`.
+    timed: Cell<bool>,
+    /// What it answers.
+    gpu: Cell<(f64, f64)>,
     scheduled: Handlers,
     completed: Handlers,
 }
@@ -42,6 +46,26 @@ define_class!(
         #[unsafe(method_id(error))]
         fn error(&self) -> Option<Retained<NSObject>> {
             None
+        }
+
+        #[unsafe(method(GPUStartTime))]
+        fn gpu_start_time(&self) -> f64 {
+            self.ivars().gpu.get().0
+        }
+
+        #[unsafe(method(GPUEndTime))]
+        fn gpu_end_time(&self) -> f64 {
+            self.ivars().gpu.get().1
+        }
+
+        #[unsafe(method(respondsToSelector:))]
+        fn responds_to(&self, selector: Sel) -> bool {
+            if selector == sel!(GPUStartTime) || selector == sel!(GPUEndTime) {
+                self.ivars().timed.get()
+            } else {
+                // SAFETY: NSObject's own answer, with its type.
+                unsafe { msg_send![super(self), respondsToSelector: selector] }
+            }
         }
 
         #[unsafe(method_id(label))]
@@ -79,6 +103,8 @@ impl FakeBuffer {
     fn new() -> Retained<Self> {
         let this = Self::alloc().set_ivars(BufferIvars {
             status: Cell::new(0),
+            timed: Cell::new(true),
+            gpu: Cell::new((0.0, 0.0)),
             scheduled: Handlers::default(),
             completed: Handlers::default(),
         });
@@ -540,6 +566,35 @@ mod metal {
     }
 
     #[test]
+    fn a_real_frame_is_timed_on_the_gpu() {
+        let Some(mut gpu) = gpu() else { return };
+        gpu.observer.frame_begin(1, 1, 1);
+        gpu.observer.section_begin(SectionKind::Frame, 1, 1);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&gpu.target, 0, None);
+        gpu.queue.submit([encoder.finish()]);
+        // Without a surface there is no present buffer, which taints the records; the frame is
+        // timed all the same.
+        let swept = gpu.observer.section_end(Present::Ok);
+        assert!(swept.committed >= 1, "{swept:?}");
+        let ns = (0..500)
+            .find_map(|_| {
+                // Settles the records, which time the frames that finished.
+                gpu.observer.diagnostics();
+                let ns = gpu.observer.frame_gpu_ns();
+                if ns.is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                ns
+            })
+            .expect("Metal did not finish in five seconds");
+        assert!(ns > 0);
+        assert_eq!(gpu.observer.diagnostics().listed, 0);
+        assert_eq!(gpu.observer.frame_gpu_ns(), None, "once");
+        println!("real frame on the GPU: {ns} ns");
+    }
+
+    #[test]
     fn a_real_buffer_made_on_another_thread_is_missing() {
         let Some(mut gpu) = gpu() else { return };
         gpu.upload(1);
@@ -556,4 +611,27 @@ mod metal {
         assert_eq!(gpu.observer.missing(), Some(MissingReason::Unseen));
         assert!(!gpu.observer.snapshot(1).complete);
     }
+}
+
+#[test]
+fn the_completed_handler_reads_the_gpu_times_only_of_a_completed_buffer_that_has_them() {
+    let buffer = FakeBuffer::new();
+    // SAFETY: the fake answers every selector that the handlers send, with the protocol's types.
+    let native = unsafe { &*Retained::as_ptr(&buffer).cast::<Buffer>() };
+    let completed_with = |status: usize, timed: bool| {
+        let outcome = Outcome::new(&Arc::default());
+        buffer.ivars().status.set(status);
+        buffer.ivars().timed.set(timed);
+        completed(&outcome, native);
+        assert!(outcome.completed_ran().is_some());
+        outcome.gpu_ns()
+    };
+    buffer.ivars().gpu.set((10.0, 10.0025));
+    assert_eq!(completed_with(4, true), Some(2_500_000));
+    // Not of an errored buffer, nor of one that does not answer.
+    assert_eq!(completed_with(5, true), None);
+    assert_eq!(completed_with(4, false), None);
+    // Nor when Metal reports 0, as it may on the simulator.
+    buffer.ivars().gpu.set((0.0, 0.0));
+    assert_eq!(completed_with(4, true), None);
 }

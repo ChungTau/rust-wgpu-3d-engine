@@ -38,11 +38,20 @@ struct SelfTest {
                 return ["surface": EngineHost.status.surface?.rawValue ?? 0]
             }
 
-            try await step("present-120") {
-                try await waitUntil("present-120", timeout: 20) {
-                    EngineHost.status.presented >= 120
+            try await step("present-128") {
+                try await waitUntil("present-128", timeout: 20) {
+                    EngineHost.status.presented >= 128
                 }
-                return ["presented": EngineHost.status.presented]
+                guard let stats = model.engine?.renderStats else {
+                    throw Failure(step: "present-128", reason: "no engine render stats")
+                }
+                let record = DiagnosticsLog.object(stats)
+                guard stats.frameCPUMicrosecondsP50 > 0, stats.frameCPUMicrosecondsP95 > 0,
+                      stats.frameGPUMicrosecondsP50 > 0, stats.frameGPUMicrosecondsP95 > 0 else {
+                    throw Failure(step: "present-128",
+                                  reason: "missing frame timings: \(DiagnosticsLog.json(record))")
+                }
+                return ["presented": EngineHost.status.presented, "renderStats": record]
             }
 
             var idlePresented: UInt64 = 0

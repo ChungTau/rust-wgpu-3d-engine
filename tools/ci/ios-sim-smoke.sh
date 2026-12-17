@@ -11,13 +11,13 @@
 #   3. Build the iOS demo (examples/ios-demo, with xcodegen), install it, run
 #      `--self-test --log-diagnostics` and wait at most 120 s for `W3D-SELFTEST PASS` or `FAIL`.
 #   4. Check the PASS record: commitsAfterClose, commitsOutsideSections and createdAfterClose
-#      must be present and 0.
+#      must be present and 0, and all four frame timings must be positive.
 #   5. With --background-cycles N (N > 0): launch the demo again without the self-test, send it
 #      to the background N times (Settings in front for 2 s) and bring it back, then check from
 #      its diagnostics log that it entered the background N times, that the same counters are
-#      still 0 and that frames are presented after the last return.
+#      still 0 and that frames are presented with positive timings after the last return.
 #   6. Write OUT/ios-sim-smoke.json: device, runtime, Xcode version, the self-test record, the
-#      cycles and the final counters.
+#      cycles, the frame timings and the final counters.
 #
 # Needs build/WGPU3DEngineFFI.xcframework with a simulator slice
 # (tools/build/build-xcframework.sh), Xcode, xcodegen and python3.
@@ -226,15 +226,17 @@ if [[ "$result" != PASS ]]; then
 fi
 
 # ---------------------------------------------------------------------------------------------
-# 4. Counters of the self-test
+# 4. Counters and frame timings of the self-test
 
 counters="commitsAfterClose commitsOutsideSections createdAfterClose"
-python3 -I - "$out/selftest.json" "$counters" <<'PYTHON' || fail "the self-test's counters are wrong"
+frame_times="frameCPUMicrosecondsP50 frameCPUMicrosecondsP95 frameGPUMicrosecondsP50 frameGPUMicrosecondsP95"
+python3 -I - "$out/selftest.json" "$counters" "$frame_times" <<'PYTHON' || fail "invalid self-test telemetry"
 import json
 import sys
 
 record = json.load(open(sys.argv[1]))
-diagnostics = (record.get("snapshot") or {}).get("diagnostics")
+snapshot = record.get("snapshot") or {}
+diagnostics = snapshot.get("diagnostics")
 if not isinstance(diagnostics, dict):
     sys.exit("the self-test record has no snapshot.diagnostics")
 bad = []
@@ -245,8 +247,17 @@ for key in sys.argv[2].split():
         bad.append("%s = %s" % (key, diagnostics[key]))
 if bad:
     sys.exit("self-test counters: " + ", ".join(bad))
+render_stats = snapshot.get("renderStats")
+if not isinstance(render_stats, dict):
+    sys.exit("the self-test record has no snapshot.renderStats")
+timings = [render_stats.get(key) for key in sys.argv[3].split()]
+for key, value in zip(sys.argv[3].split(), timings):
+    if type(value) is not int or value <= 0:
+        sys.exit(f"self-test frame timing {key} must be a positive integer, got {value!r}")
 print("    self-test PASS in %.2f s, %d steps; %s all 0" % (
     record.get("durationMs", 0) / 1000, len(record.get("steps", [])), sys.argv[2]))
+cpu_p50, cpu_p95, gpu_p50, gpu_p95 = timings
+print(f"    frame times (p50/p95): CPU {cpu_p50}/{cpu_p95} µs, GPU {gpu_p50}/{gpu_p95} µs")
 PYTHON
 
 # ---------------------------------------------------------------------------------------------
@@ -275,11 +286,13 @@ if [[ $cycles -gt 0 ]]; then
     tail -n "+$((baseline + 1))" "$diagnostics_log" >"$out/cycles.jsonl"
     xcrun simctl terminate "$udid" "$bundle" 2>/dev/null || true
     xcrun simctl terminate "$udid" com.apple.Preferences 2>/dev/null || true
-    if ! python3 -I - "$out/cycles.jsonl" "$cycles" "$counters" >"$out/cycles.json" <<'PYTHON'
+    if ! python3 -I - "$out/cycles.jsonl" "$cycles" "$counters" "$frame_times" \
+        >"$out/cycles.json" <<'PYTHON'
 import json
 import sys
 
-path, cycles, counters = sys.argv[1], int(sys.argv[2]), sys.argv[3].split()
+path, cycles, counters, frame_times = sys.argv[1:]
+cycles = int(cycles)
 records = []
 for line in open(path, encoding="utf-8", errors="replace"):
     line = line.strip()
@@ -312,12 +325,21 @@ if len(periodic) < 2:
 else:
     before, after = periodic[-2]["snapshot"], periodic[-1]["snapshot"]
     diagnostics = after.get("diagnostics") or {}
-    for key in counters:
+    for key in counters.split():
         if key not in diagnostics:
             problems.append(key + " missing")
         elif diagnostics[key] != 0:
             problems.append("%s = %s" % (key, diagnostics[key]))
         final[key] = diagnostics.get(key)
+    render_stats = periodic[-1].get("renderStats")
+    if not isinstance(render_stats, dict):
+        problems.append("no renderStats in the last periodic record")
+    else:
+        timings = {key: render_stats.get(key) for key in frame_times.split()}
+        for key, value in timings.items():
+            if type(value) is not int or value <= 0:
+                problems.append(f"{key} must be a positive integer, got {value!r}")
+        final["frameTimes"] = timings
     status_before, status_after = before["status"], after["status"]
     final["presented"] = status_after.get("presented")
     final["presentedOneSecondEarlier"] = status_before.get("presented")
@@ -342,18 +364,21 @@ fi
 # 6. Record
 
 python3 -I - "$out/ios-sim-smoke.json" "$out/selftest.json" "$cycles_json" "$device_name" \
-    "$runtime" "$udid" "$xcode_version" "$counters" <<'PYTHON'
+    "$runtime" "$udid" "$xcode_version" "$counters" "$frame_times" <<'PYTHON'
 import json
 import sys
 
-path, selftest, cycles, name, runtime, udid, xcode, counters = sys.argv[1:9]
+path, selftest, cycles, name, runtime, udid, xcode, counters, frame_times = sys.argv[1:]
 record = json.load(open(selftest))
-diagnostics = (record.get("snapshot") or {}).get("diagnostics") or {}
+snapshot = record["snapshot"]
+diagnostics = snapshot["diagnostics"]
+render_stats = snapshot["renderStats"]
 result = {
     "device": {"name": name, "runtime": runtime, "udid": udid},
     "xcode": xcode,
     "selfTest": {"result": "PASS", "record": record},
-    "selfTestCounters": {key: diagnostics.get(key) for key in counters.split()},
+    "selfTestCounters": {key: diagnostics[key] for key in counters.split()},
+    "selfTestFrameTimes": {key: render_stats[key] for key in frame_times.split()},
     "backgroundCycles": json.loads(cycles),
 }
 with open(path, "w") as handle:

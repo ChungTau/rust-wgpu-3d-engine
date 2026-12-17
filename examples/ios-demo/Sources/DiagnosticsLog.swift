@@ -127,8 +127,9 @@ final class DiagnosticsLog {
         write("state", fields)
     }
 
-    func periodic(stats: EngineStats) {
-        write("periodic", ["snapshot": snapshot(), "stats": Self.object(stats)])
+    func periodic(stats: EngineStats, renderStats: RenderStats) {
+        write("periodic", ["snapshot": snapshot(), "stats": Self.object(stats),
+                           "renderStats": Self.object(renderStats)])
     }
 
     func memoryWarning(source: String) {

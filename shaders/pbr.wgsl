@@ -169,8 +169,9 @@ fn normal_matrix(model: mat4x4<f32>) -> mat3x3<f32> {
 
 // Normalises `n`, falling back to +Z for degenerate vectors.
 fn safe_normalize(n: vec3<f32>) -> vec3<f32> {
-    let len = length(n);
-    return select(vec3<f32>(0.0, 0.0, 1.0), n / len, len > 1e-8);
+    let len2 = dot(n, n);
+    let unit = n * inverseSqrt(max(len2, 1e-16));
+    return select(vec3<f32>(0.0, 0.0, 1.0), unit, len2 > 1e-16);
 }
 
 // The light from one local light reaching a surface point.
@@ -370,8 +371,13 @@ fn shaded_light(i: u32) -> LocalLight {
 // cone clamp(cos * scale + offset, 0, 1)^2. Nothing beyond the range.
 fn light_sample(light: LocalLight, world_position: vec3<f32>) -> LightSample {
     let to_light = light.position_range.xyz - world_position;
-    let distance = length(to_light);
-    let direction = select(vec3<f32>(0.0, 0.0, 1.0), to_light / distance, distance > 1e-8);
+    let dist2 = dot(to_light, to_light);
+    let direction = select(
+        vec3<f32>(0.0, 0.0, 1.0),
+        to_light * inverseSqrt(max(dist2, 1e-16)),
+        dist2 > 1e-16,
+    );
+    let distance = sqrt(dist2);
     let range = light.position_range.w;
     var window = 1.0;
     if range > 0.0 {

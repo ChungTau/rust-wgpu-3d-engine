@@ -227,6 +227,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check -p engine-core -p engine-render -p engine-ios -p engine-ffi
       - run: cargo check -p engine-ffi --all-targets --no-default-features --locked
+      # XCFramework freshness and Cargo target ownership checks without Xcode.
+      - run: tools/build/tests/verify-slice-fingerprint-test.sh
+      - run: tools/build/tests/target-owner-test.sh
       # engine-core is GPU-free; the other crates are not checked for wasm32.
       - run: cargo check -p engine-core --target wasm32-unknown-unknown
 

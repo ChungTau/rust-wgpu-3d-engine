@@ -134,6 +134,43 @@ final class TypesTests: XCTestCase {
         XCTAssertFalse(EffectiveRenderFeatures.pending.isSampleCountLowered)
     }
 
+    func testRenderStatsTimingsRoundTripThroughJSON() throws {
+        var raw = W3DRenderStats()
+        raw.prepass_draw_calls = 3
+        raw.frame_cpu_p50_us = 101
+        raw.frame_cpu_p95_us = 202
+        raw.frame_gpu_p50_us = 303
+        raw.frame_gpu_p95_us = 404
+        let stats = RenderStats(raw)
+        XCTAssertEqual(stats.frameCPUMicrosecondsP50, 101)
+        XCTAssertEqual(stats.frameCPUMicrosecondsP95, 202)
+        XCTAssertEqual(stats.frameGPUMicrosecondsP50, 303)
+        XCTAssertEqual(stats.frameGPUMicrosecondsP95, 404)
+
+        let data = Data(stats.jsonString.utf8)
+        XCTAssertEqual(try JSONDecoder().decode(RenderStats.self, from: data), stats)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let timings = [
+            "frameCPUMicrosecondsP50": 101, "frameCPUMicrosecondsP95": 202,
+            "frameGPUMicrosecondsP50": 303, "frameGPUMicrosecondsP95": 404,
+        ]
+        let zeroData = Data(RenderStats.zero.jsonString.utf8)
+        let zeroFields = try XCTUnwrap(JSONSerialization.jsonObject(with: zeroData) as? [String: Any])
+        for (key, value) in timings {
+            XCTAssertEqual(fields.removeValue(forKey: key) as? Int, value, key)
+            XCTAssertEqual(zeroFields[key] as? Int, 0, key)
+        }
+
+        let legacyData = try JSONSerialization.data(withJSONObject: fields)
+        raw.frame_cpu_p50_us = 0
+        raw.frame_cpu_p95_us = 0
+        raw.frame_gpu_p50_us = 0
+        raw.frame_gpu_p95_us = 0
+        let legacy = try JSONDecoder().decode(RenderStats.self, from: legacyData)
+        XCTAssertEqual(legacy, RenderStats(raw))
+        XCTAssertNotEqual(legacy, stats)
+    }
+
     func testDiagnosticsRoundTripThroughJSON() throws {
         var diagnostics = Diagnostics.zero
         diagnostics.buffersCommitted = 42

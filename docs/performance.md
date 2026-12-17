@@ -24,7 +24,7 @@ This document lists the design decisions in the renderer that matter for perform
 
 **Pipeline cache.** Pipelines are cached per shader, mesh layout, render state, bind-group-2 layout and target (formats and sample count). Each material also caches its pipeline per mesh layout and target, so the per-node lookup in the steady state is a short linear scan, not a hash. A pipeline that fails to build is cached as failed and reported once, not every frame.
 
-**New pipelines are compiled in parallel.** A frame that meets pipelines the cache lacks (in practice the first frame, and the first after new materials or passes) first walks the scene to collect their keys, then compiles them together on up to 4 threads (`min(available_parallelism, 4)`, the encoding thread included) before it walks the scene again to build the draws; built-in passes needed for the first time (tone mapping, bloom, ambient occlusion, occlusion culling, light tiles) create their pipelines on threads of their own at the same time. Entries, statistics and errors (each reported once, in node order) are the same as compiling one by one. Metal compiles shaders in a separate service process, so these threads mostly wait for it; how far it scales depends on the machine (on an M5 Pro, about 2.7x for 4 shaders and 3.8x for 8). The two sets of threads do not share a cap (up to 7 threads on a frame that creates both), because a shared cap of 4 made the first frame with every pass about 15% slower on the M5 Pro. The helper threads are a small pool the renderer keeps (started on first need, reused, stopped with the renderer), because wgpu keeps error-scope state for every thread that ever compiled, so a new thread per batch would grow it for the device's life; handing a batch to a parked thread costs microseconds, not a thread start, so two new pipelines are enough to use them. Warm frames walk the scene once and wake no thread. `Renderer::set_compile_threads(1)` (hidden, for hosts) compiles everything on the calling thread; `Renderer::set_compile_thread_setup` runs a function first on each compile thread, which the Apple host uses to give them the render thread's QoS.
+**New pipelines are compiled in parallel.** A frame that meets pipelines the cache lacks (in practice the first frame, and the first after new materials or passes) first walks the scene to collect their keys, then compiles them together on up to 4 threads (`min(available_parallelism, 4)`, the encoding thread included) before it walks the scene again to build the draws; built-in passes needed for the first time (tone mapping, bloom, ambient occlusion, occlusion culling) create their pipelines on threads of their own at the same time. Entries, statistics and errors (each reported once, in node order) are the same as compiling one by one. Metal compiles shaders in a separate service process, so these threads mostly wait for it; how far it scales depends on the machine (on an M5 Pro, about 2.7x for 4 shaders and 3.8x for 8). The two sets of threads do not share a cap (up to 7 threads on a frame that creates both), because a shared cap of 4 made the first frame with every pass about 15% slower on the M5 Pro. The helper threads are a small pool the renderer keeps (started on first need, reused, stopped with the renderer), because wgpu keeps error-scope state for every thread that ever compiled, so a new thread per batch would grow it for the device's life; handing a batch to a parked thread costs microseconds, not a thread start, so two new pipelines are enough to use them. Warm frames walk the scene once and wake no thread. `Renderer::set_compile_threads(1)` (hidden, for hosts) compiles everything on the calling thread; `Renderer::set_compile_thread_setup` runs a function first on each compile thread, which the Apple host uses to give them the render thread's QoS.
 
 **Deferred uploads without copies.** `Renderer::encode` stages writes. Mesh, texture and storage-buffer bytes are not copied: the upload queue holds reference-counted handles to the scene's CPU copies until the flush. Partial updates (`update_mesh_vertices`, `update_buffer`) write only the changed byte range. Per-frame data (frame globals, instance records, hook writes) goes into one arena whose capacity is reused. See [resource-lifecycle.md](resource-lifecycle.md).
 
@@ -52,7 +52,7 @@ This document lists the design decisions in the renderer that matter for perform
 
 ## Measured results
 
-All numbers below were measured with `examples/benchmark` on this machine and configuration:
+The initial renderer benchmarks used `examples/benchmark` with this configuration.
 
 | | |
 |---|---|
@@ -184,6 +184,36 @@ Continuous rendering on the Apple host (`host_wake`, a windowless layer; another
 
 Encode CPU of the C ABI grid scenes on the iPhone (12 runs per build): 1 000 nodes 849 → 802 µs and one node with 10 000 instances 1 013 → 1 004 µs, both within the noise. For 10 000 nodes the median over launches is higher after (about 1 250 → 1 550 µs in three interleaved batches), but that comes from core placement, not from the change: the device runs the render thread mostly on efficiency or mostly on performance cores, chosen per launch, and that moves every section of the frame, including code the change does not touch, by about 60%; more of the after launches ran in the slow placement. At equal placement after is as fast or faster: windows in the fast state 1 224 → 1 096 µs (−10%, sort 398 → 272 µs), and under System Trace, with the thread mostly on performance cores, 1 300 µs before against 1 293 to 1 344 µs after. Whether the cheaper frame makes the scheduler pick the efficiency cores more often is not proven; on the Mac the governor clocks the thread lower (about 2.9 → 2.5 GHz) when the sort got cheaper. Method, numbers and what is open: [verification.md](verification.md#device-b1-at-10-000-nodes-core-placement); how to measure on the phone: [below](#measuring-on-the-iphone).
 
+#### Ray intersections
+
+The release-mode `perf_report` test in `engine-core` reports the median, minimum and maximum nanoseconds per call over nine timed runs after one warm-up. Each run calls the intersection routine 1 048 576 times per case with seeded inputs.
+
+```sh
+cargo test --release --locked --offline -p engine-core ray::tests::perf_report -- --ignored --nocapture
+```
+
+Before the extreme-input sphere fallback, three matched rounds on a loaded Apple M5 Pro used the same harness on the original review baseline (`876bb70`), the first review fix (`79f89ac`) and the initial single-precision implementation. Each cell gives the three round medians in ns/call, in run order.
+
+| Case | `876bb70` | `79f89ac` | Single precision before sphere fallback |
+|---|---:|---:|---:|
+| Sphere hit | 4.02, 4.03, 3.54 | 4.42, 4.51, 4.36 | 3.46, 3.13, 3.05 |
+| Sphere miss | 3.05, 3.08, 2.74 | 3.76, 3.62, 3.69 | 2.81, 2.51, 2.47 |
+| Triangle hit | 7.50, 7.50, 6.66 | 10.41, 10.37, 10.55 | 7.69, 6.88, 7.06 |
+| Triangle miss | 6.94, 6.44, 5.93 | 9.77, 9.40, 8.77 | 5.39, 4.99, 5.03 |
+
+All four cases improved over `79f89ac` in each round. Against `876bb70`, the sphere hit, sphere miss and triangle miss medians were lower in all three rounds. Triangle hit ranged from 8% faster to 6% slower by round. Machine load limits these results to within-round comparisons.
+
+Three warmed release-mode trials on the M5 Pro using Rust 1.98.1 measured the sphere fallback with overflow and underflow checks, before the guard for rounding in the closest approach was added. Each median comes from nine timed runs with typical inputs. These trials were collected separately from the matched rounds above.
+
+| Case | Range of medians, ns/call |
+|---|---:|
+| Sphere hit | 1.92–1.97 |
+| Sphere miss | 1.62–1.65 |
+| Triangle hit | 3.47–3.49 |
+| Triangle miss | 2.41–2.44 |
+
+Targets without hardware fused multiply-add still need timing measurements.
+
 ### How to read the table
 
 - **"Submit and wait (wall time)" includes a blocking wait.** It is `RenderStats::submit_time` (`flush` and `submit`) plus a blocking `poll(Wait)`, so it contains the CPU-GPU round trip as well as GPU execution. It is the latency of one frame in isolation, not the GPU's busy time; the GPU's own time is the "Main pass GPU time" column, from timestamps. (Named "GPU submission", field `submit`, before 0.2.0; the numbers are the same.)
@@ -202,13 +232,24 @@ cargo run --release -p engine-examples --bin benchmark -- --warmup 50 --samples 
 
 The steady-state rows run with GPU timing on (`GpuConfig::timestamp_queries`, `EngineConfig::gpu_timing`); every other row runs without it. Options: `--warmup N` (default 20), `--samples M` (150), `--cold-samples K` (10), `--frames F` (600 per throughput run), `--size WxH` (1920x1080), `--msaa S` (4), `--json PATH`. The tool prints the adapter, backend, device type, OS, resolution, MSAA sample count and build profile, labels every number "this machine", and warns in debug builds. Always use `--release`. It also reports resident memory and the renderer's resource counts.
 
+### Apple host frame timings
+
+`engine_ios::status().frame_times` reports the median (p50) and 95th percentile (p95) of up to 128 samples for each of CPU and GPU time in whole microseconds. Each window starts with the first sample available and has zero values until then. The host keeps the windows across surface changes in the process. GPU samples arrive after the command buffers complete. At startup and when idle the host publishes pending samples promptly. During steady rendering it publishes after eight new samples across the two windows.
+
+- **CPU time** covers the painter's encode and the admitted frame section, including uploads, submit and present. It excludes waiting for a drawable.
+- **GPU time** sums Metal's `GPUEndTime - GPUStartTime` for the command buffers committed in that section with valid timestamps. If Metal supplies no usable timestamps for the section, the host uses the span from the earliest scheduled handler to the latest completed handler when available. That fallback can include scheduling gaps and handler latency. The renderer's separate main-pass timestamp query measures the main pass only. Metal System Trace measurements below use GPU busy time.
+
+`w3d_engine_render_stats` and Swift's `Engine.renderStats` expose the host timings for the engine that owns the current surface. They continue to report optional pass counters for each engine's most recent frame. See [Swift diagnostics](swift-integration.md#diagnostics) and [the simulator smoke record](verification.md#simulator-frame-timing-smoke-test).
+
+For before-and-after comparisons, use the same device and scene with matching render settings. After warm-up, collect at least 128 presented frames and let the final command buffers complete so each window represents the measured scene. Repeat the run and report CPU and GPU p50 and p95 with their spread across runs.
+
 ### iOS simulator
 
-The simulator was used for functional verification only. No timings were taken.
+The smoke test records the frame timing fields to verify that both CPU and GPU timings are available on the simulator. Simulator measurements describe the simulator run.
 
 ### iOS device
 
-These are observations from the demo app's diagnostics log on one iPhone 18 Pro (iOS 27.2.1, Debug build), not benchmarks. The only GPU timing on a device is that of [the optional passes](#gpu-time-of-the-optional-passes-iphone-18-pro), below.
+The following demo observations are from one iPhone 18 Pro (iOS 27.2.1, Debug build). Later sections give Metal traces for [the optional passes](#gpu-time-of-the-optional-passes-iphone-18-pro) and the [light grid benchmark](#light-grid-on-iphone-18-pro).
 
 - In continuous mode, the demo scene (8 draw calls, 79 instances, 9 786 triangles, MSAA 4) was presented at 120 frames per second (ProMotion), which is the display's refresh rate.
 - In on-demand mode an idle scene committed no command buffers.
@@ -334,3 +375,16 @@ The grid replaces both. The CPU builds it (64 × 64 columns over the two widest 
 | 16 lights of range 100 (grid not used) | 0.603 ms | 0.608 ms |
 
 Reading the tiled lights from a storage buffer instead of the uniform took a further 18% off the 64-light case (1.064 ms); it is not done, because the default downlevel limits allow only 4 storage buffers per shader stage and custom materials may use all 4.
+
+##### Light grid on iPhone 18 Pro
+
+The Release Rust candidate `candidate-light-grid` (`22d4796`, `dist-naga-z`, app fingerprint `c0ab8908cda0`) was measured on 2026-12-17 with Metal System Trace. The three runs per density alternated 16 and 64 lights, with a 60 fps target, MSAA 4, 1 s warm-up, 1 s settle and 3 s measurement window. All six runs had nominal thermal state, valid benchmark window signposts, matching scene hashes, 4 096 light grid columns and the expected light counts. See [the iOS benchmark suite](../benchmarks/unity-ios/README.md).
+
+| S07 scene | Historical colour-matched Rust | Grid median (range) | Change | Historical Unity Forward+ |
+|---|---:|---:|---:|---:|
+| 16 lights | 4.250 ms | 3.233 ms (3.232–3.240 ms) | −23.9% | 3.218 ms |
+| 64 lights | 7.475 ms | 7.294 ms (7.223–7.540 ms) | −2.4% | 6.199 ms |
+
+The table reports GPU busy time per frame. The colour-matched Rust and Unity controls were recorded in earlier sessions, so the comparison is provisional and lacks a same-session paired control. The S07-16 difference from Unity is 0.46%, too small to rank the engines. At 64 lights the grid median was 1.095 ms (17.7%) above the historical Unity median. The S07-64 Rust ranges overlap and this density has no image gate, so the Rust change is inconclusive and the Unity gap is provisional.
+
+The in-app capture passed the S07-16 gate against the stored Unity cluster-loop reference (SSIM 0.999930, minimum tile SSIM 0.999957, coverage delta 0), along with all four S02 and all twelve S09 checkpoint comparisons. All 17 Rust PNGs were byte-identical to the stored colour-matched Rust captures.
