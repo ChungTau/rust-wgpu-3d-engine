@@ -164,7 +164,7 @@ public enum Refusal: String, Sendable, Codable, CaseIterable {
     case detaching
     /// The GPU work of the last closed period has not finished yet.
     case notClosedOut
-    /// The application has not been continuously active for the settle interval yet.
+    /// After a resignation, the application has not stayed active for the settle interval yet.
     case unsettled
     /// The view is not in a window, is hidden, has no size, or another view holds the surface.
     case noView

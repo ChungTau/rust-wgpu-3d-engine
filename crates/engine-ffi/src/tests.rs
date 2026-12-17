@@ -101,6 +101,64 @@ struct Out { @builtin(position) clip: vec4<f32>, @location(0) tint: vec4<f32> };
 ";
 
 #[test]
+fn host_status_maps_startup_marks_to_whole_milliseconds() {
+    use engine_ios::{Halt, Nanos, StartupMarks, State, Status};
+
+    let status = Status {
+        handle: 0,
+        state: State::Opening,
+        halt: Halt::None,
+        presented: 0,
+        surface_presented: 0,
+        last_present: None,
+        live: false,
+        admitted: false,
+        drawable_unavailable: false,
+        frame_times: engine_ios::FrameTimes::default(),
+        startup: StartupMarks::default(),
+    };
+
+    for (startup, expected) in [
+        (StartupMarks::default(), (0, 0, 0)),
+        (
+            StartupMarks {
+                opened: Some(Nanos(0)),
+                device: Some(Nanos(999_999)),
+                presented: None,
+            },
+            (1, 1, 0),
+        ),
+        (
+            StartupMarks {
+                opened: Some(Nanos::from_millis(1)),
+                device: Some(Nanos(23_999_999)),
+                presented: Some(Nanos::from_millis(65_534)),
+            },
+            (1, 23, 65_534),
+        ),
+        (
+            StartupMarks {
+                opened: Some(Nanos::from_millis(65_535)),
+                device: Some(Nanos::from_millis(65_536)),
+                presented: Some(Nanos(u64::MAX)),
+            },
+            (u16::MAX, u16::MAX, u16::MAX),
+        ),
+    ] {
+        let out = crate::host::host_status_to_c(Status { startup, ..status });
+        assert_eq!(
+            (
+                out.startup_opened_ms,
+                out.startup_device_ms,
+                out.startup_presented_ms
+            ),
+            expected,
+            "{startup:?}"
+        );
+    }
+}
+
+#[test]
 fn render_stats_maps_host_frame_times_in_microseconds() {
     let counters = engine_ios::SceneStats {
         prepass_draw_calls: 11,
@@ -1154,6 +1212,21 @@ fn every_entry_point_checks_ownership_input_and_thread() {
     let c = engine();
     assert!(c != a && c != b, "engine handles are never reused");
     expect(w3d_mesh_destroy(c, mesh), W3D_STATUS_INVALID_HANDLE);
+
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut status = W3DHostStatus {
+            startup_opened_ms: u16::MAX,
+            startup_device_ms: u16::MAX,
+            startup_presented_ms: u16::MAX,
+            ..W3DHostStatus::default()
+        };
+        // SAFETY: a valid output. No tick has opened an epoch.
+        expect(unsafe { w3d_host_status(&mut status) }, W3D_STATUS_OK);
+        assert_eq!(status.startup_opened_ms, 0);
+        assert_eq!(status.startup_device_ms, 0);
+        assert_eq!(status.startup_presented_ms, 0);
+    }
 
     // Last: a panic is contained, reported, and (on Apple platforms) fails the host for good.
     crate::guard::PANIC_NEXT.with(|next| next.set(true));

@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## Unreleased
 
-Rust frame hooks and painters are now restricted by default, a breaking change covered in [Migrating Rust extension code](#migrating-rust-extension-code). Breaking for Rust code that matches `MeshError` exhaustively (the new variant `MeshError::StripRestartIndex`). Breaking for Rust callers of `engine_ios::Outcome::completed` and for Rust struct literals that construct `engine_ios::Status`, `engine_ios::SceneStats`, `engine_ffi::W3DEngineConfig` or `engine_ffi::W3DRenderStats`. The C ABI remains at revision 1 with 72 exports. Swift apps now default to `.onDemand`, and continuous-mode edits appear on the next tick. See [Migrating to on-demand rendering and coalesced frames](#migrating-to-on-demand-rendering-and-coalesced-frames).
+Rust frame hooks and painters are now restricted by default, a breaking change covered in [Migrating Rust extension code](#migrating-rust-extension-code). Breaking for Rust code that matches `MeshError` exhaustively (the new variant `MeshError::StripRestartIndex`). Breaking for Rust callers of `engine_ios::Outcome::completed` and for Rust struct literals that construct `engine_ios::Status`, `engine_ios::SceneStats`, `engine_ffi::W3DEngineConfig` or `engine_ffi::W3DRenderStats`. The C ABI remains at revision 1 with 72 exports. C and Rust source that names `W3DHostStatus.reserved` must migrate to the new fields. See [Migrating host status](#migrating-host-status). Swift apps now default to `.onDemand`, and continuous-mode edits appear on the next tick. See [Migrating to on-demand rendering and coalesced frames](#migrating-to-on-demand-rendering-and-coalesced-frames).
 
 ### Performance
 
@@ -23,6 +23,8 @@ The B1, B3, B4 and B5 performance work used an Apple M5 Pro and iPhone 18 Pro, w
 
 ### Added
 
+- The Apple host starts Metal's shader compiler on a utility thread at the first successful configuration. Set `W3D_PREWARM=0` to disable prewarm.
+- The Rust, C, and Swift host status APIs report elapsed time from the first successful configuration to the first epoch-opening tick, successful rendering device open, and host-reported frame present. See [Apple host startup](docs/performance.md#apple-host-startup).
 - `SceneClient::check_update_buffer`, `check_update_mesh_vertices`, `check_set_node_instances`, and `check_set_node_immediates`.
 - An optional upload budget (`EngineConfiguration.uploadBudget`, `W3DEngineConfig.upload_budget_16mib`, `SceneClient::set_upload_budget`) applies queued changes through the command that reaches the per-frame target, so a large load can appear over several frames.
 - `SceneStats`, `W3DRenderStats`, and Swift `RenderStats` report the largest upload of one frame and the current and peak bytes kept from dropped frames. Older Swift diagnostics JSON records decode missing upload fields as zero.
@@ -97,6 +99,7 @@ The B1, B3, B4 and B5 performance work used an Apple M5 Pro and iPhone 18 Pro, w
 
 ### Changed
 
+- The Apple host opens on the first eligible tick of the process. Later activations wait the configured settle interval, which defaults to 50 ms.
 - `Ray::intersect_sphere` and `Ray::intersect_triangle` normally use single precision with fused multiply-add where supported. Sphere intersections fall back to double precision when intermediate values risk overflow or underflow, or when a distant sphere's radius is comparable to the rounding error in the closest approach. Results can differ by rounding across CPU targets. A NaN direction, origin, sphere centre or radius is a sphere miss. See [the ray benchmarks](docs/performance.md#ray-intersections).
 - `safe_normalize` and `light_sample` in the built-in shaders and the prelude avoid division by zero when `select` evaluates both arms. All 1 942 GPU readback images in the comparison were byte-identical.
 - Breaking (Rust) for struct literals that construct `engine_ios::Status` and for callers of `engine_ios::Outcome::completed`. Add `frame_times: FrameTimes::default()` to a status literal. Pass a fourth argument to `Outcome::completed`, a closure that returns Metal's GPU start and end times in seconds, or `|| None` when those times are unavailable. `engine_ios::ledger::Ledger::frame_gpu_ns` has a default implementation returning `None`.
@@ -277,6 +280,12 @@ The B1, B3, B4 and B5 performance work used an Apple M5 Pro and iPhone 18 Pro, w
 - **Swift apps that relied on continuous rendering** configure it: `try EngineHost.configure(HostConfiguration(renderMode: .continuous))` before creating views, or set `EngineHost.renderMode = .continuous`. In on-demand mode a frame is drawn when the scene changes or `requestFrame()` is called; an `onFrame` callback that animates must change the scene or call `requestFrame()`. Apps that already passed `renderMode:` change nothing.
 - **Continuous-mode code that changed the scene between ticks** and expected the change on screen before the next tick now sees it at the next tick, or, if the display link stopped, after the fallback deadline (max(50 ms, 1.5 × tick period) after the last tick). Hosts that tick by hand through the C ABI should tick after their changes; `w3d_engine_request_frame` no longer forces a frame in continuous mode, `engine_ios::request_frame()` (Rust) still does.
 - **Release scripts and CI** that build the XCFramework get the LTO archive with `--release`; pass `--profile release` for the old one. Expect a new checksum and a longer build.
+
+### Migrating host status
+
+- Rust literals that construct `engine_ios::Status` need `startup: engine_ios::StartupMarks::default()` for an empty set of marks. Exhaustive destructuring must include `startup` or use `..`.
+- C and Rust code that names `W3DHostStatus.reserved` must remove that reference. The trailing six bytes are now `startup_opened_ms`, `startup_device_ms` and `startup_presented_ms`, each a 16-bit unsigned integer at byte offset 34, 36 and 38, respectively. Use zero for all three when initializing an empty status. C callers can still use `W3DHostStatus status = {0};` to initialize the whole struct. `engine_ffi::W3DHostStatus` literals need the three named fields. The struct is still 40 bytes with 8-byte alignment under ABI revision 1.
+- Swift callers can read `EngineHost.status.startupOpened`, `startupDevice` and `startupPresented` as optional seconds. Older `HostStatus` JSON records decode missing startup fields as `nil`.
 
 ### Migrating Rust extension code
 

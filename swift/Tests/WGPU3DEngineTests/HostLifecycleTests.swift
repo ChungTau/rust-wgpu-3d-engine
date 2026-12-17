@@ -74,7 +74,7 @@ final class HostLifecycleTests: XCTestCase {
         var surface: SurfaceHandle?
         var last: TickResult?
 
-        // Opens (after the settle interval) and presents.
+        // Open on an eligible tick and present.
         let running = try pump(timeout: 15) {
             let result = try engine.tick(layer: layer, view: shown)
             last = result
@@ -84,8 +84,15 @@ final class HostLifecycleTests: XCTestCase {
         }
         XCTAssertTrue(running, "never presented 60 frames: \(String(describing: last)), \(EngineHost.status)")
         let opened = try XCTUnwrap(surface)
-        XCTAssertEqual(EngineHost.status.surface, opened)
-        XCTAssertEqual(EngineHost.status.halt, .none)
+        let firstStatus = EngineHost.status
+        XCTAssertEqual(firstStatus.surface, opened)
+        XCTAssertEqual(firstStatus.halt, .none)
+        let startupOpened = try XCTUnwrap(firstStatus.startupOpened)
+        let startupDevice = try XCTUnwrap(firstStatus.startupDevice)
+        let startupPresented = try XCTUnwrap(firstStatus.startupPresented)
+        XCTAssertGreaterThan(startupOpened, 0)
+        XCTAssertLessThanOrEqual(startupOpened, startupDevice)
+        XCTAssertLessThanOrEqual(startupDevice, startupPresented)
         XCTAssertGreaterThan(engine.stats.framesEncoded, 0)
         XCTAssertGreaterThan(engine.stats.drawCalls, 0)
 
@@ -282,7 +289,11 @@ final class HostLifecycleTests: XCTestCase {
         }
         XCTAssertTrue(done, "the surface never retired: \(EngineHost.status)")
         XCTAssertEqual(retired, .retired)
-        XCTAssertNil(EngineHost.status.surface)
+        let retiredStatus = EngineHost.status
+        XCTAssertNil(retiredStatus.surface)
+        XCTAssertEqual(retiredStatus.startupOpened, startupOpened)
+        XCTAssertEqual(retiredStatus.startupDevice, startupDevice)
+        XCTAssertEqual(retiredStatus.startupPresented, startupPresented)
 
         let diagnostics = try XCTUnwrap(EngineHost.diagnostics)
         XCTAssertEqual(diagnostics.commitsAfterClose, 0)

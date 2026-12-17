@@ -194,9 +194,17 @@ pub fn now() -> Nanos {
 }
 
 /// Configures the host, once per process, before the first tick. False if it was configured
-/// already (the first configuration stays) or off the UI thread.
+/// already (the first configuration stays) or off the UI thread. On success, starts Metal's
+/// compiler service on a helper thread unless `W3D_PREWARM=0`.
 pub fn configure(config: HostConfig) -> bool {
-    with_ui(false, |ui| ui.configure(config))
+    let started_at = sys::now();
+    with_ui(false, |ui| {
+        if !ui.configure(config, started_at) {
+            return false;
+        }
+        crate::prewarm::start();
+        true
+    })
 }
 
 /// Records the app's phase: at launch, and on entering the foreground, becoming active, resigning
@@ -284,6 +292,7 @@ pub fn status() -> Status {
         admitted: false,
         drawable_unavailable: false,
         frame_times: crate::FrameTimes::default(),
+        startup: crate::StartupMarks::default(),
     };
     with_ui(failed, |ui| ui.status())
 }
@@ -415,15 +424,22 @@ mod tests {
     fn calls_off_the_ui_thread_are_refused() {
         let ui = thread::spawn(|| {
             let configured = configure(HostConfig::default());
+            assert!(
+                !configure(HostConfig::default()),
+                "only one successful configure"
+            );
             app_phase(Phase::Active);
             (configured, status())
         });
         let (configured, own) = ui.join().unwrap();
         assert!(configured);
         assert_eq!((own.halt, own.handle), (Halt::None, 0));
+        assert_eq!(own.startup, crate::StartupMarks::default());
         // This thread came second.
         assert!(!configure(HostConfig::default()));
-        assert_eq!(status().halt, Halt::Failed);
+        let refused = status();
+        assert_eq!(refused.halt, Halt::Failed);
+        assert_eq!(refused.startup, crate::StartupMarks::default());
         assert_eq!(destroy(1), Destroyed::Refused);
         assert_eq!(diagnostics(), None);
         let layer = CAMetalLayer::new();

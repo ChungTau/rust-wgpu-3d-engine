@@ -807,11 +807,15 @@ fn a_brief_spurious_activation_never_opens() {
         for spurious_ms in [5, 12, 16, 20] {
             let mut settle = Settle::new(interval_ms * MILLISECOND);
             assert_eq!(settle.settled(Phase::Active, ms(1)), None, "never active");
+            settle.activated(ms(10));
+            assert_eq!(settle.settled(Phase::Active, ms(10)), Some(ms(10)));
+            settle.left_active();
             settle.activated(ms(100));
             for t in 100..100 + spurious_ms {
                 assert_eq!(settle.settled(Phase::Active, ms(t)), None);
             }
             // Resigned, then backgrounded: never settled while not active.
+            settle.left_active();
             for t in 100 + spurious_ms..1_000 {
                 assert_eq!(settle.settled(Phase::Inactive, ms(t)), None);
                 assert_eq!(settle.settled(Phase::Background, ms(t)), None);

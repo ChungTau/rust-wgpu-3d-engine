@@ -491,6 +491,10 @@ Use `SceneClient::check_update_buffer`, `check_update_mesh_vertices`, `check_set
 
 `engine_ios::status().frame_times` returns `FrameTimes`. Its four `u32` fields in microseconds are `cpu_p50_us`, `cpu_p95_us`, `gpu_p50_us` and `gpu_p95_us`. These windows hold up to `FrameTimes::SAMPLES` (128) samples each, across presented frames in the process. A timing is zero before its first sample. The host computes these windows independently of the optional pass counters in `SceneStats`. See [Apple host frame timings](performance.md#apple-host-frame-timings).
 
+### Host startup
+
+`engine_ios::status().startup` returns a process-wide `StartupMarks` with three `Option<Nanos>` fields. `opened` marks the first epoch-opening tick, `device` marks the first successful rendering device open, and `presented` marks the first host-reported frame present call. Each duration is measured from entry to the first successful `engine_ios::configure` call and is `None` until the host reports it. The values persist across surface changes and device rebuilds. Use `startup: engine_ios::StartupMarks::default()` when constructing an `engine_ios::Status` literal without startup data. See [Apple host startup](performance.md#apple-host-startup).
+
 ## Requested and effective features
 
 A requested feature does not always run: the build or the device may not support it, it may need a depth buffer the settings do not have, or hooks may own the output. `effective_features()` says what the last encoded frame actually ran, and why a requested feature did not:

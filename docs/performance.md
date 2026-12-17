@@ -243,6 +243,64 @@ The steady-state rows run with GPU timing on (`GpuConfig::timestamp_queries`, `E
 
 For before-and-after comparisons, use the same device and scene with matching render settings. After warm-up, collect at least 128 presented frames and let the final command buffers complete so each window represents the measured scene. Repeat the run and report CPU and GPU p50 and p95 with their spread across runs.
 
+### Apple host startup
+
+The first activation can open a submission epoch on its first eligible tick. After the app first leaves the active phase, later activations wait for the configured settle interval, 50 ms by default. The settle setting controls resumes only. The first successful host configuration also schedules best-effort Metal compiler prewarming on a utility thread. The thread obtains the system's default Metal device reference, compiles one tiny vertex function into a temporary library, and releases the library and the reference. This can overlap compiler-service startup with app startup. It uses no command queue, command buffer or drawable. The host's wgpu device is opened separately inside an admitted section after activation. Set `W3D_PREWARM=0` in the process environment before launch to disable prewarm. If the thread or compilation fails, initialization proceeds as usual.
+
+The startup marks are elapsed durations on the host's monotonic `CLOCK_UPTIME_RAW` clock, measured from entry to the first successful host configuration. Each appears as its milestone is reported and stays fixed for the life of the process, across resumes, reattachment and device rebuilds.
+
+| Milestone | Rust `engine_ios::Status.startup` | C `W3DHostStatus` | Swift `HostStatus` |
+|---|---|---|---|
+| First tick that successfully opened a submission epoch for a view | `opened` | `startup_opened_ms` | `startupOpened` |
+| First successful wgpu rendering device open | `device` | `startup_device_ms` | `startupDevice` |
+| First host-reported frame present call on the CPU | `presented` | `startup_presented_ms` | `startupPresented` |
+
+In Rust the `StartupMarks` fields are `Option<Nanos>`. The C fields report whole milliseconds, rounded down and clamped to 1–65,535 ms to reserve 0 for a milestone still to be reported. Swift exposes optional `TimeInterval` values in seconds with millisecond resolution and a maximum of 65.535 s. The present mark is published with the frame count and may precede GPU completion and display by the compositor.
+
+The Rust iOS benchmark records the same marks as `startup_host_opened_since_configure_ms`, `startup_host_device_since_configure_ms` and `startup_host_presented_since_configure_ms`, omitting marks that are still unavailable. Its comparison metric `startup_first_presented_ms` remains relative to process start, taken from `sysctl(KERN_PROC_PID).kp_proc.p_starttime` on `CLOCK_REALTIME`. See [benchmark methodology](../benchmarks/unity-ios/METHODOLOGY.md) and [Phase 3 verification](verification.md#production-review-follow-up-phase-3).
+
+#### Phase 3 simulator startup comparison
+
+The iPhone 18 Pro simulator (iOS 27.2, Xcode 27.2) ran the Release S09 startup benchmark at 1× density, MSAA 4 and a 60 fps target. The two builds used `dist-naga-z` and identical benchmark assets. For this comparison only, the Phase 2 baseline (`73c2d49`) was instrumented to record and export the three startup marks, with the original settle behaviour and no compiler prewarm. The [lifecycle smoke tests](verification.md#production-review-follow-up-phase-3) used an unmodified Phase 2 baseline.
+
+The warm comparison ran the Phase 2 baseline first and Phase 3 second with prewarm enabled. It installed each build once, discarded one priming launch, then recorded five relaunches per build. The fresh-install comparison used the same Phase 3 binary in four off/on pairs, uninstalling and reinstalling before each launch. Each reinstall replaced the app data container. Shared Metal caches remained in place, so these runs describe startup after an app reinstall on this simulator.
+
+| Launch group | First epoch opened (ms) | Rendering device opened (ms) | First present (ms) |
+|---|---:|---:|---:|
+| Warm Phase 2 with startup marks (n=5) | 113 (98–115) | 123 (106–125) | 138 (120–139) |
+| Warm Phase 3 (n=5) | 71 (56–77) | 79 (64–84) | 93 (78–97) |
+| Fresh install, Phase 3 with prewarm off (n=4) | 79 (67–81) | 557 (526–729) | 847 (805–1,036) |
+| Fresh install, Phase 3 with prewarm on (n=4) | 77 (69–83) | 473 (463–492) | 750 (736–782) |
+
+Values are medians and ranges from host configuration. In the warm runs, the Phase 3 median first-open mark was 42 ms earlier and first present was 45 ms earlier. The median time from device open to present was 14 ms in both builds. After reinstall, prewarm moved median first present 97 ms earlier and reduced the median interval from epoch open to device open from 476.5 to 393.0 ms. First present was earlier with prewarm in all four pairs, by 44–254 ms, so prewarm remains enabled by default.
+
+The process-start metric needs the benchmark to observe frame 1. A later observation supplies only a provisional upper bound. In the warm groups, the exact process-start medians were 369.43 ms (3 of 5 Phase 2 launches) and 328.61 ms (4 of 5 Phase 3 launches). After reinstall, 0 of 4 prewarm-off launches and 3 of 4 prewarm-on launches observed frame 1, so the prewarm comparison uses the configure-relative host marks, which captured first present in all eight launches.
+
+#### Historical startup investigation
+
+A scratch build based on `79f89ac` instrumented individual launch phases before the startup changes. It used the `dist-naga-z` static library for `aarch64-apple-ios-sim` with a Release benchmark app, scene S09 at 1× density with MSAA 4 in startup mode. The table shows simulator medians in milliseconds. Temporary `CLOCK_REALTIME` marks split the phases, and `startup_first_presented_ms` anchored the estimate of the process-start window. The table starts at Swift global initialization, excluding the simulator's 260–350 ms process spawn and dyld interval.
+
+| Phase | Warm cache (n=5) | Cold compile, nonce (n=5) | Fresh install, cold (n=4) |
+|---|---:|---:|---:|
+| Swift globals to scene load done (engine init and scene queue) | 11.5 | 11.9 | 23.9 |
+| Wait until app becomes active (SwiftUI/UIKit) | 58.5 | 63.6 | 73.0 |
+| Activation to render-thread start (50 ms settle and display-tick rounding) | 60.1 | 59.3 | 55.4 |
+| Render thread startup (spawn to first `create_surface`) | 4.8 | 5.0 | 6.4 |
+| Instance, adapter and surface | 1.3 | 1.5 | 3.2 |
+| Device open | 4.0 | 4.2 | 726.3 |
+| Configure surface and acquire drawable | 2.3 | 2.5 | 3.0 |
+| `ensure_core` (layouts and default resources) | 1.1 | 1.2 | 1.6 |
+| Three built-in shader modules (naga parse and validate) | 5.8 | 6.4 | 8.5 |
+| Two material pipelines (naga MSL output and Metal compile) | 2.4 | 626.6 | 489.3 |
+| Rest of encode, upload, submit and present | 3.5 | 3.3 | 5.0 |
+| Total after engine init | about 150 | about 790 | about 1,400 |
+
+Warm runs relaunched with the Metal cache populated. The nonce changed a WGSL literal on each launch to make Metal compile new MSL on a warm device. For the fresh-install runs the app was uninstalled and reinstalled to clear its cache. A five-launch median from the uninstrumented build was within run-to-run variation of the instrumented build. A separate historical fresh-install experiment with a tiny prewarm shader shifted about 115 ms of compiler startup into the activation wait on the simulator.
+
+A headless Mac probe used one 1206 × 2622 frame with MSAA 4 and the same scene content. The cold first-frame medians were 457 and 465 ms with naga at optimization levels 3 and `z`, respectively, over five runs per profile. Metal's runtime compile accounted for roughly 94% of the cold frame.
+
+The simulator timings describe its host GPU compiler. In the historical iPhone 18 Pro records, process start to first present was about 586 ms for Rust and 160 ms for Unity. The available marks left about 505 ms between the Rust scene load and first present without a phase breakdown. The subsequent iPhone prewarm comparison recorded the new marks on a different build. Repeated cold-device measurements are still needed to determine how much time is spent in device open and first-frame compilation. See [Phase 3 iPhone prewarm comparison](#phase-3-iphone-prewarm-comparison).
+
 ### iOS simulator
 
 The smoke test records the frame timing fields to verify that both CPU and GPU timings are available on the simulator. Simulator measurements describe the simulator run.
@@ -259,6 +317,21 @@ The iPhone 18 Pro simulator (iOS 27.2, Xcode 27.2) ran the 22-step demo self-tes
 | GPU p95 | 362–400 | 525 | 480 | −51 |
 
 The Phase 2 medians for CPU p50, GPU p50 and GPU p95 exceeded the original historical ranges. The contemporary paired results were accepted for Phase 2. All four contemporary Phase 1 medians also exceeded their historical ranges, and all four median paired changes were lower on Phase 2. The cause of the difference from the historical runs remains undetermined.
+
+#### Phase 3 frame timing comparison
+
+The iPhone 18 Pro simulator (iOS 27.2, Xcode 27.2) ran the Debug demo in three matched pairs, in Phase 2/Phase 3, Phase 3/Phase 2, then Phase 2/Phase 3 order. Each run reused the prebuilt demo for its phase, with installed binary hashes checked, matching scene and render settings, and the upload budget off. All six runs passed the 22-step self-test with zero lifecycle violations, dropped frames and queued errors. The measurements come from each final `snapshot.renderStats`.
+
+| Metric | Historical Phase 2 range (µs) | Matched Phase 2 median and range (µs) | Matched Phase 3 median and range (µs) | Median paired change (µs) |
+|---|---:|---:|---:|---:|
+| CPU p50 | 1,147–1,408 | 1,205 (1,041–1,417) | 1,292 (1,165–1,535) | +251 |
+| CPU p95 | 2,049–2,388 | 2,347 (1,955–2,349) | 2,184 (2,079–2,540) | −165 |
+| GPU p50 | 248–380 | 321 (295–376) | 341 (311–389) | +20 |
+| GPU p95 | 376–480 | 488 (459–509) | 514 (507–544) | +48 |
+
+The Phase 3 CPU p50, CPU p95 and GPU p50 medians fell within both Phase 2 ranges. GPU p95 exceeded both ranges and was higher in all three pairs, by 56, 5 and 48 µs. The unmodified Phase 2 baseline's own GPU p95 median also exceeded its historical range. The simulator GPU p95 result missed the acceptance criterion and was accepted as a Phase 3 deviation. Three pairs are insufficient to attribute the change to Phase 3.
+
+In follow-up simulator diagnostics, the fixed-scene comparison showed a median paired GPU p95 increase of 47 µs, while repeated launches of the same binary varied by as much as 184 µs. In the instrumented fixed scene the full candidate's paired median increase was 10.5 µs, with two increases and two decreases. The median absolute difference between launches of the same binary was 23 µs. All 6,144 sampled GPU frames in the instrumented run used Metal timestamps. The prewarm and startup-mark switches produced mixed GPU p95 changes, leaving the cause of the original demo result unresolved.
 
 #### Swift image conversion
 
@@ -313,6 +386,25 @@ The following demo observations are from one iPhone 18 Pro (iOS 27.2.1, Debug bu
 - In a session of about 4.3 minutes (recorded on `wgpu` 30.0.2, 7 command buffers per frame) that included app switches, a lock and unlock and a rotation, 26 018 frames were presented and 182 126 command buffers were committed, with none ending in an error.
 
 > **8 command buffers per presented frame.** The Apple host commits 8 Metal command buffers for every presented frame on `wgpu` 31.0.1 (measured on the physical device; `wgpu` 30.0.2 committed 7). All eight are created by wgpu 31.0.1 for one render pass, one set of uploads, one submit and one present: the render pass itself, wgpu-core's barrier buffer inserted before a pass, one buffer for all of the frame's queue writes (however many there are), wgpu-core's hoisted-barrier buffer (`(wgpu internal) PendingWrites Transit`) placed ahead of pending writes, a transition buffer per submitted command buffer, a signal buffer that ends the submit, a second empty submit made at present time for the surface texture's transition, and the buffer that presents the drawable. None is created by this engine beyond the single render pass and the single upload step, so the count cannot be reduced without changing wgpu. Its cost was not measured.
+
+#### Phase 3 iPhone prewarm comparison
+
+One iPhone 18 Pro (iOS 27.2.1) ran a single signed Release probe build linked with the `dist-naga-z` engine. The probe rendered a fixed S09 pose at 1× density and 1,206 × 2,622, with a 60 fps target, 4× MSAA, seven draws, 87 instances and 3,646 triangles. The six process launches used one installation and three prewarm off/on pairs in off/on, on/off, then off/on order. Each launch warmed for 193–195 frames and drained after 256–258 measured steady frames. All six passed, with eight completed command buffers per measured frame, no frames in flight at readout, zero lifecycle violations and nominal thermal readings.
+
+| Metric | Pair 1 | Pair 2 | Pair 3 | Median paired change |
+|---|---:|---:|---:|---:|
+| Process start to first present (ms) | Provisional | −4.05 | −18.80 | −11.42 |
+| Configure to epoch open (ms) | −163 | −1 | −17 | −17 |
+| Configure to device open (ms) | −475 | −1 | −20 | −20 |
+| Configure to first present (ms) | −775 | −5 | −17 | −17 |
+| Steady CPU p50 (µs) | −62 | −22 | −4 | −22 |
+| Steady CPU p95 (µs) | −17 | −34 | +16 | −17 |
+| Steady GPU p50 (µs) | −1 | +4 | 0 | 0 |
+| Steady GPU p95 (µs) | 0 | +7 | +5 | +5 |
+
+Each difference is prewarm on minus off. The first off launch was the only launch immediately after install. It observed frame 2, yielding a 1,146.52 ms process-start upper bound. All other launches observed frame 1. The first pair's host first-present marks were 1,064 ms off and 289 ms on. The first-after-install launch position was confounded with the switch setting, and the Metal cache state was unobserved. With that pair excluded, the median paired first-present changes were −11 ms from configuration and −11.42 ms from process start. Process-relative time estimates submission for presentation using the real-time conversion described in [Apple host startup](#apple-host-startup).
+
+Prewarm remains on by default. The two later pairs reached first present earlier with prewarm on. The median paired increase in steady GPU p95 was 5 µs across all pairs, about 0.39% of the 1,287 µs off median. The production ABI reports no prewarm completion or per-sample GPU timing source. Its GPU percentiles can include Metal durations or handler spans. Ring depth and GPU frequency were unobserved. These measurements cover one phone and one fixed scene.
 
 #### Measuring on the iPhone
 

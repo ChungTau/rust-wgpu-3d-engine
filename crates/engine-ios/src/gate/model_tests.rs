@@ -1,8 +1,10 @@
 //! Both threads' programs against the real gate, one atomic step at a time, in every order.
 use super::*;
+use crate::gate::{Phase, Settle};
 
 const EPOCHS: u64 = 3;
 const SECTIONS: u32 = 2;
+const SETTLE: u64 = 50;
 
 fn at(t: u64) -> Nanos {
     Nanos(t)
@@ -12,6 +14,7 @@ fn at(t: u64) -> Nanos {
 /// out. `Act` and `Own` are each thread's next step.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
+    Activate,
     Open,
     Clear,
     Fill,
@@ -32,6 +35,8 @@ enum Own {
 
 struct World {
     gate: Gate,
+    settle: Settle,
+    now: Nanos,
     act: Act,
     own: Own,
     /// The UI thread's own view of its last close: whether it saw a section.
@@ -49,7 +54,9 @@ impl World {
     fn new() -> Self {
         Self {
             gate: Gate::new(),
-            act: Act::Open,
+            settle: Settle::new(SETTLE),
+            now: at(1),
+            act: Act::Activate,
             own: Own::Look,
             saw_section: None,
             epoch: 0,
@@ -73,13 +80,28 @@ impl World {
     fn act(&mut self) -> bool {
         let epoch = self.gate.word().epoch();
         self.act = match self.act {
+            Act::Activate => {
+                self.now = at(100 * epoch + 1);
+                self.settle.activated(self.now);
+                if epoch == 0 {
+                    assert_eq!(self.settle.settled(Phase::Active, self.now), Some(self.now));
+                } else {
+                    self.now = self.now.saturating_add(SETTLE - 1);
+                    assert_eq!(self.settle.settled(Phase::Active, self.now), None);
+                    assert!(!self.gate.word().is_open());
+                    self.now = self.now.saturating_add(1);
+                }
+                Act::Open
+            }
             Act::Open if self.closed_out < epoch => return false,
             Act::Open => {
+                assert_eq!(self.settle.settled(Phase::Active, self.now), Some(self.now));
                 assert_eq!(self.gate.open(), Some(epoch + 1));
                 Act::Clear
             }
             Act::Clear => {
                 let before = self.gate.clear();
+                self.settle.left_active();
                 self.saw_section = Some((epoch, before.in_section()));
                 self.commits_at_clear = self.commits.len();
                 Act::Fill
@@ -97,7 +119,7 @@ impl World {
                 if epoch == EPOCHS {
                     Act::Done
                 } else {
-                    Act::Open
+                    Act::Activate
                 }
             }
             Act::Done => return false,

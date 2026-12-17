@@ -329,7 +329,8 @@ constants! {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct W3DHostConfig {
-    /// How long the application must stay active before rendering (re)starts. 0 = 50 ms.
+    /// How long the application must stay active before rendering resumes. 0 = 50 ms.
+    /// The first activation of the process skips this wait.
     pub settle_ns: u64,
     /// A `W3DRenderMode`. 0 = continuous.
     pub render_mode: u32,
@@ -392,7 +393,10 @@ pub struct W3DTick {
     pub reserved: [u8; 3],
 }
 
-/// Host status.
+/// Host status. The startup fields measure elapsed time from the first successful host
+/// configuration and keep the first value for the lifetime of the process. Values are whole
+/// milliseconds rounded down and clamped to 1..65535. A field is 0 until its milestone is
+/// reported.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct W3DHostStatus {
@@ -410,8 +414,12 @@ pub struct W3DHostStatus {
     pub live: bool,
     /// The layer gave no drawable several times in a row; the host retries once a second.
     pub drawable_unavailable: bool,
-    /// Zero.
-    pub reserved: [u8; 6],
+    /// First tick that opened an epoch for a view.
+    pub startup_opened_ms: u16,
+    /// First successful rendering device open.
+    pub startup_device_ms: u16,
+    /// First frame present reported by the host.
+    pub startup_presented_ms: u16,
 }
 
 /// Lifecycle counters. See the header for each field.
@@ -869,7 +877,10 @@ layouts! {
     W3DEngineConfig { sample_count, no_depth, release_cpu_copies, upload_budget_16mib, reserved }
     W3DViewState { width_px, height_px, scale, in_window, hidden, reserved }
     W3DTick { opened, surface, state, halt, refusal, wants_tick, reserved }
-    W3DHostStatus { surface, presented, last_present_ns, state, halt, live, drawable_unavailable, reserved }
+    W3DHostStatus {
+        surface, presented, last_present_ns, state, halt, live, drawable_unavailable,
+        startup_opened_ms, startup_device_ms, startup_presented_ms,
+    }
     W3DDiagnostics {
         devices, buffers_created, buffers_committed, buffers_scheduled, buffers_completed,
         buffers_errored, commits_after_close, commits_outside_sections, created_after_close,

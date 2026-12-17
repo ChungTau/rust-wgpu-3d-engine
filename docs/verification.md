@@ -956,6 +956,25 @@ Phase 2 was checked on Apple silicon with Metal and on the iPhone 18 Pro simulat
 
 Backgrounding during a large upload still needs a manual test on a physical device.
 
+### Production review follow-up, Phase 3
+
+- **Rust and XCFramework.** Formatting passed. The locked offline all-feature workspace run and the separate reviewer run each passed 1,016 tests with one ignored test. The suites exercised first-tick opening, later activation settling and the simulated lock sequence, which opened no new epoch. The ignored ray timing test passed separately in release mode. The rebuilt release XCFramework passed all 12 link checks and the freshness check.
+- **Swift and simulator smoke.** The macOS Swift package passed 51 tests. On the iPhone 18 Pro simulator (iOS 27.2, Xcode 27.2), the unmodified Phase 2 build passed 58 package tests and Phase 3 passed 60. Both passed all 22 demo self-test steps and two background and foreground cycles. `commitsAfterClose`, `commitsOutsideSections` and `createdAfterClose` were zero in both self-tests and final cycle records, and each build presented 60 frames in the final one-second interval after returning to the foreground. Both emitted the [known Thread Performance Checker warning](#known-warning).
+- **Startup and resume.** The Phase 3 demo recorded 95, 103 and 122 ms from configuration to epoch open, device open and first present. The first live ticks after the two resume activations were 57.53 and 54.45 ms later. The separate Release S09 startup comparison used a Phase 2 build instrumented with the new marks. Phase 3's warm median first-open and first-present marks were 42 and 45 ms earlier. After reinstall on the simulator, Phase 3's median first-present mark was 97 ms earlier with prewarm enabled, and all four off/on pairs showed an earlier first present with prewarm. See [startup conditions and clock caveats](performance.md#phase-3-simulator-startup-comparison).
+- **Simulator frame timing deviation accepted.** Six clean demo runs in three alternating pairs placed Phase 3's CPU p50, CPU p95 and GPU p50 medians within both Phase 2 ranges. GPU p95 was 514 µs, above the historical range of 376–480 µs and the matched baseline range of 459–509 µs. The unmodified baseline also showed drift from its historical range. GPU p95 rose in all three pairs and missed the criterion. The project accepted the miss as a Phase 3 deviation. Fixed-scene diagnostics left the cause unresolved. See [the paired frame timings](performance.md#phase-3-frame-timing-comparison).
+
+- **Physical iPhone prewarm comparison.** Six S09 launches on one iPhone 18 Pro (iOS 27.2.1) passed with zero lifecycle violations. In the two later pairs, first present came 4.05 and 18.80 ms earlier from process start with prewarm on. The first pair included the sole first-after-install launch and a provisional process-start observation. Steady GPU p95 rose by a paired median of 5 µs. Prewarm remains enabled by default. See [the iPhone timings and limits](performance.md#phase-3-iphone-prewarm-comparison).
+
+A physical lock test with the Phase 3 build and repeated cold-launch measurements to inform the validation and metallib decisions remain pending.
+
+#### Production review follow-up, Phase 3 package smoke
+
+The Swift and benchmark work package passed 51 macOS tests, 60 iOS simulator tests and five benchmark clock tests. The simulator reported the [known Thread Performance Checker warning](#known-warning).
+
+On the iPhone 18 Pro simulator the demo passed all 22 self-test steps. Its first-opened, device-open and first-present marks were 107, 116 and 136 ms after configuration. Two background and foreground cycles left `commitsAfterClose`, `commitsOutsideSections` and `createdAfterClose` at zero. First live ticks followed the logged activations by 54.39 and 62.32 ms.
+
+A Release S09 startup smoke record reported 80, 634 and 1,036 ms for the three configure-relative marks. Its first observed frame was frame 2, so the process-start first-present metric was provisional. A separate record that observed frame 1 reported host marks of 75, 83 and 96 ms, and a first present 336.84 ms from process start. These work-package runs checked telemetry and lifecycle behaviour ahead of the integrated startup comparison. See [the startup clocks and historical investigation](performance.md#apple-host-startup).
+
 ## Continuous integration
 
 The workflow runs on `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) pass. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.

@@ -535,7 +535,10 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         let opened = self.gpu.open_device(&section);
         // What the new device reported, if anything.
         let present = match opened {
-            Ok(()) => self.outcome(Present::NotApplicable),
+            Ok(()) => {
+                self.mail.note_device_opened(self.gpu.now());
+                self.outcome(Present::NotApplicable)
+            }
             Err(_) => Present::Error,
         };
         self.end(section, kind, present);

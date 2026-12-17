@@ -7,7 +7,8 @@ pub const DEFAULT_SETTLE_NS: u64 = 50 * MILLISECOND;
 
 /// How long the app has been active without interruption. UI thread only.
 ///
-/// A new epoch may open only once the app has been continuously active for the settle interval.
+/// After the app first leaves the active phase, a new epoch may open only once the app has been
+/// continuously active for the settle interval.
 /// Locking a device can produce a spurious activation of up to about 20 ms between two
 /// resignations, followed almost at once by the background entry. Work admitted in that window
 /// would still be in flight when the app is backgrounded, so the interval must be comfortably
@@ -16,6 +17,7 @@ pub const DEFAULT_SETTLE_NS: u64 = 50 * MILLISECOND;
 pub struct Settle {
     since: Option<Nanos>,
     interval: u64,
+    resigned: bool,
 }
 
 impl Default for Settle {
@@ -30,6 +32,7 @@ impl Settle {
         Self {
             since: None,
             interval: interval_ns,
+            resigned: false,
         }
     }
 
@@ -50,9 +53,16 @@ impl Settle {
         self.since = Some(now);
     }
 
-    /// When the app had been active for the interval, if it has been and still is.
+    /// The app left the active phase. Future activations must wait the full interval.
+    pub fn left_active(&mut self) {
+        self.resigned = true;
+    }
+
+    /// When the app became eligible to open an epoch, if it is active and the wait has passed.
+    /// On the first activation there is no wait.
     pub fn settled(&self, phase: Phase, now: Nanos) -> Option<Nanos> {
-        let at = self.since?.saturating_add(self.interval);
+        let interval = if self.resigned { self.interval } else { 0 };
+        let at = self.since?.saturating_add(interval);
         (phase == Phase::Active && now >= at).then_some(at)
     }
 }
@@ -66,7 +76,7 @@ mod tests {
     }
 
     #[test]
-    fn settling_starts_again_at_every_activation() {
+    fn first_activation_is_immediate_and_later_activations_wait() {
         let mut settle = Settle::new(50);
         assert_eq!(
             settle.settled(Phase::Active, at(1000)),
@@ -77,13 +87,16 @@ mod tests {
         for phase in [Phase::Inactive, Phase::Background] {
             assert_eq!(settle.settled(phase, at(1000)), None, "not active");
         }
-        assert_eq!(settle.settled(Phase::Active, at(149)), None);
-        assert_eq!(settle.settled(Phase::Active, at(150)), Some(at(150)));
+        assert_eq!(settle.settled(Phase::Active, at(99)), None);
+        assert_eq!(settle.settled(Phase::Active, at(100)), Some(at(100)));
+        settle.left_active();
         settle.activated(at(160));
         assert_eq!(settle.settled(Phase::Active, at(209)), None);
         assert_eq!(settle.settled(Phase::Active, at(210)), Some(at(210)));
         assert_eq!(Settle::default().interval(), DEFAULT_SETTLE_NS);
         let mut immediate = Settle::new(0);
+        immediate.activated(at(1));
+        immediate.left_active();
         immediate.activated(at(5));
         assert_eq!(immediate.settled(Phase::Active, at(5)), Some(at(5)));
     }
@@ -91,6 +104,8 @@ mod tests {
     #[test]
     fn a_new_interval_is_measured_from_the_same_activation() {
         let mut settle = Settle::new(50);
+        settle.activated(at(10));
+        settle.left_active();
         settle.activated(at(100));
         settle.set_interval(200);
         assert_eq!(settle.interval(), 200);
