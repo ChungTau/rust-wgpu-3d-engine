@@ -4,7 +4,7 @@ use super::*;
 use crate::barrier::{Refusal, View, SURFACE_BACKOFF_NS};
 use crate::gate::CloseReason;
 use crate::host::tests::{mailbox, FakeLayer, VIEW};
-use crate::host::{self, Destroyed, HostConfig, Ticked, Ui};
+use crate::host::{self, Destroyed, HostConfig, StartupMarks, Ticked, Ui};
 use crate::ledger::fake::Fake;
 use crate::ledger::MissingReason;
 use crate::painter::PainterMail;
@@ -309,7 +309,7 @@ impl Rig {
     fn with(config: HostConfig) -> Self {
         let mail = mailbox();
         let mut ui = Ui::new(mail);
-        assert!(ui.configure(config));
+        assert!(ui.configure(config, at(-200.0)));
         ui.phase(Phase::Active, at(-100.0));
         let ledger = Rc::new(RefCell::new(Fake::default()));
         ledger.borrow_mut().gate = Some(Arc::clone(&mail.gate));
@@ -838,6 +838,34 @@ fn a_panic_poisons_and_nothing_follows() {
 // The lifecycle.
 
 #[test]
+fn startup_marks_each_milestone_once_from_configuration() {
+    let mut rig = Rig::new();
+    assert_eq!(rig.ui.status().startup, StartupMarks::default());
+    rig.world.borrow_mut().statuses.push_back(Acquired::Timeout);
+    assert_eq!(rig.tick(5.0).opened, 1);
+    let mut marks = StartupMarks {
+        opened: Some(Nanos::from_millis(205)),
+        ..StartupMarks::default()
+    };
+    assert_eq!(rig.ui.status().startup, marks);
+    rig.turn(12.0);
+    marks.device = Some(Nanos::from_millis(212));
+    assert_eq!(rig.ui.status().startup, marks);
+    rig.tick(115.0);
+    rig.turn(120.0);
+    marks.presented = Some(Nanos::from_millis(320));
+    assert_eq!(rig.ui.status().startup, marks);
+    assert!(!rig.ui.configure(HostConfig::default(), at(121.0)));
+    rig.finish(122.0);
+    rig.resign(123.0);
+    rig.turn(124.0);
+    rig.phase(Phase::Active, 125.0);
+    assert_eq!(rig.frame(175.0).opened, 2);
+    assert_eq!(rig.presented(), 2);
+    assert_eq!(rig.ui.status().startup, marks);
+}
+
+#[test]
 fn resign_acknowledges_closes_out_and_reopens_only_after_settling() {
     let mut rig = Rig::running();
     rig.frame(16.0);
@@ -982,6 +1010,7 @@ fn a_lost_surface_is_attached_again_twice_with_backoff_then_stays_lost() {
 #[test]
 fn a_lost_device_is_parked_and_rebuilt_once_and_a_second_loss_fails() {
     let mut rig = Rig::running();
+    let startup = rig.ui.status().startup;
     rig.ui.simulate_device_loss();
     rig.frame(16.0);
     assert_eq!(rig.calls(), ["lose"]);
@@ -1009,6 +1038,7 @@ fn a_lost_device_is_parked_and_rebuilt_once_and_a_second_loss_fails() {
     );
     assert_eq!(rig.events(), ["device_ready", "encode"]);
     assert_eq!(rig.halt(), Halt::None);
+    assert_eq!(rig.ui.status().startup, startup);
     // A second loss is the end.
     rig.finish(61.0);
     rig.report_in("acquire", Reported::Lost);
@@ -1295,6 +1325,13 @@ fn a_failed_open_ends_everything() {
     let mut rig = Rig::new();
     rig.report_in("open_device", Reported::Error);
     rig.frame(0.0);
+    assert_eq!(
+        rig.ui.status().startup,
+        StartupMarks {
+            opened: Some(Nanos::from_millis(200)),
+            ..StartupMarks::default()
+        }
+    );
     assert_eq!(rig.ended(), Some((SectionKind::Open, Present::Error)));
     assert_eq!(rig.halt(), Halt::Failed);
 }

@@ -122,6 +122,12 @@ Each step is logged as a `selftest-step` record. The run ends with a single line
 `W3D-SELFTEST PASS {...}` or `W3D-SELFTEST FAIL {"step": ..., "reason": ...}`, on stdout and in
 the log file. The app keeps running afterwards.
 
+The `present-128` step reports `startupOpened`, `startupDevice` and `startupPresented`
+under `status`. They measure seconds from the first host configuration to the first
+epoch-opening tick, rendering device open and host-reported frame present. The self-test
+checks that the marks are present, ordered and unchanged after reattachment. Its final
+report includes the same fields under `snapshot.status`.
+
 ## Upload stress
 
 Start the demo with several 64 MiB textures. Relaunch with the same workload and a

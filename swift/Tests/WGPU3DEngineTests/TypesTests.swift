@@ -69,6 +69,52 @@ final class TypesTests: XCTestCase {
         XCTAssertEqual(instance.tint.3, 8)
     }
 
+    func testHostStatusConvertsStartupMarksToOptionalSeconds() {
+        let empty = HostStatus(W3DHostStatus())
+        XCTAssertNil(empty.startupOpened)
+        XCTAssertNil(empty.startupDevice)
+        XCTAssertNil(empty.startupPresented)
+        XCTAssertNil(HostStatus.unavailable.startupOpened)
+        XCTAssertNil(HostStatus.unavailable.startupDevice)
+        XCTAssertNil(HostStatus.unavailable.startupPresented)
+
+        var raw = W3DHostStatus()
+        raw.startup_opened_ms = 1
+        let opening = HostStatus(raw)
+        XCTAssertEqual(opening.startupOpened, 0.001)
+        XCTAssertNil(opening.startupDevice)
+        XCTAssertNil(opening.startupPresented)
+
+        raw.startup_device_ms = 1234
+        raw.startup_presented_ms = .max
+        let status = HostStatus(raw)
+        XCTAssertEqual(status.startupOpened, 0.001)
+        XCTAssertEqual(status.startupDevice, 1.234)
+        XCTAssertEqual(status.startupPresented, 65.535)
+    }
+
+    func testHostStatusStartupMarksRoundTripAndDecodeFromLegacyJSON() throws {
+        var raw = W3DHostStatus()
+        raw.startup_opened_ms = 27
+        raw.startup_device_ms = 63
+        raw.startup_presented_ms = 198
+        let status = HostStatus(raw)
+        let decoder = JSONDecoder()
+        XCTAssertEqual(try decoder.decode(HostStatus.self, from: Data(status.jsonString.utf8)), status)
+
+        let legacy = Data("""
+            {"surface":42,"presented":12,"lastPresentNanoseconds":15000,
+             "state":"running","halt":"none","live":true,"drawableUnavailable":false}
+            """.utf8)
+        let decoded = try decoder.decode(HostStatus.self, from: legacy)
+        XCTAssertEqual(decoded.surface?.rawValue, 42)
+        XCTAssertEqual(decoded.presented, 12)
+        XCTAssertEqual(decoded.state, .running)
+        XCTAssertNil(decoded.startupOpened)
+        XCTAssertNil(decoded.startupDevice)
+        XCTAssertNil(decoded.startupPresented)
+    }
+
     func testRenderFeatureStatusesMirrorTheHeader() {
         let pairs: [(W3DFeatureStatus, RenderFeatureStatus)] = [
             (W3D_FEATURE_STATUS_OFF, .off),

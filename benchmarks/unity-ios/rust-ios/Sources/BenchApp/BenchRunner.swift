@@ -215,9 +215,8 @@ final class BenchRunner: ObservableObject {
         var errs = engine.drainErrors()
         let stats = engine.stats
         let diag = EngineHost.diagnostics
-        // Every startup time is measured from the process start (ProcessClock), as in the Unity
-        // app; `startup_static_init_ms` is when Swift initialized the app's globals (the origin
-        // of the records before the common clock).
+        // The shared startup clock starts at process launch, as in the Unity app.
+        // `startup_static_init_ms` marks when Swift initialized the app's globals.
         var metrics: [String: Any] = [
             "startup_interactive_response_ms": Double(afterNudgeNs &- startNudgeNs) / 1e6,
             "startup_first_present_exact": firstPresentExact,
@@ -243,13 +242,22 @@ final class BenchRunner: ObservableObject {
                 ? "process start time unavailable (sysctl KERN_PROC_PID); startup not measured"
                 : "first present not observed; startup not measured")
         }
-        // Frame 1 not observed (presented was already > 1): the time is a later present's, an
-        // upper bound, so the run is PROVISIONAL rather than wrong.
-        let status: String? = (errs.isEmpty && !firstPresentExact && EngineHost.status.halt == .none) ? "PROVISIONAL" : nil
+        let hostStatus = EngineHost.status
+        let hostMarks = [
+            ("startup_host_opened_since_configure_ms", hostStatus.startupOpened),
+            ("startup_host_device_since_configure_ms", hostStatus.startupDevice),
+            ("startup_host_presented_since_configure_ms", hostStatus.startupPresented),
+        ]
+        for (key, time) in hostMarks {
+            if let time { metrics[key] = Int((time * 1_000).rounded()) }
+        }
+        // A later observed present is an upper bound for the shared first-present metric.
+        let status: String? = (errs.isEmpty && !firstPresentExact && hostStatus.halt == .none) ? "PROVISIONAL" : nil
         startupClockRecord = [
             "source": ProcessClock.firstPresentSource,
             "origin": ProcessClock.origin,
             "first_present": "HostStatus.lastPresentNanoseconds of frame 1 (host present call, render thread)",
+            "host_marks_origin": "first successful host configuration",
         ]
         exportSuccess(metrics: metrics, renderMode: "continuous", errors: errs, status: status, affectedFindings: [])
     }

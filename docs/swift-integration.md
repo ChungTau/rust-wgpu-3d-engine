@@ -336,10 +336,10 @@ Everything in the package that talks to the library is `@MainActor`: `Engine`, `
 
 **The package does this for you (iOS):**
 
-- `Engine.init` installs a process-wide lifecycle observer, once. On will-resign-active it closes GPU submission as the first statement, then reports the inactive phase; on did-enter-background it closes submission as the first statement, then reports the background phase; on will-enter-foreground it reports inactive; on did-become-active it reports active and wakes every view; memory warnings are forwarded. The observer seeds the host with the current application state when it is installed. Rendering restarts only after the app has been continuously active for a settle interval (50 ms by default).
+- `Engine.init` installs a process-wide lifecycle observer, once. On will-resign-active it closes GPU submission as the first statement, then reports the inactive phase; on did-enter-background it closes submission as the first statement, then reports the background phase; on will-enter-foreground it reports inactive; on did-become-active it reports active and wakes every view; memory warnings are forwarded. The observer seeds the host with the current application state when it is installed. The first activation can open a surface on its first eligible tick. After the app first leaves the active phase, rendering resumes once the app has been continuously active for the configured `HostConfiguration.settleInterval` (50 ms by default).
 - When an `EngineUIView` leaves its window (or SwiftUI dismantles it), it detaches its surface as the very first step. The surface, with strong references to its view and engine, moves to a process-wide reaper: a main run loop timer that ticks the engine without a layer and polls `w3d_surface_destroy` until the render thread has dropped the surface after all of its GPU work finished. Only then is the layer released. Putting a view back opens a new surface after that.
 - Views pause their display link in on-demand mode while idle and resume it on scene changes, layout changes, `isHidden` changes and lifecycle events. Hiding an ancestor is not observed; call `setNeedsTick()` after showing it again.
-- `EngineHost.configure(_:)` is optional. If you use it, call it once, before creating views; a second call throws `.refused`. Otherwise the package configures defaults.
+- `EngineHost.configure(_:)` is optional. If you use it, call it once, before creating views; a second call throws `.refused`. Otherwise the package configures defaults. The first successful configuration starts Metal compiler prewarm on a utility thread. Set `W3D_PREWARM=0` in the environment before launch to opt out. See [Apple host startup](performance.md#apple-host-startup).
 
 **The app must not:**
 
@@ -409,6 +409,8 @@ struct ContentView: View {
 
 **`EngineHost.status`** (`HostStatus`): the current `surface` handle, `presented` (frames presented by it), `lastPresentNanoseconds`, `state` (`SurfaceState`: `none`, `opening`, `running`, `resizePending`, `surfaceLost`, `deviceLost`, `detaching`, `dropped`, `droppedWithError`, `retained`), `halt` and `live` (GPU submission is admitted). Only `Halt.none` renders; `quarantined`, `retained`, `failed` and `poisoned` are progressively worse.
 
+`HostStatus.startupOpened`, `startupDevice` and `startupPresented` are optional `TimeInterval` values for the first epoch-opening tick, first successful rendering device open and first host-reported frame present call. They measure seconds from the first successful host configuration, with millisecond resolution and a cap of 65.535 s. Each is `nil` until reported and stays fixed for the life of the process. Older status JSON records decode missing marks as `nil`. To timestamp subsequent presents, use `lastPresentNanoseconds` on the host's uptime clock. See [Apple host startup](performance.md#apple-host-startup).
+
 **`EngineHost.diagnostics`** (`Diagnostics?`, nil until the render thread has published): plain counters for checking the lifecycle guarantees. The ones to watch:
 
 | Counter | Meaning | Expected |
@@ -448,7 +450,7 @@ The header [`include/w3d_engine.h`](../include/w3d_engine.h) is authoritative; i
 Calling sequence for a host that does not use the Swift package:
 
 1. Compare `w3d_abi_version()` with `W3D_ABI_VERSION`.
-2. Optionally `w3d_host_configure` (a second call is refused).
+2. Optionally call `w3d_host_configure` before the first tick to select settings and start prewarm. If skipped, the first valid `w3d_engine_tick` configures the host with defaults and the render mode selected so far. A second configuration call is refused.
 3. Report the application phase with `w3d_host_app_phase` at launch and on every change. On will-resign-active and did-enter-background call `w3d_host_close` as the very first statement, then report the phase. Memory warnings go to `w3d_host_memory_warning`.
 4. `w3d_engine_create`, then create resources and nodes.
 5. On every display refresh call `w3d_engine_tick` with the view's `CAMetalLayer` and a `W3DViewState` (size in pixels, scale, in-window, hidden). A tick opens a surface when the conditions hold and reports it in `W3DTick.opened`; `wants_tick` says whether to keep ticking. Never change the layer's drawable size.
@@ -459,6 +461,8 @@ Calling sequence for a host that does not use the Swift package:
 The Swift package implements this sequence in `EngineUIView`, `LifecycleObserver` and `SurfaceArbiter`.
 
 To opt in at creation, set `W3DEngineConfig.upload_budget_16mib` to a value from 1 to 255 in units of 16 MiB. Zero disables it. The field occupies byte 6, which was previously reserved. `W3DEngineConfig` is 8 bytes with 4-byte alignment. Code that initializes the reserved array by name must use its new length of one.
+
+`w3d_host_status` writes three startup fields into the former `W3DHostStatus.reserved[6]` bytes. The ABI stays at revision 1. The status is 40 bytes with 8-byte alignment. `startup_opened_ms`, `startup_device_ms` and `startup_presented_ms` are `uint16_t` fields at byte offsets 34, 36 and 38. They report whole milliseconds rounded down and clamped to 1–65,535 ms, measured from the first successful host configuration. Zero indicates a milestone still to be reported. Code that names `reserved` must migrate to the named fields. See [Migrating host status](../CHANGELOG.md#migrating-host-status).
 
 The renderer's optional passes are reached with `w3d_engine_set_render_features` (a mask of `W3DRenderFeature` values, any time after `w3d_engine_create`; unknown bits return `W3D_STATUS_INVALID_ARGUMENT`; `w3d_engine_effective_render_features` fills a `W3DRenderFeatureReport` with what the most recent frame ran, a `W3DFeatureStatus` per feature and `pending` while the latest request has not been through a frame, returning `W3D_STATUS_OK` also then), `w3d_scene_set_ambient_occlusion` (intensity 0 turns it off) and `w3d_node_set_lod` (an array of `W3DLodLevel`, mesh and distance, a cull distance, 0 for none, and the hysteresis fraction, 0 to 0.5; no levels and no cull distance remove them) and `w3d_scene_set_lod_bias` (positive; 1 by default). Local lights are scene resources like nodes: `w3d_light_create` takes a `W3DLightDesc` (`kind` a `W3DLightKind`, `W3D_LIGHT_KIND_POINT` or `W3D_LIGHT_KIND_SPOT`; position, colour, intensity, a positive range, and for a spot light a direction and two half-angles; `reserved` is ignored) and writes a `W3DLight` handle, `w3d_light_update` replaces the description and `w3d_light_destroy` removes the light. An invalid description returns `W3D_STATUS_INVALID_ARGUMENT` and changes nothing.
 
@@ -508,4 +512,4 @@ Launch arguments: `--self-test` runs the 22-step automated self-test and prints 
 
 **`swift test` fails with `XCFrameworkFreshnessTests`.** Run `tools/build/check-xcframework.sh` for details about a stale or invalid stamp, a missing or incorrect slice or architecture, or incorrect fingerprint markers. Rebuild with `tools/build/build-xcframework.sh`, including for local libraries made before embedded markers were added. For a change that only touches Rust comments or inline tests, `W3D_ALLOW_STALE_XCFRAMEWORK=1` turns the test failure into a skip.
 
-**The view stays black.** Read `EngineUIView.state` (or the demo overlay): `refusal` says why no surface opened (`.unsettled`: the app has not been active long enough; `.noView`: not in a window, hidden, no size, or another view holds the surface; `.halted`: see `halt`), and `engine.drainErrors()` returns problems found on the render thread.
+**The view stays black.** Read `EngineUIView.state` (or the demo overlay): `refusal` says why no surface opened (`.unsettled`: after a resignation, the app has yet to complete the continuous-active interval; `.noView`: not in a window, hidden, no size, or another view holds the surface; `.halted`: see `halt`), and `engine.drainErrors()` returns problems found on the render thread.

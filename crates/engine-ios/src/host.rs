@@ -148,7 +148,8 @@ pub enum Destroyed {
 /// The host's settings, given once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostConfig {
-    /// How long the app must have been active, without interruption, before an epoch opens.
+    /// How long the app must have been active, without interruption, before an epoch opens
+    /// after it first leaves the active phase.
     /// Default: [`DEFAULT_SETTLE_NS`].
     pub settle_ns: u64,
     /// When frames are drawn. It can be changed later with
@@ -171,6 +172,18 @@ impl Default for HostConfig {
             immediate_size: 0,
         }
     }
+}
+
+/// Startup milestones as elapsed nanoseconds from the first successful configuration.
+/// `None` means the milestone has not been reached. A milestone is kept for the process lifetime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StartupMarks {
+    /// The tick that first opened an epoch for a view.
+    pub opened: Option<Nanos>,
+    /// When opening the first wgpu device succeeded.
+    pub device: Option<Nanos>,
+    /// When the host first presented a frame.
+    pub presented: Option<Nanos>,
 }
 
 /// What the host reports. Plain data.
@@ -201,6 +214,8 @@ pub struct Status {
     /// [`FrameTimes::SAMPLES`] presented frames, in the process; 0 before the first. The render
     /// thread publishes them every few frames.
     pub frame_times: FrameTimes,
+    /// The first epoch, device and present, timed from the first successful configuration.
+    pub startup: StartupMarks,
 }
 
 /// What one tick did.
@@ -230,6 +245,8 @@ pub(crate) struct Mailbox {
     // From the UI thread.
     /// Something of the UI thread's panicked: sticky.
     panicked: AtomicBool,
+    /// A close took the app out of the active phase, even if it was before configuration.
+    left_active: AtomicBool,
     /// The generation that the last creating open made, stored with its layer before the open.
     generation: AtomicU64,
     layer: AtomicPtr<c_void>,
@@ -258,6 +275,8 @@ pub(crate) struct Mailbox {
     /// present of the generation before it has happened (it was dropped).
     surface_presented: AtomicU64,
     last_present: AtomicNanos,
+    first_device: AtomicNanos,
+    first_present: AtomicNanos,
     drawable_unavailable: AtomicBool,
     /// Frame CPU times, median and 95th percentile, packed into one word
     /// ([`pack`](crate::frame_times::pack)) so that a reader sees a consistent pair.
@@ -279,6 +298,7 @@ impl Mailbox {
             gate: Arc::new(Gate::new()),
             app: AppPhase::new(),
             panicked: AtomicBool::new(false),
+            left_active: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             layer: AtomicPtr::new(null_mut()),
             painter: AtomicU64::new(0),
@@ -299,6 +319,8 @@ impl Mailbox {
             presented: AtomicU64::new(0),
             surface_presented: AtomicU64::new(0),
             last_present: AtomicNanos::new(),
+            first_device: AtomicNanos::new(),
+            first_present: AtomicNanos::new(),
             drawable_unavailable: AtomicBool::new(false),
             frame_cpu: AtomicU64::new(0),
             frame_gpu: AtomicU64::new(0),
@@ -485,7 +507,12 @@ impl Mailbox {
         self.panicked.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn note_device_opened(&self, at: Nanos) {
+        self.first_device.store_first(at.stamp());
+    }
+
     pub(crate) fn note_present(&self, at: Nanos) {
+        self.first_present.store_first(at.stamp());
         self.last_present.store(at);
         self.surface_presented.fetch_add(1, Ordering::Relaxed);
         self.presented.fetch_add(1, Ordering::Release);
@@ -528,15 +555,16 @@ impl Mailbox {
 /// as one from the active phase.
 pub(crate) fn close(mail: &Mailbox, reason: CloseReason, now: impl Fn() -> Nanos) {
     mail.gate.close(reason, &now);
-    match reason {
-        CloseReason::Resign if mail.app.phase() == Phase::Active => {
-            mail.app.set(Phase::Inactive, now());
-        }
-        CloseReason::Background => {
-            mail.app.set(Phase::Background, now());
-        }
-        CloseReason::Resign | CloseReason::Detach => {}
+    let active = mail.app.phase() == Phase::Active;
+    let phase = match reason {
+        CloseReason::Resign if active => Phase::Inactive,
+        CloseReason::Background => Phase::Background,
+        CloseReason::Resign | CloseReason::Detach => return,
+    };
+    if active {
+        mail.left_active.store(true, Ordering::Relaxed);
     }
+    mail.app.set(phase, now());
 }
 
 /// Why a tick that does not own the live generation opens nothing: the refusals of [`may_open`]
@@ -600,6 +628,8 @@ impl<R: Layer> Entry<R> {
 pub(crate) struct Ui<R> {
     mail: &'static Mailbox,
     config: Option<HostConfig>,
+    configured_at: Option<Nanos>,
+    first_opened: Option<Nanos>,
     owner: Option<Thread>,
     /// The render thread could not be started.
     failed: bool,
@@ -623,6 +653,8 @@ impl<R: Layer> Ui<R> {
         Self {
             mail,
             config: None,
+            configured_at: None,
+            first_opened: None,
             owner: None,
             failed: false,
             last: 0,
@@ -639,13 +671,14 @@ impl<R: Layer> Ui<R> {
 
     /// The first configuration stays. It may follow phase reports: the activation already
     /// recorded is kept, and the configured settle interval is measured from it.
-    pub(crate) fn configure(&mut self, config: HostConfig) -> bool {
+    pub(crate) fn configure(&mut self, config: HostConfig, now: Nanos) -> bool {
         if self.config.is_some() {
             return false;
         }
         self.settle.set_interval(config.settle_ns);
         self.mail.set_render_mode(config.render_mode);
         self.config = Some(config);
+        self.configured_at = Some(now);
         true
     }
 
@@ -669,6 +702,10 @@ impl<R: Layer> Ui<R> {
             Phase::Active => {}
         }
         if phase == Phase::Active && self.mail.app.phase() != Phase::Active {
+            // `close` may have published the resignation before this phase call.
+            if self.mail.left_active.load(Ordering::Relaxed) {
+                self.settle.left_active();
+            }
             self.settle.activated(now);
             self.retries.activated();
         }
@@ -759,6 +796,9 @@ impl<R: Layer> Ui<R> {
             may_open(&conditions, &self.retries)
                 .and_then(|()| self.open(layer, painter, retain, spawn))
         };
+        if opened.is_ok() {
+            self.first_opened.get_or_insert(now);
+        }
         if !foreign {
             self.post_geometry(candidate, scale);
             let open = self.mail.gate.word().is_open();
@@ -768,7 +808,6 @@ impl<R: Layer> Ui<R> {
             }
         }
         self.wake();
-        let status = self.status();
         let refusal = opened.err();
         let active = self.mail.app.phase() == Phase::Active;
         let waits = match refusal {
@@ -779,10 +818,10 @@ impl<R: Layer> Ui<R> {
         Ticked {
             opened: opened.unwrap_or(0),
             refusal,
-            handle: status.handle,
-            state: status.state,
-            halt: status.halt,
-            wants_tick: status.live || waits,
+            handle: self.handle(),
+            state: self.mail.state(),
+            halt: self.halt(),
+            wants_tick: self.live() || waits,
         }
     }
 
@@ -862,6 +901,10 @@ impl<R: Layer> Ui<R> {
         self.mail.set_geometry(size, scale);
     }
 
+    fn live(&self) -> bool {
+        self.entry.is_some() || self.mail.closed_out() != self.mail.gate.word().epoch()
+    }
+
     pub(crate) fn status(&self) -> Status {
         let presented = self.mail.presented();
         Status {
@@ -871,10 +914,29 @@ impl<R: Layer> Ui<R> {
             presented,
             surface_presented: self.mail.surface_presented(),
             last_present: self.mail.last_present.load(),
-            live: self.entry.is_some() || self.mail.closed_out() != self.mail.gate.word().epoch(),
+            live: self.live(),
             admitted: self.mail.gate.word().is_open(),
             drawable_unavailable: self.mail.drawable_unavailable(),
             frame_times: self.mail.frame_times(),
+            startup: self.startup_marks(presented != 0),
+        }
+    }
+
+    fn startup_marks(&self, has_presented: bool) -> StartupMarks {
+        let Some(origin) = self.configured_at else {
+            return StartupMarks::default();
+        };
+        let elapsed = |at: Nanos| Nanos(at.since(origin));
+        // Acquiring a nonzero frame count makes both render-thread marks visible.
+        let presented = if has_presented {
+            self.mail.first_present.load().map(elapsed)
+        } else {
+            None
+        };
+        StartupMarks {
+            opened: self.first_opened.map(elapsed),
+            device: self.mail.first_device.load().map(elapsed),
+            presented,
         }
     }
 

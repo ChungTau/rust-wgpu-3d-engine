@@ -495,7 +495,10 @@ typedef enum W3DFeatureStatus {
 
 /** Process-wide host settings. Zero-initialise for the defaults. */
 typedef struct W3DHostConfig {
-    /** How long the application must stay active before rendering (re)starts. 0 = 50 ms. */
+    /**
+     * How long the application must stay active before rendering resumes. 0 = 50 ms.
+     * The first activation of the process skips this wait.
+     */
     uint64_t settle_ns;
     /** A W3DRenderMode. 0 = continuous. */
     uint32_t render_mode;
@@ -562,7 +565,12 @@ typedef struct W3DTick {
     uint8_t reserved[3];
 } W3DTick;
 
-/** Host status. */
+/**
+ * Host status. The startup fields measure elapsed time from the first successful host
+ * configuration and keep the first value for the lifetime of the process. Values are whole
+ * milliseconds rounded down and clamped to 1..65535. A field is 0 until its milestone is
+ * reported.
+ */
 typedef struct W3DHostStatus {
     W3DSurface surface;
     /** Frames presented by the current surface. */
@@ -581,7 +589,12 @@ typedef struct W3DHostStatus {
      * drawable is acquired, the size changes or submission opens again.
      */
     bool drawable_unavailable;
-    uint8_t reserved[6];
+    /** First tick that opened an epoch for a view. */
+    uint16_t startup_opened_ms;
+    /** First successful rendering device open. */
+    uint16_t startup_device_ms;
+    /** First frame present reported by the host. */
+    uint16_t startup_presented_ms;
 } W3DHostStatus;
 
 /**
@@ -1031,9 +1044,12 @@ size_t w3d_shader_prelude(char *buf, size_t cap);
  * configures the defaults (keeping the render mode chosen with w3d_host_set_render_mode), and
  * a later call returns W3D_STATUS_REFUSED, as does a second call. `config` may be null.
  *
- * It may come before or after w3d_host_app_phase reports: the settle interval is measured from
- * the moment the application last became ACTIVE, whenever that was reported, so configuring
- * after an ACTIVE report neither restarts nor cancels the debounce.
+ * Phase reports may come before or after configuration. The first activation skips the settle
+ * interval. After the app leaves the active phase, later activations wait the configured
+ * interval from the most recent ACTIVE report. Configuring does not reset the activation time.
+ *
+ * The first successful configuration starts Metal's shader compiler on a utility thread.
+ * Set W3D_PREWARM=0 in the environment to disable it.
  */
 W3DStatus w3d_host_configure(const W3DHostConfig *config);
 

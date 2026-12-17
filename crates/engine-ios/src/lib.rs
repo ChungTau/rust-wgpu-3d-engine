@@ -34,8 +34,8 @@
 //! 3. **Acknowledge, then close out** ([`barrier::Barrier`]). The render thread acknowledges a
 //!    closed epoch only when no section runs and the UI thread has finished recording the close;
 //!    it closes the epoch out only once every command buffer in flight at that moment has
-//!    finished. The UI thread opens no new epoch before that ([`barrier::may_open`]), and only
-//!    after the app has been active without interruption for a debounce interval
+//!    finished. The UI thread opens no new epoch before that ([`barrier::may_open`]). After the
+//!    app first leaves the active phase, each activation also waits for a debounce interval
 //!    ([`gate::Settle`]), which outlasts the brief spurious activation that locking a device can
 //!    produce.
 //! 4. **Release only on proof** ([`records`], [`ledger`]). An observed command queue records
@@ -202,6 +202,8 @@ mod observer;
 #[cfg(target_vendor = "apple")]
 pub mod painters;
 #[cfg(target_vendor = "apple")]
+mod prewarm;
+#[cfg(target_vendor = "apple")]
 mod queue;
 #[cfg(target_vendor = "apple")]
 mod scene_painter;
@@ -215,7 +217,7 @@ pub use barrier::{
 };
 pub use frame_times::FrameTimes;
 pub use gate::{AppPhase, CloseReason, Closing, Gate, Phase, PhaseReading, Section, Settle, Word};
-pub use host::{Destroyed, HostConfig, State, Status, Ticked};
+pub use host::{Destroyed, HostConfig, StartupMarks, State, Status, Ticked};
 pub use ledger::{
     DeviceId, Finished, Ledger, LedgerDiagnostics, MissingReason, Present, SectionId, SectionKind,
     Snapshot, Swept,

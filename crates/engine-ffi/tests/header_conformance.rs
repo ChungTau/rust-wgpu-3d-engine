@@ -215,6 +215,31 @@ fn engine_config_preserves_its_abi_1_layout() {
 }
 
 #[test]
+fn host_status_preserves_its_abi_1_layout() {
+    let (_, size, align, fields) = ALL_LAYOUTS
+        .iter()
+        .find(|layout| layout.0 == "W3DHostStatus")
+        .expect("W3DHostStatus");
+    assert_eq!(engine_ffi::W3D_ABI_VERSION, 1);
+    assert_eq!((*size, *align), (40, 8));
+    assert_eq!(
+        *fields,
+        [
+            ("surface", 0),
+            ("presented", 8),
+            ("last_present_ns", 16),
+            ("state", 24),
+            ("halt", 28),
+            ("live", 32),
+            ("drawable_unavailable", 33),
+            ("startup_opened_ms", 34),
+            ("startup_device_ms", 36),
+            ("startup_presented_ms", 38),
+        ]
+    );
+}
+
+#[test]
 fn render_stats_preserves_its_abi_1_layout() {
     let (_, size, align, fields) = ALL_LAYOUTS
         .iter()

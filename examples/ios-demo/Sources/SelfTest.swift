@@ -38,6 +38,7 @@ struct SelfTest {
                 return ["surface": EngineHost.status.surface?.rawValue ?? 0]
             }
 
+            var startupStatus: HostStatus?
             try await step("present-128") {
                 try await waitUntil("present-128", timeout: 20) {
                     EngineHost.status.presented >= 128
@@ -51,7 +52,16 @@ struct SelfTest {
                     throw Failure(step: "present-128",
                                   reason: "missing frame timings: \(DiagnosticsLog.json(record))")
                 }
-                return ["presented": EngineHost.status.presented, "renderStats": record]
+                let status = EngineHost.status
+                let hostRecord = DiagnosticsLog.object(status)
+                guard let opened = status.startupOpened, let device = status.startupDevice,
+                      let presented = status.startupPresented,
+                      opened > 0, opened <= device, device <= presented else {
+                    throw Failure(step: "present-128",
+                                  reason: "missing or unordered startup marks: \(DiagnosticsLog.json(hostRecord))")
+                }
+                startupStatus = status
+                return ["presented": status.presented, "renderStats": record, "status": hostRecord]
             }
 
             var idlePresented: UInt64 = 0
@@ -292,9 +302,16 @@ struct SelfTest {
                     ("unseen", d.unseen), ("forwarded", d.forwarded),
                     ("surfacesRetained", d.surfacesRetained),
                 ].filter { $0.1 != 0 }
-                guard violations.isEmpty, d.halt == .none, EngineHost.status.halt == .none else {
+                let status = EngineHost.status
+                guard violations.isEmpty, d.halt == .none, status.halt == .none else {
                     throw Failure(step: "invariants",
                                   reason: "violations \(violations), halt \(d.halt)")
+                }
+                guard let startupStatus,
+                      status.startupOpened == startupStatus.startupOpened,
+                      status.startupDevice == startupStatus.startupDevice,
+                      status.startupPresented == startupStatus.startupPresented else {
+                    throw Failure(step: "invariants", reason: "startup marks changed after reattachment")
                 }
                 // Render-thread errors (a shader or pipeline the device rejected, for example
                 // the beacons' immediate data) are polled by the model, which keeps the last.

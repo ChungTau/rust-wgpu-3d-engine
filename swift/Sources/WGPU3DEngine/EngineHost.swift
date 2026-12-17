@@ -3,9 +3,10 @@ import WGPU3DEngineFFI
 
 /// Process-wide host settings. See ``EngineHost/configure(_:)``.
 public struct HostConfiguration: Equatable, Sendable {
-    /// How long the application must stay active before rendering (re)starts, in seconds.
-    /// nil uses the library's default (50 ms). The interval outlasts the brief spurious
-    /// activation that locking a device can produce.
+    /// How long the application must stay active before rendering resumes, in seconds.
+    /// The first activation can open on its first eligible tick. After the app first leaves
+    /// the active phase, this interval outlasts the brief activation that locking a device
+    /// can produce. Pass nil for the library's default (50 ms).
     public var settleInterval: TimeInterval?
     /// The initial render mode. Default: ``RenderMode/onDemand``, which draws nothing for an
     /// idle scene; choose ``RenderMode/continuous`` for a frame at every display refresh.
@@ -126,6 +127,9 @@ public enum EngineHost {
     /// otherwise. Throws ``EngineError/Code-swift.enum/refused`` if the host is
     /// already configured, and ``EngineError/Code-swift.enum/invalidArgument`` if the settle
     /// interval is NaN or infinite.
+    ///
+    /// The first successful configuration starts Metal shader compiler prewarming in the
+    /// background. Set the `W3D_PREWARM` environment variable to `0` before launch to opt out.
     public static func configure(_ configuration: HostConfiguration) throws {
         var config = W3DHostConfig()
         if let interval = configuration.settleInterval {
@@ -152,10 +156,8 @@ public enum EngineHost {
 
     /// Configures the defaults unless the application configured the host already.
     ///
-    /// Called before the first phase report and before every tick. The order does not matter to
-    /// the library (it measures the settle interval from the last activation, whether that was
-    /// reported before or after the configuration); configuring first simply fixes the host's
-    /// settings before anything else reaches it.
+    /// Called before the first phase report and before every tick so the host starts with
+    /// its selected settings.
     static func ensureConfigured() {
         guard !configured else { return }
         configured = true

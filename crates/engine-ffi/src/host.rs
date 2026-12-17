@@ -138,8 +138,11 @@ fn no_host() -> Outcome {
 
 /// Configures the host, once, before the first tick (which configures the defaults otherwise).
 /// `config` may be null for the defaults. `W3D_STATUS_REFUSED` if the host is configured
-/// already. Phase reports may come before it: the settle interval is measured from the last
-/// activation, whenever it was reported.
+/// already. Phase reports may come before configuration. The first activation skips the
+/// settle interval. After the app leaves the active phase, later activations wait the
+/// configured interval from the most recent activation.
+/// The first successful configuration starts Metal's shader compiler on a utility thread
+/// unless `W3D_PREWARM=0` is set in the environment.
 ///
 /// # Safety
 ///
@@ -282,7 +285,29 @@ pub extern "C" fn w3d_host_set_render_mode(mode: u32) -> W3DStatus {
     })
 }
 
-/// Reads the host's status.
+/// The C view of the host status.
+#[cfg(any(target_vendor = "apple", test))]
+pub(crate) fn host_status_to_c(status: engine_ios::Status) -> W3DHostStatus {
+    let startup_ms = |elapsed: Option<engine_ios::Nanos>| {
+        elapsed.map_or(0, |ns| {
+            (ns.get() / 1_000_000).clamp(1, u64::from(u16::MAX)) as u16
+        })
+    };
+    W3DHostStatus {
+        surface: status.handle,
+        presented: status.surface_presented,
+        last_present_ns: status.last_present.map_or(0, |at| at.get()),
+        state: state_code(status.handle, status.state),
+        halt: halt_code(status.halt),
+        live: status.admitted,
+        drawable_unavailable: status.drawable_unavailable,
+        startup_opened_ms: startup_ms(status.startup.opened),
+        startup_device_ms: startup_ms(status.startup.device),
+        startup_presented_ms: startup_ms(status.startup.presented),
+    }
+}
+
+/// Reads the host's status, including the startup milestones.
 ///
 /// # Safety
 ///
@@ -294,17 +319,7 @@ pub unsafe extern "C" fn w3d_host_status(out: *mut W3DHostStatus) -> W3DStatus {
         ui_thread()?;
         #[cfg(target_vendor = "apple")]
         {
-            let status = engine_ios::status();
-            let c = W3DHostStatus {
-                surface: status.handle,
-                presented: status.surface_presented,
-                last_present_ns: status.last_present.map_or(0, |at| at.get()),
-                state: state_code(status.handle, status.state),
-                halt: halt_code(status.halt),
-                live: status.admitted,
-                drawable_unavailable: status.drawable_unavailable,
-                reserved: [0; 6],
-            };
+            let c = host_status_to_c(engine_ios::status());
             // SAFETY: checked non-null; writable by the caller's contract.
             unsafe { write(out, c) };
             Ok(())

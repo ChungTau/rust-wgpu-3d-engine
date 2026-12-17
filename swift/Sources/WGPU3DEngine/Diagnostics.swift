@@ -2,6 +2,9 @@ import Foundation
 import WGPU3DEngineFFI
 
 /// The host's status (`W3DHostStatus`).
+///
+/// Startup times count from the first successful host configuration. They have millisecond
+/// resolution, are capped at 65.535 seconds, and persist for the process lifetime.
 public struct HostStatus: Equatable, Sendable, Codable {
     /// The current surface, if any.
     public var surface: SurfaceHandle?
@@ -18,6 +21,12 @@ public struct HostStatus: Equatable, Sendable, Codable {
     /// The layer gave no drawable several times in a row (for example while the view is
     /// covered); the host retries once a second while submission is admitted.
     public var drawableUnavailable: Bool
+    /// Seconds to the tick that opened the first submission epoch, or nil until recorded.
+    public var startupOpened: TimeInterval?
+    /// Seconds to the first successful rendering device open, or nil until recorded.
+    public var startupDevice: TimeInterval?
+    /// Seconds to the first host-reported frame present call, or nil until recorded.
+    public var startupPresented: TimeInterval?
 
     init(_ status: W3DHostStatus) {
         surface = SurfaceHandle(rawValue: status.surface)
@@ -27,6 +36,13 @@ public struct HostStatus: Equatable, Sendable, Codable {
         halt = Halt(cValue: status.halt)
         live = status.live
         drawableUnavailable = status.drawable_unavailable
+
+        func seconds(_ milliseconds: UInt16) -> TimeInterval? {
+            milliseconds == 0 ? nil : TimeInterval(milliseconds) / 1_000
+        }
+        startupOpened = seconds(status.startup_opened_ms)
+        startupDevice = seconds(status.startup_device_ms)
+        startupPresented = seconds(status.startup_presented_ms)
     }
 
     /// The status reported when the library could not be asked (it never happens on the main
@@ -34,7 +50,7 @@ public struct HostStatus: Equatable, Sendable, Codable {
     static let unavailable = HostStatus(W3DHostStatus(
         surface: 0, presented: 0, last_present_ns: 0, state: 0,
         halt: W3D_HALT_FAILED.rawValue, live: false, drawable_unavailable: false,
-        reserved: (0, 0, 0, 0, 0, 0)))
+        startup_opened_ms: 0, startup_device_ms: 0, startup_presented_ms: 0))
 }
 
 /// Counters that let an application, or a test on a real device, check the lifecycle

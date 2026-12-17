@@ -54,12 +54,12 @@ impl Rig {
     fn new() -> Self {
         let mail = mailbox();
         let mut ui = Ui::new(mail);
-        assert!(ui.configure(HostConfig::default()));
+        assert!(ui.configure(HostConfig::default(), at(0)));
         let other = HostConfig {
             settle_ns: 1,
             ..HostConfig::default()
         };
-        assert!(!ui.configure(other), "the first stays");
+        assert!(!ui.configure(other, at(7)), "the first stays");
         Self {
             ui,
             mail,
@@ -115,16 +115,10 @@ fn woken() -> bool {
 }
 
 #[test]
-fn the_first_tick_after_settling_opens_and_retains_the_layer() {
+fn the_first_active_tick_opens_and_retains_the_layer() {
     let mut rig = Rig::active();
-    let ticked = rig.tick(10);
-    assert_eq!(
-        (ticked.opened, ticked.refusal),
-        (0, Some(Refusal::Unsettled))
-    );
-    assert!(ticked.wants_tick);
     assert_eq!(rig.layer.retains(), 1);
-    let ticked = rig.tick(50);
+    let ticked = rig.tick(10);
     assert_eq!((ticked.opened, ticked.handle), (1, 1));
     assert_eq!(ticked.state, State::Opening);
     assert_eq!(rig.layer.retains(), 2);
@@ -160,7 +154,7 @@ fn nothing_opens_before_configure() {
 fn a_render_thread_that_cannot_start_fails_the_host() {
     let mail = mailbox();
     let mut ui: Ui<FakeLayer> = Ui::new(mail);
-    ui.configure(HostConfig::default());
+    ui.configure(HostConfig::default(), at(0));
     ui.phase(Phase::Active, at(0));
     let layer = FakeLayer::new();
     let candidate = Some((layer.pointer(), VIEW));
@@ -192,11 +186,14 @@ fn a_new_epoch_waits_for_the_close_out_and_for_settling() {
     rig.tick(50);
     rig.ui.phase(Phase::Inactive, at(60));
     rig.ui.phase(Phase::Active, at(70));
-    let ticked = rig.tick(200);
+    let ticked = rig.tick(100);
     assert_eq!(ticked.refusal, Some(Refusal::NotClosedOut));
     assert!(ticked.wants_tick);
     rig.closed_out();
-    let ticked = rig.tick(201);
+    let ticked = rig.tick(119);
+    assert_eq!(ticked.refusal, Some(Refusal::Unsettled));
+    assert!(ticked.wants_tick);
+    let ticked = rig.tick(120);
     assert_eq!((ticked.opened, ticked.handle), (2, 1));
 }
 
@@ -210,57 +207,101 @@ fn a_background_tick_does_not_ask_for_more_ticks() {
 }
 
 #[test]
-fn configuring_after_an_activation_keeps_it() {
-    let mail = mailbox();
-    let mut ui: Ui<FakeLayer> = Ui::new(mail);
-    ui.phase(Phase::Active, at(0));
-    let config = HostConfig {
-        settle_ns: 100 * MS,
-        ..HostConfig::default()
-    };
-    assert!(ui.configure(config));
-    let layer = FakeLayer::new();
-    let mut tick = |ms| {
-        let candidate = Some((layer.pointer(), VIEW));
-        let retain = || Some(layer.clone());
-        ui.tick(candidate, 1.0, PainterId(1), at(ms), retain, || {
-            Some(std::thread::current())
-        })
-    };
-    let early = tick(99);
-    assert_eq!(early.refusal, Some(Refusal::Unsettled));
-    assert!(early.wants_tick, "settling: keep ticking");
-    let settled = tick(100);
-    assert_eq!(
-        (settled.opened, settled.refusal),
-        (1, None),
-        "the configured interval, measured from the activation before it"
-    );
+fn the_lock_pattern_never_opens_a_new_epoch() {
+    let mut rig = Rig::active();
+    assert_eq!(rig.tick(0).opened, 1);
+    close(rig.mail, CloseReason::Resign, || at(60));
+    rig.closed_out();
+    rig.ui.phase(Phase::Active, at(70));
+    assert_eq!(rig.tick(70).refusal, Some(Refusal::Unsettled));
+    assert_eq!(rig.tick(89).refusal, Some(Refusal::Unsettled));
+    close(rig.mail, CloseReason::Resign, || at(90));
+    close(rig.mail, CloseReason::Background, || at(91));
+    assert_eq!(rig.tick(120).refusal, Some(Refusal::Unsettled));
+    assert_eq!(rig.mail.gate.word().epoch(), 1, "nothing new was opened");
 }
 
 #[test]
-fn configuring_before_the_activation_measures_from_the_activation() {
+fn configuring_after_activation_keeps_it() {
     let mail = mailbox();
-    let mut ui: Ui<FakeLayer> = Ui::new(mail);
-    let config = HostConfig {
-        settle_ns: 100 * MS,
-        ..HostConfig::default()
+    let mut rig = Rig {
+        ui: Ui::new(mail),
+        mail,
+        layer: FakeLayer::new(),
     };
-    assert!(ui.configure(config));
-    let layer = FakeLayer::new();
-    let tick = |ui: &mut Ui<FakeLayer>, ms| {
-        let candidate = Some((layer.pointer(), VIEW));
-        let retain = || Some(layer.clone());
-        ui.tick(candidate, 1.0, PainterId(1), at(ms), retain, || {
-            Some(std::thread::current())
-        })
-    };
-    let inactive = tick(&mut ui, 500);
-    assert_eq!(inactive.refusal, Some(Refusal::Unsettled));
-    assert!(!inactive.wants_tick, "not active: nothing to wait for");
-    ui.phase(Phase::Active, at(1_000));
-    assert_eq!(tick(&mut ui, 1_099).refusal, Some(Refusal::Unsettled));
-    assert_eq!(tick(&mut ui, 1_100).opened, 1);
+    rig.ui.phase(Phase::Active, at(5));
+    assert!(rig.ui.configure(HostConfig::default(), at(10)));
+    assert_eq!(rig.tick(10).opened, 1);
+    assert_eq!(rig.ui.status().startup.opened, Some(Nanos(0)));
+}
+
+#[test]
+fn either_lifecycle_close_before_configure_makes_the_next_activation_wait() {
+    for reason in [CloseReason::Resign, CloseReason::Background] {
+        let mail = mailbox();
+        let mut rig = Rig {
+            ui: Ui::new(mail),
+            mail,
+            layer: FakeLayer::new(),
+        };
+        rig.ui.phase(Phase::Active, at(10));
+        close(mail, reason, || at(20));
+        rig.ui.phase(Phase::Active, at(30));
+        let config = HostConfig {
+            settle_ns: 100 * MS,
+            ..HostConfig::default()
+        };
+        assert!(rig.ui.configure(config, at(40)));
+        let early = rig.tick(129);
+        assert_eq!(early.refusal, Some(Refusal::Unsettled), "{reason:?}");
+        assert!(early.wants_tick);
+        assert_eq!(rig.tick(130).opened, 1);
+        assert_eq!(rig.ui.status().startup.opened, Some(Nanos::from_millis(90)));
+    }
+}
+
+#[test]
+fn launch_background_and_view_detach_do_not_count_as_resignations() {
+    let mut rig = Rig::new();
+    close(rig.mail, CloseReason::Resign, || at(1));
+    close(rig.mail, CloseReason::Background, || at(2));
+    assert_eq!(rig.tick(3).refusal, Some(Refusal::Unsettled));
+    rig.ui.phase(Phase::Active, at(4));
+    assert_eq!(rig.tick(4).opened, 1);
+    close(rig.mail, CloseReason::Detach, || at(5));
+    assert_eq!(rig.mail.app.phase(), Phase::Active);
+    rig.closed_out();
+    assert_eq!(rig.tick(6).opened, 2);
+    assert!(!rig.mail.left_active.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_present_mark_also_publishes_the_earlier_device_mark() {
+    let mut rig = Rig::active();
+    assert_eq!(rig.tick(10).opened, 1);
+    assert_eq!(rig.ui.status().startup.device, None);
+    let mail = rig.mail;
+    std::thread::scope(|scope| {
+        let render = scope.spawn(move || {
+            mail.note_device_opened(at(20));
+            mail.note_present(at(30));
+        });
+        while !render.is_finished() {
+            let status = rig.ui.status();
+            assert_eq!(status.presented != 0, status.startup.presented.is_some());
+            assert!(status.startup.presented.is_none() || status.startup.device.is_some());
+            std::hint::spin_loop();
+        }
+        render.join().unwrap();
+    });
+    assert_eq!(
+        rig.ui.status().startup,
+        StartupMarks {
+            opened: Some(Nanos::from_millis(10)),
+            device: Some(Nanos::from_millis(20)),
+            presented: Some(Nanos::from_millis(30)),
+        }
+    );
 }
 
 #[test]
@@ -509,7 +550,7 @@ fn the_period_is_that_of_two_like_intervals() {
 
 #[test]
 fn a_continuous_tick_of_the_owner_says_when_the_next_is_expected() {
-    let mut rig = Rig::active();
+    let mut rig = Rig::new();
     assert_eq!(rig.mail.next_tick(), Nanos::UNSET);
     rig.tick(10);
     assert_eq!(
@@ -518,6 +559,7 @@ fn a_continuous_tick_of_the_owner_says_when_the_next_is_expected() {
         "no epoch: no frame asked"
     );
     // The first: no period yet.
+    rig.ui.phase(Phase::Active, at(50));
     assert_eq!(rig.tick(50).opened, 1);
     assert_eq!(rig.mail.next_tick(), at(100));
     let expected = [
@@ -578,7 +620,7 @@ fn a_panic_is_contained_and_sticky() {
     assert!(mail.has_panicked());
     assert_eq!(contain(mail, 0, || 7), 7);
     let mut ui: Ui<FakeLayer> = Ui::new(mail);
-    ui.configure(HostConfig::default());
+    ui.configure(HostConfig::default(), at(0));
     assert_eq!(ui.status().halt, Halt::Failed);
 }
 
