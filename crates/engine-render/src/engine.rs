@@ -10,7 +10,7 @@ use crate::context::{GpuConfig, GpuContext};
 use crate::error::RenderError;
 use crate::ext;
 use crate::hooks::{FrameHooks, NoHooks};
-use crate::offscreen::OffscreenTarget;
+use crate::offscreen::{OffscreenTarget, PixelReadback};
 use crate::renderer::{EffectiveFeatures, RenderSettings, RenderStats, Renderer};
 use crate::scene::Scene;
 use crate::surface::{AcquireOutcome, RenderSurface, SurfaceConfig};
@@ -667,6 +667,18 @@ impl Engine {
     /// it with [`Engine::release_image_target`] (also done by
     /// [`Engine::trim`] and [`Engine::recover_device`]).
     pub fn render_to_image(&mut self, width: u32, height: u32) -> Result<ImageData, RenderError> {
+        self.begin_render_to_image(width, height)?
+            .wait_without_deadline(self.context.device())
+    }
+
+    /// Renders at the current scene time, submits the readback copy, and
+    /// returns without waiting for it. Reuses the same target as
+    /// [`Engine::render_to_image`].
+    pub fn begin_render_to_image(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<PixelReadback, RenderError> {
         if self.context.is_device_lost() {
             return Err(RenderError::DeviceLost);
         }
@@ -699,10 +711,20 @@ impl Engine {
             self.timer.as_mut(),
         )?;
         self.submissions += 1;
-        target.read_pixels(self.context.device(), self.context.queue())
+        target.begin_read_pixels(self.context.device(), self.context.queue())
     }
 
-    /// The offscreen target kept by [`Engine::render_to_image`], if any.
+    /// Polls an image readback without waiting for the GPU.
+    /// Returns `Ok(None)` while the ticket is pending.
+    pub fn poll_readback(
+        &self,
+        readback: &mut PixelReadback,
+    ) -> Result<Option<ImageData>, RenderError> {
+        readback.poll(self.context.device())
+    }
+
+    /// The offscreen target kept by [`Engine::render_to_image`] and
+    /// [`Engine::begin_render_to_image`], if any.
     pub fn image_target(&self) -> Option<&OffscreenTarget> {
         self.image_target.as_ref()
     }

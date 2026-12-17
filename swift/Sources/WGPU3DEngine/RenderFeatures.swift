@@ -110,6 +110,12 @@ public struct RenderStats: Equatable, Sendable, Codable {
     public var frameGPUMicrosecondsP50: UInt32
     /// 95th-percentile GPU time for the frame's command buffers, in microseconds.
     public var frameGPUMicrosecondsP95: UInt32
+    /// Largest upload of one frame, in KiB.
+    public var uploadPeakKiB: UInt32
+    /// Pending upload data retained from dropped frames, in KiB.
+    public var deferredKiB: UInt32
+    /// Peak pending upload data retained from dropped frames, in KiB.
+    public var deferredPeakKiB: UInt32
 
     init(_ s: W3DRenderStats) {
         prepassDrawCalls = s.prepass_draw_calls
@@ -125,6 +131,9 @@ public struct RenderStats: Equatable, Sendable, Codable {
         frameCPUMicrosecondsP95 = s.frame_cpu_p95_us
         frameGPUMicrosecondsP50 = s.frame_gpu_p50_us
         frameGPUMicrosecondsP95 = s.frame_gpu_p95_us
+        uploadPeakKiB = s.upload_peak_kib
+        deferredKiB = s.deferred_kib
+        deferredPeakKiB = s.deferred_peak_kib
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -133,6 +142,7 @@ public struct RenderStats: Equatable, Sendable, Codable {
         case transparencyDrawCalls
         case frameCPUMicrosecondsP50, frameCPUMicrosecondsP95
         case frameGPUMicrosecondsP50, frameGPUMicrosecondsP95
+        case uploadPeakKiB, deferredKiB, deferredPeakKiB
     }
 
     public init(from decoder: Decoder) throws {
@@ -146,11 +156,14 @@ public struct RenderStats: Equatable, Sendable, Codable {
         localLights = try fields.decode(UInt32.self, forKey: .localLights)
         lightTiles = try fields.decode(UInt32.self, forKey: .lightTiles)
         transparencyDrawCalls = try fields.decode(UInt32.self, forKey: .transparencyDrawCalls)
-        // Older diagnostics records lack timing fields.
+        // Older diagnostics records can omit timings and upload telemetry.
         frameCPUMicrosecondsP50 = try fields.decodeIfPresent(UInt32.self, forKey: .frameCPUMicrosecondsP50) ?? 0
         frameCPUMicrosecondsP95 = try fields.decodeIfPresent(UInt32.self, forKey: .frameCPUMicrosecondsP95) ?? 0
         frameGPUMicrosecondsP50 = try fields.decodeIfPresent(UInt32.self, forKey: .frameGPUMicrosecondsP50) ?? 0
         frameGPUMicrosecondsP95 = try fields.decodeIfPresent(UInt32.self, forKey: .frameGPUMicrosecondsP95) ?? 0
+        uploadPeakKiB = try fields.decodeIfPresent(UInt32.self, forKey: .uploadPeakKiB) ?? 0
+        deferredKiB = try fields.decodeIfPresent(UInt32.self, forKey: .deferredKiB) ?? 0
+        deferredPeakKiB = try fields.decodeIfPresent(UInt32.self, forKey: .deferredPeakKiB) ?? 0
     }
 
     /// All counters and timings 0.

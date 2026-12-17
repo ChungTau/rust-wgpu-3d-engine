@@ -30,6 +30,9 @@ pub use primitive::*;
 pub use shader::*;
 pub use texture::*;
 
+#[cfg(test)]
+pub(crate) use mesh::tests::counted;
+
 /// The most vertex or index bytes one mesh may have.
 pub const MAX_MESH_BYTES: usize = 256 << 20;
 /// The most attributes of one vertex layout.

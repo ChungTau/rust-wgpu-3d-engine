@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::*;
 use engine_render::ext::{self, BindEntry, Gpu, Recorder};
@@ -216,8 +216,15 @@ fn frame_stats_time_encode_and_submit() {
     uploads.flush(engine.queue());
     engine.queue().submit([encoded.commands]);
 
+    let context = engine.context();
+    assert!(context
+        .wait_idle_timeout(Duration::from_secs(10))
+        .expect("timed wait"));
     // Nothing in flight once the device is idle.
-    engine.context().wait_idle().expect("wait");
+    assert!(context
+        .wait_idle_timeout(Duration::ZERO)
+        .expect("zero-time wait"));
+    context.wait_idle().expect("wait");
     assert!(engine.maintain().expect("poll"));
 }
 
@@ -251,6 +258,166 @@ fn render_to_image_reuses_its_target() {
     assert!(engine.image_target().is_some());
     engine.trim();
     assert!(engine.image_target().is_none());
+    assert!(engine.take_errors().is_empty());
+}
+
+const READBACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[test]
+fn offscreen_readback_poll_matches_blocking_and_finishes_once() {
+    let Some(mut engine) = engine(19, 11) else {
+        return;
+    };
+    time_scene(&mut engine);
+    engine.set_time(0.25);
+    let target = OffscreenTarget::new(engine.device(), 19, 11, wgpu::TextureFormat::Rgba8UnormSrgb)
+        .expect("target");
+    engine.render_to(&target).expect("render");
+    let mut readback = target
+        .begin_read_pixels(engine.device(), engine.queue())
+        .expect("begin readback");
+
+    let started = Instant::now();
+    let image = loop {
+        if let Some(image) = readback.poll(engine.device()).expect("poll readback") {
+            break image;
+        }
+        assert!(
+            started.elapsed() < READBACK_TIMEOUT,
+            "readback did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let expected = target
+        .read_pixels(engine.device(), engine.queue())
+        .expect("blocking readback");
+    assert_eq!(image, expected);
+    assert!(matches!(
+        readback.poll(engine.device()),
+        Err(RenderError::Readback(message)) if message == "already finished"
+    ));
+    assert!(engine.take_errors().is_empty());
+}
+
+#[test]
+fn render_to_image_readbacks_complete_independently() {
+    let Some(mut engine) = engine(19, 11) else {
+        return;
+    };
+    time_scene(&mut engine);
+    engine.set_time(0.25);
+    let expected_early = render(&mut engine);
+    let mut early = engine.begin_render_to_image(19, 11).expect("begin early");
+    let target = engine
+        .image_target()
+        .expect("first target")
+        .texture()
+        .clone();
+    engine.set_time(0.75);
+    let mut late = engine.begin_render_to_image(19, 11).expect("begin late");
+    assert_eq!(
+        engine.image_target().expect("reused target").texture(),
+        &target
+    );
+    // The later request can be finished before consuming the earlier image.
+    let late = late
+        .wait(engine.device(), READBACK_TIMEOUT)
+        .expect("wait for late readback")
+        .expect("late image");
+    let early = engine
+        .poll_readback(&mut early)
+        .expect("poll early readback")
+        .expect("early image");
+    let expected_late = render(&mut engine);
+    assert_eq!(early, expected_early);
+    assert_eq!(late, expected_late);
+    assert_ne!(early.pixels, late.pixels);
+    assert!(engine.take_errors().is_empty());
+}
+
+#[test]
+fn dropped_readback_leaves_the_device_usable() {
+    let Some(mut engine) = engine(3, 2) else {
+        return;
+    };
+    let readback = engine.begin_render_to_image(3, 2).expect("begin readback");
+    drop(readback);
+    let image = engine
+        .image_target()
+        .expect("target")
+        .read_pixels(engine.device(), engine.queue())
+        .expect("read after dropping ticket");
+    assert_eq!((image.width, image.height, image.pixels.len()), (3, 2, 24));
+    assert!(engine.take_errors().is_empty());
+}
+
+#[test]
+fn readback_zero_timeout_can_be_retried() {
+    let Some(mut engine) = engine(9, 5) else {
+        return;
+    };
+    let mut readback = engine.begin_render_to_image(9, 5).expect("begin readback");
+    let image = match readback
+        .wait(engine.device(), Duration::ZERO)
+        .expect("zero-time wait")
+    {
+        Some(image) => image,
+        None => readback
+            .wait(engine.device(), READBACK_TIMEOUT)
+            .expect("wait for pending readback")
+            .expect("image before deadline"),
+    };
+    assert_eq!((image.width, image.height), (9, 5));
+    assert!(engine.take_errors().is_empty());
+}
+
+#[test]
+fn readback_error_finishes_the_ticket() {
+    let Some(mut engine) = engine(3, 2) else {
+        return;
+    };
+    let Some(other) = context() else {
+        return;
+    };
+    let mut readback = engine.begin_render_to_image(3, 2).expect("begin readback");
+    assert!(matches!(
+        readback.poll(other.device()),
+        Err(RenderError::Readback(message)) if message.contains("different device")
+    ));
+    assert!(matches!(
+        readback.wait(engine.device(), READBACK_TIMEOUT),
+        Err(RenderError::Readback(message)) if message == "already finished"
+    ));
+    assert!(engine.take_errors().is_empty());
+}
+
+#[test]
+fn bgra_readback_matches_rgba() {
+    let Some(mut engine) = engine(13, 7) else {
+        return;
+    };
+    time_scene(&mut engine);
+    engine.set_time(0.75);
+    let rgba = render(&mut engine);
+    let bgra_target =
+        OffscreenTarget::new(engine.device(), 13, 7, wgpu::TextureFormat::Bgra8UnormSrgb)
+            .expect("BGRA target");
+    engine.render_to(&bgra_target).expect("render to BGRA");
+    let mut readback = bgra_target
+        .begin_read_pixels(engine.device(), engine.queue())
+        .expect("begin BGRA readback");
+    let bgra = readback
+        .wait(engine.device(), READBACK_TIMEOUT)
+        .expect("wait for BGRA")
+        .expect("BGRA image");
+    assert!(px(&rgba, 6, 3)[0] > px(&rgba, 6, 3)[2]);
+    assert_eq!(bgra, rgba);
+    assert_eq!(
+        bgra,
+        bgra_target
+            .read_pixels(engine.device(), engine.queue())
+            .expect("blocking BGRA"),
+    );
     assert!(engine.take_errors().is_empty());
 }
 

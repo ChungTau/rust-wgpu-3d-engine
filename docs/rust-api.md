@@ -481,6 +481,12 @@ client.destroy_light(lamp)?;
 
 `set_render_settings` replaces the whole `RenderSettings` (the client does not keep them), so pass every field you want, sample count and depth format included. `LodSpec` describes a `Lod` with the client's `MeshId`s; the client checks the meshes and the distances before it sends anything and refuses them with `ClientError::InvalidArgument` or `InvalidHandle`, as `set_ambient_occlusion` does for an out-of-range value and `set_lod_bias` for a bias that is not positive and finite. `create_light`, `set_light` and `destroy_light` add, replace and remove [local lights](#lights-and-clear-colour) by `LightId`; the inbox maps each id to the scene's `LightHandle` (`SceneInbox::light_handle`). The client refuses, before sending, a non-finite position, a negative or non-finite colour or intensity, a range that is not positive and finite (unlike `Scene::add_light`, the host takes only bounded lights) and a spot light whose direction is zero or not finite or whose angles are not `0 <= inner <= outer <= pi/2`; it normalises a spot light's direction. `LocalLight::shadows` is passed through, so a light casts shadows when the painter's `RenderSettings::local_shadow_map_size` is non-zero (the C ABI and Swift always send `false`). `SceneStats` (from `client.stats()`) has the counters of the most recent frame: `prepass_draw_calls`, `ambient_occlusion_passes`, `nodes_lod_reduced`, `nodes_lod_culled`, `occlusion_culled_draws`, `occlusion_tested_instances`, `local_lights` (the lights shaded with: at most 16, or 256 with tiled lighting, of those whose range reaches the view), `light_tiles` and `transparency_draw_calls`. The C ABI and Swift wrap the same calls: see [Swift and C integration](swift-integration.md#scene-api-tour).
 
+### Queue admission and upload telemetry
+
+Use `SceneClient::check_update_buffer`, `check_update_mesh_vertices`, `check_set_node_instances` and `check_set_node_immediates` to validate a handle and payload size against the current queue before preparing the data. These checks take sizes or counts and leave the queue untouched. The update methods also check the range. The eventual call checks admission again.
+
+`SceneClient::set_upload_budget(Some(bytes))` queues a per-frame target for scene payloads. `SceneStats` reports actual bytes written in `upload_bytes_last_frame` and `upload_bytes_peak_frame`, and current and peak retained bytes from dropped frames in `deferred_bytes` and `deferred_bytes_peak`. See [Upload budget](resource-lifecycle.md#upload-budget).
+
 ### Host frame timings
 
 `engine_ios::status().frame_times` returns `FrameTimes`. Its four `u32` fields in microseconds are `cpu_p50_us`, `cpu_p95_us`, `gpu_p50_us` and `gpu_p95_us`. These windows hold up to `FrameTimes::SAMPLES` (128) samples each, across presented frames in the process. A timing is zero before its first sample. The host computes these windows independently of the optional pass counters in `SceneStats`. See [Apple host frame timings](performance.md#apple-host-frame-timings).
@@ -581,6 +587,15 @@ engine.set_time(1.5);
 let image = engine.render_to_image(256, 256)?;
 ```
 
+To read an image asynchronously, start a `PixelReadback` ticket and poll it on a later tick or wait with a timeout.
+
+```rust
+let mut readback = engine.begin_render_to_image(256, 256)?;
+let image = readback.wait(engine.device(), std::time::Duration::from_millis(5))?;
+```
+
+If `image` is `None`, keep the ticket and call `engine.poll_readback(&mut readback)?` on a later tick. This is also how to poll without an initial wait. Use the device that started the ticket. An image or error completes the ticket, and dropping a pending ticket cancels its mapping. Each ticket owns one staging buffer, so multiple reads can be in flight independently.
+
 For rendering into a target of your own or in a custom format, use an `OffscreenTarget`:
 
 ```rust
@@ -592,6 +607,8 @@ let image = target.read_pixels(engine.device(), engine.queue())?; // blocks unti
 ```
 
 `read_pixels` supports `Rgba8Unorm[Srgb]` and `Bgra8Unorm[Srgb]`. Any renderable format can be rendered into and sampled (`target.view()`), for example by a hook. `OffscreenTarget::resize` recreates the texture. Rendering to your own texture works through `FrameTarget { color_view, format, width, height }` and `Renderer::encode`.
+
+Start a ticket for your own target with `target.begin_read_pixels(engine.device(), engine.queue())?` and call `readback.poll(engine.device())?` to check for completion. To wait for all work already submitted to a `GpuContext`, use `wait_idle_timeout`. It returns `Ok(true)` when the work finishes and `Ok(false)` on timeout.
 
 ## Using the renderer directly
 

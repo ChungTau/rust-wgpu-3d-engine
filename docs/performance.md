@@ -247,6 +247,63 @@ For before-and-after comparisons, use the same device and scene with matching re
 
 The smoke test records the frame timing fields to verify that both CPU and GPU timings are available on the simulator. Simulator measurements describe the simulator run.
 
+#### Phase 2 frame timing comparison
+
+The iPhone 18 Pro simulator (iOS 27.2, Xcode 27.2) ran the 22-step demo self-test in three fixed pairs, in Phase 1/Phase 2, Phase 2/Phase 1, then Phase 1/Phase 2 order. Each run used the same prebuilt app for its phase. SHA-256 checks verified the installed binaries. The scene and render settings matched, and the upload budget was off. Timing comes from the self-test's final `snapshot.renderStats`.
+
+| Metric | Historical Phase 1 range (µs) | Paired Phase 1 median (µs) | Paired Phase 2 median (µs) | Median paired change (µs) |
+|---|---:|---:|---:|---:|
+| CPU p50 | 928–1,196 | 1,420 | 1,384 | −57 |
+| CPU p95 | 1,368–2,294 | 2,472 | 2,275 | −197 |
+| GPU p50 | 264–276 | 380 | 366 | −14 |
+| GPU p95 | 362–400 | 525 | 480 | −51 |
+
+The Phase 2 medians for CPU p50, GPU p50 and GPU p95 exceeded the original historical ranges. The contemporary paired results were accepted for Phase 2. All four contemporary Phase 1 medians also exceeded their historical ranges, and all four median paired changes were lower on Phase 2. The cause of the difference from the historical runs remains undetermined.
+
+#### Swift image conversion
+
+The iPhone 18 Pro simulator (iOS 27.2, Apple M5 Pro host) measured the standalone CPU conversion used by `makeTexture(cgImage:)` for 2048 × 2048 images. For each format, 32 interleaved measurements after four warm-up pairs produced the medians below. All paired outputs matched byte for byte.
+
+| Source | Debug scalar (ms) | Debug Accelerate (ms) | Release scalar (ms) | Release Accelerate (ms) |
+|---|---:|---:|---:|---:|
+| Opaque | 22.059 | 3.366 | 4.357 | 3.109 |
+| Straight alpha | 783.977 | 3.702 | 9.721 | 3.785 |
+| Premultiplied alpha | 777.907 | 35.183 | 9.757 | 5.051 |
+
+Both paths include the Core Graphics redraw. The new path uses vImage to un-premultiply the pixels. Premultiplied sources also need a scan to preserve colour stored under zero alpha.
+
+A separate simulator probe timed the public `makeTexture(cgImage:)` call through successful enqueue for the same three 2048 × 2048 image formats. The timer covered conversion and queue admission without drawing a frame. Each timed call used a fresh engine that was created before the timer started. Debug and release Swift builds each linked the corresponding phase's release Rust archive. Within each format and build configuration, the probe alternated which phase ran first and recorded 32 calls per phase after four warm-up pairs. Separate untimed capture runs compared all 16 MiB of RGBA8 data passed to the C API for each format. Every comparison was byte-identical.
+
+| Source | Debug Phase 1 (ms) | Debug Phase 2 (ms) | Release Phase 1 (ms) | Release Phase 2 (ms) |
+|---|---:|---:|---:|---:|
+| Opaque | 21.523 | 3.915 | 4.901 | 4.124 |
+| Straight alpha | 788.188 | 4.345 | 9.787 | 4.239 |
+| Premultiplied alpha | 785.547 | 35.422 | 9.210 | 4.667 |
+
+#### Apple host upload stress
+
+Six iPhone 18 Pro simulator runs loaded three 4096 × 4096 RGBA8 textures (64 MiB each at the base level). The Phase 1 baseline used a scratch build of `62eddb9`, instrumented to count bytes at the scene painter's upload flush and equipped with the same no-mipmap control. Phase 2 reports the peak through `renderStats.uploadPeakKiB`. All runs recorded zero dropped frames, setup errors and render errors. See [how to run the demo stress workload](../examples/ios-demo/README.md#upload-stress).
+
+| Stress texture layout | Phase 1, budget off (KiB) | Phase 2, budget off (KiB) | Phase 2, 16 MiB budget (KiB) | Workload threshold with budget (KiB) |
+|---|---:|---:|---:|---:|
+| Default mipmaps | 262,746 | 262,746 | 87,983 | ≤ 104,790 |
+| `--stress-no-mipmaps` | 197,210 | 197,210 | 66,137 | ≤ 81,920 |
+
+The default-mipmap threshold adds the 16,384 KiB target, a 65,536 KiB command that crosses the target, 21,846 KiB for the generated mip levels of that texture (rounded up), and a fixed 1,024 KiB allowance for other demo and renderer writes. That 1 MiB allowance rounds up the 602 KiB residual from the unbudgeted no-mipmap run (197,210 KiB minus three 65,536 KiB base levels). The independent no-mipmap control keeps the target plus crossing command threshold of 81,920 KiB. Both budgeted peaks met the thresholds for this workload. With the budget off, the Phase 2 peaks matched the Phase 1 peaks in whole KiB.
+
+#### Peak footprint of refused payloads
+
+An arm64 iOS simulator probe called the C API with approximately 464 MiB already queued against the 512 MiB limit. With no surface attached, the queue stayed full enough to refuse the roughly 64 MiB test payload. The probe used the same prepared input on both builds and verified the refusal status and both byte counts. Each operation ran in a fresh process three times per build with alternating build order. The memory result is the kernel's lifetime physical footprint peak after the call minus its current physical footprint just before the call. The probe checked that the pre-call peak was within 0.5 MiB of that baseline. A separate 80 MiB allocation touched page by page verified that the kernel recorded a transient peak even after the pages were unmapped.
+
+| Refused call | Payload (bytes) | Phase 1 peak increase (bytes) | Phase 2 peak increase (bytes) |
+|---|---:|---:|---:|
+| Buffer creation | 67,108,864 | 67,158,064 | 0 |
+| Buffer update | 67,108,864 | 67,158,064 | 0 |
+| Vertex update | 67,108,864 | 67,158,064 | 0 |
+| Instance update | 67,108,800 | 134,316,128 | 0 |
+
+Every repetition gave the same peak increase for its operation and build. The Phase 1 instance update held both a copy of the C payload and a converted instance array before checking the queue. Its peak was about 128 MiB, or two payloads, outside the probe's predeclared one-copy expectation. Every Phase 2 refusal met the zero-growth check.
+
 ### iOS device
 
 The following demo observations are from one iPhone 18 Pro (iOS 27.2.1, Debug build). Later sections give Metal traces for [the optional passes](#gpu-time-of-the-optional-passes-iphone-18-pro) and the [light grid benchmark](#light-grid-on-iphone-18-pro).

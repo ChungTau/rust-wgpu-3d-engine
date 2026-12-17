@@ -18,6 +18,10 @@ struct LaunchOptions {
     var stressTextures = 0
     /// `--stress-reupload`: one large texture replaced every second.
     var stressReupload = false
+    /// `--stress-no-mipmaps`: upload only the base level of the stress textures.
+    var stressMipmaps = true
+    /// `--upload-budget-mib N`: per-frame upload target in MiB (0 or omitted: disabled).
+    var uploadBudgetMiB = 0
 
     static var current: LaunchOptions {
         let arguments = ProcessInfo.processInfo.arguments
@@ -36,8 +40,12 @@ struct LaunchOptions {
                                     benchPhase: phase)
         options.releaseCPUCopies = arguments.contains("--release-cpu-copies")
         options.stressReupload = arguments.contains("--stress-reupload")
+        options.stressMipmaps = !arguments.contains("--stress-no-mipmaps")
         if let at = arguments.firstIndex(of: "--stress-textures"), at + 1 < arguments.count {
             options.stressTextures = max(0, min(Int(arguments[at + 1]) ?? 0, 16))
+        }
+        if let at = arguments.firstIndex(of: "--upload-budget-mib"), at + 1 < arguments.count {
+            options.uploadBudgetMiB = min(max(Int(arguments[at + 1]) ?? 0, 0), 4_080)
         }
         return options
     }

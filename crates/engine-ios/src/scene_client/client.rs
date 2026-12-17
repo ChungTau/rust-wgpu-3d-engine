@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use engine_core::glam::Mat4;
 use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, LocalLight, MeshData};
-use engine_render::shader::{ValidatedShader, MATERIAL_BUFFER_SLOTS};
+use engine_render::shader::{ValidatedShader, MATERIAL_BUFFER_SLOTS, MAX_IMMEDIATE_SIZE};
 use engine_render::{
     AmbientOcclusion, EffectiveFeatures, FrameHooks, ImmediateData, InstanceTransform, Material,
-    MeshUsage, RenderSettings, ResourceRetention, Scene, ShaderHandle, TextureOptions,
+    MeshUsage, RenderSettings, ResourceRetention, Scene, SceneError, ShaderHandle, TextureOptions,
 };
 
 use super::command::{instance_bytes, mesh_bytes, queued, shader_bytes};
@@ -121,6 +121,7 @@ pub fn scene_channel(retention: ResourceRetention) -> (SceneInbox, SceneClient) 
         backlog: Vec::new(),
         hooks: None,
         settings: None,
+        upload_budget: None,
     };
     (inbox, client)
 }
@@ -287,27 +288,8 @@ impl SceneClient {
         first_vertex: u32,
         bytes: Vec<u8>,
     ) -> Result<(), ClientError> {
-        let meta = self.mesh(id)?;
-        if !meta.dynamic {
-            return Err(argument("the mesh was not created dynamic"));
-        }
-        let stride = u64::from(meta.stride);
-        let len = bytes.len() as u64;
-        if !len.is_multiple_of(stride) {
-            return Err(argument(format!(
-                "{len} bytes are not whole vertices of {stride} bytes"
-            )));
-        }
-        let end = u64::from(first_vertex) * stride + len;
-        if end > u64::from(meta.vertex_count) * stride {
-            return Err(argument(format!(
-                "vertices {first_vertex}.. ({} of them) exceed the mesh's {}",
-                len / stride,
-                meta.vertex_count
-            )));
-        }
+        self.check_update_mesh_vertices(id, first_vertex, bytes.len())?;
         if !bytes.is_empty() {
-            self.room(bytes.len())?;
             self.send(SceneCommand::UpdateMeshVertices {
                 id,
                 first_vertex,
@@ -315,6 +297,36 @@ impl SceneClient {
             });
         }
         Ok(())
+    }
+
+    /// Checks whether a vertex update of `len` bytes would succeed without needing the bytes.
+    pub fn check_update_mesh_vertices(
+        &self,
+        id: MeshId,
+        first_vertex: u32,
+        len: usize,
+    ) -> Result<(), ClientError> {
+        let meta = self.mesh(id)?;
+        if !meta.dynamic {
+            return Err(argument("the mesh was not created dynamic"));
+        }
+        let stride = u64::from(meta.stride);
+        let byte_len = len as u64;
+        if !byte_len.is_multiple_of(stride) {
+            return Err(argument(format!(
+                "{len} bytes are not whole vertices of {stride} bytes"
+            )));
+        }
+        let vertices = byte_len / stride;
+        if first_vertex > meta.vertex_count
+            || vertices > u64::from(meta.vertex_count - first_vertex)
+        {
+            return Err(argument(format!(
+                "vertices {first_vertex}.. ({vertices} of them) exceed the mesh's {}",
+                meta.vertex_count
+            )));
+        }
+        self.room_for_update(len)
     }
 
     /// Removes a mesh. Nodes that still draw it draw nothing.
@@ -378,21 +390,38 @@ impl SceneClient {
         offset: u64,
         bytes: Vec<u8>,
     ) -> Result<(), ClientError> {
+        self.check_update_buffer(id, offset, bytes.len())?;
+        if !bytes.is_empty() {
+            self.send(SceneCommand::UpdateBuffer { id, offset, bytes });
+        }
+        Ok(())
+    }
+
+    /// Checks whether a buffer update of `len` bytes would succeed without needing the bytes.
+    pub fn check_update_buffer(
+        &self,
+        id: BufferId,
+        offset: u64,
+        len: usize,
+    ) -> Result<(), ClientError> {
         let size = self.buffer(id)? as u64;
-        let len = bytes.len() as u64;
         if !offset.is_multiple_of(4) || !len.is_multiple_of(4) {
             return Err(argument("offset and length must be multiples of 4"));
         }
-        if offset.checked_add(len).is_none_or(|end| end > size) {
+        if offset.checked_add(len as u64).is_none_or(|end| end > size) {
             return Err(argument(format!(
                 "{len} bytes at {offset} exceed the buffer's {size}"
             )));
         }
-        if !bytes.is_empty() {
-            self.room(bytes.len())?;
-            self.send(SceneCommand::UpdateBuffer { id, offset, bytes });
+        self.room_for_update(len)
+    }
+
+    /// Clears and empty writes need no room after the handle and any range were checked.
+    fn room_for_update(&self, len: usize) -> Result<(), ClientError> {
+        if len == 0 {
+            return Ok(());
         }
-        Ok(())
+        self.room(len)
     }
 
     /// Removes a storage buffer.
@@ -622,20 +651,40 @@ impl SceneClient {
         id: NodeId,
         instances: Option<Vec<InstanceTransform>>,
     ) -> Result<(), ClientError> {
-        self.node(id)?;
-        let finite_instance =
-            |i: &InstanceTransform| finite_matrix(&i.transform) && finite_color(i.tint);
-        if instances
-            .as_ref()
-            .is_some_and(|all| !all.iter().all(finite_instance))
-        {
-            return Err(argument("an instance is not finite"));
-        }
-        if let Some(all) = &instances {
-            self.room(instance_bytes(all.len()))?;
-        }
+        let all = instances.as_deref().unwrap_or_default();
+        self.check_node_instances(id, all.len(), || {
+            if all
+                .iter()
+                .all(|i| finite_matrix(&i.transform) && finite_color(i.tint))
+            {
+                Ok(())
+            } else {
+                Err(argument("an instance is not finite"))
+            }
+        })?;
         self.send(SceneCommand::SetNodeInstances { id, instances });
         Ok(())
+    }
+
+    /// Checks whether the node exists and `count` instances fit in the queue.
+    pub fn check_set_node_instances(&self, id: NodeId, count: usize) -> Result<(), ClientError> {
+        self.check_node_instances(id, count, || Ok(()))
+    }
+
+    fn check_node_instances(
+        &self,
+        id: NodeId,
+        count: usize,
+        validate: impl FnOnce() -> Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
+        self.node(id)?;
+        validate()?;
+        // A Vec's byte size cannot exceed isize::MAX. Check the count before it has a Vec.
+        let bytes = instance_bytes(count);
+        if bytes > isize::MAX as usize {
+            return Err(argument("too many instances"));
+        }
+        self.room_for_update(bytes)
     }
 
     /// Sets a node's immediate data, the bytes of its shader's `var<immediate>` block, or
@@ -645,12 +694,21 @@ impl SceneClient {
         id: NodeId,
         immediates: Option<ImmediateData>,
     ) -> Result<(), ClientError> {
-        self.node(id)?;
-        if let Some(bytes) = &immediates {
-            self.room(bytes.len())?;
-        }
+        self.check_set_node_immediates(id, immediates.as_ref().map_or(0, ImmediateData::len))?;
         self.send(SceneCommand::SetNodeImmediates { id, immediates });
         Ok(())
+    }
+
+    /// Checks whether the node exists and `len` bytes of immediate data would be admitted.
+    /// A length of zero clears the data.
+    pub fn check_set_node_immediates(&self, id: NodeId, len: usize) -> Result<(), ClientError> {
+        self.node(id)?;
+        if !len.is_multiple_of(4) || len > MAX_IMMEDIATE_SIZE as usize {
+            return Err(argument(
+                SceneError::InvalidImmediateData { len }.to_string(),
+            ));
+        }
+        self.room_for_update(len)
     }
 
     /// Sets a node's levels of detail, or (`None`) clears them. Every level's mesh must be a live
@@ -821,6 +879,14 @@ impl SceneClient {
         }
         self.send(SceneCommand::SetRenderSettings(settings));
         Ok(())
+    }
+
+    /// Sets an optional upload budget, in bytes, for the painter that draws the scene.
+    /// The change takes effect in command order. `None` (the default) disables the budget.
+    /// The painter applies a prefix of the waiting commands per frame, including the command
+    /// that reaches the budget. Deferred writes from dropped frames reduce the allowance.
+    pub fn set_upload_budget(&mut self, bytes: Option<u64>) {
+        self.send(SceneCommand::SetUploadBudget(bytes));
     }
 
     /// Asks for one more frame without changing anything. Unlike a change that leaves the scene

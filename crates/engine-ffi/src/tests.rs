@@ -5,6 +5,7 @@ use std::ptr::{null, null_mut, NonNull};
 
 use super::*;
 use crate::registry::with_engine;
+use crate::scene::counted;
 
 fn last_error() -> String {
     let mut buf = [0 as c_char; 512];
@@ -121,10 +122,222 @@ fn render_stats_maps_host_frame_times_in_microseconds() {
             frame_cpu_p95_us: 350,
             frame_gpu_p50_us: 910,
             frame_gpu_p95_us: u32::MAX,
-            reserved: [0; 3],
             ..W3DRenderStats::default()
         }
     );
+}
+
+#[test]
+fn render_stats_reports_whole_kib_and_saturates() {
+    let counters = engine_ios::SceneStats {
+        upload_bytes_last_frame: 1 << 10,
+        upload_bytes_peak_frame: (2 << 10) + 1023,
+        deferred_bytes: 1023,
+        deferred_bytes_peak: u64::MAX,
+        ..engine_ios::SceneStats::default()
+    };
+    let stats = crate::engine::render_stats(counters, engine_ios::FrameTimes::default());
+    assert_eq!(stats.upload_peak_kib, 2);
+    assert_eq!(stats.deferred_kib, 0);
+    assert_eq!(stats.deferred_peak_kib, u32::MAX);
+
+    let counters = engine_ios::SceneStats {
+        upload_bytes_peak_frame: (u64::from(u32::MAX) + 1) * 1024,
+        deferred_bytes: u64::from(u32::MAX) * 1024 + 1023,
+        deferred_bytes_peak: 3 * 1024,
+        ..engine_ios::SceneStats::default()
+    };
+    let stats = crate::engine::render_stats(counters, engine_ios::FrameTimes::default());
+    assert_eq!(stats.upload_peak_kib, u32::MAX);
+    assert_eq!(stats.deferred_kib, u32::MAX);
+    assert_eq!(stats.deferred_peak_kib, 3);
+}
+
+#[track_caller]
+fn expect_queue_refusal(operation: &str, call: impl FnOnce() -> W3DStatus) {
+    let (status, allocated) = counted(call);
+    let message = last_error();
+    assert_eq!(status, W3D_STATUS_REFUSED, "{operation}: {message}");
+    assert!(message.contains("busy"), "{operation}: {message}");
+    assert!(allocated < 4096, "{operation} allocated {allocated} bytes");
+}
+
+// The test host assigns a single UI thread for the whole process. Run these cases from the
+// ownership test on that thread, while the queue holds the 2 MiB texture and its limit is 1 MiB.
+fn check_full_queue_payload_calls(
+    engine: W3DEngine,
+    buffer: W3DBuffer,
+    mesh: W3DMesh,
+    node: W3DNode,
+) {
+    let dangling = NonNull::<u8>::dangling().as_ptr().cast_const();
+    let instances = NonNull::<W3DInstance>::dangling().as_ptr().cast_const();
+    let mut out = 123;
+    // SAFETY: each call must reject on the already-full queue before inspecting the pointer.
+    // The output handle is writable, and the update handles and their ranges are valid.
+    unsafe {
+        expect_queue_refusal("w3d_buffer_create", || {
+            w3d_buffer_create(engine, dangling.cast(), 8192, &mut out)
+        });
+        expect_queue_refusal("w3d_buffer_update", || {
+            w3d_buffer_update(engine, buffer, 0, dangling.cast(), 4)
+        });
+        expect_queue_refusal("w3d_mesh_update_vertices", || {
+            w3d_mesh_update_vertices(engine, mesh, 0, dangling.cast(), 12)
+        });
+        expect_queue_refusal("w3d_node_set_instances", || {
+            w3d_node_set_instances(engine, node, instances, 128)
+        });
+        expect_queue_refusal("w3d_node_set_immediates", || {
+            w3d_node_set_immediates(engine, node, dangling.cast(), 16)
+        });
+        expect_queue_refusal("w3d_shader_create", || {
+            w3d_shader_create(engine, null(), dangling.cast(), 8192, &mut out)
+        });
+        expect_queue_refusal("w3d_shader_create_with_msl_fragment", || {
+            w3d_shader_create_with_msl_fragment(
+                engine,
+                null(),
+                dangling.cast(),
+                8192,
+                dangling.cast(),
+                8192,
+                &mut out,
+            )
+        });
+    }
+    assert_eq!(out, 123, "refused creates did not write a handle");
+
+    // SAFETY: the invalid handle or range prevents reading the dangling payload.
+    unsafe {
+        expect(
+            w3d_buffer_update(engine, u64::MAX, 0, dangling.cast(), 4),
+            W3D_STATUS_INVALID_HANDLE,
+        );
+        expect(
+            w3d_mesh_update_vertices(engine, u64::MAX, 0, dangling.cast(), 12),
+            W3D_STATUS_INVALID_HANDLE,
+        );
+        expect(
+            w3d_node_set_instances(engine, u64::MAX, instances, 1),
+            W3D_STATUS_INVALID_HANDLE,
+        );
+        expect(
+            w3d_node_set_immediates(engine, u64::MAX, dangling.cast(), 4),
+            W3D_STATUS_INVALID_HANDLE,
+        );
+        expect(
+            w3d_buffer_update(engine, buffer, 32, dangling.cast(), 4),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_mesh_update_vertices(engine, mesh, 3, dangling.cast(), 12),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_mesh_update_vertices(engine, mesh, 0, dangling.cast(), 4),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+        expect(
+            w3d_node_set_immediates(engine, node, dangling.cast(), 5),
+            W3D_STATUS_INVALID_ARGUMENT,
+        );
+    }
+
+    let off_thread = std::thread::spawn(move || {
+        // SAFETY: this thread is rejected before reading any bytes.
+        unsafe {
+            w3d_buffer_update(
+                engine,
+                buffer,
+                0,
+                NonNull::<u8>::dangling().as_ptr().cast(),
+                4,
+            )
+        }
+    });
+    assert_eq!(off_thread.join().unwrap(), W3D_STATUS_WRONG_THREAD);
+
+    check_payload_content_errors(engine, node, true);
+
+    // Leave room for either source on its own, while the pair still has to be refused.
+    let source_len = 6 << 10;
+    with_engine(engine, |engine| {
+        let queued = engine.client.stats().queued_bytes;
+        engine.client.set_queue_limit(queued + (8 << 10));
+        assert!(engine.client.admits(source_len).is_ok());
+        assert!(engine.client.admits(2 * source_len).is_err());
+        Ok(())
+    })
+    .unwrap();
+    // SAFETY: the combined lengths force a queue refusal before either pointer is read.
+    expect_queue_refusal(
+        "w3d_shader_create_with_msl_fragment (combined sizes)",
+        || unsafe {
+            w3d_shader_create_with_msl_fragment(
+                engine,
+                null(),
+                dangling.cast(),
+                source_len,
+                dangling.cast(),
+                source_len,
+                &mut out,
+            )
+        },
+    );
+    assert_eq!(out, 123, "a refused create did not write a handle");
+}
+
+fn check_payload_content_errors(engine: W3DEngine, node: W3DNode, full: bool) {
+    let bad_wgsl = b"fn broken(";
+    let bad_utf8 = [0xffu8];
+    let instance = W3DInstance {
+        transform: [f32::NAN; 16],
+        tint: [1.0; 4],
+    };
+    let expected = |status| if full { W3D_STATUS_REFUSED } else { status };
+    let mut out = 0;
+    // SAFETY: valid buffers of the given sizes and a writable output. The MSL text is rejected
+    // as invalid UTF-8 before it can be registered or sent to the GPU.
+    unsafe {
+        expect(
+            w3d_shader_create(
+                engine,
+                null(),
+                bad_wgsl.as_ptr().cast(),
+                bad_wgsl.len(),
+                &mut out,
+            ),
+            expected(W3D_STATUS_SHADER_ERROR),
+        );
+        expect(
+            w3d_shader_create(
+                engine,
+                null(),
+                bad_utf8.as_ptr().cast(),
+                bad_utf8.len(),
+                &mut out,
+            ),
+            expected(W3D_STATUS_INVALID_ARGUMENT),
+        );
+        expect(
+            w3d_shader_create_with_msl_fragment(
+                engine,
+                null(),
+                SHADER.as_ptr().cast(),
+                SHADER.len(),
+                bad_utf8.as_ptr().cast(),
+                bad_utf8.len(),
+                &mut out,
+            ),
+            expected(W3D_STATUS_INVALID_ARGUMENT),
+        );
+        expect(
+            w3d_node_set_instances(engine, node, &instance, 1),
+            expected(W3D_STATUS_INVALID_ARGUMENT),
+        );
+    }
+    assert_eq!(out, 0);
 }
 
 #[test]
@@ -377,6 +590,13 @@ fn every_entry_point_checks_ownership_input_and_thread() {
             W3D_STATUS_INVALID_ARGUMENT,
         );
 
+        let words = [0u32; 8];
+        let mut buffer = 0;
+        expect(
+            w3d_buffer_create(a, words.as_ptr().cast(), 32, &mut buffer),
+            W3D_STATUS_OK,
+        );
+
         // The queue budget is checked before the payload is copied. The payload pointers below
         // dangle: had the copy come first (as it did before), the calls would read invalid
         // memory instead of returning W3D_STATUS_REFUSED. To fill the queue, one texture is sent
@@ -426,6 +646,7 @@ fn every_entry_point_checks_ownership_input_and_thread() {
             ),
             W3D_STATUS_REFUSED,
         );
+        check_full_queue_payload_calls(a, buffer, triangle, node);
         let still = with_engine(a, |engine| {
             engine
                 .client
@@ -439,8 +660,7 @@ fn every_entry_point_checks_ownership_input_and_thread() {
         #[cfg(not(target_vendor = "apple"))]
         assert!(still < queued, "applied once the engine changed");
 
-        let words = [0u32; 8];
-        let mut buffer = 0;
+        check_payload_content_errors(a, node, false);
         expect(
             w3d_buffer_create(a, words.as_ptr().cast(), 6, &mut out),
             W3D_STATUS_INVALID_ARGUMENT,
@@ -448,10 +668,6 @@ fn every_entry_point_checks_ownership_input_and_thread() {
         expect(
             w3d_buffer_create(a, words.as_ptr().cast(), usize::MAX & !3, &mut out),
             W3D_STATUS_INVALID_ARGUMENT,
-        );
-        expect(
-            w3d_buffer_create(a, words.as_ptr().cast(), 32, &mut buffer),
-            W3D_STATUS_OK,
         );
         expect(
             w3d_buffer_update(a, buffer, 28, words.as_ptr().cast(), 8),
@@ -463,13 +679,7 @@ fn every_entry_point_checks_ownership_input_and_thread() {
         );
 
         // Shaders: diagnostics come back synchronously.
-        let bad = "fn broken(";
         let mut shader = 0;
-        expect(
-            w3d_shader_create(a, null(), bad.as_ptr().cast(), bad.len(), &mut shader),
-            W3D_STATUS_SHADER_ERROR,
-        );
-        assert!(last_error().contains("broken") || !last_error().is_empty());
         expect(
             w3d_shader_create(a, null(), SHADER.as_ptr().cast(), SHADER.len(), &mut shader),
             W3D_STATUS_OK,
@@ -707,7 +917,9 @@ fn every_entry_point_checks_ownership_input_and_thread() {
             frame_cpu_p95_us: 2,
             frame_gpu_p50_us: 3,
             frame_gpu_p95_us: 4,
-            reserved: [9; 3],
+            upload_peak_kib: 9,
+            deferred_kib: 10,
+            deferred_peak_kib: 11,
             ..W3DRenderStats::default()
         };
         expect(w3d_engine_render_stats(a, &mut render), W3D_STATUS_OK);

@@ -38,6 +38,24 @@ fn painter_config(config: &W3DEngineConfig) -> Outcome<ScenePainterConfig> {
     Ok(ScenePainterConfig { render, retention })
 }
 
+/// Decodes the optional per-frame payload target without narrowing at the largest setting.
+#[cfg(any(target_vendor = "apple", test))]
+fn upload_budget_bytes(units: u8) -> Option<u64> {
+    (units != 0).then_some(u64::from(units) * (16 << 20))
+}
+
+#[cfg(test)]
+#[test]
+fn upload_budget_uses_16_mib_units_and_defaults_to_off() {
+    assert_eq!(
+        upload_budget_bytes(W3DEngineConfig::default().upload_budget_16mib),
+        None
+    );
+    assert_eq!(upload_budget_bytes(1), Some(16 << 20));
+    assert_eq!(upload_budget_bytes(2), Some(32 << 20));
+    assert_eq!(upload_budget_bytes(u8::MAX), Some(4080 << 20));
+}
+
 /// Creates an engine with an empty scene, the default camera placed by the default orbit.
 /// `config` may be null.
 ///
@@ -57,16 +75,17 @@ pub unsafe extern "C" fn w3d_engine_create(
             // SAFETY: non-null, a W3DEngineConfig by the caller's contract.
             unsafe { value(config, "config") }?
         };
-        let config = painter_config(&config)?;
-        let render = config.render;
+        let painter_config = painter_config(&config)?;
+        let render = painter_config.render;
         ui_thread()?;
         #[cfg(target_vendor = "apple")]
         let (client, painter) = {
-            let (painter, client) = engine_ios::ScenePainter::new(config);
+            let (mut painter, client) = engine_ios::ScenePainter::new(painter_config);
+            painter.set_upload_budget(upload_budget_bytes(config.upload_budget_16mib));
             (client, engine_ios::register_painter(Box::new(painter)))
         };
         #[cfg(not(target_vendor = "apple"))]
-        let (inbox, client) = engine_ios::scene_channel(config.retention);
+        let (inbox, client) = engine_ios::scene_channel(painter_config.retention);
         let orbit = OrbitController::default();
         let mut camera = Camera::default();
         orbit.apply(&mut camera);
@@ -469,7 +488,7 @@ pub extern "C" fn w3d_engine_set_render_features(engine: W3DEngine, features: u3
     })
 }
 
-/// Reads the optional pass counters of the engine's most recent frame and the host's frame
+/// Reads the engine's optional pass counters and upload telemetry, and the host's frame
 /// timings if this engine owns the current surface. The timing fields are zero otherwise.
 ///
 /// # Safety
@@ -510,6 +529,11 @@ pub unsafe extern "C" fn w3d_engine_render_stats(
     })
 }
 
+/// Converts bytes to whole KiB, saturating at the upper end of an ABI counter.
+fn whole_kib(bytes: u64) -> u32 {
+    u32::try_from(bytes / 1024).unwrap_or(u32::MAX)
+}
+
 pub(crate) fn render_stats(stats: SceneStats, times: FrameTimes) -> W3DRenderStats {
     W3DRenderStats {
         prepass_draw_calls: stats.prepass_draw_calls,
@@ -525,7 +549,9 @@ pub(crate) fn render_stats(stats: SceneStats, times: FrameTimes) -> W3DRenderSta
         frame_cpu_p95_us: times.cpu_p95_us,
         frame_gpu_p50_us: times.gpu_p50_us,
         frame_gpu_p95_us: times.gpu_p95_us,
-        reserved: [0; 3],
+        upload_peak_kib: whole_kib(stats.upload_bytes_peak_frame),
+        deferred_kib: whole_kib(stats.deferred_bytes),
+        deferred_peak_kib: whole_kib(stats.deferred_bytes_peak),
     }
 }
 

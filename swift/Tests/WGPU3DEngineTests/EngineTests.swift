@@ -78,6 +78,15 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(w3d_engine_stats(raw, &stats), W3D_STATUS_INVALID_HANDLE)
     }
 
+    func testUploadTelemetryStartsAtZeroForABudgetedEngine() throws {
+        let engine = try Engine(configuration: EngineConfiguration(uploadBudget: 16 * 1_024 * 1_024))
+        var raw = W3DRenderStats()
+        XCTAssertEqual(w3d_engine_render_stats(engine.rawHandle, &raw), W3D_STATUS_OK)
+        XCTAssertEqual(engine.renderStats.uploadPeakKiB, 0)
+        XCTAssertEqual(engine.renderStats.deferredKiB, 0)
+        XCTAssertEqual(engine.renderStats.deferredPeakKiB, 0)
+    }
+
     func testRenderFeaturesAmbientOcclusionAndLevelsOfDetailAreChecked() throws {
         XCTAssertEqual(RenderFeatures.depthPrepass.rawValue, 1)
         XCTAssertEqual(RenderFeatures.orderIndependentTransparency.rawValue,

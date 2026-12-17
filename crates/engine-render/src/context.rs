@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::error::GpuError;
 use crate::shader::{device_immediate_size, MAX_IMMEDIATE_SIZE};
@@ -518,6 +519,24 @@ impl GpuContext {
             samples /= 2;
         }
         samples
+    }
+
+    /// Waits up to `timeout` for work already submitted to this device.
+    /// Returns `Ok(true)` when it finishes and `Ok(false)` on a timeout.
+    pub fn wait_idle_timeout(&self, timeout: Duration) -> Result<bool, crate::RenderError> {
+        let poll_type = if timeout.is_zero() {
+            wgpu::PollType::Poll
+        } else {
+            wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(timeout),
+            }
+        };
+        match self.device.poll(poll_type) {
+            Ok(status) => Ok(status.wait_finished()),
+            Err(wgpu::PollError::Timeout) => Ok(false),
+            Err(e) => Err(crate::RenderError::Validation(e.to_string())),
+        }
     }
 
     /// Blocks until all submitted work has finished.

@@ -134,18 +134,41 @@ final class TypesTests: XCTestCase {
         XCTAssertFalse(EffectiveRenderFeatures.pending.isSampleCountLowered)
     }
 
-    func testRenderStatsTimingsRoundTripThroughJSON() throws {
+    func testUploadBudgetRoundsUpAndClampsToTheCField() {
+        XCTAssertNil(EngineConfiguration().uploadBudget)
+        XCTAssertEqual(EngineConfiguration().cValue.upload_budget_16mib, 0)
+
+        let unit = 16 * 1_024 * 1_024
+        let cases: [(Int?, UInt8)] = [
+            (nil, 0), (.min, 0), (-1, 0), (0, 0), (1, 1),
+            (unit - 1, 1), (unit, 1), (unit + 1, 2),
+            (254 * unit + 1, 255), (255 * unit, 255), (255 * unit + 1, 255), (.max, 255),
+        ]
+        for (bytes, expected) in cases {
+            let config = EngineConfiguration(uploadBudget: bytes)
+            XCTAssertEqual(config.uploadBudget, bytes)
+            XCTAssertEqual(config.cValue.upload_budget_16mib, expected, "bytes: \(String(describing: bytes))")
+        }
+    }
+
+    func testRenderStatsTimingsAndUploadsRoundTripThroughJSON() throws {
         var raw = W3DRenderStats()
         raw.prepass_draw_calls = 3
         raw.frame_cpu_p50_us = 101
         raw.frame_cpu_p95_us = 202
         raw.frame_gpu_p50_us = 303
         raw.frame_gpu_p95_us = 404
+        raw.upload_peak_kib = 505
+        raw.deferred_kib = 606
+        raw.deferred_peak_kib = 707
         let stats = RenderStats(raw)
         XCTAssertEqual(stats.frameCPUMicrosecondsP50, 101)
         XCTAssertEqual(stats.frameCPUMicrosecondsP95, 202)
         XCTAssertEqual(stats.frameGPUMicrosecondsP50, 303)
         XCTAssertEqual(stats.frameGPUMicrosecondsP95, 404)
+        XCTAssertEqual(stats.uploadPeakKiB, 505)
+        XCTAssertEqual(stats.deferredKiB, 606)
+        XCTAssertEqual(stats.deferredPeakKiB, 707)
 
         let data = Data(stats.jsonString.utf8)
         XCTAssertEqual(try JSONDecoder().decode(RenderStats.self, from: data), stats)
@@ -154,12 +177,26 @@ final class TypesTests: XCTestCase {
             "frameCPUMicrosecondsP50": 101, "frameCPUMicrosecondsP95": 202,
             "frameGPUMicrosecondsP50": 303, "frameGPUMicrosecondsP95": 404,
         ]
+        let uploads = ["uploadPeakKiB": 505, "deferredKiB": 606, "deferredPeakKiB": 707]
         let zeroData = Data(RenderStats.zero.jsonString.utf8)
         let zeroFields = try XCTUnwrap(JSONSerialization.jsonObject(with: zeroData) as? [String: Any])
         for (key, value) in timings {
             XCTAssertEqual(fields.removeValue(forKey: key) as? Int, value, key)
             XCTAssertEqual(zeroFields[key] as? Int, 0, key)
         }
+
+        for (key, value) in uploads {
+            XCTAssertEqual(fields.removeValue(forKey: key) as? Int, value, key)
+            XCTAssertEqual(zeroFields[key] as? Int, 0, key)
+        }
+
+        let phaseOneFields = fields.merging(timings) { _, timing in timing }
+        let phaseOneData = try JSONSerialization.data(withJSONObject: phaseOneFields)
+        raw.upload_peak_kib = 0
+        raw.deferred_kib = 0
+        raw.deferred_peak_kib = 0
+        XCTAssertEqual(try JSONDecoder().decode(RenderStats.self, from: phaseOneData),
+                       RenderStats(raw))
 
         let legacyData = try JSONSerialization.data(withJSONObject: fields)
         raw.frame_cpu_p50_us = 0

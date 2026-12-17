@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use engine_render::EffectiveFeatures;
 
+use super::command::queued;
 use super::{SceneCommand, MAX_QUEUED_ERRORS};
 
 /// Counters of a scene drawn through the host, as last published by the render thread.
@@ -23,8 +24,16 @@ pub struct SceneStats {
     pub errors_dropped: u64,
     /// Bytes written to the GPU by admitted frames.
     pub upload_bytes_total: u64,
+    /// Bytes written to the GPU by the last admitted frame, including deferred writes.
+    pub upload_bytes_last_frame: u64,
+    /// The most bytes written to the GPU by any one admitted frame.
+    pub upload_bytes_peak_frame: u64,
     /// Bytes of dropped frames that were kept and written with a later frame.
     pub deferred_bytes_total: u64,
+    /// Bytes of dropped frames kept now, waiting for an admitted frame.
+    pub deferred_bytes: u64,
+    /// The most bytes of dropped frames kept for a later frame at any one time.
+    pub deferred_bytes_peak: u64,
     /// Draw calls of the last frame.
     pub draw_calls: u32,
     /// Instances of the last frame.
@@ -95,7 +104,11 @@ pub(crate) struct Shared {
     pub(crate) errors_queued: AtomicU64,
     pub(crate) errors_dropped: AtomicU64,
     pub(crate) upload_bytes: AtomicU64,
+    pub(crate) upload_bytes_last_frame: AtomicU64,
+    pub(crate) upload_bytes_peak_frame: AtomicU64,
+    pub(crate) deferred_bytes_total: AtomicU64,
     pub(crate) deferred_bytes: AtomicU64,
+    pub(crate) deferred_bytes_peak: AtomicU64,
     pub(crate) draw_calls: AtomicU64,
     pub(crate) instances: AtomicU64,
     pub(crate) triangles: AtomicU64,
@@ -134,7 +147,11 @@ impl Shared {
             errors_queued: load(&self.errors_queued),
             errors_dropped: load(&self.errors_dropped),
             upload_bytes_total: load(&self.upload_bytes),
-            deferred_bytes_total: load(&self.deferred_bytes),
+            upload_bytes_last_frame: load(&self.upload_bytes_last_frame),
+            upload_bytes_peak_frame: load(&self.upload_bytes_peak_frame),
+            deferred_bytes_total: load(&self.deferred_bytes_total),
+            deferred_bytes: load(&self.deferred_bytes),
+            deferred_bytes_peak: load(&self.deferred_bytes_peak),
             draw_calls: load32(&self.draw_calls),
             instances: load32(&self.instances),
             triangles: load(&self.triangles),
@@ -237,6 +254,11 @@ impl Queued {
             bytes,
             shared: Arc::clone(shared),
         }
+    }
+
+    /// The bytes of data carried by the command, excluding the command itself.
+    pub(super) fn payload_bytes(&self) -> u64 {
+        self.bytes - queued(0)
     }
 
     /// The command, no longer counted as waiting.

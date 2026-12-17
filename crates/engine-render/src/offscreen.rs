@@ -1,5 +1,8 @@
 //! Offscreen render targets and pixel readback.
 
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
 use engine_core::{ImageData, PixelFormat};
 
 use crate::error::RenderError;
@@ -137,20 +140,20 @@ impl OffscreenTarget {
         (self.width, self.height)
     }
 
-    /// Copies the texture to the CPU, blocking until the GPU is done.
-    /// Submits its own copy command; call after submitting the frame.
-    pub fn read_pixels(
+    /// Submits a texture-to-buffer copy after the submitted frame and returns
+    /// a ticket without waiting for the GPU. Supports the formats listed in
+    /// [`OffscreenTarget::new`].
+    pub fn begin_read_pixels(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-    ) -> Result<ImageData, RenderError> {
-        let (pixel_format, swizzle) = readback_format(self.format)
+    ) -> Result<PixelReadback, RenderError> {
+        let (format, swizzle) = readback_format(self.format)
             .ok_or_else(|| RenderError::Readback(format!("cannot read back {:?}", self.format)))?;
-        let unpadded = self.width as usize * 4;
-        let padded = padded_bytes_per_row(self.width, 4);
+        let padded_row = padded_bytes_per_row(self.width, 4);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("offscreen readback"),
-            size: u64::from(padded) * u64::from(self.height),
+            size: u64::from(padded_row) * u64::from(self.height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -163,7 +166,7 @@ impl OffscreenTarget {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(padded),
+                    bytes_per_row: Some(padded_row),
                     rows_per_image: Some(self.height),
                 },
             },
@@ -173,37 +176,167 @@ impl OffscreenTarget {
                 depth_or_array_layers: 1,
             },
         );
-        let index = queue.submit([encoder.finish()]);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = sender.send(result);
-            });
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: index,
-                timeout: None,
-            })
-            .map_err(|e| RenderError::Readback(e.to_string()))?;
-        receiver
-            .recv()
-            .map_err(|e| RenderError::Readback(e.to_string()))?
-            .map_err(|e| RenderError::Readback(e.to_string()))?;
-        let mut pixels = {
-            let mapped = buffer
-                .get_mapped_range(..)
-                .map_err(|e| RenderError::Readback(e.to_string()))?;
-            unpad_rows(&mapped, self.height, unpadded, padded as usize)
+        let submission = queue
+            .submit([encoder.finish()])
+            .ok_or_else(|| RenderError::Readback("copy submission failed".to_owned()))?;
+        let (sender, receiver) = mpsc::channel();
+        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+            let _ = sender.send(result);
+        });
+        Ok(PixelReadback {
+            pending: Some(PendingReadback {
+                device: device.clone(),
+                buffer,
+                receiver,
+                submission,
+                width: self.width,
+                height: self.height,
+                padded_row,
+                format,
+                swizzle,
+            }),
+        })
+    }
+
+    /// Copies the texture to the CPU, blocking until the GPU is done.
+    /// Submits its own copy command; call after submitting the frame.
+    pub fn read_pixels(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<ImageData, RenderError> {
+        self.begin_read_pixels(device, queue)?
+            .wait_without_deadline(device)
+    }
+}
+
+/// A pixel readback in flight. Dropping the ticket cancels its mapping.
+/// Each ticket owns a staging buffer. An image or error completes the ticket;
+/// later calls return [`RenderError::Readback`].
+#[derive(Debug)]
+#[must_use]
+pub struct PixelReadback {
+    pending: Option<PendingReadback>,
+}
+
+impl PixelReadback {
+    /// Polls the originating device without waiting for the GPU.
+    /// Returns `Ok(None)` while the readback is pending.
+    pub fn poll(&mut self, device: &wgpu::Device) -> Result<Option<ImageData>, RenderError> {
+        self.complete(device, Some(Duration::ZERO))
+    }
+
+    /// Waits up to `timeout` for the readback on the originating device.
+    /// Returns `Ok(None)` if it is still pending, and the ticket can be used
+    /// again. A zero timeout is equivalent to [`Self::poll`].
+    pub fn wait(
+        &mut self,
+        device: &wgpu::Device,
+        timeout: Duration,
+    ) -> Result<Option<ImageData>, RenderError> {
+        self.complete(device, Some(timeout))
+    }
+
+    pub(crate) fn wait_without_deadline(
+        &mut self,
+        device: &wgpu::Device,
+    ) -> Result<ImageData, RenderError> {
+        self.complete(device, None)?
+            .ok_or_else(|| RenderError::Readback("mapping did not complete".to_owned()))
+    }
+
+    fn complete(
+        &mut self,
+        device: &wgpu::Device,
+        timeout: Option<Duration>,
+    ) -> Result<Option<ImageData>, RenderError> {
+        let pending = self
+            .pending
+            .take()
+            .ok_or_else(|| RenderError::Readback("already finished".to_owned()))?;
+        if device != &pending.device {
+            return Err(RenderError::Readback(
+                "readback belongs to a different device".to_owned(),
+            ));
+        }
+        let image = pending.read(timeout)?;
+        if image.is_none() {
+            self.pending = Some(pending);
+        }
+        Ok(image)
+    }
+}
+
+#[derive(Debug)]
+struct PendingReadback {
+    device: wgpu::Device,
+    buffer: wgpu::Buffer,
+    receiver: Receiver<Result<(), wgpu::BufferAsyncError>>,
+    submission: wgpu::SubmissionIndex,
+    width: u32,
+    height: u32,
+    padded_row: u32,
+    format: PixelFormat,
+    swizzle: bool,
+}
+
+impl PendingReadback {
+    fn read(&self, timeout: Option<Duration>) -> Result<Option<ImageData>, RenderError> {
+        let started = Instant::now();
+        let poll_type = if timeout == Some(Duration::ZERO) {
+            wgpu::PollType::Poll
+        } else {
+            wgpu::PollType::Wait {
+                submission_index: Some(self.submission.clone()),
+                timeout,
+            }
         };
-        buffer.unmap();
-        if swizzle {
+        let mapping = match self.device.poll(poll_type) {
+            // Another thread may be dispatching the callback after polling
+            // the same device. Give the callback only the time left to wait.
+            Ok(_) => match timeout {
+                Some(timeout) => self
+                    .receiver
+                    .recv_timeout(timeout.saturating_sub(started.elapsed())),
+                None => self
+                    .receiver
+                    .recv()
+                    .map_err(|_| RecvTimeoutError::Disconnected),
+            },
+            Err(wgpu::PollError::Timeout) => self.receiver.recv_timeout(Duration::ZERO),
+            Err(e) => return Err(RenderError::Readback(e.to_string())),
+        };
+        match mapping {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(RenderError::Readback(e.to_string())),
+            Err(RecvTimeoutError::Timeout) => return Ok(None),
+            Err(e) => return Err(RenderError::Readback(e.to_string())),
+        }
+        let mapped = self
+            .buffer
+            .get_mapped_range(..)
+            .map_err(|e| RenderError::Readback(e.to_string()))?;
+        let mut pixels = unpad_rows(
+            &mapped,
+            self.height,
+            self.width as usize * 4,
+            self.padded_row as usize,
+        );
+        if self.swizzle {
             for texel in pixels.chunks_exact_mut(4) {
                 texel.swap(0, 2);
             }
         }
-        ImageData::new(self.width, self.height, pixel_format, pixels)
+        ImageData::new(self.width, self.height, self.format, pixels)
+            .map(Some)
             .map_err(|e| RenderError::Readback(e.to_string()))
+    }
+}
+
+impl Drop for PendingReadback {
+    fn drop(&mut self) {
+        // Also cancels a mapping whose copy is still in flight.
+        self.buffer.unmap();
     }
 }
 

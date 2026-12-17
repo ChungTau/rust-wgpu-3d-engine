@@ -9,7 +9,7 @@ use engine_render::{ImmediateData, InstanceTransform};
 
 use super::{engine_handle, nonzero, rgba, MAX_INSTANCES, MAX_LOD_LEVELS};
 use crate::guard::{guard, invalid, ui_thread, Outcome};
-use crate::read::{bytes, flag, floats, out_ptr, values, write};
+use crate::read::{bytes, flag, floats, non_null, out_ptr, values, write};
 use crate::registry::with_engine;
 use crate::types::*;
 
@@ -170,25 +170,31 @@ pub unsafe extern "C" fn w3d_node_set_instances(
                 "{count} instances (at most {MAX_INSTANCES})"
             )));
         }
-        // Answer a wrong thread or engine before copying the payload.
+        let count = count as usize;
+        if count != 0 {
+            non_null(instances, "instances")?;
+        }
         ui_thread()?;
-        with_engine(engine, |_| Ok(()))?;
-        let instances = if count == 0 {
-            None
-        } else {
-            // SAFETY: null or `count` instances by the caller's contract.
-            let raw = unsafe { values(instances, count as usize, "instances") }?;
-            Some(
-                raw.iter()
-                    .map(|instance| InstanceTransform {
-                        transform: Mat4::from_cols_array(&instance.transform),
-                        tint: rgba(instance.tint),
-                    })
-                    .collect(),
-            )
-        };
-        node_change(engine, node, |client, node| {
-            client.set_node_instances(node, instances)
+        with_engine(engine, |engine| {
+            let node = NodeId::from_raw(node);
+            let instances = if count == 0 {
+                None
+            } else {
+                engine.client.check_set_node_instances(node, count)?;
+                // SAFETY: non-null, `count` instances by the caller's contract.
+                let raw = unsafe { values(instances, count, "instances") }?;
+                Some(
+                    raw.iter()
+                        .map(|instance| InstanceTransform {
+                            transform: Mat4::from_cols_array(&instance.transform),
+                            tint: rgba(instance.tint),
+                        })
+                        .collect(),
+                )
+            };
+            engine.client.set_node_instances(node, instances)?;
+            engine.changed();
+            Ok(())
         })
     })
 }
@@ -268,18 +274,23 @@ pub unsafe extern "C" fn w3d_node_set_immediates(
                 "{len} bytes of immediate data (at most {MAX_IMMEDIATE_SIZE})"
             )));
         }
-        // Answer a wrong thread or engine before copying the payload.
+        if len != 0 {
+            non_null(bytes, "bytes")?;
+        }
         ui_thread()?;
-        with_engine(engine, |_| Ok(()))?;
-        let immediates = if len == 0 {
-            None
-        } else {
-            // SAFETY: null or `len` bytes by the caller's contract.
-            let data = unsafe { self::bytes(bytes, len, "bytes") }?;
-            Some(ImmediateData::new(data).map_err(|error| invalid(error.to_string()))?)
-        };
-        node_change(engine, node, |client, node| {
-            client.set_node_immediates(node, immediates)
+        with_engine(engine, |engine| {
+            let node = NodeId::from_raw(node);
+            let immediates = if len == 0 {
+                None
+            } else {
+                engine.client.check_set_node_immediates(node, len)?;
+                // SAFETY: non-null, `len` bytes by the caller's contract.
+                let data = unsafe { self::bytes(bytes, len, "bytes") }?;
+                Some(ImmediateData::new(data).map_err(|error| invalid(error.to_string()))?)
+            };
+            engine.client.set_node_immediates(node, immediates)?;
+            engine.changed();
+            Ok(())
         })
     })
 }

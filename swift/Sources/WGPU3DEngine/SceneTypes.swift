@@ -14,13 +14,19 @@ public struct EngineConfiguration: Equatable, Sendable {
     /// The optional passes of the renderer at the first frame (none by default). Change them
     /// later with ``Engine/setRenderFeatures(_:)``.
     public var renderFeatures: RenderFeatures
+    /// Target for queued upload bytes per frame, off by default. `nil` and nonpositive values
+    /// turn it off. Positive values round up to a multiple of 16 MiB, capped at 4,080 MiB.
+    /// The renderer includes the command that reaches the target, so actual writes can exceed
+    /// it. A large load can appear over several frames.
+    public var uploadBudget: Int?
 
     public init(sampleCount: Int = 4, depthBuffer: Bool = true, releaseCPUCopies: Bool = false,
-                renderFeatures: RenderFeatures = []) {
+                renderFeatures: RenderFeatures = [], uploadBudget: Int? = nil) {
         self.sampleCount = sampleCount
         self.depthBuffer = depthBuffer
         self.releaseCPUCopies = releaseCPUCopies
         self.renderFeatures = renderFeatures
+        self.uploadBudget = uploadBudget
     }
 
     var cValue: W3DEngineConfig {
@@ -28,6 +34,10 @@ public struct EngineConfiguration: Equatable, Sendable {
         config.sample_count = UInt32(clamping: max(sampleCount, 0))
         config.no_depth = !depthBuffer
         config.release_cpu_copies = releaseCPUCopies
+        if let uploadBudget, uploadBudget > 0 {
+            let unit = 16 * 1_024 * 1_024
+            config.upload_budget_16mib = UInt8(clamping: (uploadBudget - 1) / unit + 1)
+        }
         return config
     }
 }
