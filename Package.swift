@@ -7,7 +7,8 @@
 // - On `main` (contributors): the XCFramework built locally by
 //   `tools/build/build-xcframework.sh`, which is never committed. Run the script once before
 //   `swift build`, `swift test` or opening an app that depends on a checkout of this
-//   package, and again after changing the Rust code.
+//   package, and again after changing the Rust code: `tools/build/check-xcframework.sh` says
+//   whether the build is stale, and the Swift tests fail when it is.
 // - At a release tag `vX.Y.Z` (consumers): the prebuilt XCFramework attached to the GitHub
 //   release, downloaded by SwiftPM and checked against its checksum. Depend on a version,
 //   for example `.package(url: "https://github.com/ChungTau/rust-wgpu-3d-engine",

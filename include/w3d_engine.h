@@ -7,8 +7,9 @@
  * -----------
  * Threads. Unless a function says otherwise it must be called on the UI thread: on iOS the
  * main thread, elsewhere the first thread that calls into the host. A call from another
- * thread changes nothing and returns W3D_STATUS_WRONG_THREAD. No function blocks on the GPU,
- * on a drawable or on the render thread.
+ * thread changes nothing and returns W3D_STATUS_WRONG_THREAD. No function waits for GPU work,
+ * for a drawable or for a frame. w3d_engine_poll_error may wait briefly for a lock that the
+ * render thread holds only while it hands over queued messages.
  *
  * Handles. Every handle is an opaque 64-bit value; 0 is never a valid handle. A handle that
  * was destroyed, or never existed, is rejected with W3D_STATUS_INVALID_HANDLE: it is never
@@ -24,6 +25,14 @@
  * the duration of the call. The library checks pointers for null and sizes for consistency; it
  * cannot check any of this.
  *
+ * Descriptions. A structure passed by pointer (W3DHostConfig, W3DEngineConfig, W3DViewState,
+ * W3DTextureDesc, W3DMeshDesc, W3DVertexAttribute, W3DMaterialDesc, W3DLightDesc, W3DInstance,
+ * W3DLodLevel, W3DNativeHooks) is copied whole. Every field must be initialized, including
+ * fields documented as ignored, reserved, or used only for another kind: reading an
+ * uninitialized field is undefined behaviour even if its value is never used. Zero-initialise
+ * the structure and then set fields (`W3DLightDesc desc = {0};` in C, `W3DLightDesc desc{};` in
+ * C++; Swift's `W3DLightDesc()` does this). Padding between fields need not be set.
+ *
  * Errors. Functions that return a W3DStatus run inside a panic guard: a Rust panic is caught
  * and reported as W3D_STATUS_PANIC. After a failure, w3d_last_error_message() returns a
  * description for the calling thread. The nine functions that return no status do not go
@@ -32,7 +41,8 @@
  * copies and a clock, which would answer 0 if they ever panicked) and the three
  * w3d_native_pass_* encoder accessors (which answer null). None of them lets a panic cross the
  * boundary either. What no Rust guard can contain is outside this promise: invalid memory, a
- * Swift trap, an Objective-C or C++ exception, an allocation failure (which aborts). Callbacks
+ * Swift trap, an Objective-C or C++ exception, an allocation failure (which aborts; the copy of
+ * a payload that cannot be allocated is refused with W3D_STATUS_REFUSED instead). Callbacks
  * given to the library (W3DNativeHooks) are called from Rust and must not throw or unwind: an
  * exception or a Swift error escaping one is undefined behaviour.
  *
@@ -51,7 +61,9 @@
  * later, once the render thread has applied what waits. A single payload larger than the
  * budget is accepted when nothing waits, so no call is refused for good; but before the first
  * surface opens, nothing is applied, so a scene of more than 512 MiB cannot be loaded then.
- * No other function (removals included) is refused for this reason.
+ * No other function (removals included) is refused for this reason. w3d_texture_create,
+ * w3d_mesh_create and w3d_mesh_create_standard check the budget before they copy the payload: a
+ * refused call allocates nothing and does not read the payload.
  *
  * Mathematics. Matrices are column-major float[16] (the layout of simd_float4x4 and of GLSL).
  * The world is right-handed with +Y up; the camera looks down -Z; angles are radians; colours
@@ -504,7 +516,8 @@ typedef struct W3DEngineConfig {
     uint8_t reserved[2];
 } W3DEngineConfig;
 
-/** The view that hosts the layer, as seen at this tick. Sizes are pixels, not points. */
+/** The view that hosts the layer, as seen at this tick. Sizes are pixels, not points.
+ *  Zero-initialise, then set fields. */
 typedef struct W3DViewState {
     uint32_t width_px;
     uint32_t height_px;
@@ -729,7 +742,7 @@ typedef struct W3DVertexAttribute {
     uint32_t shader_location;
 } W3DVertexAttribute;
 
-/** Interleaved geometry with an arbitrary vertex layout. */
+/** Interleaved geometry with an arbitrary vertex layout. Zero-initialise, then set fields. */
 typedef struct W3DMeshDesc {
     /** `vertex_bytes` bytes, every one initialized (padding included; see Ownership). */
     const void *vertices;
@@ -760,7 +773,8 @@ typedef struct W3DStandardVertex {
     float color[4];
 } W3DStandardVertex;
 
-/** An RGBA8 image, rows top to bottom, 4 bytes per pixel, no row padding. */
+/** An RGBA8 image, rows top to bottom, 4 bytes per pixel, no row padding. Zero-initialise, then
+ *  set fields. */
 typedef struct W3DTextureDesc {
     /** width * height * 4 initialized bytes. */
     const uint8_t *pixels;
@@ -804,7 +818,8 @@ typedef struct W3DMaterialDesc {
     uint8_t reserved[6];
 } W3DMaterialDesc;
 
-/** One coarser level of detail of a node, for w3d_node_set_lod. */
+/** One coarser level of detail of a node, for w3d_node_set_lod. Zero-initialise, then set
+ *  fields. */
 typedef struct W3DLodLevel {
     /** The mesh drawn at this level: any mesh of the same engine, any vertex layout. */
     W3DMesh mesh;
@@ -815,7 +830,8 @@ typedef struct W3DLodLevel {
 
 /**
  * A local light, for w3d_light_create and w3d_light_update. It falls off with the inverse square
- * of the distance and fades smoothly to zero at `range`.
+ * of the distance and fades smoothly to zero at `range`. Zero-initialise, then set fields: the
+ * fields a point light ignores must be initialized too (see Descriptions).
  */
 typedef struct W3DLightDesc {
     /** A W3DLightKind. */
@@ -830,13 +846,13 @@ typedef struct W3DLightDesc {
     /** Distance at which the light has faded to zero, in world units. Positive and finite. */
     float range;
     /** Spot lights: the direction the cone points in (into the scene). Finite and non-zero; the
-     * library normalises it. Ignored for point lights. */
+     * library normalises it. Ignored for point lights, but must be initialized. */
     float direction[3];
     /** Spot lights: the half-angle in radians inside which the light is at full strength.
-     * 0 <= inner_angle <= outer_angle. Ignored for point lights. */
+     * 0 <= inner_angle <= outer_angle. Ignored for point lights, but must be initialized. */
     float inner_angle;
     /** Spot lights: the half-angle in radians outside which the light is dark, up to pi/2. The
-     * light fades between the two angles. Ignored for point lights. */
+     * light fades between the two angles. Ignored for point lights, but must be initialized. */
     float outer_angle;
     /** Ignored. Set to 0. */
     uint32_t reserved[4];
@@ -902,7 +918,8 @@ typedef void (*W3DNativeContextFn)(void *context);
 
 /**
  * Experimental. Native Metal work encoded into stages of every frame. Filled in by the caller
- * and copied by w3d_engine_set_native_hooks.
+ * and copied by w3d_engine_set_native_hooks. Zero-initialise, then set fields (a null function
+ * is a zero field).
  *
  * Every function is called from Rust and must return normally: never throw an Objective-C or
  * C++ exception, let a Swift error escape, or longjmp out of it.

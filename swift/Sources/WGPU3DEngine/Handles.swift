@@ -33,8 +33,9 @@ public struct Shader: Hashable, Sendable, CustomStringConvertible {
     /// The built-in unlit shader (colour x texture x vertex colour x tint). Every engine has it;
     /// it cannot be destroyed.
     public static let unlit = Shader(rawValue: 0xFFFF_FFFF_0000_0001)
-    /// The built-in lit shader (Lambert, one directional light plus ambient). Every engine has
-    /// it; it cannot be destroyed.
+    /// The built-in lit shader: Lambert with one directional light (optional cascaded shadows),
+    /// ambient and environment diffuse light, and local point and spot lights (up to 16, or 256
+    /// with tiled lighting), with optional shadows. Every engine has it; it cannot be destroyed.
     public static let standard = Shader(rawValue: 0xFFFF_FFFF_0000_0002)
 }
 

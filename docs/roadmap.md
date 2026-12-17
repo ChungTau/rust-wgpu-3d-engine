@@ -13,6 +13,7 @@ Not implemented today:
 - bindless materials and multi-draw indirect: materials are bound per batch and every culled batch is its own indirect draw.
 - hierarchy of nodes. Nodes are flat.
 - glTF animation, skins and external buffers. The loader reads static geometry and embedded (data URI) buffers only; external references are rejected with `AssetError::ExternalReference`.
+- geometry shared between glTF instances. `GltfLoader` converts a mesh once per node that references it. `GltfLimits` bounds the total, but geometry is not shared between instances (`ModelPrimitive::mesh` is an owned `MeshData`). Images are not counted by `GltfLimits` (their decoded size is known only once they are decoded); they are decoded after the accessor, node hierarchy and limit checks, so a refused file decodes nothing. Sharing (`Arc<MeshData>` with a per-mesh cache) saves memory only if every consumer also shares the GPU meshes, so it waits for an asset graph.
 
 ## Platform status
 
@@ -27,6 +28,7 @@ Not implemented today:
 - **wgpu is pinned to an exact version (`=31.0.1`) in the Apple host.** The host depends on wgpu-hal internals: it substitutes an observing object for the Metal command queue that wgpu-hal uses, in order to prove GPU completion. Upgrading wgpu means redoing that integration. A checklist is at the top of `crates/engine-ios/src/observer.rs`, and a test fails unless the resolved wgpu version is the pinned one, so an accidental upgrade cannot pass CI unnoticed.
 - **`wgpu-hal` is vendored, temporarily.** `wgpu-hal` 31.0.1 aborts the process in the iOS simulator when the Metal device is created. The workspace builds it from `vendor/wgpu-hal` with the upstream fix ([gfx-rs/wgpu#11209](https://github.com/gfx-rs/wgpu/pull/11209)) applied through `[patch.crates-io]`. A Rust project that depends on these crates by git does not inherit that patch (Cargo applies `[patch]` only in the root workspace), so it must add the same `[patch.crates-io]` entry to run in the simulator. The copy goes away when a crates.io release contains the fix; see [vendor/README.md](../vendor/README.md).
 - `panic = "unwind"` is required in the application's profile; the crate refuses `abort`.
+- **No upload budget per frame section.** An admitted frame section writes every staged and deferred upload before it submits, however large, so a large upload can finish after the app has left the foreground. `ReleaseAfterUpload` also keeps deferred writes beyond `MAX_DEFERRED_BYTES`. Planned with the next ABI revision: a per-section upload byte budget, section duration and bytes-per-section counters, current and peak deferred bytes in the diagnostics, and a device test that backgrounds the app during a large upload. What a close guarantees today is in [resource-lifecycle.md](resource-lifecycle.md).
 
 ## Swift package and C ABI
 
@@ -36,6 +38,10 @@ Not implemented today:
 - **Device loss on hardware never observed.** Recovery has been exercised by simulation only.
 - **No AppKit view.** On macOS the package builds and its tests run, but `EngineView` and `EngineUIView` are UIKit-only; a macOS app must drive `Engine.tick(layer:view:)` itself.
 - **One live surface per process.** A second engine view waits until the first has left its window and retired its surface.
+- **No visibility policy.** A hidden `EngineUIView` that stays in its window keeps the surface. A visibility policy (release when hidden, reclaim when shown) is not implemented; remove the view from its window or call `tearDown()` ([switching between engine views](swift-integration.md#switching-between-engine-views)).
+- **No per-upload size cap.** There is no per-upload size cap separate from the queue budget, and no C function that asks whether an upload would be admitted. `makeTexture(cgImage:)` checks the image size first but converts the image before the queue budget is checked. Only `w3d_texture_create`, `w3d_mesh_create` and `w3d_mesh_create_standard` check the budget before they copy the payload; the other payload functions (buffers, shaders, vertex updates, instances, immediate data) still copy it first.
+- **No build fingerprint in the library.** The library carries no build fingerprint. Freshness of a local XCFramework is checked with a stamp file beside it (`tools/build/check-xcframework.sh`).
+- **Miri does not run in CI.** It needs a sysroot prepared online, so the descriptor reads of `engine-ffi` are not checked for uninitialized input.
 - **8 command buffers per presented frame** are committed by the Apple host. All of them come from wgpu's submit and present paths ([performance.md](performance.md)); reducing the count needs a change in wgpu (see [below](#performance-gated-or-not-scheduled)).
 
 ## Extensions
@@ -57,6 +63,9 @@ These are behaviours that work as designed but are likely to surprise:
 - **`FullscreenPass` cannot derive bind group layouts for storage textures or external textures.** With `bind_group_layouts: None`, a fragment shader that uses either is rejected; pass explicit layouts for it.
 - **A hook that renders without an intermediate texture gets a new scene-colour generation every frame.** When `FrameHooks::intermediate_format` returns `None`, the main pass renders into the caller's target, whose view the renderer cannot track (a surface hands out a new texture every frame). `FrameContext::scene_color_generation` then changes on every frame, so a bind group cached under it is re-created each frame. Use an intermediate format if the hook needs a stable key.
 - **The Apple host's scene client uses the always-marking accessors for some edits.** Material colour and parameter changes and node tint, visibility, material and instance changes are applied with `material_mut` and `node_mut`; only node transforms and the camera use the comparing setters. Frames in the host are driven by requests rather than by the scene revision, so this does not cause extra frames there. It matters only if you rely on `Scene::revision` after a host edit.
+- **A blended instanced node is sorted as one draw, by its origin.** Its instances are drawn in array order ([order-independent transparency](rust-api.md#order-independent-transparency-experimental-apple-gpus)).
+- **Readback blocks without a deadline.** `OffscreenTarget::read_pixels`, `Engine::render_to_image` and `GpuContext::wait_idle` block without a deadline. A readback with a timeout, or begin/poll tickets, is not implemented.
+- **`select()` evaluates both arms in the shader helpers.** `safe_normalize` and `light_sample` in the built-in shaders guard a division with `select()`, which evaluates both arms. The discarded arm can be NaN or infinite. No wrong output was measured. Replace with `inverseSqrt(max(len2, eps))` the next time the shader helpers change.
 
 ## Performance: gated or not scheduled
 
@@ -73,5 +82,6 @@ These came out of the December 2026 performance work. None is scheduled; each sa
 
 ## Documentation and measurements
 
+- No automated run on a physical device. The simulator smoke test (`tools/ci/ios-sim-smoke.sh`, the `ios-simulator.yml` workflow) covers the UIKit view code only.
 - Benchmark numbers exist for one macOS machine only; on iOS there are observations from the demo app's log, not benchmarks ([performance.md](performance.md)).
 - What has been run, and what has not, is in [verification.md](verification.md). The Swift package and C ABI are documented in [swift-integration.md](swift-integration.md).

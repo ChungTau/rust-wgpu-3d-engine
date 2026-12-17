@@ -45,9 +45,10 @@ pub unsafe extern "C" fn w3d_texture_create(
             ));
         }
         let len = width as usize * height as usize * 4;
-        // Answer a wrong thread or engine before copying the payload.
+        // Answer a wrong thread, a wrong engine or a full queue before copying the payload: a
+        // refused call allocates nothing and never reads `pixels`.
         ui_thread()?;
-        with_engine(engine, |_| Ok(()))?;
+        with_engine(engine, |engine| Ok(engine.client.admits(len)?))?;
         // SAFETY: null or `len` bytes by the caller's contract.
         let pixels = unsafe { bytes(desc.pixels.cast(), len, "pixels") }?;
         let format = if flag(desc.srgb) {

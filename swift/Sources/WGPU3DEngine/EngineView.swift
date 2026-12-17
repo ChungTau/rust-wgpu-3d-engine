@@ -13,7 +13,7 @@ import UIKit
 /// ```
 ///
 /// The underlying view keeps the engine it was created with; to show another engine, give the
-/// `EngineView` a new identity (for example with `.id(...)`). When SwiftUI removes the view, its
+/// `EngineView` a new identity (for example with `.id(...)`); debug builds assert this. When SwiftUI removes the view, its
 /// surface is detached first and retired in the background (see ``EngineUIView``).
 public struct EngineView: UIViewRepresentable {
     private let engine: Engine
@@ -35,6 +35,8 @@ public struct EngineView: UIViewRepresentable {
     }
 
     public func updateUIView(_ view: EngineUIView, context: Context) {
+        assert(view.engine === engine,
+               "EngineView keeps the engine it was created with; give the view a new identity with .id(...) to show another engine")
         apply(to: view)
     }
 

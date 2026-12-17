@@ -27,7 +27,8 @@ public struct FrameInfo: Equatable, Sendable {
 /// **One surface per process.** Only one view can hold a surface at a time. A second view that
 /// appears while another holds one does not tick: its ``state`` reports
 /// ``State/isWaitingForAnotherView`` (and ``Refusal/noView``) until the first view leaves its
-/// window and its surface has retired; then it opens a surface of its own.
+/// window and its surface has retired; then it opens a surface of its own. Hiding a view does
+/// not release its surface; see "Switching between engine views" in `docs/swift-integration.md`.
 ///
 /// **Leaving the window.** When the view leaves its window it detaches its surface as the very
 /// first step, then hands the surface (with a strong reference to itself and to its engine) to a
@@ -53,7 +54,10 @@ public final class EngineUIView: UIView {
         /// Another view holds the process's only surface; this one does not tick until it is
         /// retired.
         public var isWaitingForAnotherView = false
-        /// The last tick failed with this error (for example the library's ABI was refused).
+        /// The last tick failed with this error (for example the library's ABI was refused), or
+        /// a built-in camera gesture did since the last tick. Gestures do not report
+        /// ``EngineError/Code-swift.enum/refused`` (a pan before the first sized tick), and
+        /// report at most one error per gesture. The next successful tick clears it.
         public var lastError: EngineError?
         /// The view's last surface was detached and is being retired.
         public var isRetiringSurface = false
@@ -109,7 +113,8 @@ public final class EngineUIView: UIView {
     private var frameIndex: UInt64 = 0
     private var lastTimestamp: CFTimeInterval?
     private lazy var driver = DisplayLinkDriver { [weak self] link in self?.step(link) }
-    private lazy var gestures = CameraGestureController(view: self)
+    /// Internal for tests.
+    lazy var gestures = CameraGestureController(view: self)
 
     /// Creates a view that shows `engine`.
     public init(engine: Engine, cameraControls: Bool = true,
@@ -170,6 +175,8 @@ public final class EngineUIView: UIView {
         setNeedsTick()
     }
 
+    /// Hiding the view does not release its surface: another view keeps waiting until this one
+    /// leaves its window or is torn down.
     public override var isHidden: Bool {
         didSet { setNeedsTick() }
     }
@@ -325,6 +332,13 @@ public final class EngineUIView: UIView {
         next.surfaceState = .detaching
         next.isRetiringSurface = true
         publish(next)
+    }
+
+    /// Publishes an error raised outside a tick (a camera gesture).
+    func report(_ error: EngineError) {
+        var failed = state
+        failed.lastError = error
+        publish(failed)
     }
 
     private func publish(_ next: State) {

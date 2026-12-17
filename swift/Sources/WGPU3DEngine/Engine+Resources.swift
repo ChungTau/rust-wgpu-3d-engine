@@ -185,17 +185,11 @@ extension Engine {
     // MARK: Textures
 
     /// Creates a texture from RGBA8 pixels: rows top to bottom, 4 bytes per pixel, no padding.
+    /// Each side must be 1 to 16384 pixels.
     public func makeTexture(rgba8 pixels: UnsafeRawBufferPointer, width: Int, height: Int,
                             options: TextureOptions = TextureOptions()) throws -> Texture {
-        guard width > 0, height > 0, width <= Int(UInt32.max), height <= Int(UInt32.max) else {
-            throw EngineError(.invalidData, "a texture needs a positive width and height")
-        }
-        // No arithmetic in the message: it is also reported when the size overflows.
-        let (texels, texelsOverflow) = width.multipliedReportingOverflow(by: height)
-        let (expected, bytesOverflow) = texels.multipliedReportingOverflow(by: 4)
-        guard !texelsOverflow, !bytesOverflow, pixels.count == expected,
-              let base = pixels.baseAddress
-        else {
+        let expected = try Engine.rgba8ByteCount(width: width, height: height)
+        guard pixels.count == expected, let base = pixels.baseAddress else {
             throw EngineError(.invalidData,
                               "\(width)x\(height) RGBA8 pixels need 4 bytes each, got \(pixels.count) bytes")
         }
@@ -222,13 +216,38 @@ extension Engine {
 
     /// Creates a texture from an image, converted to RGBA8 in the sRGB colour space (straight
     /// alpha, rows top to bottom). `options.srgb` should stay true for ordinary images.
+    ///
+    /// The image's size is checked before it is converted: an image the library would refuse
+    /// (more than 16384 pixels per side) throws ``EngineError/Code-swift.enum/invalidData``
+    /// without allocating the converted pixels.
     public func makeTexture(cgImage: CGImage,
                             options: TextureOptions = TextureOptions()) throws -> Texture {
+        _ = try Engine.rgba8ByteCount(width: cgImage.width, height: cgImage.height)
         guard let pixels = rgba8Pixels(of: cgImage) else {
             throw EngineError(.invalidData, "the image could not be converted to RGBA8")
         }
         return try makeTexture(rgba8: pixels, width: cgImage.width, height: cgImage.height,
                                options: options)
+    }
+
+    /// The largest texture width or height the library accepts: the mirror of `MAX_TEXTURE_SIZE`
+    /// in `engine-ios`, which `w3d_texture_create` checks. The C header has no constant for it.
+    static let maxTextureSide = 16_384
+
+    /// The byte count of `width` x `height` RGBA8 pixels, after checking that each side is
+    /// 1...``maxTextureSide``. Overflow-checked, so a size that does not fit `Int` throws instead
+    /// of trapping.
+    static func rgba8ByteCount(width: Int, height: Int) throws -> Int {
+        guard (1...maxTextureSide).contains(width), (1...maxTextureSide).contains(height) else {
+            throw EngineError(.invalidData,
+                              "a texture needs a width and height of 1 to \(maxTextureSide) pixels, got \(width)x\(height)")
+        }
+        let (texels, texelsOverflow) = width.multipliedReportingOverflow(by: height)
+        let (bytes, bytesOverflow) = texels.multipliedReportingOverflow(by: 4)
+        guard !texelsOverflow, !bytesOverflow else {
+            throw EngineError(.invalidData, "\(width)x\(height) RGBA8 pixels do not fit in memory")
+        }
+        return bytes
     }
 
     /// Destroys a texture. Materials that use it sample white.

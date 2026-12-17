@@ -791,6 +791,54 @@ fn a_full_queue_refuses_payloads_before_changing_the_client() {
 }
 
 #[test]
+fn admits_answers_as_the_payload_calls_would() {
+    let (mut inbox, mut client) = pair();
+    client.set_queue_limit(1 << 20);
+    // An empty queue admits a payload of any size, as the calls do.
+    assert_eq!(client.admits(64 << 20), Ok(()));
+    let texture = |width, height| ImageData::solid(Color::WHITE, width, height).unwrap();
+    // Admitted, then accepted: 2 MiB into the empty queue.
+    assert_eq!(client.admits(2 << 20), Ok(()));
+    client
+        .create_texture(texture(1024, 512), TextureOptions::default())
+        .unwrap();
+    let full = client.stats();
+    let busy = Err(ClientError::Busy {
+        queued: full.queued_bytes,
+        limit: 1 << 20,
+    });
+    // Refused, with the counts the payload calls report.
+    assert_eq!(client.admits(4 << 20), busy);
+    assert_eq!(
+        client
+            .create_texture(texture(1024, 1024), TextureOptions::default())
+            .map(drop),
+        busy
+    );
+    let mesh = primitives::cube(1.0);
+    assert_eq!(client.admits(16), busy);
+    assert_eq!(
+        client
+            .create_mesh(mesh.clone(), MeshUsage::Static)
+            .map(drop),
+        busy
+    );
+    // Asking changes nothing.
+    assert_eq!(client.stats().queued_bytes, full.queued_bytes);
+    assert_eq!(client.stats().queued_commands, full.queued_commands);
+    // Once applied, both agree again.
+    inbox.apply(usize::MAX);
+    assert_eq!(client.admits(4 << 20), Ok(()));
+    client
+        .create_texture(texture(1024, 1024), TextureOptions::default())
+        .unwrap();
+    assert_eq!(
+        client.admits(16).is_err(),
+        client.create_mesh(mesh, MeshUsage::Static).is_err()
+    );
+}
+
+#[test]
 fn destroys_are_accepted_when_the_queue_is_full() {
     let (mut inbox, mut client) = pair();
     let mesh = client

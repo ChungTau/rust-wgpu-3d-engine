@@ -302,7 +302,7 @@ Before this, tiled lighting turned the depth prepass on and listed the lights of
 
 ### Order-independent transparency (experimental, Apple GPUs)
 
-Blended surfaces are normally drawn back to front, sorted by the distance of each node's centre. That cannot be right for surfaces that intersect or overlap in depth, and it stops draws of the same mesh and material from being merged. `RenderSettings::order_independent_transparency` (off by default) combines blended surfaces of the built-in shaders with weighted blended order-independent transparency instead:
+Blended surfaces are normally drawn back to front, sorted by the distance of the centre of each node's bounds, or of the node's origin when it has instances or a dynamic mesh. That cannot be right for surfaces that intersect or overlap in depth, and it stops draws of the same mesh and material from being merged. A node with instances is one draw: it is sorted by the node's origin (its transform's translation), not by its instances, and the instances are drawn in the order of the array. For dense blended instances, sort the instance array back to front for the current camera before `Scene::set_node_instances`, or use order-independent transparency where it is available. `RenderSettings::order_independent_transparency` (off by default) combines blended surfaces of the built-in shaders with weighted blended order-independent transparency instead:
 
 ```rust
 let gpu = GpuConfig { passthrough_shaders: true, ..GpuConfig::default() };

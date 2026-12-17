@@ -4,7 +4,7 @@
 use std::fmt;
 
 #[cfg(doc)]
-use super::{MeshBuilder, VertexLayoutBuilder};
+use super::{Indices, MeshBuilder, VertexLayoutBuilder};
 use super::{PrimitiveTopology, VertexFormat, VertexSemantic, VERTEX_ALIGNMENT};
 
 /// Errors produced when building, validating or editing mesh data.
@@ -84,6 +84,11 @@ pub enum MeshError {
         /// Number of vertices in the mesh.
         vertex_count: u32,
     },
+    /// A 16-bit strip ([`PrimitiveTopology::TriangleStrip`] or
+    /// [`PrimitiveTopology::LineStrip`]) contains index 65 535, which the GPU
+    /// reads as a primitive restart. Use 32-bit indices
+    /// ([`Indices::compact`] chooses them).
+    StripRestartIndex,
     /// The number of elements (indices, or vertices when not indexed) does
     /// not form whole primitives for the topology (e.g. not a multiple of 3
     /// for a triangle list).
@@ -210,6 +215,9 @@ impl fmt::Display for MeshError {
                 f,
                 "index {index} is out of range for a mesh with {vertex_count} vertices"
             ),
+            MeshError::StripRestartIndex => f.write_str(
+                "index 65535 in a 16-bit strip is a primitive restart on the GPU; use 32-bit indices (`Indices::compact`)",
+            ),
             MeshError::InvalidElementCount { topology, count } => write!(
                 f,
                 "{count} elements do not form whole primitives for topology {topology:?}"
@@ -286,6 +294,7 @@ mod tests {
             MeshError::NotInStandardLayout {
                 semantic: VertexSemantic::Custom(4),
             },
+            MeshError::StripRestartIndex,
         ];
         for e in errors {
             let boxed: Box<dyn std::error::Error> = Box::new(e.clone());
@@ -296,5 +305,7 @@ mod tests {
         }
         .to_string()
         .contains("Custom(4)"));
+        let restart = MeshError::StripRestartIndex.to_string();
+        assert!(restart.contains("restart") && restart.contains("Indices::compact"));
     }
 }

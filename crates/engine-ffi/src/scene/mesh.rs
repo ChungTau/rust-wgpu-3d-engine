@@ -11,7 +11,7 @@ use engine_render::MeshUsage;
 
 use super::{engine_handle, nonzero, MAX_ATTRIBUTES, MAX_MESH_BYTES};
 use crate::guard::{fail, guard, invalid, ui_thread, Outcome};
-use crate::read::{bytes, out_ptr, value, values, write};
+use crate::read::{bytes, integers, out_ptr, value, values, write};
 use crate::registry::with_engine;
 use crate::types::*;
 
@@ -93,31 +93,35 @@ fn semantic(semantic: u32, index: u32) -> Outcome<VertexSemantic> {
     })
 }
 
-/// Indices from bytes of `format`.
-fn indices(raw: Vec<u8>, format: u32) -> Outcome<Indices> {
-    match format {
-        W3D_INDEX_FORMAT_UINT16 => Ok(Indices::U16(
-            raw.chunks_exact(2)
-                .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
-                .collect(),
-        )),
-        W3D_INDEX_FORMAT_UINT32 => Ok(Indices::U32(
-            raw.chunks_exact(4)
-                .map(|quad| u32::from_ne_bytes([quad[0], quad[1], quad[2], quad[3]]))
-                .collect(),
-        )),
-        other => Err(invalid(format!(
-            "index format {other}: UINT16 or UINT32 with indices"
-        ))),
+/// Indices read straight from `ptr` into their typed `Vec`: one copy.
+///
+/// # Safety
+///
+/// `ptr` is null or holds `count` indices of `format` (UINT16 or UINT32).
+unsafe fn indices(ptr: *const c_void, count: usize, format: u32) -> Outcome<Indices> {
+    // SAFETY: forwarded.
+    unsafe {
+        match format {
+            W3D_INDEX_FORMAT_UINT16 => Ok(Indices::U16(integers(ptr, count, "indices")?)),
+            W3D_INDEX_FORMAT_UINT32 => Ok(Indices::U32(integers(ptr, count, "indices")?)),
+            other => Err(invalid(format!(
+                "index format {other}: UINT16 or UINT32 with indices"
+            ))),
+        }
     }
 }
 
-/// A mesh from its C description: everything copied and checked.
+/// A mesh from its C description: everything copied and checked. `admit` is called once with
+/// the payload's size (vertex and index bytes), after every check that needs no copy and
+/// before the first byte of the payload is read; a failure from it is returned as is.
 ///
 /// # Safety
 ///
 /// The pointers of `desc` are null or valid for the sizes it states.
-unsafe fn mesh_from_desc(desc: &W3DMeshDesc) -> Outcome<(MeshData, MeshUsage)> {
+unsafe fn mesh_from_desc(
+    desc: &W3DMeshDesc,
+    admit: impl FnOnce(usize) -> Outcome,
+) -> Outcome<(MeshData, MeshUsage)> {
     let usage = mesh_usage(desc.usage)?;
     let topology = topology(desc.topology)?;
     if desc.attribute_count == 0 || desc.attribute_count > MAX_ATTRIBUTES {
@@ -178,14 +182,20 @@ unsafe fn mesh_from_desc(desc: &W3DMeshDesc) -> Outcome<(MeshData, MeshUsage)> {
     if desc.vertex_bytes == 0 {
         return Err(fail(W3D_STATUS_INVALID_DATA, "a mesh needs vertices"));
     }
+    let copied_index_bytes = if desc.indices.is_null() {
+        0
+    } else {
+        index_bytes
+    };
+    // Both are at most `MAX_MESH_BYTES`: no overflow.
+    admit(desc.vertex_bytes + copied_index_bytes)?;
     // SAFETY: `vertices` is null or holds `vertex_bytes` bytes by the contract.
     let vertex_data = unsafe { bytes(desc.vertices, desc.vertex_bytes, "vertices") }?;
     let indices = if desc.indices.is_null() {
         None
     } else {
-        // SAFETY: non-null, holds `index_count` indices of `index_size` bytes by the contract.
-        let raw = unsafe { bytes(desc.indices, index_bytes, "indices") }?;
-        Some(indices(raw, desc.index_format)?)
+        // SAFETY: non-null, holds `index_count` indices of `index_format` by the contract.
+        Some(unsafe { indices(desc.indices, desc.index_count as usize, desc.index_format) }?)
     };
     let mesh = MeshData::new(layout, vertex_data, indices, topology)
         .map_err(|error| fail(W3D_STATUS_INVALID_DATA, error.to_string()))?;
@@ -230,11 +240,14 @@ pub unsafe extern "C" fn w3d_mesh_create(
         out_ptr(out_mesh, "out_mesh")?;
         // SAFETY: null or a W3DMeshDesc by the caller's contract.
         let desc = unsafe { value(desc, "desc") }?;
-        // Answer a wrong thread or engine before copying the payload.
+        // Answer a wrong thread or engine before reading the description's arrays, and a full
+        // queue before copying the payload: a refused call allocates no payload and never
+        // reads `vertices` or `indices`.
         ui_thread()?;
         with_engine(engine, |_| Ok(()))?;
+        let admit = |payload| with_engine(engine, |engine| Ok(engine.client.admits(payload)?));
         // SAFETY: its pointers are valid by the caller's contract.
-        let (mesh, usage) = unsafe { mesh_from_desc(&desc) }?;
+        let (mesh, usage) = unsafe { mesh_from_desc(&desc, admit) }?;
         // SAFETY: checked non-null; writable by the caller's contract.
         unsafe { create_mesh(engine, mesh, usage, out_mesh) }
     })
@@ -269,17 +282,24 @@ pub unsafe extern "C" fn w3d_mesh_create_standard(
         if vertex_count == 0 {
             return Err(fail(W3D_STATUS_INVALID_DATA, "a mesh needs vertices"));
         }
-        // Answer a wrong thread or engine before copying the payload.
+        // Answer a wrong thread, a wrong engine or a full queue before copying the payload: a
+        // refused call allocates nothing and never reads `vertices` or `indices`.
         ui_thread()?;
-        with_engine(engine, |_| Ok(()))?;
+        let payload = vertex_bytes + if indices.is_null() { 0 } else { index_bytes };
+        with_engine(engine, |engine| Ok(engine.client.admits(payload)?))?;
         // SAFETY: null or `vertex_count` vertices by the caller's contract.
         let vertex_data = unsafe { bytes(vertices.cast(), vertex_bytes, "vertices") }?;
         let indices = if indices.is_null() {
             None
         } else {
             // SAFETY: non-null, `index_count` indices by the caller's contract.
-            let raw = unsafe { bytes(indices.cast(), index_bytes, "indices") }?;
-            Some(self::indices(raw, W3D_INDEX_FORMAT_UINT32)?)
+            Some(unsafe {
+                self::indices(
+                    indices.cast(),
+                    index_count as usize,
+                    W3D_INDEX_FORMAT_UINT32,
+                )
+            }?)
         };
         let mesh = MeshData::new(
             VertexLayout::standard(),
@@ -340,4 +360,178 @@ pub extern "C" fn w3d_mesh_destroy(engine: W3DEngine, mesh: W3DMesh) -> W3DStatu
             Ok(())
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    //! `mesh_from_desc` on its own: no engine, no UI thread. The allocator of this test binary
+    //! counts the bytes each thread allocates while it asks, which shows how many copies of a
+    //! payload a call makes.
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::ptr::{null, NonNull};
+
+    use super::*;
+
+    struct Counting;
+
+    thread_local! {
+        /// Bytes allocated by this thread while counting; `None` when not counting.
+        static ALLOCATED: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    fn note(bytes: usize) {
+        let _ = ALLOCATED.try_with(|count| {
+            if let Some(total) = count.get() {
+                count.set(Some(total + bytes));
+            }
+        });
+    }
+
+    // SAFETY: forwards to the system allocator; counting touches only a const thread-local.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note(layout.size());
+            // SAFETY: forwarded.
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note(layout.size());
+            // SAFETY: forwarded.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: forwarded.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            note(new_size);
+            // SAFETY: forwarded.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// Runs `body` and returns its result with the bytes this thread allocated meanwhile.
+    fn counted<T>(body: impl FnOnce() -> T) -> (T, usize) {
+        ALLOCATED.with(|count| count.set(Some(0)));
+        let result = body();
+        let bytes = ALLOCATED.with(|count| count.take()).unwrap();
+        (result, bytes)
+    }
+
+    const POSITION: W3DVertexAttribute = W3DVertexAttribute {
+        semantic: W3D_VERTEX_SEMANTIC_POSITION,
+        semantic_index: 0,
+        format: W3D_VERTEX_FORMAT_FLOAT32X3,
+        offset: 0,
+        shader_location: 0,
+    };
+
+    fn desc(vertices: &[f32], indices: *const c_void, count: u32, format: u32) -> W3DMeshDesc {
+        W3DMeshDesc {
+            vertices: vertices.as_ptr().cast(),
+            vertex_bytes: std::mem::size_of_val(vertices),
+            vertex_stride: 12,
+            attribute_count: 1,
+            attributes: &POSITION,
+            indices,
+            index_count: count,
+            index_format: format,
+            topology: W3D_TOPOLOGY_TRIANGLE_LIST,
+            usage: W3D_MESH_USAGE_STATIC,
+        }
+    }
+
+    /// `values` written at an odd address of a fresh buffer, as raw native-endian bytes.
+    fn unaligned<const N: usize>(values: impl Iterator<Item = [u8; N]>) -> Vec<u8> {
+        let mut bytes = vec![0xAB];
+        values.for_each(|value| bytes.extend_from_slice(&value));
+        bytes
+    }
+
+    #[test]
+    fn indices_from_an_unaligned_address_round_trip() {
+        let vertices = [0.0f32; 9];
+        let wanted16: Vec<u16> = (0..300).map(|i| i % 3).collect();
+        let bytes = unaligned(wanted16.iter().map(|i| i.to_ne_bytes()));
+        let pointer = bytes[1..].as_ptr().cast::<c_void>();
+        assert_eq!(pointer as usize % 2, 1, "odd address");
+        let d = desc(&vertices, pointer, 300, W3D_INDEX_FORMAT_UINT16);
+        // SAFETY: every pointer holds what the description states.
+        let (mesh, _) = unsafe { mesh_from_desc(&d, |_| Ok(())) }.unwrap();
+        assert_eq!(mesh.indices, Some(Indices::U16(wanted16)));
+
+        let wanted32: Vec<u32> = (0..300).map(|i| 2 - i % 3).collect();
+        let bytes = unaligned(wanted32.iter().map(|i| i.to_ne_bytes()));
+        let pointer = bytes[1..].as_ptr().cast::<c_void>();
+        let d = desc(&vertices, pointer, 300, W3D_INDEX_FORMAT_UINT32);
+        // SAFETY: as above.
+        let (mesh, _) = unsafe { mesh_from_desc(&d, |_| Ok(())) }.unwrap();
+        assert_eq!(mesh.indices, Some(Indices::U32(wanted32)));
+    }
+
+    #[test]
+    fn indices_are_copied_once() {
+        // 3 MiB of 32-bit indices (whole triangles) over three vertices.
+        let count = 3 << 18;
+        let index_bytes = count * 4;
+        let vertices = [0.0f32; 9];
+        let indices: Vec<u32> = (0..count as u32).map(|i| i % 3).collect();
+        let d = desc(
+            &vertices,
+            indices.as_ptr().cast(),
+            count as u32,
+            W3D_INDEX_FORMAT_UINT32,
+        );
+        let mut admitted = None;
+        // SAFETY: every pointer holds what the description states.
+        let (result, allocated) = counted(|| unsafe {
+            mesh_from_desc(&d, |payload| {
+                admitted = Some(payload);
+                Ok(())
+            })
+        });
+        let (mesh, _) = result.unwrap();
+        assert_eq!(admitted, Some(36 + index_bytes), "the payload asked for");
+        assert_eq!(mesh.indices, Some(Indices::U32(indices)));
+        // One copy of the indices and of the vertices, plus a little bookkeeping; a byte copy
+        // converted into a second, typed copy would double the index share.
+        assert!(
+            (index_bytes..index_bytes + 4096).contains(&allocated),
+            "{allocated} bytes allocated for {index_bytes} bytes of indices"
+        );
+    }
+
+    #[test]
+    fn a_refused_admission_reads_and_copies_no_payload() {
+        // Dangling, never read: the admission fails first.
+        let dangling = NonNull::<u32>::dangling()
+            .as_ptr()
+            .cast_const()
+            .cast::<c_void>();
+        let vertices = [0.0f32; 9];
+        let mut d = desc(&vertices, dangling, 1 << 20, W3D_INDEX_FORMAT_UINT32);
+        d.vertices = dangling;
+        d.vertex_bytes = 12 << 20;
+        let refuse = |payload| {
+            assert_eq!(payload, (12 << 20) + (4 << 20));
+            Err(fail(W3D_STATUS_REFUSED, "busy"))
+        };
+        // SAFETY: the admission fails before any payload pointer is read.
+        let (result, allocated) = counted(|| unsafe { mesh_from_desc(&d, refuse) });
+        assert_eq!(result.unwrap_err().status, W3D_STATUS_REFUSED);
+        assert!(allocated < 4096, "{allocated} bytes allocated");
+        // Without indices, only the vertices count.
+        d.indices = null();
+        let refuse = |payload| {
+            assert_eq!(payload, 12 << 20);
+            Err(fail(W3D_STATUS_REFUSED, "busy"))
+        };
+        // SAFETY: as above.
+        let result = unsafe { mesh_from_desc(&d, refuse) };
+        assert_eq!(result.unwrap_err().status, W3D_STATUS_REFUSED);
+    }
 }

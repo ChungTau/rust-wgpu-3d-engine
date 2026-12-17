@@ -7,6 +7,11 @@ use crate::bounds::{Aabb, BoundingSphere};
 /// Tolerance below which a ray is considered parallel to a plane or triangle.
 const PARALLEL_EPSILON: f32 = 1e-8;
 
+/// Tolerance on the Möller–Trumbore determinant relative to
+/// `|edge1| · |edge2| · |direction|`, below which a triangle is degenerate or
+/// parallel to the ray.
+const TRIANGLE_DET_EPSILON: f32 = 1e-7;
+
 /// A half-line starting at `origin` and extending along `direction`.
 ///
 /// [`Ray::new`] normalises the direction, so intersection distances `t`
@@ -101,17 +106,24 @@ impl Ray {
     /// Returns the distance at which the ray enters the sphere, `0.0` if the
     /// origin is inside (or on) the sphere, or `None` if the ray misses it or
     /// the sphere lies behind the origin.
+    ///
+    /// The quadratic is solved in `f64`: in `f32`, the cancellation in
+    /// `half_b² − a·c` reports hits for spheres the ray misses once the
+    /// distance is a few thousand radii.
     pub fn intersect_sphere(&self, sphere: &BoundingSphere) -> Option<f32> {
-        let a = self.direction.length_squared();
-        if a <= PARALLEL_EPSILON {
+        let direction = to_f64(self.direction);
+        let a = dot_f64(direction, direction);
+        if a <= f64::from(PARALLEL_EPSILON) {
             return None;
         }
-        let oc = self.origin - sphere.center;
-        let c = oc.length_squared() - sphere.radius * sphere.radius;
+        let (origin, center) = (to_f64(self.origin), to_f64(sphere.center));
+        let oc = [0, 1, 2].map(|i| origin[i] - center[i]);
+        let radius = f64::from(sphere.radius);
+        let c = dot_f64(oc, oc) - radius * radius;
         if c <= 0.0 {
             return Some(0.0);
         }
-        let half_b = oc.dot(self.direction);
+        let half_b = dot_f64(oc, direction);
         if half_b > 0.0 {
             // Origin outside and pointing away from the sphere.
             return None;
@@ -121,7 +133,7 @@ impl Ray {
             return None;
         }
         let t = (-half_b - discriminant.sqrt()) / a;
-        Some(t.max(0.0))
+        Some(t.max(0.0) as f32)
     }
 
     /// Intersects the ray with the triangle `(a, b, c)` using the
@@ -134,12 +146,21 @@ impl Ray {
     ///
     /// Returns the distance `t >= 0` of the hit, or `None` for a miss, a
     /// degenerate triangle, or a ray parallel to the triangle's plane.
+    ///
+    /// Degenerate and parallel are judged relative to the triangle's size,
+    /// so tiny and huge triangles are treated alike.
     pub fn intersect_triangle(&self, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
         let edge1 = b - a;
         let edge2 = c - a;
+        let scale = edge1.length() * edge2.length() * self.direction.length();
+        if scale == 0.0 {
+            return None;
+        }
         let p = self.direction.cross(edge2);
         let det = edge1.dot(p);
-        if det.abs() <= PARALLEL_EPSILON {
+        // `det / scale` is dimensionless: the product of the sines that make
+        // the triangle degenerate or the ray parallel to it.
+        if det.abs() <= TRIANGLE_DET_EPSILON * scale {
             return None;
         }
         let inv_det = 1.0 / det;
@@ -156,6 +177,17 @@ impl Ray {
         let t = edge2.dot(q) * inv_det;
         (t >= 0.0 && t.is_finite()).then_some(t)
     }
+}
+
+/// `v` widened to `f64` (glam's `f64` types are not enabled in this crate).
+#[inline]
+fn to_f64(v: Vec3) -> [f64; 3] {
+    v.to_array().map(f64::from)
+}
+
+#[inline]
+fn dot_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 #[cfg(test)]
@@ -269,6 +301,142 @@ mod tests {
         assert!(Ray::new(Vec3::new(0.0, 0.0, 3.0), Vec3::NEG_Z)
             .intersect_triangle(a, a, c)
             .is_none());
+    }
+
+    /// Reference for a ray along +X from the origin and a sphere centred at
+    /// `(distance, offset, 0)`: closest approach is `|offset|`, entry at
+    /// `distance − sqrt(r² − offset²)`, all in `f64` from the `f32` inputs.
+    fn sphere_reference(distance: f32, offset: f32, radius: f32) -> Option<f64> {
+        let (d, h, r) = (f64::from(distance), f64::from(offset), f64::from(radius));
+        (h.abs() <= r).then(|| d - (r * r - h * h).sqrt())
+    }
+
+    #[test]
+    fn distant_sphere_missed_by_two_radii_is_not_hit() {
+        let r = Ray::new(Vec3::ZERO, Vec3::X);
+        let s = BoundingSphere::new(Vec3::new(10_000.0, 2.0, 0.0), 1.0);
+        assert_eq!(r.intersect_sphere(&s), None);
+    }
+
+    #[test]
+    fn distant_spheres_agree_with_closest_approach() {
+        let ray = Ray::new(Vec3::ZERO, Vec3::X);
+        let radius = 1.0_f32;
+        let mut checked = 0;
+        // 1e3 to 1e5: 1e3 to 1e4 in steps of 250, then to 1e5 in steps of 2500.
+        let distances = (0..36)
+            .map(|k| 1_000.0 + 250.0 * k as f32)
+            .chain((0..=36).map(|k| 10_000.0 + 2_500.0 * k as f32));
+        for distance in distances {
+            for factor in [0.5_f32, 0.999, 1.001, 2.0] {
+                let offset = radius * factor;
+                for sign in [1.0_f32, -1.0] {
+                    let sphere =
+                        BoundingSphere::new(Vec3::new(distance, sign * offset, 0.0), radius);
+                    let got = ray.intersect_sphere(&sphere);
+                    let want = sphere_reference(distance, offset, radius);
+                    match (got, want) {
+                        (None, None) => {}
+                        (Some(t), Some(w)) => {
+                            let error = (f64::from(t) - w).abs() / w;
+                            assert!(
+                                error <= 1e-3,
+                                "d {distance} offset {offset}: t {t}, reference {w}"
+                            );
+                        }
+                        _ => {
+                            panic!("d {distance} offset {offset}: got {got:?}, reference {want:?}")
+                        }
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 73 * 4 * 2);
+    }
+
+    #[test]
+    fn near_tangent_rays_at_ten_thousand() {
+        let ray = Ray::new(Vec3::ZERO, Vec3::X);
+        let distance = 10_000.0_f32;
+        let radius = 1.0_f32;
+        for offset in [1.0 - 1e-4, 1.0 - 1e-6] {
+            let sphere = BoundingSphere::new(Vec3::new(distance, offset, 0.0), radius);
+            let t = ray.intersect_sphere(&sphere).expect("just inside is a hit");
+            let want = sphere_reference(distance, offset, radius).unwrap();
+            assert!(
+                (f64::from(t) - want).abs() <= want * 1e-6,
+                "t {t}, want {want}"
+            );
+        }
+        for offset in [1.0 + 1e-4, 1.0 + 1e-6] {
+            let sphere = BoundingSphere::new(Vec3::new(distance, offset, 0.0), radius);
+            assert_eq!(ray.intersect_sphere(&sphere), None, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn triangle_epsilon_is_relative_to_its_size() {
+        let (a, b, c) = (
+            Vec3::new(-1.0, -1.0, 0.0),
+            Vec3::new(1.0, -1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let centroid = (a + b + c) / 3.0;
+        for scale in [5e-5_f32 / 2.0, 1.0, 1e6] {
+            let (a, b, c, centroid) = (a * scale, b * scale, c * scale, centroid * scale);
+            let height = 3.0 * scale;
+            let ray = Ray::new(centroid + Vec3::Z * height, Vec3::NEG_Z);
+            let t = ray
+                .intersect_triangle(a, b, c)
+                .unwrap_or_else(|| panic!("scale {scale}: centroid missed"));
+            assert_f32(t, height, height * 1e-5);
+            // A zero-area (collinear) triangle of the same size.
+            assert_eq!(ray.intersect_triangle(a, b, (a + b) / 2.0), None);
+            // A ray in the triangle's plane.
+            let in_plane = Ray::new(centroid - Vec3::X * height, Vec3::X);
+            assert_eq!(in_plane.intersect_triangle(a, b, c), None);
+        }
+    }
+
+    #[test]
+    fn tiny_triangle_with_edges_of_5e_5_is_hit() {
+        let a = Vec3::new(0.0, 0.0, 0.0);
+        let b = Vec3::new(5e-5, 0.0, 0.0);
+        let c = Vec3::new(0.0, 5e-5, 0.0);
+        let centroid = (a + b + c) / 3.0;
+        let ray = Ray::new(centroid + Vec3::Z, Vec3::NEG_Z);
+        assert_f32(ray.intersect_triangle(a, b, c).unwrap(), 1.0, EPS);
+        assert_eq!(ray.intersect_triangle(a, a, c), None, "zero edge");
+        assert_eq!(
+            Ray {
+                origin: centroid + Vec3::Z,
+                direction: Vec3::ZERO
+            }
+            .intersect_triangle(a, b, c),
+            None,
+            "zero direction"
+        );
+    }
+
+    #[test]
+    fn distant_aabb_on_an_axis() {
+        let b = Aabb::new(
+            Vec3::new(1e5 - 0.5, -0.5, -0.5),
+            Vec3::new(1e5 + 0.5, 0.5, 0.5),
+        );
+        let t = Ray::new(Vec3::ZERO, Vec3::X).intersect_aabb(&b).unwrap();
+        assert_f32(t, 1e5 - 0.5, 1e-2);
+        assert_eq!(
+            Ray::new(Vec3::new(0.0, 2.0, 0.0), Vec3::X).intersect_aabb(&b),
+            None
+        );
+        // Near-parallel: a ray that would only reach the box's lateral extent
+        // far beyond it misses; one aimed at its centre hits.
+        let slight = Ray::new(Vec3::new(0.0, 2.0, 0.0), Vec3::new(1.0, -1e-6, 0.0));
+        assert_eq!(slight.intersect_aabb(&b), None);
+        let aimed = Ray::new(Vec3::new(0.0, 2.0, 0.0), Vec3::new(1e5, -2.0, 0.0));
+        assert_f32(aimed.intersect_aabb(&b).unwrap(), 1e5 - 0.5, 1e-1);
     }
 
     #[test]
