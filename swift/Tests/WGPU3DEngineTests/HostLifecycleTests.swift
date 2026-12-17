@@ -201,9 +201,18 @@ final class HostLifecycleTests: XCTestCase {
         try engine.destroy(coarse)
         let passesOff = try pump(timeout: 5) {
             _ = try engine.tick(layer: layer, view: shown)
-            return engine.renderStats == .zero
+            let r = engine.renderStats
+            return r.prepassDrawCalls == 0 && r.ambientOcclusionPasses == 0
+                && r.nodesLODReduced == 0 && r.nodesLODCulled == 0
+                && r.occlusionCulledDraws == 0 && r.occlusionTestedInstances == 0
+                && r.localLights == 0 && r.lightTiles == 0 && r.transparencyDrawCalls == 0
         }
-        XCTAssertTrue(passesOff, "\(engine.renderStats)")
+        let off = engine.renderStats
+        XCTAssertTrue(passesOff, "\(off)")
+        XCTAssertGreaterThan(off.frameCPUMicrosecondsP50, 0)
+        XCTAssertGreaterThan(off.frameCPUMicrosecondsP95, 0)
+        XCTAssertGreaterThan(off.frameGPUMicrosecondsP50, 0)
+        XCTAssertGreaterThan(off.frameGPUMicrosecondsP95, 0)
         XCTAssertEqual(engine.drainErrors(), [])
 
         try engine.frameSphere(center: .zero, radius: 1)

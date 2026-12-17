@@ -770,6 +770,46 @@ mod tests {
         assert!(!contains_private_var("var<uniform> u: f32;"));
     }
 
+    /// The argument lists of every `select(...)` call in `src`.
+    fn select_arguments(src: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        for (start, _) in src.match_indices("select(") {
+            let args = start + "select(".len();
+            let mut depth = 1usize;
+            let end = src[args..]
+                .char_indices()
+                .find_map(|(i, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    (depth == 0).then_some(args + i)
+                })
+                .expect("balanced select(");
+            out.push(&src[args..end]);
+        }
+        out
+    }
+
+    /// `select` evaluates both arms, so a division in one runs even where
+    /// the condition discards it (M7): the guarded helpers clamp instead.
+    #[test]
+    fn no_shipped_select_divides() {
+        for (name, src) in SHIPPED {
+            let code = strip_comments(src);
+            let calls = select_arguments(&code);
+            assert!(!calls.is_empty(), "{name}");
+            for args in calls {
+                assert!(!args.contains('/'), "{name}: select({args})");
+            }
+        }
+        assert_eq!(
+            select_arguments("select(a, f(b) / c, d) + select(x, y, z)"),
+            ["a, f(b) / c, d", "x, y, z"]
+        );
+    }
+
     fn interface_section(src: &str) -> &str {
         let begin = src
             .find("// ---- begin engine interface")

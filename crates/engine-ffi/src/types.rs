@@ -536,7 +536,9 @@ pub struct W3DEngineStats {
     pub reserved: u32,
 }
 
-/// Counters of the optional passes of the most recent frame.
+/// Optional pass counters of the most recent frame and the host's frame timings.
+/// Timings are over the last 128 presented frames in the process, reported for the engine
+/// that owns the current surface. Each timing is zero until sampled and for other engines.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct W3DRenderStats {
@@ -559,8 +561,16 @@ pub struct W3DRenderStats {
     pub light_tiles: u32,
     /// Draw calls that added to the order-independent transparency sums.
     pub transparency_draw_calls: u32,
+    /// Median render-thread time (encode, uploads, submit and present), in microseconds.
+    pub frame_cpu_p50_us: u32,
+    /// 95th percentile of the render-thread time, in microseconds.
+    pub frame_cpu_p95_us: u32,
+    /// Median GPU time, in microseconds.
+    pub frame_gpu_p50_us: u32,
+    /// 95th percentile of the GPU time, in microseconds.
+    pub frame_gpu_p95_us: u32,
     /// Zero.
-    pub reserved: [u32; 7],
+    pub reserved: [u32; 3],
 }
 
 /// Requested and effective render features of an engine.
@@ -874,7 +884,8 @@ layouts! {
     W3DRenderStats {
         prepass_draw_calls, ambient_occlusion_passes, nodes_lod_reduced, nodes_lod_culled,
         occlusion_culled_draws, occlusion_tested_instances, local_lights, light_tiles,
-        transparency_draw_calls, reserved,
+        transparency_draw_calls, frame_cpu_p50_us, frame_cpu_p95_us, frame_gpu_p50_us,
+        frame_gpu_p95_us, reserved,
     }
     W3DRenderFeatureReport {
         frame, requested, resolved, effective, pending, status, requested_sample_count,

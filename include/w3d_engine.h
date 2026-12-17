@@ -662,7 +662,12 @@ typedef struct W3DEngineStats {
     uint32_t reserved;
 } W3DEngineStats;
 
-/** Counters of the optional passes of the most recent frame. Filled in by the library. */
+/**
+ * Optional pass counters of the most recent frame and the host's frame timings.
+ * The timings cover the last 128 presented frames in the process and are updated periodically.
+ * The library reports them for the engine that owns the current surface. Each timing is zero
+ * until sampled and for other engines.
+ */
 typedef struct W3DRenderStats {
     /** Draw calls of the depth prepass. */
     uint32_t prepass_draw_calls;
@@ -682,8 +687,16 @@ typedef struct W3DRenderStats {
     uint32_t light_tiles;
     /** Draw calls that added to the order-independent transparency sums (also in draw_calls). */
     uint32_t transparency_draw_calls;
+    /** Median render-thread time (encode, uploads, submit and present), in microseconds. */
+    uint32_t frame_cpu_p50_us;
+    /** 95th percentile of the render-thread time, in microseconds. */
+    uint32_t frame_cpu_p95_us;
+    /** Median GPU time, in microseconds. */
+    uint32_t frame_gpu_p50_us;
+    /** 95th percentile of the GPU time, in microseconds. */
+    uint32_t frame_gpu_p95_us;
     /** Zero. Later revisions may fill them. */
-    uint32_t reserved[7];
+    uint32_t reserved[3];
 } W3DRenderStats;
 
 /**
@@ -1118,7 +1131,7 @@ W3DStatus w3d_engine_stats(W3DEngine engine, W3DEngineStats *out);
  */
 W3DStatus w3d_engine_set_render_features(W3DEngine engine, uint32_t features);
 
-/** Reads the counters of the optional passes of the engine's most recent frame. */
+/** Reads the engine's optional pass counters and, for the current surface's engine, frame timings. */
 W3DStatus w3d_engine_render_stats(W3DEngine engine, W3DRenderStats *out);
 
 /**

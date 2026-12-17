@@ -283,6 +283,7 @@ pub fn status() -> Status {
         live: false,
         admitted: false,
         drawable_unavailable: false,
+        frame_times: crate::FrameTimes::default(),
     };
     with_ui(failed, |ui| ui.status())
 }

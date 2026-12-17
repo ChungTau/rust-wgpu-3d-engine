@@ -1,5 +1,5 @@
-//! Ownership and invalid input, through the C entry points. One test function: the thread that
-//! runs it becomes the UI thread, and its last step makes the host fail for good.
+//! The ownership and invalid input test uses the C entry points. Its thread becomes the UI
+//! thread, and its last step makes the host fail for good.
 use std::ffi::c_char;
 use std::ptr::{null, null_mut, NonNull};
 
@@ -98,6 +98,34 @@ struct Out { @builtin(position) clip: vec4<f32>, @location(0) tint: vec4<f32> };
     return encode_output(params.color * in.tint);
 }
 ";
+
+#[test]
+fn render_stats_maps_host_frame_times_in_microseconds() {
+    let counters = engine_ios::SceneStats {
+        prepass_draw_calls: 11,
+        transparency_draw_calls: 19,
+        ..engine_ios::SceneStats::default()
+    };
+    let times = engine_ios::FrameTimes {
+        cpu_p50_us: 125,
+        cpu_p95_us: 350,
+        gpu_p50_us: 910,
+        gpu_p95_us: u32::MAX,
+    };
+    assert_eq!(
+        crate::engine::render_stats(counters, times),
+        W3DRenderStats {
+            prepass_draw_calls: 11,
+            transparency_draw_calls: 19,
+            frame_cpu_p50_us: 125,
+            frame_cpu_p95_us: 350,
+            frame_gpu_p50_us: 910,
+            frame_gpu_p95_us: u32::MAX,
+            reserved: [0; 3],
+            ..W3DRenderStats::default()
+        }
+    );
+}
 
 #[test]
 fn every_entry_point_checks_ownership_input_and_thread() {
@@ -675,11 +703,15 @@ fn every_entry_point_checks_ownership_input_and_thread() {
             W3D_STATUS_INVALID_HANDLE,
         );
         let mut render = W3DRenderStats {
-            reserved: [9; 7],
+            frame_cpu_p50_us: 1,
+            frame_cpu_p95_us: 2,
+            frame_gpu_p50_us: 3,
+            frame_gpu_p95_us: 4,
+            reserved: [9; 3],
             ..W3DRenderStats::default()
         };
         expect(w3d_engine_render_stats(a, &mut render), W3D_STATUS_OK);
-        assert_eq!(render.reserved, [0; 7]);
+        assert_eq!(render, W3DRenderStats::default(), "no surface is attached");
         expect(
             w3d_engine_render_stats(a, null_mut()),
             W3D_STATUS_INVALID_ARGUMENT,

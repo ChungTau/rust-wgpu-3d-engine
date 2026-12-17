@@ -5,7 +5,9 @@ import XCTest
 /// Fails when the locally built `build/WGPU3DEngineFFI.xcframework` is older than the Rust
 /// sources, so that a stale binary is reported by name instead of as unrelated test failures.
 /// The check is `tools/build/check-xcframework.sh`, which compares the stamp that
-/// `tools/build/build-xcframework.sh` writes beside the XCFramework with the sources.
+/// `tools/build/build-xcframework.sh` writes beside the XCFramework with the sources, then
+/// checks that every slice's library carries the same source fingerprint, so a slice linked
+/// from another checkout's output is reported too.
 ///
 /// Skipped where there is no local XCFramework (a release tag, whose binary is downloaded).
 /// With `W3D_ALLOW_STALE_XCFRAMEWORK=1` a stale build is a skip instead of a failure, for work

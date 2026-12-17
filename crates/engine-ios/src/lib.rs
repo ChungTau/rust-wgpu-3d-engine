@@ -176,9 +176,12 @@ pub mod barrier;
 pub mod gate;
 pub mod ledger;
 pub mod records;
+mod source_fingerprint;
 pub mod time;
 
 // Generic, and tested on every platform; only Apple builds run them.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod frame_times;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 mod host;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
@@ -210,6 +213,7 @@ pub use barrier::{
     may_open, Barrier, BarrierConfig, Diagnostics, EpochDiagnostics, Halt, OpenConditions, Refusal,
     Release, SurfaceRetries, View,
 };
+pub use frame_times::FrameTimes;
 pub use gate::{AppPhase, CloseReason, Closing, Gate, Phase, PhaseReading, Section, Settle, Word};
 pub use host::{Destroyed, HostConfig, State, Status, Ticked};
 pub use ledger::{

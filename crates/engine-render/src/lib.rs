@@ -88,6 +88,7 @@ mod renderer;
 mod scene;
 mod scope;
 pub mod shader;
+mod source_fingerprint;
 mod surface;
 mod target;
 mod texture;

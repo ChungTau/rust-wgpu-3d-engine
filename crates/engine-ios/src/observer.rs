@@ -59,7 +59,7 @@ use std::sync::Arc;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, ProtocolObject, Sel};
-use objc2::{define_class, msg_send, AnyThread, DefinedClass};
+use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass};
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
 use wgpu::hal::{self, api::Metal, Adapter as _, Queue as _};
 
@@ -98,7 +98,31 @@ fn scheduled(outcome: &Outcome, buffer: &Buffer) {
 fn completed(outcome: &Outcome, buffer: &Buffer) {
     let status = || buffer.status().0 as u64;
     let error = || buffer.error().map(|error| error.code() as i64);
-    outcome.completed(&Uptime, status, error);
+    let gpu = || gpu_seconds(buffer);
+    outcome.completed(&Uptime, status, error, gpu);
+}
+
+/// When the GPU started and finished running a completed buffer, in host seconds (0 for what
+/// Metal does not know, which it may report on the simulator); none from a buffer that does not
+/// answer them. Sent as messages: the typed methods need a feature of `objc2-metal` that the
+/// lock file does not enable.
+fn gpu_seconds(buffer: &Buffer) -> Option<(f64, f64)> {
+    let answers = |selector: Sel| -> bool {
+        // SAFETY: `respondsToSelector:` is an NSObject method with this type.
+        unsafe { msg_send![buffer, respondsToSelector: selector] }
+    };
+    if !answers(sel!(GPUStartTime)) || !answers(sel!(GPUEndTime)) {
+        return None;
+    }
+    // SAFETY: the buffer answers both; they are read-only properties of `MTLCommandBuffer`
+    // (iOS 10.3, macOS 10.15) of type `CFTimeInterval`, a double, which Metal documents as
+    // readable in the completed handler, where this is called (only after the status read
+    // Completed, so never on a buffer in its last release).
+    unsafe {
+        let start: f64 = msg_send![buffer, GPUStartTime];
+        let end: f64 = msg_send![buffer, GPUEndTime];
+        Some((start, end))
+    }
 }
 
 fn attach_handlers(buffer: &Buffer, outcome: &Arc<Outcome>) {
@@ -108,8 +132,9 @@ fn attach_handlers(buffer: &Buffer, outcome: &Arc<Outcome>) {
             // A panic must not unwind into Metal.
             let ran = catch_unwind(AssertUnwindSafe(|| {
                 // SAFETY: Metal passes the buffer the handler is attached to, alive for the
-                // call. Only `status` and `error` are read, which handlers may read. It may be in
-                // its last release, if it was never committed, so nothing here retains it.
+                // call. Only `status`, `error` and, of a completed one, its GPU times are read,
+                // which handlers may read. It may be in its last release, if it was never
+                // committed, so nothing here retains it.
                 action(&outcome, unsafe { buffer.as_ref() });
             }));
             if ran.is_err() {
@@ -353,6 +378,10 @@ impl Ledger for Observer {
 
     fn diagnostics(&mut self) -> LedgerDiagnostics {
         self.records(|records| records.diagnostics())
+    }
+
+    fn frame_gpu_ns(&mut self) -> Option<u64> {
+        self.records(|records| records.frame_gpu_ns())
     }
 }
 

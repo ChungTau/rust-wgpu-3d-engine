@@ -622,10 +622,20 @@ fn passes_step(app: &mut App, engine: W3DEngine, target: W3DNode, coarse: W3DMes
     let before = status().presented;
     app.until("the passes off", |_, s| s.presented >= before + 5);
     let off = app.render_stats();
+    assert!(off.frame_cpu_p50_us > 0, "CPU times: {off:?}");
+    assert!(off.frame_cpu_p95_us >= off.frame_cpu_p50_us, "{off:?}");
+    assert!(off.frame_gpu_p50_us > 0, "GPU times: {off:?}");
+    assert!(off.frame_gpu_p95_us >= off.frame_gpu_p50_us, "{off:?}");
     assert_eq!(
-        off,
+        W3DRenderStats {
+            frame_cpu_p50_us: 0,
+            frame_cpu_p95_us: 0,
+            frame_gpu_p50_us: 0,
+            frame_gpu_p95_us: 0,
+            ..off
+        },
         W3DRenderStats::default(),
-        "every counter back to 0: {off:?}"
+        "every pass counter back to 0: {off:?}"
     );
     let report = app.features();
     assert_eq!(
@@ -1169,6 +1179,11 @@ fn an_application_drives_the_engine_through_the_c_abi_on_metal() {
         "requested frames were presented: {requested} in {ROUNDS} rounds"
     );
     assert_eq!(status().surface, surface);
+    assert_eq!(
+        second.render_stats(),
+        W3DRenderStats::default(),
+        "the unattached engine has no frame times"
+    );
     assert_eq!(drawable_size(&app.layer), (320, 240), "at its own size");
     assert_eq!(retain_count(&second.layer), second_retains, "not retained");
 

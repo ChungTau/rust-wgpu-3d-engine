@@ -2,7 +2,7 @@
 use std::ffi::c_char;
 
 use engine_core::{Camera, OrbitController};
-use engine_ios::ScenePainterConfig;
+use engine_ios::{FrameTimes, ScenePainterConfig, SceneStats};
 use engine_render::{
     EffectiveFeatures, FeatureStatus, RenderFeatures, RenderSettings, ResourceRetention,
 };
@@ -469,7 +469,8 @@ pub extern "C" fn w3d_engine_set_render_features(engine: W3DEngine, features: u3
     })
 }
 
-/// Reads the counters of the optional passes of the engine's most recent frame.
+/// Reads the optional pass counters of the engine's most recent frame and the host's frame
+/// timings if this engine owns the current surface. The timing fields are zero otherwise.
 ///
 /// # Safety
 ///
@@ -485,23 +486,47 @@ pub unsafe extern "C" fn w3d_engine_render_stats(
         }
         out_ptr(out, "out")?;
         ui_thread()?;
-        let stats = with_engine(engine, |engine| Ok(engine.client.stats()))?;
-        let c = W3DRenderStats {
-            prepass_draw_calls: stats.prepass_draw_calls,
-            ambient_occlusion_passes: stats.ambient_occlusion_passes,
-            nodes_lod_reduced: stats.nodes_lod_reduced,
-            nodes_lod_culled: stats.nodes_lod_culled,
-            occlusion_culled_draws: stats.occlusion_culled_draws,
-            occlusion_tested_instances: stats.occlusion_tested_instances,
-            local_lights: stats.local_lights,
-            light_tiles: stats.light_tiles,
-            transparency_draw_calls: stats.transparency_draw_calls,
-            reserved: [0; 7],
-        };
+        let c = with_registry(|registry| {
+            let entry = registry
+                .engines
+                .get(&engine)
+                .ok_or_else(|| bad_handle("engine"))?;
+            #[cfg(target_vendor = "apple")]
+            let times = {
+                let host = engine_ios::status();
+                if registry.surfaces.get(&host.handle) == Some(&engine) {
+                    host.frame_times
+                } else {
+                    FrameTimes::default()
+                }
+            };
+            #[cfg(not(target_vendor = "apple"))]
+            let times = FrameTimes::default();
+            Ok(render_stats(entry.client.stats(), times))
+        })?;
         // SAFETY: checked non-null; writable by the caller's contract.
         unsafe { write(out, c) };
         Ok(())
     })
+}
+
+pub(crate) fn render_stats(stats: SceneStats, times: FrameTimes) -> W3DRenderStats {
+    W3DRenderStats {
+        prepass_draw_calls: stats.prepass_draw_calls,
+        ambient_occlusion_passes: stats.ambient_occlusion_passes,
+        nodes_lod_reduced: stats.nodes_lod_reduced,
+        nodes_lod_culled: stats.nodes_lod_culled,
+        occlusion_culled_draws: stats.occlusion_culled_draws,
+        occlusion_tested_instances: stats.occlusion_tested_instances,
+        local_lights: stats.local_lights,
+        light_tiles: stats.light_tiles,
+        transparency_draw_calls: stats.transparency_draw_calls,
+        frame_cpu_p50_us: times.cpu_p50_us,
+        frame_cpu_p95_us: times.cpu_p95_us,
+        frame_gpu_p50_us: times.gpu_p50_us,
+        frame_gpu_p95_us: times.gpu_p95_us,
+        reserved: [0; 3],
+    }
 }
 
 /// The `W3DFeatureStatus` of `status`. The values are the same; a status a later

@@ -19,7 +19,7 @@
 //!    texture.
 //! 3. Acknowledge a closed epoch, close it out once its GPU work finished.
 //! 4. Unless the app is in the background: release a detached generation on the ledger's word.
-//! 5. Publish the state; the closed-out epoch last, with release.
+//! 5. Publish the state and the frame-time statistics; the closed-out epoch last, with release.
 //! 6. Pick the pause.
 //!
 //! In the background nothing but steps 1, 3 and 5 runs (and a memory warning's trim): no wgpu
@@ -43,6 +43,7 @@ use std::time::Duration;
 
 use crate::acquire::{Acquired, NoDrawable, NoDrawablePolicy, SurfaceState};
 use crate::barrier::{Barrier, BarrierConfig, Halt, Release, LOOK_AGAIN_NS};
+use crate::frame_times::FrameSamples;
 use crate::gate::{Phase, Section, Word};
 use crate::host::{Mailbox, State};
 use crate::ledger::{Finished, Ledger, Present, SectionKind};
@@ -166,6 +167,10 @@ pub(crate) struct Owner<G: Gpu, L> {
     /// No frame starts before this; `u64::MAX` waits for the next epoch.
     blocked_until: Nanos,
     frame: u64,
+    /// CPU and GPU times of the presented frames.
+    times: FrameSamples,
+    /// A frame was presented in this pass.
+    presented: bool,
 }
 
 impl<G: Gpu, L: Ledger> Owner<G, L> {
@@ -191,6 +196,8 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
             no_drawable: NoDrawablePolicy::default(),
             blocked_until: Nanos::UNSET,
             frame: 0,
+            times: FrameSamples::default(),
+            presented: false,
         }
     }
 
@@ -633,7 +640,9 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         // From here on the painter hears of a dropped frame, also if its encode failed.
         *encoded = true;
         let made = gpu.encode(&mut slot.painter, scale, time);
-        made && self.is_sound() && self.is_open() && self.submit_and_present(painter)
+        // The frame's CPU time begins with the encode: acquiring the drawable is not counted.
+        let encode_ns = self.gpu.now().since(time);
+        made && self.is_sound() && self.is_open() && self.submit_and_present(painter, encode_ns)
     }
 
     fn acquire(&mut self) -> bool {
@@ -670,11 +679,13 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
     }
 
     /// The Frame section: the painter's writes, one submit and, unless the device reported
-    /// anything, its present, whatever the UI thread does meanwhile.
-    fn submit_and_present(&mut self, painter: PainterId) -> bool {
+    /// anything, its present, whatever the UI thread does meanwhile. A presented frame's CPU time
+    /// is `encode_ns` and the section's.
+    fn submit_and_present(&mut self, painter: PainterId, encode_ns: u64) -> bool {
         let Some(section) = self.admit() else {
             return false;
         };
+        let begun = self.gpu.now();
         self.ledger
             .section_begin(SectionKind::Frame, self.epoch, self.id);
         let Self { painters, gpu, .. } = self;
@@ -694,7 +705,11 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         let present = self.outcome(Present::Ok);
         self.end(section, SectionKind::Frame, present);
         if self.is_sound() {
-            self.mail.note_present(self.gpu.now());
+            let now = self.gpu.now();
+            self.mail.note_present(now);
+            self.times
+                .push_cpu(encode_ns.saturating_add(now.since(begun)));
+            self.presented = true;
         }
         true
     }
@@ -746,10 +761,20 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         });
     }
 
-    /// The end of the pass: diagnostics, then the halt level and the closed-out epoch.
+    /// The end of the pass: diagnostics and frame times, then the halt level and the closed-out
+    /// epoch.
     fn report(&mut self) {
         let diagnostics = self.barrier.diagnostics(&mut self.ledger);
         self.mail.publish(diagnostics);
+        // The diagnostics settled the records: every presented frame whose buffers finished is
+        // timed.
+        while let Some(ns) = self.ledger.frame_gpu_ns() {
+            self.times.push_gpu(ns);
+        }
+        let idle = !std::mem::take(&mut self.presented);
+        if let Some(times) = self.times.take_due(idle) {
+            self.mail.publish_frame_times(times);
+        }
         self.mail
             .report(self.barrier.halt(), self.barrier.closed_out());
     }

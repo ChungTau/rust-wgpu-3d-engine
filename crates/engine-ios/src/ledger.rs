@@ -290,6 +290,16 @@ pub trait Ledger {
 
     /// Counters and times, for diagnostics only.
     fn diagnostics(&mut self) -> LedgerDiagnostics;
+
+    /// The GPU time, in nanoseconds, of the next presented frame (a Frame section that ended
+    /// with [`Present::Ok`] and committed something) whose command buffers have all finished,
+    /// oldest first; each is returned once. The time is the sum of what the driver reported for
+    /// each buffer, or, if it reported none, the span from the earliest scheduled handler to the
+    /// latest completed one. For frame-time statistics only; a ledger that does not time frames
+    /// returns `None`.
+    fn frame_gpu_ns(&mut self) -> Option<u64> {
+        None
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -328,6 +338,9 @@ pub mod fake {
         pub unexplained: bool,
         /// Let go with its frame or section.
         pub dropped: bool,
+        /// The GPU start and end that its completed handler reads, as host times (the driver
+        /// reports them in seconds).
+        pub gpu: Option<(Nanos, Nanos)>,
         /// 0 outside a frame.
         frame: u64,
         /// From 1.
@@ -351,7 +364,8 @@ pub mod fake {
             let status = self.status.get();
             if status == status::NOT_ENQUEUED {
                 self.outcome.scheduled(&*self.clock, || status);
-                self.outcome.completed(&*self.clock, || status, || None);
+                self.outcome
+                    .completed(&*self.clock, || status, || None, || None);
             }
         }
     }
@@ -397,7 +411,7 @@ pub mod fake {
                 let read = || status::NOT_ENQUEUED;
                 let at = native.clock.as_ref();
                 self.outcome.scheduled(at, read);
-                self.outcome.completed(at, read, || None);
+                self.outcome.completed(at, read, || None, || None);
             }
             if buffer.panicked {
                 self.outcome.completed_panicked();
@@ -410,7 +424,13 @@ pub mod fake {
                 };
                 native.status.set(read);
                 let error = || buffer.error.then_some(7);
-                self.outcome.completed(&move || at, || read, error);
+                let seconds = |at: Nanos| at.get() as f64 / 1e9;
+                let gpu = || {
+                    buffer
+                        .gpu
+                        .map(|(start, end)| (seconds(start), seconds(end)))
+                };
+                self.outcome.completed(&move || at, || read, error, gpu);
             }
         }
     }
@@ -674,6 +694,10 @@ pub mod fake {
             diagnostics.missing = diagnostics.missing.or(self.missing);
             diagnostics
         }
+
+        fn frame_gpu_ns(&mut self) -> Option<u64> {
+            self.records().frame_gpu_ns()
+        }
     }
 
     impl Ledger for Rc<RefCell<Fake>> {
@@ -709,6 +733,9 @@ pub mod fake {
         }
         fn diagnostics(&mut self) -> LedgerDiagnostics {
             self.borrow_mut().diagnostics()
+        }
+        fn frame_gpu_ns(&mut self) -> Option<u64> {
+            self.borrow_mut().frame_gpu_ns()
         }
     }
 

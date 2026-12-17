@@ -195,6 +195,35 @@ fn every_function_is_defined_and_every_definition_declared() {
 }
 
 #[test]
+fn render_stats_preserves_its_abi_1_layout() {
+    let (_, size, align, fields) = ALL_LAYOUTS
+        .iter()
+        .find(|layout| layout.0 == "W3DRenderStats")
+        .expect("W3DRenderStats");
+    assert_eq!(engine_ffi::W3D_ABI_VERSION, 1);
+    assert_eq!((*size, *align), (64, 4));
+    assert_eq!(
+        *fields,
+        [
+            ("prepass_draw_calls", 0),
+            ("ambient_occlusion_passes", 4),
+            ("nodes_lod_reduced", 8),
+            ("nodes_lod_culled", 12),
+            ("occlusion_culled_draws", 16),
+            ("occlusion_tested_instances", 20),
+            ("local_lights", 24),
+            ("light_tiles", 28),
+            ("transparency_draw_calls", 32),
+            ("frame_cpu_p50_us", 36),
+            ("frame_cpu_p95_us", 40),
+            ("frame_gpu_p50_us", 44),
+            ("frame_gpu_p95_us", 48),
+            ("reserved", 52),
+        ]
+    );
+}
+
+#[test]
 fn the_feature_report_has_its_documented_layout() {
     let (_, size, align, fields) = ALL_LAYOUTS
         .iter()

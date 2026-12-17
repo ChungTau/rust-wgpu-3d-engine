@@ -62,6 +62,12 @@ jobs:
       # shipping profile and the matrix; this keeps the job near half the time.
       - run: tools/build/build-xcframework.sh --profile release --skip-link-check
       - run: tools/ci/ios-sim-smoke.sh --out "$RUNNER_TEMP/ios-sim" --background-cycles 5
+      # Two checkouts sharing one target directory must not get each other's code: debug
+      # builds of two copies of the checkout (iOS only, no link matrix) in the job's target
+      # directory, whose dependencies rust-cache keeps between runs.
+      - run: tools/build/tests/shared-target-dir-test.sh
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
       - if: always()
         uses: actions/upload-artifact@v4
         with:

@@ -1508,3 +1508,96 @@ fn continuous_without_ticks_changes_are_drawn_as_on_demand_once_past_the_grace()
     assert_eq!(change(&mut rig, true, 92.0), wait(48));
     assert_eq!(rig.presented(), presented + 5);
 }
+
+// Frame times.
+
+impl Rig {
+    /// The test's clock moves on by `ms` just before the render thread makes `call`.
+    fn takes(&self, call: &'static str, ms: f64) {
+        let ledger = Rc::clone(&self.ledger);
+        self.before(call, move || {
+            let mut ledger = ledger.borrow_mut();
+            ledger.now = ledger.now.saturating_add((ms * MS as f64).round() as u64);
+        });
+    }
+
+    /// A frame whose drawable takes `acquire` ms, its encode `encode` ms and its section
+    /// (uploads, submit, present) `section` ms; then everything finishes.
+    fn timed_frame(&mut self, ms: f64, acquire: f64, encode: f64, section: f64) {
+        self.takes("acquire", acquire);
+        self.takes("encode", encode);
+        self.takes("submit", section);
+        self.frame(ms);
+        self.finish(ms + 50.0);
+    }
+
+    fn frame_times(&self) -> crate::FrameTimes {
+        self.ui.status().frame_times
+    }
+}
+
+#[test]
+fn presented_frames_publish_their_cpu_time_without_the_drawable_wait() {
+    let mut rig = Rig::new();
+    assert_eq!(rig.frame_times(), crate::FrameTimes::default());
+    rig.timed_frame(0.0, 7.0, 2.0, 3.0);
+    let first = rig.frame_times();
+    assert_eq!((first.cpu_p50_us, first.cpu_p95_us), (5_000, 5_000));
+    rig.timed_frame(100.0, 30.0, 1.0, 0.5);
+    rig.timed_frame(200.0, 0.0, 6.0, 3.0);
+    assert_eq!(rig.presented(), 3);
+    let three = rig.frame_times();
+    // Of 1.5, 5 and 9 ms.
+    assert_eq!((three.cpu_p50_us, three.cpu_p95_us), (5_000, 9_000));
+    // No GPU time: the fake driver reported none, and every buffer finished at one moment.
+    assert_eq!((three.gpu_p50_us, three.gpu_p95_us), (0, 0));
+}
+
+#[test]
+fn a_dropped_frame_adds_no_sample() {
+    let mut rig = Rig::new();
+    rig.timed_frame(0.0, 0.0, 2.0, 2.0);
+    rig.turn(60.0);
+    let before = rig.frame_times();
+    assert_eq!(before.cpu_p50_us, 4_000);
+    // Refused at admission, after a long encode.
+    let (ledger, mail) = (Rc::clone(&rig.ledger), rig.mail);
+    rig.before("encode", move || {
+        ledger.borrow_mut().now = at(140.0);
+        host::close(mail, CloseReason::Resign, || at(99.0));
+    });
+    rig.frame(100.0);
+    assert!(rig.calls().contains(&"frame_dropped"));
+    assert_eq!(rig.presented(), 1);
+    rig.turn(110.0);
+    assert_eq!(rig.frame_times(), before);
+    assert_eq!(rig.owner.times.times(), before);
+}
+
+#[test]
+fn a_presented_frame_publishes_the_gpu_time_of_its_buffers_once_they_finish() {
+    let mut rig = Rig::new();
+    rig.timed_frame(0.0, 0.0, 1.0, 1.0);
+    rig.turn(60.0);
+    let first = rig.ledger.borrow().buffers.len();
+    rig.takes("encode", 1.0);
+    rig.takes("submit", 1.0);
+    rig.tick(100.0);
+    rig.turn(100.1);
+    {
+        let mut ledger = rig.ledger.borrow_mut();
+        let frame = &mut ledger.buffers[first..];
+        // Its commands and its present: 3 ms and 0.5 ms on the GPU.
+        assert_eq!(frame.len(), 2);
+        frame[0].gpu = Some((at(101.0), at(104.0)));
+        frame[1].gpu = Some((at(104.0), at(104.5)));
+    }
+    // Not before they finish.
+    rig.turn(102.0);
+    assert_eq!(rig.frame_times().gpu_p50_us, 0);
+    rig.finish(105.0);
+    rig.turn(106.0);
+    let times = rig.frame_times();
+    assert_eq!((times.gpu_p50_us, times.gpu_p95_us), (3_500, 3_500));
+    assert_eq!(times.cpu_p50_us, 2_000);
+}

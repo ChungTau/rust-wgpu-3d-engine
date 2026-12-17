@@ -105,11 +105,16 @@ impl Rig {
     }
 
     fn completed(&self, index: usize, ms: f64, status: u64) {
+        self.completed_with(index, ms, status, None);
+    }
+
+    /// As `completed`, with the GPU start and end in seconds that the driver reports.
+    fn completed_with(&self, index: usize, ms: f64, status: u64, gpu: Option<(f64, f64)>) {
         let (native, outcome) = &self.made[index];
         native.status.set(status);
         let error = (status == ERROR).then_some(7);
         let t = at(ms);
-        outcome.completed(&move || t, || status, || error);
+        outcome.completed(&move || t, || status, || error, || gpu);
     }
 
     fn complete(&self, index: usize, ms: f64) {
@@ -649,10 +654,12 @@ fn a_native_error_finishes_as_errored_however_it_is_seen() {
     let mut rig = closed();
     rig.made[0]
         .1
-        .completed(&|| at(11.0), || COMPLETED, || Some(3));
+        .completed(&|| at(11.0), || COMPLETED, || Some(3), || None);
     assert_eq!(rig.records.finished(1), Finished::Errored);
     let mut rig = closed();
-    rig.made[0].1.completed(&|| at(11.0), || ERROR, || None);
+    rig.made[0]
+        .1
+        .completed(&|| at(11.0), || ERROR, || None, || None);
     assert_eq!(rig.records.finished(1), Finished::Errored);
 
     // A status the render thread reads is no evidence: only the handler ends it.
@@ -1193,7 +1200,7 @@ fn a_record_of_a_handler_is_seen_whole_or_not_at_all() {
                 COMPLETED
             };
             let error = || Some(round as i64);
-            handlers.completed(&|| Nanos(round), status, error);
+            handlers.completed(&|| Nanos(round), status, error, || None);
         });
         let ran = loop {
             match outcome.completed_ran() {
@@ -1259,7 +1266,9 @@ fn each_epoch_is_tallied_by_where_its_buffers_were_committed() {
     rig.records.section_end(Present::NotApplicable);
     rig.finish_but(6, 2.0);
     // The upload's buffer completes with an error; its scheduled handler has not run yet.
-    rig.made[6].1.completed(&|| at(2.5), || ERROR, || Some(1));
+    rig.made[6]
+        .1
+        .completed(&|| at(2.5), || ERROR, || Some(1), || None);
     rig.set(3.0);
     let tally = rig.records.diagnostics().tally(1).unwrap();
     assert_eq!(
@@ -1362,4 +1371,118 @@ fn pending_writes_created_outside_sections_is_exempt_until_relabeled() {
 
     *rig.made[pending].0.label.borrow_mut() = "another";
     assert_eq!(rig.records.finished(1), Finished::Missing(M::Uncommitted));
+}
+
+// Frame GPU times.
+
+/// A presented frame of two new buffers: its commands (index returned first) and its present.
+/// The first frame of a device also commits the device's staged writes, buffer 0.
+fn two_buffer_frame(rig: &mut Rig, frame: u64) -> (usize, usize) {
+    rig.records.frame_begin(frame, 1, 1);
+    let commands = rig.create("");
+    rig.records.section_begin(SectionKind::Frame, 1, 1);
+    let present = rig.create(PRESENT_LABEL);
+    rig.commit_all();
+    let swept = rig.records.section_end(Present::Ok);
+    assert_eq!(swept.presents_seen, 1);
+    (commands, present)
+}
+
+/// The frame GPU times taken after the records settle.
+fn frame_gpu(rig: &mut Rig) -> Vec<u64> {
+    rig.records.diagnostics();
+    std::iter::from_fn(|| rig.records.frame_gpu_ns()).collect()
+}
+
+#[test]
+fn a_frame_sums_the_gpu_times_of_its_buffers_once_all_finished() {
+    let mut rig = Rig::open();
+    // Every buffer finished at once and the driver reported no time: nothing to tell.
+    rig.frame(1, 1, 1);
+    rig.finish(1.0);
+    assert_eq!(frame_gpu(&mut rig), [0u64; 0]);
+    let (commands, present) = two_buffer_frame(&mut rig, 2);
+    rig.schedule(commands, 2.0);
+    rig.completed_with(commands, 5.0, COMPLETED, Some((10.0, 10.002)));
+    // Not before the last one finished.
+    assert_eq!(frame_gpu(&mut rig), [0u64; 0]);
+    rig.schedule(present, 5.0);
+    rig.completed_with(present, 6.0, COMPLETED, Some((10.002, 10.0025)));
+    assert_eq!(frame_gpu(&mut rig), [2_500_000]);
+    // Returned once.
+    assert_eq!(frame_gpu(&mut rig), [0u64; 0]);
+}
+
+#[test]
+fn without_times_from_the_driver_a_frame_spans_its_handlers() {
+    let mut rig = Rig::open();
+    rig.set(1.0);
+    let (commands, present) = two_buffer_frame(&mut rig, 1);
+    // Metal's 0 for what it does not know; an end before the start counts as none either.
+    rig.schedule(commands, 2.0);
+    rig.completed_with(commands, 4.0, COMPLETED, Some((0.0, 0.0)));
+    rig.schedule(0, 2.5);
+    rig.completed_with(0, 4.5, COMPLETED, Some((3.0, 2.0)));
+    rig.schedule(present, 3.0);
+    rig.completed_with(present, 7.0, COMPLETED, None);
+    // From the first scheduled handler, at 2 ms, to the last completed one, at 7 ms.
+    assert_eq!(frame_gpu(&mut rig), [5 * MILLISECOND]);
+}
+
+#[test]
+fn an_errored_buffer_reports_no_gpu_time_of_its_own() {
+    let mut rig = Rig::open();
+    rig.set(1.0);
+    let (commands, present) = two_buffer_frame(&mut rig, 1);
+    rig.finish_one(0, 1.5);
+    rig.schedule(commands, 2.0);
+    rig.completed_with(commands, 3.0, ERROR, Some((1.0, 2.0)));
+    rig.schedule(present, 3.0);
+    rig.completed_with(present, 4.0, COMPLETED, Some((5.0, 5.001)));
+    assert_eq!(frame_gpu(&mut rig), [MILLISECOND]);
+}
+
+#[test]
+fn only_presented_frames_are_timed() {
+    // An upload section.
+    let mut rig = Rig::open();
+    rig.set(1.0);
+    rig.upload(1, 1);
+    rig.finish(2.0);
+    assert_eq!(frame_gpu(&mut rig), [0u64; 0]);
+    // A frame section that ended with an error.
+    rig.records.frame_begin(1, 1, 1);
+    rig.create("");
+    rig.records.section_begin(SectionKind::Frame, 1, 1);
+    rig.commit_all();
+    rig.records.section_end(Present::Error);
+    rig.finish(3.0);
+    assert_eq!(frame_gpu(&mut rig), [0u64; 0]);
+    // A dropped frame.
+    rig.records.frame_begin(2, 1, 1);
+    rig.create("");
+    rig.records.drop_frame(2);
+    rig.finish(4.0);
+    assert_eq!(frame_gpu(&mut rig), [0u64; 0]);
+}
+
+#[test]
+fn a_frame_that_never_finishes_holds_up_no_other() {
+    let mut rig = Rig::open();
+    rig.set(1.0);
+    rig.frame(1, 1, 1);
+    rig.finish(1.5);
+    frame_gpu(&mut rig);
+    let (stuck, _) = two_buffer_frame(&mut rig, 2);
+    rig.finish_but(stuck, 2.0);
+    let (commands, present) = two_buffer_frame(&mut rig, 3);
+    rig.completed_with(commands, 3.0, COMPLETED, Some((1.0, 1.001)));
+    rig.completed_with(present, 3.0, COMPLETED, Some((1.0, 1.001)));
+    assert_eq!(frame_gpu(&mut rig), [2 * MILLISECOND]);
+    // And at most `FRAMES_TIMED` wait.
+    for frame in 4..4 + FRAMES_TIMED as u64 {
+        rig.frame(frame, 1, 1);
+    }
+    assert_eq!(rig.records.timing.len(), FRAMES_TIMED);
+    assert_eq!(rig.records.timing[0].section.0, 4 + 1);
 }

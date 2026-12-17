@@ -152,6 +152,8 @@ pub struct Outcome {
     scheduled: Handler,
     completed: Handler,
     error: AtomicI64,
+    /// Nanoseconds the GPU ran the buffer, as the driver reported it; 0 for none.
+    gpu_ns: AtomicU64,
 }
 
 impl std::fmt::Debug for Handler {
@@ -169,6 +171,7 @@ impl Outcome {
             scheduled: Handler::default(),
             completed: Handler::default(),
             error: AtomicI64::new(NO_ERROR),
+            gpu_ns: AtomicU64::new(0),
         })
     }
 
@@ -207,12 +210,16 @@ impl Outcome {
     }
 
     /// Handler thread: the completed handler ran. `status` reads the buffer's status, `error` its
-    /// error code if it has one; the time is read after the status.
+    /// error code if it has one, and `gpu` the host times in seconds at which the GPU started and
+    /// finished running it (Metal's `GPUStartTime` and `GPUEndTime`); the time is read after the
+    /// status. `gpu` is called only if the status read is Completed, and its times count only if
+    /// the start is above 0 and the end after it.
     pub fn completed(
         &self,
         clock: &dyn Clock,
         status: impl FnOnce() -> u64,
         error: impl FnOnce() -> Option<i64>,
+        gpu: impl FnOnce() -> Option<(f64, f64)>,
     ) {
         let let_go = self.begin();
         let status = status();
@@ -221,6 +228,12 @@ impl Outcome {
         if let Some(code) = error() {
             // Before the record: a reader that sees the record sees the code.
             self.error.store(code, Ordering::Relaxed);
+        }
+        if status == COMPLETED {
+            if let Some(ns) = gpu().and_then(gpu_duration) {
+                // Likewise.
+                self.gpu_ns.store(ns, Ordering::Relaxed);
+            }
         }
         self.completed.store(Ran { at, status });
     }
@@ -252,6 +265,14 @@ impl Outcome {
         self.completed.ran()
     }
 
+    /// Nanoseconds the GPU ran the buffer, if the completed handler ran and the driver reported
+    /// the times.
+    pub fn gpu_ns(&self) -> Option<u64> {
+        self.completed.ran()?;
+        let ns = self.gpu_ns.load(Ordering::Relaxed);
+        (ns > 0).then_some(ns)
+    }
+
     /// The native error code, if the completed handler found one.
     pub fn error(&self) -> Option<i64> {
         let code = self.error.load(Ordering::Relaxed);
@@ -278,6 +299,15 @@ impl Outcome {
         // The code last: it is stored before the record that makes it visible.
         read_error(&self.scheduled) || read_error(&self.completed) || self.error().is_some()
     }
+}
+
+/// The time between a reported GPU start and end, in seconds, as nanoseconds (at least 1): none
+/// unless the start is above 0 and the end after it. Metal reports 0 for a time it does not know.
+fn gpu_duration((start, end): (f64, f64)) -> Option<u64> {
+    let seconds = end - start;
+    let known = start > 0.0 && seconds > 0.0 && seconds.is_finite();
+    // A float-to-integer cast saturates.
+    known.then(|| ((seconds * 1e9).round() as u64).max(1))
 }
 
 /// A native command buffer, as the render thread sees it.
@@ -390,6 +420,44 @@ struct Totals {
     frames_dropped: u64,
 }
 
+/// The most presented frames whose GPU time is followed, or kept until taken. Beyond it the
+/// oldest is forgotten: a frame with a buffer that never finishes cannot hold up the others.
+const FRAMES_TIMED: usize = 16;
+
+/// The GPU time of one presented frame, gathered as its buffers finish.
+#[derive(Clone, Copy, Debug)]
+struct FrameGpu {
+    /// The frame's section.
+    section: SectionId,
+    /// The sum of the GPU times that the driver reported.
+    reported_ns: u64,
+    /// The earliest valid scheduled-handler time of the finished buffers.
+    first_scheduled: Option<Nanos>,
+    /// The latest completed-handler time of the finished buffers.
+    last_finished: Nanos,
+}
+
+impl FrameGpu {
+    fn new(section: SectionId) -> Self {
+        Self {
+            section,
+            reported_ns: 0,
+            first_scheduled: None,
+            last_finished: Nanos::UNSET,
+        }
+    }
+
+    /// The reported times, or if the driver reported none, the span from the first scheduled
+    /// handler to the last completed one; none if neither is known.
+    fn total(&self) -> Option<u64> {
+        if self.reported_ns > 0 {
+            return Some(self.reported_ns);
+        }
+        let span = self.last_finished.since(self.first_scheduled?);
+        (span > 0).then_some(span)
+    }
+}
+
 /// The tally of `epoch`, if it is still kept. An older epoch whose slot a newer one took is not.
 fn tally(tallies: &mut [EpochTally; RECENT_EPOCHS], epoch: u64) -> Option<&mut EpochTally> {
     let tally = &mut tallies[(epoch % RECENT_EPOCHS as u64) as usize];
@@ -421,6 +489,10 @@ pub struct Records<B> {
     window_closed: bool,
     totals: Totals,
     tallies: [EpochTally; RECENT_EPOCHS],
+    /// Presented frames whose buffers have not all finished.
+    timing: Vec<FrameGpu>,
+    /// GPU times of presented frames, in nanoseconds, oldest first, until taken.
+    frame_gpu: Vec<u64>,
 }
 
 impl<B> std::fmt::Debug for Records<B> {
@@ -450,6 +522,8 @@ impl<B: Buffer> Records<B> {
             window_closed: false,
             totals: Totals::default(),
             tallies: [EpochTally::default(); RECENT_EPOCHS],
+            timing: Vec::new(),
+            frame_gpu: Vec::new(),
         }
     }
 
@@ -545,6 +619,26 @@ impl<B: Buffer> Records<B> {
         let mut list = std::mem::take(&mut self.list);
         list.retain(|record| !self.settles(record));
         self.list = list;
+        self.time_frames();
+    }
+
+    /// Moves the GPU time of every timed frame whose buffers all finished to the queue.
+    fn time_frames(&mut self) {
+        let Self {
+            list,
+            timing,
+            frame_gpu,
+            ..
+        } = self;
+        let pending = |frame: &FrameGpu| list.iter().any(|r| r.committed_in(frame.section));
+        for frame in timing.extract_if(.., |frame| !pending(frame)) {
+            if let Some(ns) = frame.total() {
+                if frame_gpu.len() == FRAMES_TIMED {
+                    frame_gpu.remove(0);
+                }
+                frame_gpu.push(ns);
+            }
+        }
     }
 
     fn settles(&mut self, record: &Record<B>) -> bool {
@@ -589,6 +683,19 @@ impl<B: Buffer> Records<B> {
             let token = self.tokens.iter_mut().find(|(id, _)| *id == section);
             if let Some((_, ended)) = token {
                 *ended = (*ended).max(finished.at);
+            }
+            let timed = self
+                .timing
+                .iter_mut()
+                .find(|frame| frame.section == section);
+            if let Some(frame) = timed {
+                let gpu = record.outcome.gpu_ns().unwrap_or(0);
+                frame.reported_ns = frame.reported_ns.saturating_add(gpu);
+                if let Some(scheduled) = scheduled {
+                    let first = frame.first_scheduled.get_or_insert(scheduled.at);
+                    *first = (*first).min(scheduled.at);
+                }
+                frame.last_finished = frame.last_finished.max(finished.at);
             }
         }
         true
@@ -641,6 +748,13 @@ impl<B: Buffer> Ledger for Records<B> {
         // A frame that presented commits exactly one hidden present buffer. Anything else means
         // the observer missed one, or one that it saw is not what it takes it for.
         let is_frame = matches!(place.section, Some((_, SectionKind::Frame)));
+        // Its GPU time is gathered as its buffers finish.
+        if is_frame && present == Present::Ok && committed > 0 {
+            if self.timing.len() == FRAMES_TIMED {
+                self.timing.remove(0);
+            }
+            self.timing.push(FrameGpu::new(section));
+        }
         if is_frame && present == Present::Ok && presents_seen != 1 {
             if let Some(device) = self.devices.last_mut() {
                 device.taint(MissingReason::Presents);
@@ -688,6 +802,12 @@ impl<B: Buffer> Ledger for Records<B> {
 
     fn nearly_full(&self) -> bool {
         Records::nearly_full(self)
+    }
+
+    /// Filled whenever the records settle, which every other call but `section_begin`,
+    /// `section_end` and `nearly_full` does.
+    fn frame_gpu_ns(&mut self) -> Option<u64> {
+        (!self.frame_gpu.is_empty()).then(|| self.frame_gpu.remove(0))
     }
 
     fn snapshot(&mut self, epoch: u64) -> Snapshot {

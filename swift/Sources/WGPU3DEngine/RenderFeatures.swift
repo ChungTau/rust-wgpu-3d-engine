@@ -78,7 +78,9 @@ public struct LevelOfDetail: Equatable, Sendable {
     }
 }
 
-/// Counters of the optional passes of an engine's most recent frame (``Engine/renderStats``).
+/// Counters of the most recent frame and CPU and GPU timings over the last 128 presented frames
+/// (``Engine/renderStats``). The timings are 0 until sampled or when the engine does not own the
+/// current surface.
 public struct RenderStats: Equatable, Sendable, Codable {
     /// Draw calls of the depth prepass.
     public var prepassDrawCalls: UInt32
@@ -100,6 +102,14 @@ public struct RenderStats: Equatable, Sendable, Codable {
     /// Draw calls that added to the order-independent transparency sums (also in
     /// ``EngineStats/drawCalls``).
     public var transparencyDrawCalls: UInt32
+    /// Median render-thread CPU time, in microseconds, excluding time spent waiting for a drawable.
+    public var frameCPUMicrosecondsP50: UInt32
+    /// 95th-percentile render-thread CPU time, in microseconds.
+    public var frameCPUMicrosecondsP95: UInt32
+    /// Median GPU time for the frame's command buffers, in microseconds.
+    public var frameGPUMicrosecondsP50: UInt32
+    /// 95th-percentile GPU time for the frame's command buffers, in microseconds.
+    public var frameGPUMicrosecondsP95: UInt32
 
     init(_ s: W3DRenderStats) {
         prepassDrawCalls = s.prepass_draw_calls
@@ -111,12 +121,42 @@ public struct RenderStats: Equatable, Sendable, Codable {
         localLights = s.local_lights
         lightTiles = s.light_tiles
         transparencyDrawCalls = s.transparency_draw_calls
+        frameCPUMicrosecondsP50 = s.frame_cpu_p50_us
+        frameCPUMicrosecondsP95 = s.frame_cpu_p95_us
+        frameGPUMicrosecondsP50 = s.frame_gpu_p50_us
+        frameGPUMicrosecondsP95 = s.frame_gpu_p95_us
     }
 
-    /// All counters 0.
+    private enum CodingKeys: String, CodingKey {
+        case prepassDrawCalls, ambientOcclusionPasses, nodesLODReduced, nodesLODCulled
+        case occlusionCulledDraws, occlusionTestedInstances, localLights, lightTiles
+        case transparencyDrawCalls
+        case frameCPUMicrosecondsP50, frameCPUMicrosecondsP95
+        case frameGPUMicrosecondsP50, frameGPUMicrosecondsP95
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        prepassDrawCalls = try fields.decode(UInt32.self, forKey: .prepassDrawCalls)
+        ambientOcclusionPasses = try fields.decode(UInt32.self, forKey: .ambientOcclusionPasses)
+        nodesLODReduced = try fields.decode(UInt32.self, forKey: .nodesLODReduced)
+        nodesLODCulled = try fields.decode(UInt32.self, forKey: .nodesLODCulled)
+        occlusionCulledDraws = try fields.decode(UInt32.self, forKey: .occlusionCulledDraws)
+        occlusionTestedInstances = try fields.decode(UInt32.self, forKey: .occlusionTestedInstances)
+        localLights = try fields.decode(UInt32.self, forKey: .localLights)
+        lightTiles = try fields.decode(UInt32.self, forKey: .lightTiles)
+        transparencyDrawCalls = try fields.decode(UInt32.self, forKey: .transparencyDrawCalls)
+        // Older diagnostics records lack timing fields.
+        frameCPUMicrosecondsP50 = try fields.decodeIfPresent(UInt32.self, forKey: .frameCPUMicrosecondsP50) ?? 0
+        frameCPUMicrosecondsP95 = try fields.decodeIfPresent(UInt32.self, forKey: .frameCPUMicrosecondsP95) ?? 0
+        frameGPUMicrosecondsP50 = try fields.decodeIfPresent(UInt32.self, forKey: .frameGPUMicrosecondsP50) ?? 0
+        frameGPUMicrosecondsP95 = try fields.decodeIfPresent(UInt32.self, forKey: .frameGPUMicrosecondsP95) ?? 0
+    }
+
+    /// All counters and timings 0.
     public static let zero = RenderStats(W3DRenderStats())
 
-    /// The counters as one line of JSON with sorted keys.
+    /// The counters and timings as one line of JSON with sorted keys.
     public var jsonString: String { encodeJSONLine(self) }
 }
 
@@ -276,7 +316,7 @@ extension Engine {
         renderFeatures = features
     }
 
-    /// The counters of the optional passes of the most recent frame.
+    /// Counters of the most recent frame and CPU and GPU timings over the last 128 presented frames.
     public var renderStats: RenderStats {
         var out = W3DRenderStats()
         guard w3d_engine_render_stats(rawHandle, &out) == W3D_STATUS_OK else { return .zero }
