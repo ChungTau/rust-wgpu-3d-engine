@@ -49,8 +49,13 @@
 //!   accessor counts before any vertex is decoded
 //!   ([`AssetError::Unsupported`]). [`ModelLoader::load`] uses
 //!   [`GltfLimits::DEFAULT`]; [`GltfLoader::load_with_limits`] takes others.
-//!   A mesh drawn by several nodes is converted, and counted, once per node.
+//!   Each mesh primitive is converted and counted toward the byte limit once.
+//!   Each node that draws it contributes one instance to the primitive limit.
 //!   Images are not counted: they are decoded before their size is known.
+
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use glam::Mat4;
 use gltf::mesh::Mode;
@@ -58,7 +63,9 @@ use gltf::mesh::Mode;
 use crate::asset::{AlphaMode, AssetError, MaterialDesc, ModelData, ModelLoader, ModelPrimitive};
 use crate::color::{linear_to_srgb, unorm_to_u8, Color};
 use crate::image::{ImageData, PixelFormat};
-use crate::mesh::{Indices, MeshBuilder, PrimitiveTopology, VertexLayout, VertexSemantic};
+use crate::mesh::{
+    Indices, MeshBuilder, MeshData, PrimitiveTopology, VertexLayout, VertexSemantic,
+};
 
 /// Loads static glTF 2.0 models (`.glb` and embedded `.gltf`). See the
 /// [module docs](self) for what is and is not imported.
@@ -135,13 +142,13 @@ impl ModelLoader for GltfLoader {
 #[non_exhaustive]
 pub struct GltfLimits {
     /// Most bytes of decoded geometry: vertices and indices of every
-    /// primitive, counted once per node that draws it. Each primitive is
-    /// estimated from above from its accessor counts: the standard vertex
-    /// stride (plus a tangent where the file has one or the material has a
-    /// normal texture) per vertex and 4 bytes per index after the topology
-    /// conversion.
+    /// distinct mesh primitive, counted once regardless of how many nodes
+    /// draw it. The accessor counts give an upper bound: the standard
+    /// vertex stride (plus a tangent where the file has one or the material
+    /// has a normal texture) per vertex and 4 bytes per index after the
+    /// topology conversion.
     pub max_mesh_bytes: u64,
-    /// Most primitives in the result.
+    /// Most drawable primitive instances in the result, counted per node.
     pub max_primitives: usize,
 }
 
@@ -510,6 +517,7 @@ fn scene_instances<'a>(
         bytes: 0,
         primitives: 0,
     };
+    let mut mesh_primitive_counts = HashMap::new();
     let mut visited = vec![false; node_count];
     let mut stack: Vec<Instance<'_>> = roots
         .into_iter()
@@ -532,10 +540,18 @@ fn scene_instances<'a>(
         }
         let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
         if let Some(mesh) = node.mesh() {
-            for primitive in mesh.primitives() {
-                validate_primitive(&primitive, mesh.index())?;
-                if let Some(bytes) = estimate_primitive_bytes(&primitive, vertex_stride) {
-                    budget.add(bytes)?;
+            match mesh_primitive_counts.entry(mesh.index()) {
+                Entry::Occupied(entry) => budget.add(*entry.get(), 0)?,
+                Entry::Vacant(entry) => {
+                    let mut count = 0;
+                    for primitive in mesh.primitives() {
+                        validate_primitive(&primitive, mesh.index())?;
+                        if let Some(bytes) = estimate_primitive_bytes(&primitive, vertex_stride) {
+                            budget.add(1, bytes)?;
+                            count += 1;
+                        }
+                    }
+                    entry.insert(count);
                 }
             }
             instances.push((node.clone(), world));
@@ -564,9 +580,9 @@ struct GeometryBudget<'l> {
 }
 
 impl GeometryBudget<'_> {
-    /// Admits one more primitive of `bytes` decoded bytes, or refuses it.
-    fn add(&mut self, bytes: u64) -> Result<(), AssetError> {
-        self.primitives = self.primitives.saturating_add(1);
+    /// Admits drawable instances and any new geometry they need.
+    fn add(&mut self, instances: usize, bytes: u64) -> Result<(), AssetError> {
+        self.primitives = self.primitives.saturating_add(instances);
         if self.primitives > self.limits.max_primitives {
             return Err(AssetError::Unsupported(format!(
                 "the model has more than {} primitives (GltfLimits::max_primitives)",
@@ -704,20 +720,27 @@ fn validate_primitive(primitive: &gltf::Primitive<'_>, mesh: usize) -> Result<()
     Ok(())
 }
 
-/// Converts the primitives of every instance, in order.
+/// Converts each distinct primitive once and emits its instances in scene order.
 fn convert_instances(
     instances: &[Instance<'_>],
     buffers: &[gltf::buffer::Data],
 ) -> Result<Vec<ModelPrimitive>, AssetError> {
     let mut primitives = Vec::new();
+    let mut geometry: HashMap<(usize, usize), Option<Arc<MeshData>>> = HashMap::new();
     for (node, world) in instances {
         let Some(mesh) = node.mesh() else {
             continue;
         };
         for primitive in mesh.primitives() {
-            if let Some(mesh_data) = convert_primitive(&primitive, buffers)? {
+            let cached = match geometry.entry((mesh.index(), primitive.index())) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(convert_primitive(&primitive, buffers)?.map(Arc::new))
+                }
+            };
+            if let Some(mesh_data) = cached {
                 primitives.push(ModelPrimitive {
-                    mesh: mesh_data,
+                    mesh: Arc::clone(mesh_data),
                     material: primitive.material().index(),
                     transform: *world,
                     name: mesh.name().or(node.name()).map(str::to_owned),
@@ -734,7 +757,7 @@ fn convert_instances(
 fn convert_primitive(
     primitive: &gltf::Primitive<'_>,
     buffers: &[gltf::buffer::Data],
-) -> Result<Option<crate::mesh::MeshData>, AssetError> {
+) -> Result<Option<MeshData>, AssetError> {
     let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(|d| d.0.as_slice()));
     let Some(positions) = reader.read_positions() else {
         return Ok(None);

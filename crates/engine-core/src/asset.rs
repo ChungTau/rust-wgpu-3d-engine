@@ -35,6 +35,7 @@
 //! ```
 
 use std::fmt;
+use std::sync::Arc;
 
 use glam::Mat4;
 
@@ -119,8 +120,8 @@ impl Default for MaterialDesc {
 /// One drawable piece of a model: a mesh, its material and its placement.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelPrimitive {
-    /// The geometry.
-    pub mesh: MeshData,
+    /// The geometry, which may be shared with other primitives.
+    pub mesh: Arc<MeshData>,
     /// Index into [`ModelData::materials`], or `None` for the default
     /// material.
     pub material: Option<usize>,
@@ -134,9 +135,9 @@ pub struct ModelPrimitive {
 
 impl ModelPrimitive {
     /// Wraps a mesh with the identity transform and the default material.
-    pub fn new(mesh: MeshData) -> Self {
+    pub fn new(mesh: impl Into<Arc<MeshData>>) -> Self {
         Self {
-            mesh,
+            mesh: mesh.into(),
             material: None,
             transform: Mat4::IDENTITY,
             name: None,
@@ -404,11 +405,22 @@ mod tests {
             })
         ));
         model.materials[0].base_color_texture = None;
-        model.primitives[0].mesh.vertex_count = 0;
+        Arc::make_mut(&mut model.primitives[0].mesh).vertex_count = 0;
         let err = model.validate().unwrap_err();
         assert!(matches!(err, AssetError::Mesh(MeshError::EmptyMesh)));
         assert!(err.source().is_some());
         assert!(err.to_string().contains("invalid mesh"));
+    }
+
+    #[test]
+    fn primitive_from_owned_or_shared_mesh() {
+        let shared = Arc::new(primitives::triangle());
+        let primitive = ModelPrimitive::new(Arc::clone(&shared));
+        assert!(Arc::ptr_eq(&primitive.mesh, &shared));
+
+        let owned = ModelPrimitive::new(primitives::triangle());
+        assert!(!Arc::ptr_eq(&primitive.mesh, &owned.mesh));
+        assert_eq!(primitive, owned);
     }
 
     #[test]

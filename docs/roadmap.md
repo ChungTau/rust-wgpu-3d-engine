@@ -13,7 +13,7 @@ Not implemented today:
 - bindless materials and multi-draw indirect: materials are bound per batch and every culled batch is its own indirect draw.
 - hierarchy of nodes. Nodes are flat.
 - glTF animation, skins and external buffers. The loader reads static geometry and embedded (data URI) buffers only; external references are rejected with `AssetError::ExternalReference`.
-- geometry shared between glTF instances. `GltfLoader` converts a mesh once per node that references it. `GltfLimits` bounds the total, but geometry is not shared between instances (`ModelPrimitive::mesh` is an owned `MeshData`). Images are not counted by `GltfLimits` (their decoded size is known only once they are decoded); they are decoded after the accessor, node hierarchy and limit checks, so a refused file decodes nothing. Sharing (`Arc<MeshData>` with a per-mesh cache) saves memory only if every consumer also shares the GPU meshes, so it waits for an asset graph.
+- glTF image limits. Images are not counted by `GltfLimits`. The loader checks accessors, the node hierarchy and geometry limits before decoding images or geometry.
 
 ## Platform status
 

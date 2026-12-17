@@ -214,6 +214,28 @@ Three warmed release-mode trials on the M5 Pro using Rust 1.98.1 measured the sp
 
 Targets without hardware fused multiply-add still need timing measurements.
 
+#### Shared glTF geometry
+
+The macOS counting allocator tracked requested bytes on the loader thread during each synchronous load. Measurement began after constructing the GLB input and ended with the returned model still live. Each fixture used one mesh with 10 560 000 bytes of vertex data and either one or 100 nodes. The Phase 3 baseline used `GltfLimits::UNLIMITED` so the 100-node fixture could load under per-instance byte accounting. The shared-geometry build used `GltfLimits::DEFAULT`.
+
+| Build | Nodes | Peak live bytes during load | Retained bytes at return |
+|---|---:|---:|---:|
+| Phase 3 baseline (`UNLIMITED`) | 1 | 29 043 627 | 10 560 896 |
+| Phase 3 baseline (`UNLIMITED`) | 100 | 1 074 556 267 | 1 056 033 024 |
+| Shared geometry (`DEFAULT`) | 1 | 29 043 735 | 10 560 624 |
+| Shared geometry (`DEFAULT`) | 100 | 29 083 415 | 10 574 512 |
+
+The allocator test requires the 100-node peak to be below twice the one-node whole-loader peak and the 100-node retained bytes to be below twice the mesh's vertex bytes. The one-node load itself peaks above twice the vertex bytes because of temporary decode allocations. With sharing, the 100-node peak was 1.00137× the one-node peak, and the 100-node model retained 1.00137× the mesh's vertex bytes.
+
+The macOS release probe timed a valid 100 000-triangle model with 300 000 vertices and a 4.8 MB data URI. Each comparison used ten before/after pairs with seven loads per build in each pair. The before and after columns give the medians of the ten seven-load results. The paired change is the median of the ten after-minus-before differences. The integration run used alternating baseline/candidate and candidate/baseline order.
+
+| Comparison | Before (ms) | After (ms) | Median paired change (ms) |
+|---|---:|---:|---:|
+| glTF work package | 5.565 | 5.570 | +0.010 |
+| Phase 4 integration against `2983968` | 5.605 | 5.610 | −0.020 |
+
+Both integration medians were within the historical range of 5.5–7.9 ms around the earlier 5.7 ms result.
+
 ### How to read the table
 
 - **"Submit and wait (wall time)" includes a blocking wait.** It is `RenderStats::submit_time` (`flush` and `submit`) plus a blocking `poll(Wait)`, so it contains the CPU-GPU round trip as well as GPU execution. It is the latency of one frame in isolation, not the GPU's busy time; the GPU's own time is the "Main pass GPU time" column, from timestamps. (Named "GPU submission", field `submit`, before 0.2.0; the numbers are the same.)
@@ -332,6 +354,21 @@ The iPhone 18 Pro simulator (iOS 27.2, Xcode 27.2) ran the Debug demo in three m
 The Phase 3 CPU p50, CPU p95 and GPU p50 medians fell within both Phase 2 ranges. GPU p95 exceeded both ranges and was higher in all three pairs, by 56, 5 and 48 µs. The unmodified Phase 2 baseline's own GPU p95 median also exceeded its historical range. The simulator GPU p95 result missed the acceptance criterion and was accepted as a Phase 3 deviation. Three pairs are insufficient to attribute the change to Phase 3.
 
 In follow-up simulator diagnostics, the fixed-scene comparison showed a median paired GPU p95 increase of 47 µs, while repeated launches of the same binary varied by as much as 184 µs. In the instrumented fixed scene the full candidate's paired median increase was 10.5 µs, with two increases and two decreases. The median absolute difference between launches of the same binary was 23 µs. All 6,144 sampled GPU frames in the instrumented run used Metal timestamps. The prewarm and startup-mark switches produced mixed GPU p95 changes, leaving the cause of the original demo result unresolved.
+
+#### Phase 4 frame timing comparison
+
+The iPhone 18 Pro simulator (iOS 27.2, Xcode 27.2) ran three pairs of the prebuilt Debug demo in baseline/candidate, candidate/baseline, then baseline/candidate order. The baseline source fingerprint `9bd230b9a5dc` matched clean Phase 3 merge `2983968`. Its stamp recorded `73c2d49`, the original build's checkout before the Phase 3 merge. The Phase 4 candidate embedded the staged source fingerprint `41890d64a989`. Both builds used SDK 27.2, and paired launches used identical options with texture stress and upload budgeting disabled.
+
+| Metric | Historical Phase 3 range (µs) | Phase 3 baseline median and range (µs) | Phase 4 median and range (µs) | Median paired change (µs) |
+|---|---:|---:|---:|---:|
+| CPU p50 | 1,165–1,535 | 1,476 (1,399–1,527) | 1,366 (1,328–1,424) | −52 |
+| CPU p95 | 2,079–2,540 | 2,216 (2,203–2,443) | 2,391 (1,991–2,394) | −49 |
+| GPU p50 | 311–389 | 413 (354–418) | 372 (368–412) | −1 |
+| GPU p95 | 507–544 | 520 (509–529) | 541 (525–572) | +21 |
+
+All candidate medians at the final self-test snapshot fell within the historical Phase 3 ranges. GPU p95 rose 4.0% and went up by 16, 43 and 21 µs in the three final pairs. The candidate median was 12 µs above the highest current baseline sample, and the second pair's 572 µs exceeded both ranges. This missed the Phase 4 criterion of unchanged frame timing. The project accepted the GPU p95 deviation for Phase 4.
+
+At the earlier `present-128` checkpoint, GPU p95 also rose in all three pairs (+45, +12 and +22 µs). At the tiled-lighting-off checkpoint it fell in all three (−113, −60 and −15 µs). The final snapshot came roughly one second and 60 frames later, so its rolling window of up to 128 samples still included earlier feature tests. GPU completion can lag the CPU sample window. The logs contain aggregate percentiles and lack per-frame timing-source, host-load and thermal data. The simulator framework builds omit glTF. The Phase 4 change on the existing scene mesh path wraps the owned mesh in an `Arc` before validation. Renderer passes, submission and frame-time collection are the same in both builds. The mixed checkpoints and available telemetry leave the cause unresolved.
 
 #### Swift image conversion
 

@@ -118,6 +118,14 @@ impl Scene {
         self.add_mesh_with(mesh, MeshUsage::Static)
     }
 
+    /// Adds a static mesh, retaining the shared geometry without copying it.
+    ///
+    /// Validates the mesh and shader locations as [`Scene::add_mesh`] does.
+    /// Reuse the returned handle on each node that draws this mesh.
+    pub fn add_shared_mesh(&mut self, mesh: Arc<MeshData>) -> Result<MeshHandle, SceneError> {
+        self.add_mesh_data(mesh, MeshUsage::Static)
+    }
+
     /// Adds a mesh with an explicit [`MeshUsage`]. Fails if the mesh does
     /// not [validate](MeshData::validate) or uses shader locations above 10
     /// (11–15 carry instance data).
@@ -126,11 +134,19 @@ impl Scene {
         mesh: MeshData,
         usage: MeshUsage,
     ) -> Result<MeshHandle, SceneError> {
+        self.add_mesh_data(Arc::new(mesh), usage)
+    }
+
+    fn add_mesh_data(
+        &mut self,
+        mesh: Arc<MeshData>,
+        usage: MeshUsage,
+    ) -> Result<MeshHandle, SceneError> {
         Self::check_mesh(&mesh)?;
         let revision = self.bump_resource();
         let (index, generation) = self.meshes.insert(MeshEntry {
             info: MeshInfo::of(&mesh, usage),
-            data: Some(Arc::new(mesh)),
+            data: Some(mesh),
             revision,
             vertex_revision: revision,
             dirty: None,
@@ -284,6 +300,27 @@ mod tests {
     }
 
     #[test]
+    fn shared_mesh_keeps_the_original_allocation() {
+        let mut scene = Scene::new();
+        let mesh = Arc::new(primitives::triangle());
+        let handle = scene.add_shared_mesh(Arc::clone(&mesh)).unwrap();
+        let stored = scene
+            .meshes
+            .get(handle.index(), handle.generation())
+            .unwrap();
+        assert!(Arc::ptr_eq(&mesh, stored.data.as_ref().unwrap()));
+        assert_eq!(stored.info.usage, MeshUsage::Static);
+
+        let mut invalid = primitives::triangle();
+        invalid.vertex_count = 0;
+        assert_eq!(
+            scene.add_shared_mesh(Arc::new(invalid)),
+            Err(SceneError::InvalidMesh(engine_core::MeshError::EmptyMesh))
+        );
+        assert_eq!(scene.mesh_count(), 1);
+    }
+
+    #[test]
     fn reserved_locations_are_rejected() {
         let layout = VertexLayout::builder()
             .attribute(VertexSemantic::Position, VertexFormat::Float32x3)
@@ -299,7 +336,11 @@ mod tests {
         .unwrap();
         let mut scene = Scene::new();
         assert_eq!(
-            scene.add_mesh(mesh),
+            scene.add_mesh(mesh.clone()),
+            Err(SceneError::ReservedLocation { location: 11 })
+        );
+        assert_eq!(
+            scene.add_shared_mesh(Arc::new(mesh)),
             Err(SceneError::ReservedLocation { location: 11 })
         );
     }

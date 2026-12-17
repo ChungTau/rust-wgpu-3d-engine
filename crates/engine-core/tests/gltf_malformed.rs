@@ -1,7 +1,7 @@
 //! Malformed glTF documents: each one is an error, never a panic and never a silent `Ok`.
 //!
-//! Every case is a textual mutation of one valid embedded `.gltf` template, so the bytes are the
-//! same on every run. Run in both profiles: the release build has `debug_assert!` and overflow
+//! Malformed cases are textual mutations of one valid embedded `.gltf` template, so the bytes are
+//! the same on every run. Run in both profiles: the release build has `debug_assert!` and overflow
 //! checks off, which shows that the result does not depend on the `gltf` crate's debug
 //! assertions.
 //!
@@ -11,7 +11,10 @@
 //! ```
 #![cfg(feature = "gltf")]
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine_core::{AssetError, GltfLimits, GltfLoader, MeshError, ModelData, ModelLoader};
@@ -233,16 +236,26 @@ fn two_hundred_roots() {
     );
 }
 
-/// Five nodes that share the mesh: valid glTF, and one converted primitive per node.
-fn five_instances() -> String {
+/// The template geometry placed by independently translated nodes.
+fn instanced_quad(mesh_indices: impl IntoIterator<Item = usize>) -> String {
+    let nodes: Vec<_> = mesh_indices
+        .into_iter()
+        .enumerate()
+        .map(|(i, mesh)| format!(r#"{{"mesh": {mesh}, "translation": [{i}, 0, 0]}}"#))
+        .collect();
+    let roots = (0..nodes.len())
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     mutate(&[
         (
             r#""scenes": [{"nodes": [0]}]"#,
-            r#""scenes": [{"nodes": [2, 3, 4, 5, 6]}]"#,
+            &format!(r#""scenes": [{{"nodes": [{roots}]}}]"#),
         ),
         (
-            r#"{"name": "child", "mesh": 0, "scale": [2, 2, 2]}"#,
-            r#"{"name": "child", "mesh": 0, "scale": [2, 2, 2]}, {"mesh": 0}, {"mesh": 0}, {"mesh": 0}, {"mesh": 0}, {"mesh": 0}"#,
+            r#"{"name": "parent", "translation": [10, 0, 0], "children": [1]},
+    {"name": "child", "mesh": 0, "scale": [2, 2, 2]}"#,
+            &nodes.join(", "),
         ),
     ])
 }
@@ -261,44 +274,205 @@ fn assert_unsupported(name: &str, result: Result<ModelData, AssetError>, expecte
     }
 }
 
-/// H6: `GltfLimits` bounds the geometry of instances that share a mesh.
 #[test]
-fn instances_over_limit() {
-    let document = five_instances();
-    let model = GltfLoader.load(document.as_bytes()).unwrap();
-    assert_eq!(model.primitives.len(), 5);
-
-    // The estimate is exact at the boundary: five instances fit in five estimates.
-    let fits = GltfLimits::DEFAULT.with_max_mesh_bytes(5 * QUAD_ESTIMATE);
+fn shared_instances_fit_one_mesh_byte_limit() {
+    let document = instanced_quad([0; 100]);
+    let fits = GltfLimits::DEFAULT.with_max_mesh_bytes(QUAD_ESTIMATE);
     assert_eq!(
-        load("five estimates", &document, &fits)
+        load("one mesh estimate", &document, &fits)
             .unwrap()
             .primitives
             .len(),
-        5
+        100
     );
-    let short = GltfLimits::DEFAULT.with_max_mesh_bytes(5 * QUAD_ESTIMATE - 1);
+    let short = fits.with_max_mesh_bytes(QUAD_ESTIMATE - 1);
     assert_unsupported(
         "one byte short",
         load("one byte short", &document, &short),
         "GltfLimits::max_mesh_bytes",
     );
-    let two_and_a_half = GltfLimits::DEFAULT.with_max_mesh_bytes(QUAD_ESTIMATE * 5 / 2);
-    assert_unsupported(
-        "2.5 instances",
-        load("2.5 instances", &document, &two_and_a_half),
-        "GltfLimits::max_mesh_bytes",
-    );
+}
 
-    let four = GltfLimits::DEFAULT.with_max_primitives(4);
+#[test]
+fn instances_over_primitive_limit() {
+    let document = instanced_quad([0; 100]);
+    let fits = GltfLimits::DEFAULT.with_max_primitives(100);
+    assert!(load("100 instances", &document, &fits).is_ok());
+    let short = fits.with_max_primitives(99);
     assert_unsupported(
-        "four primitives",
-        load("four primitives", &document, &four),
+        "99 instances",
+        load("99 instances", &document, &short),
         "GltfLimits::max_primitives",
     );
-    let five = GltfLimits::DEFAULT.with_max_primitives(5);
-    assert!(load("five primitives", &document, &five).is_ok());
     assert!(load("unlimited", &document, &GltfLimits::UNLIMITED).is_ok());
+}
+
+#[test]
+fn unique_geometry_over_limit() {
+    const QUAD: &str = r#"{"attributes": {"POSITION": 0, "NORMAL": 1, "TANGENT": 2, "TEXCOORD_0": 3, "COLOR_0": 4}, "indices": 5}"#;
+    let document = instanced_quad([0, 1, 0]).replace(
+        &format!(r#"{{"name": "quad", "primitives": [{QUAD}]}}"#),
+        &format!(r#"{{"primitives": [{QUAD}, {QUAD}]}}, {{"primitives": [{QUAD}]}}"#),
+    );
+    let fits = GltfLimits::DEFAULT.with_max_mesh_bytes(3 * QUAD_ESTIMATE);
+    let model = load("three mesh primitive estimates", &document, &fits).unwrap();
+    let meshes: Vec<_> = model.primitives.iter().map(|part| &part.mesh).collect();
+    assert_eq!(meshes.len(), 5);
+    assert!(!Arc::ptr_eq(meshes[0], meshes[1]));
+    assert!(!Arc::ptr_eq(meshes[0], meshes[2]));
+    assert!(Arc::ptr_eq(meshes[0], meshes[3]));
+    assert!(Arc::ptr_eq(meshes[1], meshes[4]));
+
+    let short = fits.with_max_mesh_bytes(3 * QUAD_ESTIMATE - 1);
+    assert_unsupported(
+        "one byte short across meshes and primitives",
+        load(
+            "one byte short across meshes and primitives",
+            &document,
+            &short,
+        ),
+        "GltfLimits::max_mesh_bytes",
+    );
+}
+
+#[test]
+fn instances_share_one_allocation() {
+    let document = instanced_quad([0, 0]);
+    let model = GltfLoader.load(document.as_bytes()).unwrap();
+    let [first, second] = model.primitives.as_slice() else {
+        panic!("expected two instances");
+    };
+    assert!(Arc::ptr_eq(&first.mesh, &second.mesh));
+    assert_ne!(first.transform, second.transform);
+    assert_eq!(
+        second.bounds().min - first.bounds().min,
+        engine_core::glam::Vec3::X
+    );
+}
+
+/// Counts requested allocation sizes on the test thread during one synchronous load.
+#[derive(Clone, Copy, Default)]
+struct Allocations {
+    live: usize,
+    peak: usize,
+}
+
+thread_local! {
+    static ALLOCATIONS: Cell<Option<Allocations>> = const { Cell::new(None) };
+}
+
+fn record_allocation(allocated: usize, freed: usize) {
+    let _ = ALLOCATIONS.try_with(|count| {
+        if let Some(mut allocations) = count.get() {
+            allocations.live = allocations
+                .live
+                .saturating_sub(freed)
+                .saturating_add(allocated);
+            allocations.peak = allocations.peak.max(allocations.live);
+            count.set(Some(allocations));
+        }
+    });
+}
+
+struct CountingAllocator;
+
+// SAFETY: forwards the caller's arguments to System unchanged. Const thread-local
+// bookkeeping requires no allocation.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: same allocation contract as System.
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            record_allocation(layout.size(), 0);
+        }
+        ptr
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: same allocation contract as System.
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            record_allocation(layout.size(), 0);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: each successful allocation above came from System.
+        unsafe { System.dealloc(ptr, layout) };
+        record_allocation(0, layout.size());
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: same reallocation contract as System.
+        let ptr = unsafe { System.realloc(ptr, layout, size) };
+        if !ptr.is_null() {
+            record_allocation(size, layout.size());
+        }
+        ptr
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+/// A GLB with roughly 10 MiB of decoded point geometry and no other resources.
+fn point_instances(node_count: usize) -> Vec<u8> {
+    const POINTS: usize = 220_000;
+    let nodes = vec![r#"{"mesh": 0}"#; node_count].join(",");
+    let bin_len = POINTS * 12;
+    let mut json = format!(
+        r#"{{
+    "asset": {{"version": "2.0"}},
+    "nodes": [{nodes}],
+    "meshes": [{{"primitives": [{{"mode": 0, "attributes": {{"POSITION": 0}}}}]}}],
+    "buffers": [{{"byteLength": {bin_len}}}],
+    "bufferViews": [{{"buffer": 0, "byteLength": {bin_len}}}],
+    "accessors": [{{"type": "VEC3", "componentType": 5126, "count": {POINTS},
+                    "bufferView": 0, "min": [0, 0, 0], "max": [0, 0, 0]}}]
+}}"#
+    )
+    .into_bytes();
+    json.resize(json.len().next_multiple_of(4), b' ');
+
+    let total_len = 12 + 8 + json.len() + 8 + bin_len;
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2_u32.to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"JSON");
+    glb.extend_from_slice(&json);
+    glb.extend_from_slice(&(bin_len as u32).to_le_bytes());
+    glb.extend_from_slice(b"BIN\0");
+    glb.resize(total_len, 0);
+    glb
+}
+
+fn measure_load(node_count: usize) -> (ModelData, Allocations) {
+    let glb = point_instances(node_count);
+    ALLOCATIONS.set(Some(Allocations::default()));
+    let model = GltfLoader.load(&glb);
+    let allocations = ALLOCATIONS.take().unwrap();
+    (model.unwrap(), allocations)
+}
+
+#[test]
+fn hundred_instances_allocate_less_than_two_mesh_loads() {
+    let (single, one) = measure_load(1);
+    let (instanced, hundred) = measure_load(100);
+    assert_eq!(instanced.primitives.len(), 100);
+    let mesh_bytes = single.primitives[0].mesh.vertex_data.len();
+    eprintln!(
+        "mesh: {mesh_bytes} B; one node: {} B peak, {} B retained; 100 nodes: {} B peak, {} B retained",
+        one.peak, one.live, hundred.peak, hundred.live
+    );
+
+    // A single load itself uses temporary buffers during conversion.
+    assert!(one.peak >= one.live && one.live >= mesh_bytes);
+    assert!(hundred.peak >= hundred.live && hundred.live >= mesh_bytes);
+    assert!(hundred.peak < 2 * one.peak);
+    assert!(hundred.live < 2 * mesh_bytes);
 }
 
 /// H6: a `POSITION` accessor without a buffer view and a huge count decodes to zeros plus its

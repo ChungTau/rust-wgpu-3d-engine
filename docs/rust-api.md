@@ -100,6 +100,22 @@ scene.update_mesh_vertices(mesh, 0, &one_vertex)?; // only the changed byte rang
 
 `replace_mesh` swaps a mesh wholesale; `mesh_info` returns metadata (`layout`, counts, `bounds`, triangle count) even after the CPU copy was released.
 
+### Migrating glTF mesh ownership
+
+`ModelPrimitive::mesh` now holds an `Arc<MeshData>`. The glTF loader decodes each referenced mesh primitive once per load. Each node keeps its own primitive instance and transform while sharing the decoded geometry. `GltfLimits::max_mesh_bytes` counts each distinct mesh primitive once and `GltfLimits::max_primitives` counts every drawable primitive instance.
+
+Import `std::sync::Arc` for the ownership operations below.
+
+| Before | After |
+|---|---|
+| `let mesh: MeshData = primitive.mesh;` | `let mesh = Arc::unwrap_or_clone(primitive.mesh);` It moves out a uniquely owned mesh or clones a shared one. |
+| `scene.add_mesh(primitive.mesh)` | `scene.add_shared_mesh(primitive.mesh)` |
+| `primitive.mesh.vertex_data.push(byte)` | `Arc::make_mut(&mut primitive.mesh).vertex_data.push(byte)` |
+| `ModelPrimitive { mesh, .. }` with a `MeshData` | `ModelPrimitive { mesh: mesh.into(), .. }` or `ModelPrimitive::new(mesh)` for default fields. The constructor also accepts an `Arc<MeshData>`. |
+| `primitive.mesh.bounds()` or `let mesh: &MeshData = &primitive.mesh;` | Use the same expression. Deref coercion provides the `&MeshData`. |
+
+`Scene::add_shared_mesh` validates the mesh as `Scene::add_mesh` does and retains the supplied `Arc`. Each call creates a new `MeshHandle`. Reuse one handle on all nodes that draw the same geometry so they share the GPU mesh. The model-loading example shows how to cache handles by `Arc` identity. See [Enabling glTF loading](getting-started.md#enabling-gltf-loading).
+
 ## Materials
 
 A `Material` is a shader, `RenderState`, a parameter block, up to four texture slots, up to four storage buffers (or a raw bind group). Constructors:

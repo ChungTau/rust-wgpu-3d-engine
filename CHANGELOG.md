@@ -23,6 +23,7 @@ The B1, B3, B4 and B5 performance work used an Apple M5 Pro and iPhone 18 Pro, w
 
 ### Added
 
+- `Scene::add_shared_mesh`.
 - The Apple host starts Metal's shader compiler on a utility thread at the first successful configuration. Set `W3D_PREWARM=0` to disable prewarm.
 - The Rust, C, and Swift host status APIs report elapsed time from the first successful configuration to the first epoch-opening tick, successful rendering device open, and host-reported frame present. See [Apple host startup](docs/performance.md#apple-host-startup).
 - `SceneClient::check_update_buffer`, `check_update_mesh_vertices`, `check_set_node_instances`, and `check_set_node_immediates`.
@@ -99,6 +100,8 @@ The B1, B3, B4 and B5 performance work used an Apple M5 Pro and iPhone 18 Pro, w
 
 ### Changed
 
+- **Breaking (Rust).** `ModelPrimitive::mesh` is an `Arc<MeshData>`. The glTF loader converts each mesh primitive once and shares it between the nodes that use it. Take the data out with `Arc::unwrap_or_clone`, or pass it on with `Scene::add_shared_mesh`.
+- `GltfLimits::max_mesh_bytes` counts shared geometry once.
 - The Apple host opens on the first eligible tick of the process. Later activations wait the configured settle interval, which defaults to 50 ms.
 - `Ray::intersect_sphere` and `Ray::intersect_triangle` normally use single precision with fused multiply-add where supported. Sphere intersections fall back to double precision when intermediate values risk overflow or underflow, or when a distant sphere's radius is comparable to the rounding error in the closest approach. Results can differ by rounding across CPU targets. A NaN direction, origin, sphere centre or radius is a sphere miss. See [the ray benchmarks](docs/performance.md#ray-intersections).
 - `safe_normalize` and `light_sample` in the built-in shaders and the prelude avoid division by zero when `select` evaluates both arms. All 1 942 GPU readback images in the comparison were byte-identical.
@@ -108,7 +111,7 @@ The B1, B3, B4 and B5 performance work used an Apple M5 Pro and iPhone 18 Pro, w
 - `W3DEngineConfig` uses one former reserved byte for `upload_budget_16mib` and retains `reserved[1]`. The C struct remains 8 bytes with 4-byte alignment and zero initialization keeps the upload budget off. Rust literals need the new field and the shorter array. Rust literals for `engine_ios::SceneStats` need the four upload telemetry fields.
 - Production review remediation (findings of the review of `876bb70`):
   - Breaking (Rust): `MeshError` has the new variant `StripRestartIndex` (see Fixed); breaking for code that matches `MeshError` exhaustively. C and Swift report it with the existing `W3D_STATUS_INVALID_DATA` (`.invalidData`) (H5).
-  - Breaking (behaviour, Rust): `GltfLoader::load` (`ModelLoader::load`) refuses a model over 512 MiB of decoded geometry or 65 536 primitives (`GltfLimits::DEFAULT`); pass other limits, or `GltfLimits::UNLIMITED`, to `GltfLoader::load_with_limits` (H6).
+  - Breaking (behaviour, Rust): `GltfLoader::load` (`ModelLoader::load`) refuses a model over 512 MiB of decoded geometry across distinct mesh primitives or 65 536 primitive instances (`GltfLimits::DEFAULT`); pass other limits, or `GltfLimits::UNLIMITED`, to `GltfLoader::load_with_limits` (H6).
   - `GltfLoader` checks accessors, the node hierarchy and `GltfLimits` before it decodes any image or geometry, so a refused file decodes nothing (H1, M2, H6).
   - C ABI (behaviour): a payload copy that cannot be allocated returns `W3D_STATUS_REFUSED` instead of aborting (H2).
   - Header: every description structure must be fully initialized, including ignored and reserved fields (documentation of an existing requirement; zero-initialize, then set fields) (C1). The threading sentence says that no function waits for GPU work, a drawable or a frame, and that `w3d_engine_poll_error` may wait briefly for a lock the render thread holds while it hands over messages (M5).
