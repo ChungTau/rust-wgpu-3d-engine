@@ -168,15 +168,18 @@ Without a GPU adapter, `Engine::new_headless` returns `RenderError::Gpu(GpuError
 
 ## Enabling glTF loading
 
-`engine-core` has an optional `gltf` feature that provides `GltfLoader`, a `ModelLoader` for binary `.glb` files and `.gltf` files with embedded (`data:`) buffers and images. It imports static geometry only: positions, normals, texture coordinates 0, vertex colours, indices, node transforms of the default scene, base colour factor and texture, `doubleSided` and the alpha mode. Skins, animations, morph targets, cameras, lights and every other material property are ignored. External file references are rejected, because the loader works on a byte slice and never touches the file system.
+`engine-core` has an optional `gltf` feature that provides `GltfLoader`, a `ModelLoader` for binary `.glb` files and `.gltf` files with embedded (`data:`) buffers and images. It imports static geometry with positions, normals, tangents, texture coordinates 0, vertex colours and indices. It flattens node transforms from the default scene or, if none is selected, the first scene. Materials include base colour and metallic-roughness factors and textures, normal and occlusion textures with their scale and strength, the emissive factor, `doubleSided` and alpha mode. The loader ignores skins, animations, morph targets, cameras and lights. It reads from a byte slice and rejects external resource references.
 
 ```toml
 engine-core = { git = "https://github.com/ChungTau/rust-wgpu-3d-engine", features = ["gltf"] }
 ```
 
-Loading a model into a scene (this mirrors the `mesh-viewer` example):
+The loader shares decoded geometry across all nodes that reference the same glTF mesh primitive. Register each shared mesh once and reuse its `MeshHandle` on every corresponding scene node to share the GPU mesh. This example follows the same approach as `mesh-viewer`.
 
 ```rust
+use std::collections::{hash_map::Entry, HashMap};
+use std::sync::Arc;
+
 use engine_core::{GltfLoader, ModelLoader};
 use engine_render::prelude::*;
 
@@ -186,15 +189,27 @@ fn load(scene: &mut Scene, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error
     for image in model.images {
         textures.push(scene.add_texture(image, TextureOptions::default())?);
     }
+    let mut meshes = HashMap::new();
     for primitive in model.primitives {
+        let mesh = match meshes.entry(Arc::as_ptr(&primitive.mesh)) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => *entry.insert(scene.add_shared_mesh(primitive.mesh)?),
+        };
         let desc = primitive
             .material
             .and_then(|i| model.materials.get(i))
             .cloned()
             .unwrap_or_default();
-        let texture = desc.base_color_texture.and_then(|i| textures.get(i).copied());
-        let material = scene.add_material(Material::from_desc(&desc, texture))?;
-        let mesh = scene.add_mesh(primitive.mesh)?;
+        let texture = |index: Option<usize>| index.and_then(|i| textures.get(i).copied());
+        let material = scene.add_material(Material::from_desc_with_textures(
+            &desc,
+            [
+                texture(desc.base_color_texture),
+                texture(desc.metallic_roughness_texture),
+                texture(desc.normal_texture),
+                texture(desc.occlusion_texture),
+            ],
+        ))?;
         scene.add_node(Node::new(mesh, material).with_transform(primitive.transform));
     }
     Ok(())
