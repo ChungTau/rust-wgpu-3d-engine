@@ -51,12 +51,14 @@ final class DemoModel: ObservableObject {
             try EngineHost.configure(HostConfiguration(renderMode: .continuous,
                                                        immediateSize: DemoScene.immediateSize))
             let engine = try Engine(configuration: EngineConfiguration(
-                sampleCount: 4, releaseCPUCopies: options.releaseCPUCopies))
+                sampleCount: 4, releaseCPUCopies: options.releaseCPUCopies,
+                uploadBudget: options.uploadBudgetMiB * 1_024 * 1_024))
             created = engine
             scene = try DemoScene(engine: engine)
             if options.stressTextures > 0 || options.stressReupload {
                 stress = try StressUploads(engine: engine, textures: options.stressTextures,
-                                           reupload: options.stressReupload)
+                                           reupload: options.stressReupload,
+                                           mipmaps: options.stressMipmaps)
             }
             let overlay = NativeOverlay()
             try engine.setNativeHooks(overlay)
@@ -71,6 +73,7 @@ final class DemoModel: ObservableObject {
                 "logDiagnostics": options.logDiagnostics, "selfTest": options.selfTest,
                 "bench": options.bench, "releaseCPUCopies": options.releaseCPUCopies,
                 "stressTextures": options.stressTextures, "stressReupload": options.stressReupload,
+                "stressMipmaps": options.stressMipmaps, "uploadBudgetMiB": options.uploadBudgetMiB,
             ],
             "setupError": setupError ?? NSNull(),
             "programmableBlending": DemoScene.programmableBlending,

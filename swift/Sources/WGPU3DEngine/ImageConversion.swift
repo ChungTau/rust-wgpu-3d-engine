@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import Foundation
 
@@ -29,20 +30,37 @@ func rgba8Pixels(of image: CGImage) -> Data? {
         context.setBlendMode(.copy)
         // The first row of a bitmap context's memory is the top of what is drawn.
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        let bytes = buffer.bindMemory(to: UInt8.self)
-        var index = 0
-        while index < bytes.count {
-            let alpha = bytes[index + 3]
-            if alpha != 0 && alpha != 255 {
-                for channel in 0..<3 {
-                    let value = (UInt32(bytes[index + channel]) * 255 + UInt32(alpha) / 2)
-                        / UInt32(alpha)
-                    bytes[index + channel] = UInt8(min(value, 255))
-                }
-            }
-            index += 4
+        // vImage clears colour at alpha 0. Preserve the bytes the scalar conversion left alone.
+        let kept = sourceMayCarryColourUnderZeroAlpha(image) ? colourUnderZeroAlpha(buffer) : []
+        var imageBuffer = vImage_Buffer(data: buffer.baseAddress, height: vImagePixelCount(height),
+                                        width: vImagePixelCount(width), rowBytes: rowBytes)
+        guard vImageUnpremultiplyData_RGBA8888(&imageBuffer, &imageBuffer, vImage_Flags(kvImageNoFlags))
+                == kvImageNoError else { return false }
+        for (offset, word) in kept {
+            buffer.storeBytes(of: word, toByteOffset: offset, as: UInt32.self)
         }
         return true
     }
     return drawn ? pixels : nil
+}
+
+private func sourceMayCarryColourUnderZeroAlpha(_ image: CGImage) -> Bool {
+    switch image.alphaInfo {
+    case .none, .noneSkipFirst, .noneSkipLast, .first, .last: return false
+    default: return true
+    }
+}
+
+private func colourUnderZeroAlpha(_ buffer: UnsafeMutableRawBufferPointer) -> [(Int, UInt32)] {
+    var kept: [(Int, UInt32)] = []
+    var offset = 0
+    while offset < buffer.count {
+        let word = buffer.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+        // The drawn bytes are RGBA, so interpreting the word as little-endian puts alpha last.
+        if word != 0 && UInt32(littleEndian: word) & 0xff00_0000 == 0 {
+            kept.append((offset, word))
+        }
+        offset += MemoryLayout<UInt32>.size
+    }
+    return kept
 }

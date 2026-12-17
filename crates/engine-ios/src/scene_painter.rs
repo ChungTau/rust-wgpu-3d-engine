@@ -49,11 +49,12 @@ pub const MAX_DEFERRED_BYTES: u64 = 256 << 20;
 /// * [`service`](Painter::service), on every pass of the render thread whether or not the
 ///   painter's view is attached, and [`wants_frame`](Painter::wants_frame) and
 ///   [`encode`](Painter::encode) apply waiting commands, a bounded number per call, in the
-///   order they were sent;
-/// * `wants_frame` asks for a frame only if the commands changed what the last admitted frame
-///   drew (the scene's revision, the render settings or the frame hooks), or one was requested
-///   ([`SceneClient::request_frame`]): commands that leave everything as it was draw nothing,
-///   and count as drawn ([`SceneClient::is_idle`]);
+///   order they were sent. With an [upload budget](Self::set_upload_budget), the painter
+///   stops advancing the scene when that frame's payload allowance is used;
+/// * `wants_frame` asks for a frame when commands changed the scene, render settings or hooks,
+///   or one was requested ([`SceneClient::request_frame`]). With an upload budget it also
+///   asks to drain deferred writes or resume a budget-limited prefix. Idempotent commands
+///   can count as drawn without a frame ([`SceneClient::is_idle`]);
 /// * `encode` builds the frame with [`Renderer::encode`], which records commands and stages
 ///   every write without touching a queue;
 /// * [`upload`](Painter::upload), inside the frame's admitted section, performs the staged
@@ -109,6 +110,12 @@ pub struct ScenePainter {
     deferred_limit: u64,
     /// Kept over the limit was reported since the last admitted frame.
     reported_over_limit: bool,
+    /// Queued payload bytes to apply per frame, counting any deferred writes too.
+    upload_budget: Option<u64>,
+    applied_since_upload: u64,
+    /// An upload freed the allowance while commands still waited. Tell the host once on the
+    /// next service pass, including when continuous mode is waiting for a tick.
+    resume_after_upload: bool,
 }
 
 impl ScenePainter {
@@ -130,6 +137,9 @@ impl ScenePainter {
             hooks: None,
             deferred_limit: MAX_DEFERRED_BYTES,
             reported_over_limit: false,
+            upload_budget: None,
+            applied_since_upload: 0,
+            resume_after_upload: false,
         };
         (painter, client)
     }
@@ -147,6 +157,13 @@ impl ScenePainter {
     /// Bytes of dropped frames kept for later at most, [`MAX_DEFERRED_BYTES`] unless set.
     pub fn set_deferred_limit(&mut self, bytes: u64) {
         self.deferred_limit = bytes;
+    }
+
+    /// Sets a target for queued payload bytes per frame. `None` (the default) disables it.
+    /// A frame includes the command that reaches the target. A target of zero applies one
+    /// command carrying payload per frame. Deferred writes reduce the allowance.
+    pub fn set_upload_budget(&mut self, bytes: Option<u64>) {
+        self.upload_budget = bytes.map(|bytes| bytes.max(1));
     }
 
     /// Writes kept from dropped frames, waiting for the next admitted one.
@@ -203,7 +220,22 @@ impl ScenePainter {
     /// Applies waiting commands, and takes the frame hooks, render settings and frame requests
     /// they set. Returns how many it applied.
     fn apply(&mut self) -> usize {
-        let applied = self.inbox.apply(COMMANDS_PER_CALL);
+        let mut applied = 0;
+        loop {
+            let bytes = self.upload_allowance();
+            let limit = if bytes == Some(0) {
+                0
+            } else {
+                COMMANDS_PER_CALL - applied
+            };
+            let (count, payload_bytes) = self.inbox.apply_until_upload_budget_change(limit, bytes);
+            applied += count;
+            self.applied_since_upload = self.applied_since_upload.saturating_add(payload_bytes);
+            let Some(budget) = self.inbox.take_upload_budget() else {
+                break;
+            };
+            self.set_upload_budget(budget);
+        }
         if let Some(settings) = self.inbox.take_render_settings() {
             if settings != self.settings {
                 self.redraw = true;
@@ -226,6 +258,57 @@ impl ScenePainter {
             self.redraw = true;
         }
         applied
+    }
+
+    fn upload_allowance(&self) -> Option<u64> {
+        self.upload_budget.map(|budget| {
+            budget
+                .saturating_sub(self.applied_since_upload)
+                .saturating_sub(self.deferred.pending_bytes())
+        })
+    }
+
+    fn publish_deferred(&self) {
+        let bytes = self.deferred.pending_bytes();
+        let shared = self.inbox.shared();
+        shared.deferred_bytes.store(bytes, Ordering::Relaxed);
+        shared
+            .deferred_bytes_peak
+            .fetch_max(bytes, Ordering::Relaxed);
+    }
+
+    fn upload_with(
+        &mut self,
+        mut flush: impl FnMut(&mut UploadQueue) -> engine_render::UploadStats,
+    ) {
+        let budget_reached = self.upload_allowance() == Some(0);
+        // Older writes first: a newer write to the same bytes wins.
+        let deferred = flush(&mut self.deferred);
+        let staged = flush(&mut self.uploads);
+        let bytes = deferred.bytes + staged.bytes;
+        let shared = self.inbox.shared();
+        shared.upload_bytes.fetch_add(bytes, Ordering::Relaxed);
+        shared
+            .upload_bytes_last_frame
+            .store(bytes, Ordering::Relaxed);
+        shared
+            .upload_bytes_peak_frame
+            .fetch_max(bytes, Ordering::Relaxed);
+        shared
+            .deferred_bytes_total
+            .fetch_add(deferred.bytes, Ordering::Relaxed);
+        self.publish_deferred();
+        self.applied_since_upload = 0;
+        self.admitted();
+
+        if budget_reached
+            && self.inbox.received() < self.inbox.shared().requested.load(Ordering::Acquire)
+        {
+            self.resume_after_upload = true;
+            // The host parks this thread between passes. The token covers on-demand mode
+            // even when all client calls had already returned before this frame.
+            std::thread::current().unpark();
+        }
     }
 
     /// The frame last encoded is admitted: what it covers is drawn.
@@ -283,13 +366,14 @@ impl Painter for ScenePainter {
         // Writes to the lost device's resources: nothing may perform them on another device.
         self.uploads.discard();
         self.deferred.discard();
+        self.publish_deferred();
         self.encoded = None;
         self.redraw = true;
     }
 
     fn wants_frame(&mut self) -> bool {
         self.apply();
-        if self.redraw {
+        if self.redraw || (self.upload_budget.is_some() && !self.deferred.is_empty()) {
             return true;
         }
         let shared = self.inbox.shared();
@@ -303,6 +387,11 @@ impl Painter for ScenePainter {
         }
         let received = self.inbox.received();
         if received < requested {
+            if self.upload_allowance() == Some(0) {
+                // The prefix can be idempotent, for example an unchanged list of instances.
+                // An admitted frame gives the commands behind it a fresh allowance.
+                return true;
+            }
             // Commands not applied yet (still on their way, or more than one call applies):
             // nothing to draw until they change the scene. A later pass applies them, woken by
             // the sender's wake or soon after a backlog (`service`).
@@ -312,6 +401,8 @@ impl Painter for ScenePainter {
         // (an equal value set again, for example): satisfied without a frame.
         self.satisfied = received;
         shared.satisfied.store(received, Ordering::Release);
+        // No writes are owed for this prefix, so the next change has a fresh allowance.
+        self.applied_since_upload = 0;
         false
     }
 
@@ -392,17 +483,7 @@ impl Painter for ScenePainter {
     }
 
     fn upload(&mut self, sink: &UploadSink<'_>) {
-        // Older writes first: a newer write to the same bytes wins.
-        let deferred = sink.flush(&mut self.deferred);
-        let staged = sink.flush(&mut self.uploads);
-        let shared = self.inbox.shared();
-        shared
-            .upload_bytes
-            .fetch_add(deferred.bytes + staged.bytes, Ordering::Relaxed);
-        shared
-            .deferred_bytes
-            .fetch_add(deferred.bytes, Ordering::Relaxed);
-        self.admitted();
+        self.upload_with(|uploads| sink.flush(uploads));
     }
 
     fn frame_dropped(&mut self) {
@@ -414,6 +495,8 @@ impl Painter for ScenePainter {
             hooks.frame_dropped();
         }
         self.uploads.defer_into(&mut self.deferred);
+        // The staged writes now count as deferred; charge those bytes once on the next pass.
+        self.applied_since_upload = 0;
         self.inbox
             .shared()
             .frames_dropped
@@ -444,6 +527,7 @@ impl Painter for ScenePainter {
                 ));
             }
         }
+        self.publish_deferred();
     }
 
     fn trim(&mut self) {
@@ -459,7 +543,9 @@ impl Painter for ScenePainter {
     }
 
     fn service(&mut self) -> bool {
-        self.apply() >= COMMANDS_PER_CALL
+        let applied = self.apply();
+        std::mem::take(&mut self.resume_after_upload)
+            || (applied >= COMMANDS_PER_CALL && self.upload_allowance() != Some(0))
     }
 
     fn device_error(&mut self, message: &str) {
@@ -766,6 +852,179 @@ mod tests {
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .expect("a device"),
         )
+    }
+
+    #[test]
+    fn service_stops_at_the_budget_without_an_admitted_frame() {
+        let (mut painter, mut client) = painter();
+        let before = client.create_buffer(vec![0; 16]).unwrap();
+        client.set_upload_budget(Some(32));
+        let crossing = client.create_buffer(vec![0; 20]).unwrap();
+        let after = client.create_buffer(vec![0; 4]).unwrap();
+        // The setting itself takes effect in order, including bytes already applied.
+        assert!(!painter.service());
+        assert!(painter.inbox().buffer_handle(before).is_some());
+        assert!(painter.inbox().buffer_handle(crossing).is_some());
+        assert!(painter.inbox().buffer_handle(after).is_none());
+        assert_eq!(client.stats().queued_commands, 1);
+        assert!(
+            !painter.service(),
+            "another pass still cannot advance the scene"
+        );
+        assert_eq!(client.stats().queued_commands, 1);
+    }
+
+    #[test]
+    fn on_demand_uploads_budgeted_prefixes_without_further_client_calls() {
+        use engine_core::ImageData;
+        use engine_render::TextureOptions;
+
+        let Some((device, queue)) = metal() else {
+            return;
+        };
+        let (mut painter, mut client) = painter();
+        const MIB: u64 = 1 << 20;
+        const BUDGET: u64 = 2 * MIB;
+        painter.set_upload_budget(Some(BUDGET));
+        let textures: Vec<_> = (0..5)
+            .map(|_| {
+                client
+                    .create_texture(
+                        ImageData::solid(Color::WHITE, 512, 512).unwrap(),
+                        TextureOptions::NEAREST,
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let cube = primitives::cube(1.0);
+        let geometry_bytes =
+            cube.vertex_data.len() as u64 + cube.indices.as_ref().unwrap().as_bytes().len() as u64;
+        let mesh = client.create_mesh(cube, MeshUsage::Static).unwrap();
+        let mut material = MaterialSpec::unlit(Color::RED);
+        material.textures[0] = Some(textures[4]);
+        let material = client.create_material(material).unwrap();
+        let node = client.create_node(mesh, material, Mat4::IDENTITY).unwrap();
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("budget test drawable"),
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let generation = engine_render::ext::next_generation();
+
+        // Drive the painter in on-demand order. Only the first pass has a client wake.
+        let mut peak = 0;
+        for (frame, texture_writes) in [2, 2, 1].into_iter().enumerate() {
+            assert_eq!(
+                painter.service(),
+                frame > 0,
+                "a follow-up requested by the prior upload"
+            );
+            assert!(painter.wants_frame());
+            let mut commands = Vec::new();
+            let mut target = PaintFrame::new(
+                &device,
+                generation,
+                &view,
+                format,
+                (8, 8),
+                1.0,
+                Nanos(frame as u64 + 1),
+                &mut commands,
+            );
+            painter.encode(&mut target).unwrap();
+
+            let last = frame == 2;
+            assert_eq!(painter.inbox().mesh_handle(mesh).is_some(), last);
+            assert_eq!(painter.inbox().node_handle(node).is_some(), last);
+            let encoded = client.stats();
+            assert_eq!(encoded.nodes_drawn, u32::from(last));
+            assert_eq!(encoded.gpu_textures, [2, 4, 5][frame]);
+            let mut writes = 0;
+            painter.upload_with(|uploads| {
+                let stats = uploads.flush(&queue);
+                if last && stats.texture_writes != 0 {
+                    assert!(
+                        stats.bytes >= MIB + geometry_bytes,
+                        "mesh and texture are written in the node's frame"
+                    );
+                }
+                writes += stats.texture_writes;
+                stats
+            });
+            // The first frame also stages the renderer's fallback texture.
+            assert!(writes >= texture_writes);
+            // The section writes all staged data before submitting the draw.
+            queue.submit(commands);
+
+            let stats = client.stats();
+            assert!(stats.upload_bytes_last_frame >= texture_writes as u64 * MIB);
+            assert!(stats.upload_bytes_last_frame <= BUDGET + MIB);
+            peak = peak.max(stats.upload_bytes_last_frame);
+            assert_eq!(stats.upload_bytes_peak_frame, peak);
+            assert_eq!(client.is_idle(), last);
+        }
+        assert!(!painter.service(), "no further pass requested");
+        assert!(!painter.wants_frame(), "the scene is idle");
+        assert_eq!(client.stats().frames_encoded, 3);
+        assert_eq!(client.stats().queued_commands, 0);
+    }
+
+    #[test]
+    fn deferred_writes_reduce_the_next_allowance_and_are_reported() {
+        let Some((device, queue)) = metal() else {
+            return;
+        };
+        let (mut painter, mut client) = painter();
+        painter.set_upload_budget(Some(16));
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dropped upload"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        painter.uploads.stage_buffer(&buffer, 0, &[0; 8]).unwrap();
+        painter.applied_since_upload = 8; // The payload that was staged above.
+        painter.frame_dropped();
+        assert_eq!(
+            painter.upload_allowance(),
+            Some(8),
+            "deferred bytes counted once"
+        );
+        assert_eq!(client.stats().deferred_bytes, 8);
+        assert_eq!(client.stats().deferred_bytes_peak, 8);
+        assert_eq!(client.stats().deferred_bytes_total, 0);
+        assert_eq!(client.stats().upload_bytes_last_frame, 0);
+
+        let first = client.create_buffer(vec![0; 8]).unwrap();
+        let next = client.create_buffer(vec![0; 8]).unwrap();
+        assert!(!painter.service());
+        assert!(painter.inbox().buffer_handle(first).is_some());
+        assert!(painter.inbox().buffer_handle(next).is_none());
+        painter.uploads.stage_buffer(&buffer, 8, &[0; 8]).unwrap();
+        painter.upload_with(|uploads| uploads.flush(&queue));
+        queue.submit([]);
+        let stats = client.stats();
+        assert_eq!(stats.upload_bytes_last_frame, 16);
+        assert_eq!(stats.upload_bytes_peak_frame, 16);
+        assert_eq!(stats.upload_bytes_total, 16);
+        assert_eq!(stats.deferred_bytes, 0);
+        assert_eq!(stats.deferred_bytes_peak, 8);
+        assert_eq!(stats.deferred_bytes_total, 8);
+
+        assert!(painter.service());
+        assert!(painter.inbox().buffer_handle(next).is_some());
     }
 
     fn some_report() -> engine_render::EffectiveFeatures {

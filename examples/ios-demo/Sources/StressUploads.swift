@@ -10,17 +10,23 @@ import WGPU3DEngine
 ///   frames with more than 256 MiB of deferred writes, which must all draw on return.
 /// - With `--stress-reupload`, one more such texture is replaced every second, so that a
 ///   close (resign, background) often lands while a large upload is in its frame section.
+/// - To compare peak uploads with and without a budget, run multiple launch textures with
+///   and without `--upload-budget-mib 16`. Each texture exceeds that budget and can go
+///   through in one frame. Use `--stress-no-mipmaps` to measure base-level uploads.
+///   Read `renderStats.uploadPeakKiB` in the periodic diagnostics.
 @MainActor
 final class StressUploads {
     static let side = 4096
     private let engine: Engine
+    private let textureOptions: TextureOptions
     private let quad: Mesh
     private var reupload: (texture: Texture, material: Material, node: Node)?
     private var timer: Timer?
     private(set) var replaced = 0
 
-    init(engine: Engine, textures: Int, reupload: Bool) throws {
+    init(engine: Engine, textures: Int, reupload: Bool, mipmaps: Bool) throws {
         self.engine = engine
+        textureOptions = TextureOptions(mipmaps: mipmaps)
         quad = try engine.makeMesh(.quad(width: 0.3, height: 0.3))
         for i in 0..<textures {
             let x = Float(i % 8) * 0.35 - 1.2
@@ -44,7 +50,8 @@ final class StressUploads {
         -> (texture: Texture, material: Material, node: Node)
     {
         let texture = try engine.makeTexture(rgba8: Self.pixels(seed: seed),
-                                             width: Self.side, height: Self.side)
+                                             width: Self.side, height: Self.side,
+                                             options: textureOptions)
         let material = try engine.makeMaterial(.unlit(color: .one, texture: texture))
         var transform = matrix_identity_float4x4
         transform.columns.3 = SIMD4(position, 1)

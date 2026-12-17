@@ -839,6 +839,141 @@ fn admits_answers_as_the_payload_calls_would() {
 }
 
 #[test]
+fn update_admission_checks_match_the_payload_calls() {
+    let (mut inbox, mut client) = pair();
+    let cube = primitives::cube(1.0);
+    let stride = cube.layout.stride as usize;
+    let mesh_end = cube.vertex_count;
+    let mesh = client
+        .create_mesh(cube.clone(), MeshUsage::Dynamic)
+        .unwrap();
+    let fixed = client.create_mesh(cube, MeshUsage::Static).unwrap();
+    let buffer = client.create_buffer(vec![0; 16]).unwrap();
+    let material = client
+        .create_material(MaterialSpec::lit(Color::RED))
+        .unwrap();
+    let node = client.create_node(mesh, material, Mat4::IDENTITY).unwrap();
+    inbox.apply(usize::MAX);
+
+    client.set_queue_limit(1024);
+    client.create_buffer(vec![0; 2048]).unwrap();
+    let full = client.stats();
+    let busy = Err(ClientError::Busy {
+        queued: full.queued_bytes,
+        limit: 1024,
+    });
+
+    let unknown_buffer = BufferId::from_raw(0);
+    let unknown_mesh = MeshId::from_raw(0);
+    let unknown_node = NodeId::from_raw(0);
+    assert_eq!(
+        client.check_update_buffer(unknown_buffer, 0, 4),
+        Err(ClientError::InvalidHandle("buffer"))
+    );
+    assert_eq!(
+        client.check_update_mesh_vertices(unknown_mesh, 0, stride),
+        Err(ClientError::InvalidHandle("mesh"))
+    );
+    assert_eq!(
+        client.check_set_node_instances(unknown_node, 1),
+        Err(ClientError::InvalidHandle("node"))
+    );
+    assert_eq!(
+        client.check_set_node_immediates(unknown_node, 4),
+        Err(ClientError::InvalidHandle("node"))
+    );
+
+    for (id, offset, len) in [
+        (unknown_buffer, 0, 4),
+        (buffer, 16, 4),
+        (buffer, u64::MAX - 3, 4),
+        (buffer, 0, 3),
+        (buffer, 16, 0),
+        (buffer, 0, 4),
+    ] {
+        assert_eq!(
+            client.check_update_buffer(id, offset, len),
+            client.update_buffer(id, offset, vec![0; len])
+        );
+    }
+    for (id, first, len) in [
+        (unknown_mesh, 0, stride),
+        (fixed, 0, stride),
+        (mesh, mesh_end, stride),
+        (mesh, 0, stride - 4),
+        (mesh, mesh_end, 0),
+        (mesh, 0, stride),
+    ] {
+        assert_eq!(
+            client.check_update_mesh_vertices(id, first, len),
+            client.update_mesh_vertices(id, first, vec![0; len])
+        );
+    }
+    for id in [unknown_node, node] {
+        assert_eq!(
+            client.check_set_node_instances(id, 1),
+            client.set_node_instances(id, Some(instances(1)))
+        );
+        let data = ImmediateData::new(vec![0; 4]).unwrap();
+        assert_eq!(
+            client.check_set_node_immediates(id, data.len()),
+            client.set_node_immediates(id, Some(data))
+        );
+    }
+    assert_eq!(client.check_update_buffer(buffer, 0, 4), busy);
+    assert_eq!(client.check_update_mesh_vertices(mesh, 0, stride), busy);
+    assert_eq!(client.check_set_node_instances(node, 1), busy);
+    assert_eq!(client.check_set_node_immediates(node, 4), busy);
+    assert!(matches!(
+        client.check_set_node_immediates(node, 3),
+        Err(ClientError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        client.check_set_node_instances(node, usize::MAX),
+        Err(ClientError::InvalidArgument(_))
+    ));
+    assert_eq!(client.stats(), full);
+
+    assert_eq!(client.check_update_buffer(buffer, 16, 0), Ok(()));
+    assert_eq!(client.check_update_mesh_vertices(mesh, mesh_end, 0), Ok(()));
+    assert_eq!(client.check_set_node_instances(node, 0), Ok(()));
+    assert_eq!(client.check_set_node_immediates(node, 0), Ok(()));
+    client.set_node_instances(node, None).unwrap();
+    client.set_node_immediates(node, None).unwrap();
+}
+
+#[test]
+fn inbox_applies_the_crossing_command_and_keeps_the_rest_in_order() {
+    let (mut inbox, mut client) = pair();
+    let a = client.create_buffer(vec![0; 8]).unwrap();
+    let b = client.create_buffer(vec![0; 8]).unwrap();
+    client.destroy_buffer(a).unwrap();
+
+    assert_eq!(inbox.apply_within(0, 1), 0);
+    assert_eq!(inbox.apply_within(10, 12), 2);
+    assert!(inbox.buffer_handle(a).is_some());
+    assert!(inbox.buffer_handle(b).is_some());
+    assert_eq!(client.stats().queued_commands, 1);
+    assert_eq!(inbox.apply_within(10, 12), 1);
+    assert!(inbox.buffer_handle(a).is_none());
+    assert_eq!(client.poll_error(), None);
+}
+
+#[test]
+fn inbox_applies_one_oversized_command() {
+    let (mut inbox, mut client) = pair();
+    let a = client.create_buffer(vec![0; 32]).unwrap();
+    let b = client.create_buffer(vec![0; 4]).unwrap();
+
+    assert_eq!(inbox.apply_within(10, 8), 1);
+    assert!(inbox.buffer_handle(a).is_some());
+    assert!(inbox.buffer_handle(b).is_none());
+    assert_eq!(client.stats().queued_commands, 1);
+    assert_eq!(inbox.apply_within(10, 8), 1);
+    assert!(inbox.buffer_handle(b).is_some());
+}
+
+#[test]
 fn destroys_are_accepted_when_the_queue_is_full() {
     let (mut inbox, mut client) = pair();
     let mesh = client

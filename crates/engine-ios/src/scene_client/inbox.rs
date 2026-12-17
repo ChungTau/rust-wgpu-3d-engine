@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 use engine_render::{
@@ -47,21 +47,56 @@ pub struct SceneInbox {
     pub(super) hooks: Option<Option<SceneHooks>>,
     /// Render settings applied but not yet taken by the painter.
     pub(super) settings: Option<RenderSettings>,
+    /// An upload budget change applied but not yet taken by the painter.
+    pub(super) upload_budget: Option<Option<u64>>,
 }
 
 impl SceneInbox {
     /// Applies at most `limit` waiting commands, in order, and returns how many it applied.
     /// Never blocks.
     pub fn apply(&mut self, limit: usize) -> usize {
+        self.apply_commands(limit, None, false).0
+    }
+
+    /// Applies commands in order up to `limit`, stopping after the command that takes the
+    /// total payload bytes to `bytes` or more. A waiting command is always applied if
+    /// `limit` is positive, even if that command alone exceeds the byte bound.
+    pub fn apply_within(&mut self, limit: usize, bytes: u64) -> usize {
+        self.apply_commands(limit, Some(bytes), false).0
+    }
+
+    /// Lets the painter account for payload bytes and adjust its allowance at an ordered
+    /// budget change before applying the next command.
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    pub(crate) fn apply_until_upload_budget_change(
+        &mut self,
+        limit: usize,
+        bytes: Option<u64>,
+    ) -> (usize, u64) {
+        self.apply_commands(limit, bytes, true)
+    }
+
+    fn apply_commands(
+        &mut self,
+        limit: usize,
+        bytes: Option<u64>,
+        stop_at_budget_change: bool,
+    ) -> (usize, u64) {
         let mut applied = 0;
+        let mut payload_bytes = 0u64;
         while applied < limit {
-            match self.receiver.try_recv() {
-                Ok(queued) => {
-                    self.received += 1;
-                    applied += 1;
-                    self.apply_one(queued.open());
-                }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            let Ok(queued) = self.receiver.try_recv() else {
+                break;
+            };
+            self.received += 1;
+            applied += 1;
+            payload_bytes = payload_bytes.saturating_add(queued.payload_bytes());
+            let command = queued.open();
+            let budget_changed =
+                stop_at_budget_change && matches!(command, SceneCommand::SetUploadBudget(_));
+            self.apply_one(command);
+            if budget_changed || bytes.is_some_and(|bytes| payload_bytes >= bytes) {
+                break;
             }
         }
         if applied > 0 {
@@ -70,7 +105,7 @@ impl SceneInbox {
                 .fetch_add(applied as u64, Ordering::Relaxed);
         }
         self.hand_over_errors();
-        applied
+        (applied, payload_bytes)
     }
 
     /// The frame hooks that the commands applied since the last call set: `Some(None)` if they
@@ -91,6 +126,12 @@ impl SceneInbox {
     /// last of them).
     pub fn take_render_settings(&mut self) -> Option<RenderSettings> {
         self.settings.take()
+    }
+
+    /// The last upload budget change applied since the previous call. `Some(None)` clears it.
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    pub(crate) fn take_upload_budget(&mut self) -> Option<Option<u64>> {
+        self.upload_budget.take()
     }
 
     /// The scene, as the commands applied so far made it.
@@ -447,6 +488,10 @@ impl SceneInbox {
             }
             SceneCommand::SetRenderSettings(settings) => {
                 self.settings = Some(settings);
+                Ok(())
+            }
+            SceneCommand::SetUploadBudget(bytes) => {
+                self.upload_budget = Some(bytes);
                 Ok(())
             }
             SceneCommand::RequestFrame => {

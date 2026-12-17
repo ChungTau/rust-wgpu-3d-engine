@@ -348,8 +348,10 @@ pub struct W3DEngineConfig {
     pub no_depth: u8,
     /// C `bool`: free mesh and texture bytes after their first upload.
     pub release_cpu_copies: u8,
-    /// Ignored.
-    pub reserved: [u8; 2],
+    /// Target for applying queued payloads each frame, in units of 16 MiB. 0 disables it.
+    pub upload_budget_16mib: u8,
+    /// Set to zero.
+    pub reserved: [u8; 1],
 }
 
 /// The view that hosts the layer, at this tick. Sizes are pixels.
@@ -569,8 +571,12 @@ pub struct W3DRenderStats {
     pub frame_gpu_p50_us: u32,
     /// 95th percentile of the GPU time, in microseconds.
     pub frame_gpu_p95_us: u32,
-    /// Zero.
-    pub reserved: [u32; 3],
+    /// Largest upload in one frame, in whole KiB, saturating at `u32::MAX`.
+    pub upload_peak_kib: u32,
+    /// Pending upload data kept from dropped frames, in whole KiB, saturating at `u32::MAX`.
+    pub deferred_kib: u32,
+    /// Peak pending upload data kept from dropped frames, in whole KiB, saturating at `u32::MAX`.
+    pub deferred_peak_kib: u32,
 }
 
 /// Requested and effective render features of an engine.
@@ -860,7 +866,7 @@ macro_rules! layouts {
 
 layouts! {
     W3DHostConfig { settle_ns, render_mode, immediate_size }
-    W3DEngineConfig { sample_count, no_depth, release_cpu_copies, reserved }
+    W3DEngineConfig { sample_count, no_depth, release_cpu_copies, upload_budget_16mib, reserved }
     W3DViewState { width_px, height_px, scale, in_window, hidden, reserved }
     W3DTick { opened, surface, state, halt, refusal, wants_tick, reserved }
     W3DHostStatus { surface, presented, last_present_ns, state, halt, live, drawable_unavailable, reserved }
@@ -885,7 +891,7 @@ layouts! {
         prepass_draw_calls, ambient_occlusion_passes, nodes_lod_reduced, nodes_lod_culled,
         occlusion_culled_draws, occlusion_tested_instances, local_lights, light_tiles,
         transparency_draw_calls, frame_cpu_p50_us, frame_cpu_p95_us, frame_gpu_p50_us,
-        frame_gpu_p95_us, reserved,
+        frame_gpu_p95_us, upload_peak_kib, deferred_kib, deferred_peak_kib,
     }
     W3DRenderFeatureReport {
         frame, requested, resolved, effective, pending, status, requested_sample_count,

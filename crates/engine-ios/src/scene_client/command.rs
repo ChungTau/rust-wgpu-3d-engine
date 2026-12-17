@@ -196,6 +196,8 @@ pub enum SceneCommand {
     SetLodBias(f32),
     /// Replaces the settings of the renderer that draws the scene, from the next frame on.
     SetRenderSettings(RenderSettings),
+    /// Sets or clears the painter's per-frame upload budget.
+    SetUploadBudget(Option<u64>),
     /// Changes nothing; asks for one more frame.
     RequestFrame,
     /// Replaces the frame hooks of the painter that draws the scene; `None` removes them. The
@@ -261,7 +263,7 @@ fn material_bytes(spec: &MaterialSpec) -> usize {
 }
 
 pub(super) fn instance_bytes(count: usize) -> usize {
-    count * size_of::<InstanceTransform>()
+    count.saturating_mul(size_of::<InstanceTransform>())
 }
 
 /// Frame hooks on their way to the render thread, where every call to them is made.

@@ -51,19 +51,23 @@
  * and read with w3d_engine_poll_error().
  *
  * Queue budget. Changes wait for the render thread, which applies them for every engine, with
- * or without a surface, once it has started (with the first surface the host opens). The
- * functions that send a payload (w3d_mesh_create, w3d_mesh_create_standard,
- * w3d_mesh_create_primitive, w3d_mesh_update_vertices, w3d_texture_create, w3d_buffer_create,
- * w3d_buffer_update, w3d_shader_create, w3d_shader_create_with_msl_fragment,
- * w3d_node_set_instances and w3d_node_set_immediates) return W3D_STATUS_REFUSED, with the
- * waiting and limit byte counts in w3d_last_error_message(), when the payload would take the
+ * or without a surface, once it has started (with the first surface the host opens). If an
+ * engine enables upload_budget_16mib and reaches its target while it cannot draw, its remaining
+ * changes wait until a frame can upload again. The functions that send a payload
+ * (w3d_mesh_create, w3d_mesh_create_standard, w3d_mesh_create_primitive, w3d_mesh_update_vertices,
+ * w3d_texture_create, w3d_buffer_create, w3d_buffer_update, w3d_shader_create,
+ * w3d_shader_create_with_msl_fragment, w3d_node_set_instances and w3d_node_set_immediates)
+ * return W3D_STATUS_REFUSED with the waiting and limit byte counts in w3d_last_error_message()
+ * when the payload would take the
  * engine's waiting changes past 512 MiB. Nothing is changed and no handle is allocated: retry
  * later, once the render thread has applied what waits. A single payload larger than the
  * budget is accepted when nothing waits, so no call is refused for good; but before the first
  * surface opens, nothing is applied, so a scene of more than 512 MiB cannot be loaded then.
- * No other function (removals included) is refused for this reason. w3d_texture_create,
- * w3d_mesh_create and w3d_mesh_create_standard check the budget before they copy the payload: a
- * refused call allocates nothing and does not read the payload.
+ * No other function (removals included) is refused for this reason. The calls that copy a
+ * caller-supplied payload check the budget before reading it or allocating its copy. When the
+ * queue is full, this refusal is reported before errors that depend on the payload's content.
+ * w3d_mesh_create_primitive checks the budget for the generated mesh after reading its
+ * parameters (at most four floats).
  *
  * Mathematics. Matrices are column-major float[16] (the layout of simd_float4x4 and of GLSL).
  * The world is right-handed with +Y up; the camera looks down -Z; angles are radians; colours
@@ -92,8 +96,8 @@
  *   w3d_native_pass_*_encoder                | null                       | null if Metal
  *     (W3D_CAPABILITY_NATIVE_METAL)          |                            |   refuses one
  *   w3d_shader_create_with_msl_fragment      | W3D_STATUS_UNSUPPORTED,    | W3D_STATUS_OK; the
- *     (W3D_CAPABILITY_MSL_FRAGMENT)          |   after the arguments are  |   failure is queued
- *                                            |   checked (nothing         |   for poll_error and
+ *     (W3D_CAPABILITY_MSL_FRAGMENT)          |   after argument and       |   failure is queued
+ *                                            |   queue checks (nothing    |   for poll_error and
  *                                            |   registered)              |   its materials are
  *                                            |                            |   not drawn
  *   W3D_RENDER_FEATURE_ORDER_INDEPENDENT_    | W3D_STATUS_OK, ignored:    | W3D_STATUS_OK,
@@ -513,7 +517,14 @@ typedef struct W3DEngineConfig {
      * cannot be restored automatically after a device loss.
      */
     bool release_cpu_copies;
-    uint8_t reserved[2];
+    /**
+     * Per-frame target for applying queued payloads, in units of 16 MiB (1 to 255).
+     * 0 disables the budget. The frame includes the command that reaches the target, so a
+     * single large command can exceed it. A large load can appear over several frames.
+     */
+    uint8_t upload_budget_16mib;
+    /** Set to zero. */
+    uint8_t reserved[1];
 } W3DEngineConfig;
 
 /** The view that hosts the layer, as seen at this tick. Sizes are pixels, not points.
@@ -695,8 +706,12 @@ typedef struct W3DRenderStats {
     uint32_t frame_gpu_p50_us;
     /** 95th percentile of the GPU time, in microseconds. */
     uint32_t frame_gpu_p95_us;
-    /** Zero. Later revisions may fill them. */
-    uint32_t reserved[3];
+    /** Largest upload in one frame, in whole KiB, saturating at UINT32_MAX. */
+    uint32_t upload_peak_kib;
+    /** Pending upload data kept from dropped frames, in whole KiB, saturating at UINT32_MAX. */
+    uint32_t deferred_kib;
+    /** Peak pending upload data kept from dropped frames, in whole KiB, saturating at UINT32_MAX. */
+    uint32_t deferred_peak_kib;
 } W3DRenderStats;
 
 /**
@@ -1131,7 +1146,8 @@ W3DStatus w3d_engine_stats(W3DEngine engine, W3DEngineStats *out);
  */
 W3DStatus w3d_engine_set_render_features(W3DEngine engine, uint32_t features);
 
-/** Reads the engine's optional pass counters and, for the current surface's engine, frame timings. */
+/** Reads the engine's optional pass counters and upload telemetry, plus frame timings for the
+ *  current surface's engine. */
 W3DStatus w3d_engine_render_stats(W3DEngine engine, W3DRenderStats *out);
 
 /**
@@ -1195,9 +1211,9 @@ W3DStatus w3d_shader_create(W3DEngine engine, const char *name, const char *wgsl
  *    (no out-of-range buffer, texture or threadgroup access), and that the source is trusted:
  *    it runs as native GPU code, unchecked. Breaking this can produce garbage, GPU errors or
  *    reads of other memory.
- * W3D_STATUS_UNSUPPORTED, after the arguments are checked and with nothing registered, unless
- * the library has W3D_CAPABILITY_MSL_FRAGMENT: without the experimental-metal feature, off
- * Apple platforms and in the iOS simulator.
+ * After the argument and queue checks, returns W3D_STATUS_UNSUPPORTED with nothing registered
+ * unless the library has W3D_CAPABILITY_MSL_FRAGMENT. That capability requires the
+ * experimental-metal feature and an Apple platform outside the iOS simulator.
  */
 W3DStatus w3d_shader_create_with_msl_fragment(W3DEngine engine, const char *name, const char *wgsl,
                                               size_t wgsl_len, const char *msl, size_t msl_len,

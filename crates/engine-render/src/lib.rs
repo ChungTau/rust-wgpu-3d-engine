@@ -112,7 +112,7 @@ pub use hooks::{FrameContext, FrameHooks, FrameStage, FrameStages, NoHooks, Trus
 pub use material::{
     BlendMode, CullMode, DepthCompare, FrontFace, Material, PbrMaterial, RawBindGroup, RenderState,
 };
-pub use offscreen::{padded_bytes_per_row, OffscreenTarget};
+pub use offscreen::{padded_bytes_per_row, OffscreenTarget, PixelReadback};
 pub use pipeline::TargetKey;
 pub use postfx::restricted::{ComputeTask, FullscreenPass, FullscreenPassDesc};
 pub use postfx::{FULLSCREEN_OUTPUT_WGSL, FULLSCREEN_VERTEX_WGSL};
@@ -147,9 +147,9 @@ pub mod prelude {
         BlendMode, BufferHandle, CullMode, Engine, EngineConfig, FrameContext, FrameHooks,
         FrameOutcome, FrameTarget, GpuConfig, GpuContext, ImmediateData, InstanceTransform,
         LightHandle, Lod, LodLevel, Material, MaterialHandle, MeshHandle, MeshUsage, Node,
-        NodeHandle, OffscreenTarget, PbrMaterial, RenderError, RenderSettings, RenderStats,
-        Renderer, Scene, ShaderHandle, SkipReason, TextureHandle, TextureOptions, ToneMapping,
-        UploadQueue,
+        NodeHandle, OffscreenTarget, PbrMaterial, PixelReadback, RenderError, RenderSettings,
+        RenderStats, Renderer, Scene, ShaderHandle, SkipReason, TextureHandle, TextureOptions,
+        ToneMapping, UploadQueue,
     };
     pub use engine_core::prelude::*;
 }

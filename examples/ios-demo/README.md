@@ -121,3 +121,24 @@ nothing may run before the close, so their `before` snapshot is the latest one t
 Each step is logged as a `selftest-step` record. The run ends with a single line,
 `W3D-SELFTEST PASS {...}` or `W3D-SELFTEST FAIL {"step": ..., "reason": ...}`, on stdout and in
 the log file. The app keeps running afterwards.
+
+## Upload stress
+
+Start the demo with several 64 MiB textures. Relaunch with the same workload and a
+16 MiB upload budget to see how the peak changes.
+
+```sh
+xcrun simctl launch --terminate-running-process booted org.example.wgpu3d.demo \
+    --stress-textures 3 --log-diagnostics
+xcrun simctl launch --terminate-running-process booted org.example.wgpu3d.demo \
+    --stress-textures 3 --upload-budget-mib 16 --log-diagnostics
+```
+
+Let each run draw for a few seconds before relaunching. Read `renderStats.uploadPeakKiB`
+from the latest `periodic` record in `Documents/w3d-diagnostics.jsonl`. The `launch`
+record includes the requested `uploadBudgetMiB` (0 means disabled). A single texture is
+larger than the 16 MiB target and still uploads in one frame. The peak includes
+writes for its mip chain and other writes made in that frame.
+
+For a comparison using only the base level of each stress texture, add
+`--stress-no-mipmaps` to both launches. The `launch` record includes `stressMipmaps`.

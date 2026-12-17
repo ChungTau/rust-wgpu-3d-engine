@@ -11,7 +11,7 @@ use engine_render::MeshUsage;
 
 use super::{engine_handle, nonzero, MAX_ATTRIBUTES, MAX_MESH_BYTES};
 use crate::guard::{fail, guard, invalid, ui_thread, Outcome};
-use crate::read::{bytes, integers, out_ptr, value, values, write};
+use crate::read::{bytes, integers, non_null, out_ptr, value, values, write};
 use crate::registry::with_engine;
 use crate::types::*;
 
@@ -332,15 +332,20 @@ pub unsafe extern "C" fn w3d_mesh_update_vertices(
         if len > MAX_MESH_BYTES {
             return Err(invalid(format!("{len} bytes (at most {MAX_MESH_BYTES})")));
         }
-        // Answer a wrong thread or engine before copying the payload.
+        if len != 0 {
+            non_null(bytes, "bytes")?;
+        }
         ui_thread()?;
-        with_engine(engine, |_| Ok(()))?;
-        // SAFETY: null or `len` bytes by the caller's contract.
-        let data = unsafe { self::bytes(bytes, len, "bytes") }?;
         with_engine(engine, |engine| {
+            let mesh = MeshId::from_raw(mesh);
             engine
                 .client
-                .update_mesh_vertices(MeshId::from_raw(mesh), first_vertex, data)?;
+                .check_update_mesh_vertices(mesh, first_vertex, len)?;
+            // SAFETY: `len` readable bytes by the caller's contract, or no read for zero.
+            let data = unsafe { self::bytes(bytes, len, "bytes") }?;
+            engine
+                .client
+                .update_mesh_vertices(mesh, first_vertex, data)?;
             engine.changed();
             Ok(())
         })
@@ -363,7 +368,7 @@ pub extern "C" fn w3d_mesh_destroy(engine: W3DEngine, mesh: W3DMesh) -> W3DStatu
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! `mesh_from_desc` on its own: no engine, no UI thread. The allocator of this test binary
     //! counts the bytes each thread allocates while it asks, which shows how many copies of a
     //! payload a call makes.
@@ -415,7 +420,7 @@ mod tests {
     static ALLOCATOR: Counting = Counting;
 
     /// Runs `body` and returns its result with the bytes this thread allocated meanwhile.
-    fn counted<T>(body: impl FnOnce() -> T) -> (T, usize) {
+    pub(crate) fn counted<T>(body: impl FnOnce() -> T) -> (T, usize) {
         ALLOCATED.with(|count| count.set(Some(0)));
         let result = body();
         let bytes = ALLOCATED.with(|count| count.take()).unwrap();

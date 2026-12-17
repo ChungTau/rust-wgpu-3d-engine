@@ -626,12 +626,19 @@ fn passes_step(app: &mut App, engine: W3DEngine, target: W3DNode, coarse: W3DMes
     assert!(off.frame_cpu_p95_us >= off.frame_cpu_p50_us, "{off:?}");
     assert!(off.frame_gpu_p50_us > 0, "GPU times: {off:?}");
     assert!(off.frame_gpu_p95_us >= off.frame_gpu_p50_us, "{off:?}");
+    assert!(on.upload_peak_kib > 0, "{on:?}");
+    assert!(off.upload_peak_kib >= on.upload_peak_kib, "{off:?}");
+    assert!(off.deferred_peak_kib >= on.deferred_peak_kib, "{off:?}");
+    assert!(off.deferred_kib <= off.deferred_peak_kib, "{off:?}");
     assert_eq!(
         W3DRenderStats {
             frame_cpu_p50_us: 0,
             frame_cpu_p95_us: 0,
             frame_gpu_p50_us: 0,
             frame_gpu_p95_us: 0,
+            upload_peak_kib: 0,
+            deferred_kib: 0,
+            deferred_peak_kib: 0,
             ..off
         },
         W3DRenderStats::default(),

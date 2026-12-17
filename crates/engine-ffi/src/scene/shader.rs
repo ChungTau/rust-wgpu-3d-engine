@@ -27,14 +27,14 @@ pub unsafe extern "C" fn w3d_shader_create(
     guard(|| {
         engine_handle(engine)?;
         out_ptr(out_shader, "out_shader")?;
-        // Answer a wrong thread or engine before copying the payload.
+        check_source(wgsl, wgsl_len, "wgsl")?;
         ui_thread()?;
-        with_engine(engine, |_| Ok(()))?;
-        // SAFETY: as the caller's contract states.
-        let source = unsafe { source(wgsl, wgsl_len, "wgsl") }?;
-        // SAFETY: null or NUL-terminated by the caller's contract.
-        let name = unsafe { label(name) };
         let id = with_engine(engine, |engine| {
+            engine.client.admits(wgsl_len)?;
+            // SAFETY: non-null, `wgsl_len` initialized bytes by the caller's contract.
+            let source = unsafe { source(wgsl, wgsl_len, "wgsl") }?;
+            // SAFETY: null or NUL-terminated by the caller's contract.
+            let name = unsafe { label(name) };
             let id = engine.client.create_shader(&name, &source)?;
             engine.changed();
             Ok(id)
@@ -78,9 +78,12 @@ pub unsafe extern "C" fn w3d_shader_create_with_msl_fragment(
     guard(|| {
         engine_handle(engine)?;
         out_ptr(out_shader, "out_shader")?;
-        // Answer a wrong thread or engine before copying the payload.
+        check_source(wgsl, wgsl_len, "wgsl")?;
+        check_source(msl, msl_len, "msl")?;
         ui_thread()?;
-        with_engine(engine, |_| Ok(()))?;
+        with_engine(engine, |engine| {
+            Ok(engine.client.admits(wgsl_len + msl_len)?)
+        })?;
         // SAFETY: as the caller's contract states.
         let source = unsafe { source(wgsl, wgsl_len, "wgsl") }?;
         // SAFETY: as the caller's contract states.
@@ -121,18 +124,23 @@ pub unsafe extern "C" fn w3d_shader_create_with_msl_fragment(
     })
 }
 
-/// Copies `len` bytes of UTF-8 shader source.
-///
-/// # Safety
-///
-/// `text` is null or valid for `len` bytes.
-unsafe fn source(text: *const c_char, len: usize, what: &str) -> Outcome<String> {
+/// Validates the shader source arguments that do not require reading the source.
+fn check_source(text: *const c_char, len: usize, what: &str) -> Outcome {
     non_null(text, what)?;
     if len > MAX_SHADER_SOURCE {
         return Err(invalid(format!(
             "{what}: {len} bytes (at most {MAX_SHADER_SOURCE})"
         )));
     }
+    Ok(())
+}
+
+/// Copies `len` bytes of UTF-8 shader source.
+///
+/// # Safety
+///
+/// `text` is non-null and valid for `len` bytes.
+unsafe fn source(text: *const c_char, len: usize, what: &str) -> Outcome<String> {
     // SAFETY: non-null, `len` readable bytes by the caller's contract.
     let bytes = unsafe { bytes(text.cast::<c_void>(), len, what) }?;
     String::from_utf8(bytes).map_err(|error| invalid(format!("`{what}` is not UTF-8: {error}")))

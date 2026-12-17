@@ -195,6 +195,26 @@ fn every_function_is_defined_and_every_definition_declared() {
 }
 
 #[test]
+fn engine_config_preserves_its_abi_1_layout() {
+    let (_, size, align, fields) = ALL_LAYOUTS
+        .iter()
+        .find(|layout| layout.0 == "W3DEngineConfig")
+        .expect("W3DEngineConfig");
+    assert_eq!(engine_ffi::W3D_ABI_VERSION, 1);
+    assert_eq!((*size, *align), (8, 4));
+    assert_eq!(
+        *fields,
+        [
+            ("sample_count", 0),
+            ("no_depth", 4),
+            ("release_cpu_copies", 5),
+            ("upload_budget_16mib", 6),
+            ("reserved", 7),
+        ]
+    );
+}
+
+#[test]
 fn render_stats_preserves_its_abi_1_layout() {
     let (_, size, align, fields) = ALL_LAYOUTS
         .iter()
@@ -218,7 +238,9 @@ fn render_stats_preserves_its_abi_1_layout() {
             ("frame_cpu_p95_us", 40),
             ("frame_gpu_p50_us", 44),
             ("frame_gpu_p95_us", 48),
-            ("reserved", 52),
+            ("upload_peak_kib", 52),
+            ("deferred_kib", 56),
+            ("deferred_peak_kib", 60),
         ]
     );
 }
