@@ -137,13 +137,16 @@ final class HostLifecycleTests: XCTestCase {
             _ = try engine.tick(layer: layer, view: shown)
             let r = engine.renderStats
             return r.prepassDrawCalls > 0 && r.ambientOcclusionPasses == 2
-                && r.nodesLODReduced == 1 && r.occlusionCulledDraws > 0 && r.lightTiles > 0
+                && r.nodesLODReduced == 1 && r.occlusionCulledDraws > 0
                 && r.localLights == 3
         }
         let on = engine.renderStats
         XCTAssertTrue(passesOn, "optional passes: \(on)")
         XCTAssertGreaterThanOrEqual(on.occlusionTestedInstances, on.occlusionCulledDraws)
         XCTAssertEqual(on.localLights, 3)
+        // The light grid (64 x 64 columns) is used only where it culls; lights of range 20
+        // cover the whole scene, so it is not.
+        XCTAssertTrue(on.lightTiles == 0 || on.lightTiles == 4096, "\(on)")
         #if targetEnvironment(simulator)
         // The simulator's GPU has no framebuffer fetch: the feature is ignored.
         XCTAssertEqual(on.transparencyDrawCalls, 0)

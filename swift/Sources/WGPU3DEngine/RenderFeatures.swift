@@ -94,8 +94,8 @@ public struct RenderStats: Equatable, Sendable, Codable {
     public var occlusionTestedInstances: UInt32
     /// Local lights shaded with (see ``Engine/makeLight(_:)``).
     public var localLights: UInt32
-    /// Light tiles of tiled lighting: the tiles covering the target (culled only in frames
-    /// with local lights).
+    /// Columns of the light grid the frame culled its local lights with (64 × 64), or 0 when
+    /// it shaded every local light at every fragment.
     public var lightTiles: UInt32
     /// Draw calls that added to the order-independent transparency sums (also in
     /// ``EngineStats/drawCalls``).

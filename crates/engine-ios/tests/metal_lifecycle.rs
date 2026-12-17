@@ -782,7 +782,9 @@ fn the_host_runs_on_metal_through_its_whole_lifecycle() {
     assert!(passes.occlusion_culled_draws >= 1, "{passes:?}");
     assert!(passes.occlusion_tested_instances >= 1, "{passes:?}");
     assert_eq!(passes.local_lights, 3, "{passes:?}");
-    assert!(passes.light_tiles > 0, "{passes:?}");
+    // The light grid (64 x 64 columns) is used only where it culls; these few
+    // lights may cover too much of the scene, so 0 is right too.
+    assert!(matches!(passes.light_tiles, 0 | 4096), "{passes:?}");
     // Order-independent transparency needs an Apple GPU, which every Apple-silicon Mac has.
     if cfg!(all(feature = "experimental-metal", target_arch = "aarch64")) {
         assert!(passes.transparency_draw_calls >= 1, "{passes:?}");

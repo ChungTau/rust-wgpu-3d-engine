@@ -78,7 +78,7 @@ pub enum FeatureStatus {
     /// Requested and in effect.
     On = 1,
     /// Not requested, but in effect because another feature in effect needs
-    /// it (ambient occlusion, occlusion culling and tiled lighting run the
+    /// it (ambient occlusion and occlusion culling run the
     /// depth prepass).
     Implied = 2,
     /// Requested; this build does not include it (order-independent
@@ -293,8 +293,6 @@ pub(super) struct FeatureInputs {
     pub hook_intermediate: bool,
     /// The device can run occlusion culling's compute passes.
     pub occlusion_supported: bool,
-    /// The device can run tiled light culling.
-    pub tiles_supported: bool,
     /// The build includes order-independent transparency.
     pub oit_in_build: bool,
     /// The device can run order-independent transparency.
@@ -310,7 +308,7 @@ pub(super) fn resolve(inputs: &FeatureInputs) -> EffectiveFeatures {
     };
     let settings = &inputs.settings;
     let depth = settings.depth_format.is_some();
-    // Occlusion culling and tiled lighting read the prepass's depth.
+    // Occlusion culling reads the prepass's depth.
     let needs_depth = |requested: bool, supported: bool| {
         if !requested {
             Off
@@ -323,7 +321,8 @@ pub(super) fn resolve(inputs: &FeatureInputs) -> EffectiveFeatures {
         }
     };
     let occlusion_culling = needs_depth(settings.occlusion_culling, inputs.occlusion_supported);
-    let tiled_lighting = needs_depth(settings.tiled_lighting, inputs.tiles_supported);
+    // Tiled lighting needs nothing from the device or the settings.
+    let tiled_lighting = if settings.tiled_lighting { On } else { Off };
     // Ambient occlusion reads the prepass's depth buffer.
     let ambient_occlusion = needs_depth(inputs.ambient_occlusion_wanted, true);
     let depth_prepass = if !depth {
@@ -334,10 +333,7 @@ pub(super) fn resolve(inputs: &FeatureInputs) -> EffectiveFeatures {
         }
     } else if settings.depth_prepass {
         On
-    } else if ambient_occlusion.is_effective()
-        || occlusion_culling.is_effective()
-        || tiled_lighting.is_effective()
-    {
+    } else if ambient_occlusion.is_effective() || occlusion_culling.is_effective() {
         Implied
     } else {
         Off
@@ -407,7 +403,6 @@ mod tests {
             bloom_wanted: false,
             hook_intermediate: false,
             occlusion_supported: true,
-            tiles_supported: true,
             oit_in_build: true,
             oit_on_device: true,
         }
@@ -474,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn culling_and_tiles_need_depth_and_support() {
+    fn culling_needs_depth_and_support_tiles_need_nothing() {
         type Rule = (bool, bool, FeatureStatus);
         // (depth buffer, supported, expected)
         let rules: [Rule; 4] = [
@@ -495,14 +490,13 @@ mod tests {
             let tiles = with(|i| {
                 i.settings.depth_format = depth_format;
                 i.settings.tiled_lighting = true;
-                i.tiles_supported = supported;
             });
-            assert_eq!(tiles.tiled_lighting, expected);
+            assert_eq!(tiles.tiled_lighting, On);
             assert_eq!(tiles.occlusion_culling, Off);
-            // Either one in effect runs the prepass.
+            // Culling in effect runs the prepass; tiled lighting does not.
             let prepass = if expected == On { Implied } else { Off };
             assert_eq!(culling.depth_prepass, prepass);
-            assert_eq!(tiles.depth_prepass, prepass);
+            assert_eq!(tiles.depth_prepass, Off);
         }
     }
 

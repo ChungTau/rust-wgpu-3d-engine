@@ -554,8 +554,8 @@ pub struct W3DRenderStats {
     pub occlusion_tested_instances: u32,
     /// Local lights shaded with.
     pub local_lights: u32,
-    /// Light tiles of tiled lighting: the tiles covering the target (culled
-    /// only in frames with local lights).
+    /// Columns of the light grid the frame culled its local lights with
+    /// (64 × 64), or 0 when it shaded every local light at every fragment.
     pub light_tiles: u32,
     /// Draw calls that added to the order-independent transparency sums.
     pub transparency_draw_calls: u32,

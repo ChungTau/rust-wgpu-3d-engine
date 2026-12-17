@@ -28,8 +28,10 @@
 const MAX_LOCAL_LIGHTS: u32 = 16u;
 const MAX_SHADOW_CASCADES: u32 = 4u;
 const MAX_LOCAL_SHADOW_LAYERS: u32 = 16u;
-// Most lights of tiled lighting, and the size of its tiles in pixels.
+// Most lights of tiled lighting.
 const MAX_TILED_LIGHTS: u32 = 256u;
+// Unused: the size of the screen tiles light culling used before the light
+// grid. Kept so that shaders naming it still compile.
 const LIGHT_TILE_SIZE: u32 = 16u;
 
 // A point or spot light (all in world space, colours linear).
@@ -64,8 +66,9 @@ struct FrameGlobals {
     // the screen-space ambient occlusion map is bound.
     params: vec4<f32>,
     // x = number of valid entries in `local_lights`; y = number of entries
-    // in `tiled_lights` with tiled lighting, 0 without; z = light tiles per
-    // row; w = 0.
+    // in `tiled_lights` when the frame has more than MAX_LOCAL_LIGHTS
+    // (tiled lighting), else 0; z = cells per side of the light grid (0 when
+    // the frame does not cull with it); w = 128-light texels per grid cell.
     local_light_count: vec4<u32>,
     // The frame's point and spot lights, nearest to the camera first.
     local_lights: array<LocalLight, MAX_LOCAL_LIGHTS>,
@@ -96,6 +99,9 @@ struct FrameGlobals {
     // x = 1 / layer size, y = depth bias, z = normal bias (both in texels),
     // w = number of layers in use.
     local_shadow_params: vec4<f32>,
+    // The light grid's rows u, v and slab: the cell coordinate of a world
+    // position p along each is dot(row.xyz, p) + row.w.
+    light_grid: array<vec4<f32>, 3>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameGlobals;
@@ -117,15 +123,13 @@ struct FrameGlobals {
 // light, g = view depth of the surface it was computed for (-1 for none). A
 // placeholder when `frame.params.w` is 0.
 @group(3) @binding(6) var ambient_occlusion_map: texture_2d<f32>;
-// Tiled lighting: five texels per LIGHT_TILE_SIZE-pixel square tile, in
-// rows of `frame.local_light_count.z` tiles. Texels 0-1 hold one bit per
-// light of `tiled_lights` (light i: word i / 32, bit i % 32) for the lights
-// that reach the tile between its nearest and farthest depth in the depth
-// prepass, texels 2-3 those that reach it at any depth, and texel 4 those
-// depths (x = nearest, y = farthest, as f32 bits). A placeholder without
-// tiled lighting; use `light_tile` and `light_word`. Filled only in frames
-// with tiled lights (`frame.local_light_count.y` above 0): in others it
-// holds an earlier frame's tiles, and the helpers do not read it.
+// The light grid: one bit per local light (light i: word i / 32, bit
+// i % 32 of the light's 128-light texel i / 128) for each column and each
+// slab of the world that the light's range can reach. With n =
+// `frame.local_light_count.z` cells per side and t = `.w` texels per
+// cell, row v < n holds column (u, v) at texels u * t ..; row n holds the
+// slabs. A placeholder in frames without the grid (`.z` is 0); use
+// `light_cell` and `light_word`.
 @group(3) @binding(7) var light_tiles: texture_2d<u32>;
 
 // The lights of tiled lighting, nearest first; the first ones are
@@ -274,23 +278,32 @@ fn local_light_sample(i: u32, world_position: vec3<f32>) -> LightSample {
     return light_sample(frame.local_lights[i], world_position);
 }
 
-// Where the lights that may reach a fragment are listed, for `light_word`:
-// x = the first texel of its tile's bits in `light_tiles` (0xffffffff
-// without tiled lighting), y = the tile's row. `frag_position` is the
-// fragment's @builtin(position). A fragment between the tile's nearest and
-// farthest prepass depth gets the tile's bits for that range, any other
-// fragment those for the whole tile.
-fn light_tile(frag_position: vec4<f32>) -> vec2<u32> {
-    if frame.local_light_count.y == 0u {
+// Cell `row` (one of `frame.light_grid`) of `world_position`, clamped to
+// the grid's `size` cells.
+fn light_grid_cell(row: vec4<f32>, world_position: vec3<f32>, size: u32) -> u32 {
+    let x = clamp(dot(row.xyz, world_position) + row.w, 0.0, f32(size - 1u));
+    return min(u32(x), size - 1u);
+}
+
+// Where the lights that may reach `world_position` are listed, for
+// `light_word`: x = its grid column (u | v << 16), y = its slab; x =
+// 0xffffffff in frames without the light grid (every light is listed).
+fn light_cell(world_position: vec3<f32>) -> vec2<u32> {
+    let size = frame.local_light_count.z;
+    if size == 0u {
         return vec2<u32>(0xffffffffu, 0u);
     }
-    let tiles = textureDimensions(light_tiles) / vec2<u32>(5u, 1u);
-    let tile = min(vec2<u32>(frag_position.xy) / LIGHT_TILE_SIZE, tiles - vec2<u32>(1u));
-    let column = tile.x * 5u;
-    let range = textureLoad(light_tiles, vec2<u32>(column + 4u, tile.y), 0);
-    let z = frag_position.z;
-    let inside = z >= bitcast<f32>(range.x) && z <= bitcast<f32>(range.y);
-    return vec2<u32>(column + select(2u, 0u, inside), tile.y);
+    let u = light_grid_cell(frame.light_grid[0], world_position, size);
+    let v = light_grid_cell(frame.light_grid[1], world_position, size);
+    let slab = light_grid_cell(frame.light_grid[2], world_position, size);
+    return vec2<u32>(u | (v << 16u), slab);
+}
+
+// Deprecated: lists every light (as `light_cell` without the grid), so
+// shaders written for the former screen tiles draw the same pixels without
+// culling. Use `light_cell(world_position)`.
+fn light_tile(frag_position: vec4<f32>) -> vec2<u32> {
+    return vec2<u32>(0xffffffffu, 0u);
 }
 
 // Number of 32-bit words of light bits to loop over.
@@ -302,15 +315,42 @@ fn light_words() -> u32 {
     return 1u;
 }
 
-// Word `w` of the light bits at `tile` (from `light_tile`): bit b is light
-// w * 32 + b (`shaded_light`). Without tiled lighting, the bits of every
-// light in `frame.local_lights`.
-fn light_word(tile: vec2<u32>, w: u32) -> u32 {
-    if tile.x == 0xffffffffu {
-        return select(0u, (1u << local_light_count()) - 1u, w == 0u);
+// Word `w` of the bits of every light: lights 32 w .. 32 w + 31 of those
+// `shaded_light` reads.
+fn every_light_word(w: u32) -> u32 {
+    var count = local_light_count();
+    if frame.local_light_count.y > 0u {
+        count = min(frame.local_light_count.y, MAX_TILED_LIGHTS);
     }
-    let texel = textureLoad(light_tiles, vec2<u32>(tile.x + w / 4u, tile.y), 0);
-    return texel[w % 4u];
+    let first = w * 32u;
+    if first >= count {
+        return 0u;
+    }
+    return select((1u << min(count - first, 31u)) - 1u, 0xffffffffu, count - first >= 32u);
+}
+
+// Words 4 t .. 4 t + 3 of the light bits at `cell` (from `light_cell`).
+fn light_texel(cell: vec2<u32>, t: u32) -> vec4<u32> {
+    if cell.x == 0xffffffffu {
+        let w = t * 4u;
+        return vec4<u32>(
+            every_light_word(w),
+            every_light_word(w + 1u),
+            every_light_word(w + 2u),
+            every_light_word(w + 3u),
+        );
+    }
+    let texels = frame.local_light_count.w;
+    let column = textureLoad(light_tiles, vec2<u32>((cell.x & 0xffffu) * texels + t, cell.x >> 16u), 0);
+    let slab = textureLoad(light_tiles, vec2<u32>(cell.y * texels + t, frame.local_light_count.z), 0);
+    return column & slab;
+}
+
+// Word `w` of the light bits at `cell` (from `light_cell`): bit b is light
+// w * 32 + b (`shaded_light`). Without the light grid, the bits of every
+// light.
+fn light_word(cell: vec2<u32>, w: u32) -> u32 {
+    return light_texel(cell, w / 4u)[w % 4u];
 }
 
 // Light `i` of the light bits.

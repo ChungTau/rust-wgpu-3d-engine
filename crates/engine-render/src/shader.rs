@@ -846,6 +846,7 @@ mod tests {
                 "local_shadow_params",
                 offset_of!(FrameGlobals, local_shadow_params),
             ),
+            ("light_grid", offset_of!(FrameGlobals, light_grid)),
         ];
         for (name, src) in SHIPPED {
             let module = validate_wgsl(name, src).unwrap();

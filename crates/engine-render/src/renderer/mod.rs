@@ -6,7 +6,7 @@ mod draws;
 mod encode;
 mod features;
 mod ibl;
-mod light_tiles;
+mod light_grid;
 mod lights;
 mod local_shadows;
 mod lod;
@@ -46,6 +46,7 @@ use crate::upload::UploadQueue;
 pub use bloom::MAX_BLOOM_LEVELS;
 pub use encode::{needs_manual_srgb, EncodedFrame, EncodedFrames};
 pub use features::{EffectiveFeatures, FeatureStatus, RenderFeatures};
+pub(crate) use light_grid::LIGHT_GRID_SIZE;
 pub(crate) use mirrors::Mirrors;
 pub use settings::RenderSettings;
 pub use stats::{RenderStats, ResourceCounts};
@@ -163,9 +164,8 @@ pub struct Renderer {
     occlusion: Option<occlusion::Occlusion>,
     /// Where the next frame that culls copies its counters.
     occlusion_counts: Option<(wgpu::Buffer, u64)>,
-    /// The tiled light culling pass, created with the first frame that
-    /// uses it.
-    light_tiles: Option<light_tiles::LightTiles>,
+    /// The light culling grid and the tiled lights.
+    light_grid: light_grid::LightGrid,
     /// The order-independent transparency composite pipelines.
     composite: oit::Composite,
     shadow_map: Option<shadows::ShadowMap>,
@@ -180,7 +180,7 @@ pub struct Renderer {
     unbakeable_environment: Option<(u32, u32)>,
     /// The `@group(3)` bind group and the (shadow map, environment) ids it
     /// was built from (0 = placeholder).
-    group3: Option<([u64; 5], wgpu::BindGroup)>,
+    group3: Option<([u64; 6], wgpu::BindGroup)>,
     /// Source of shadow map and environment ids.
     next_group3_id: u64,
     /// Shadow casters of the frame being encoded (reused allocation).
@@ -243,7 +243,7 @@ impl Renderer {
             ssao: None,
             occlusion: None,
             occlusion_counts: None,
-            light_tiles: None,
+            light_grid: light_grid::LightGrid::default(),
             composite: oit::Composite::default(),
             shadow_map: None,
             local_shadow_map: None,
@@ -484,7 +484,7 @@ impl Renderer {
         self.ssao = None;
         self.occlusion = None;
         self.occlusion_counts = None;
-        self.light_tiles = None;
+        self.light_grid = light_grid::LightGrid::default();
         self.composite.clear();
         self.device = None;
         self.core = None;
@@ -539,9 +539,7 @@ impl Renderer {
         if let Some(ssao) = &mut self.ssao {
             ssao.trim();
         }
-        if let Some(tiles) = &mut self.light_tiles {
-            tiles.trim();
-        }
+        self.light_grid.trim();
         if let Some(occlusion) = &mut self.occlusion {
             occlusion.trim();
         }
@@ -668,8 +666,6 @@ impl Renderer {
             .then(|| ssao::Ssao::plan(device, &mut jobs));
         let occlusion = (needs.occlusion_culling && self.occlusion.is_none())
             .then(|| occlusion::Occlusion::plan(device, &mut jobs));
-        let light_tiles = (needs.light_tiles && self.light_tiles.is_none())
-            .then(|| light_tiles::LightTiles::plan(device, &mut jobs));
         #[cfg(test)]
         {
             self.feature_jobs += jobs.jobs.len();
@@ -696,7 +692,6 @@ impl Renderer {
             bloom,
             ssao,
             occlusion,
-            light_tiles,
         };
         let finished = self
             .finish_feature_passes(device, plans, &mut created)
@@ -723,9 +718,6 @@ impl Renderer {
         if let Some(plan) = plans.occlusion {
             self.occlusion = Some(plan.finish(device, created)?);
         }
-        if let Some(plan) = plans.light_tiles {
-            self.light_tiles = Some(plan.finish(device, created)?);
-        }
         Ok(())
     }
 }
@@ -737,7 +729,6 @@ struct FeaturePlans {
     bloom: Option<bloom::BloomPlan>,
     ssao: Option<ssao::SsaoPlan>,
     occlusion: Option<occlusion::OcclusionPlan>,
-    light_tiles: Option<light_tiles::LightTilesPlan>,
 }
 
 /// The feature passes a frame runs (see [`Renderer::with_feature_passes`]).
@@ -748,12 +739,11 @@ pub(super) struct FeatureNeeds {
     pub(super) bloom: bool,
     pub(super) ambient_occlusion: bool,
     pub(super) occlusion_culling: bool,
-    pub(super) light_tiles: bool,
 }
 
 impl FeatureNeeds {
     /// `self` split into one pass each, in the order of creation.
-    fn one_by_one(self) -> [FeatureNeeds; 5] {
+    fn one_by_one(self) -> [FeatureNeeds; 4] {
         let none = FeatureNeeds::default();
         [
             FeatureNeeds {
@@ -770,10 +760,6 @@ impl FeatureNeeds {
             },
             FeatureNeeds {
                 occlusion_culling: self.occlusion_culling,
-                ..none
-            },
-            FeatureNeeds {
-                light_tiles: self.light_tiles,
                 ..none
             },
         ]
@@ -1222,20 +1208,6 @@ fn fs_main(input: FullscreenVertex) -> @location(0) vec4<f32> {
             "half"
         );
         assert_eq!(name(occlusion(vec![task(6, "second")])), "second");
-        // Light tiles: single-sampled, then multisampled.
-        let tiles = |failing| {
-            finish_with(
-                device,
-                |jobs| light_tiles::LightTiles::plan(device, jobs),
-                failing,
-                |plan, created| plan.finish(device, created).map(drop),
-            )
-        };
-        assert!(tiles(vec![]).is_ok());
-        assert_eq!(
-            name(tiles(vec![task(1, "multi"), task(0, "single")])),
-            "single"
-        );
         // Ambient occlusion: two occlusion passes, then the blur.
         let ssao = |failing| {
             finish_with(

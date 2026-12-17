@@ -50,7 +50,7 @@ pub struct SceneStats {
     pub occlusion_tested_instances: u32,
     /// Local lights the last frame shaded with.
     pub local_lights: u32,
-    /// Light tiles built by the last frame's tiled light culling.
+    /// Columns of the light grid the last frame culled its local lights with (64 × 64), or 0.
     pub light_tiles: u32,
     /// Draw calls of the last frame that added to the order-independent transparency sums.
     pub transparency_draw_calls: u32,

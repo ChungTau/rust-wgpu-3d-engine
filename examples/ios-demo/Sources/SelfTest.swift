@@ -241,7 +241,11 @@ struct SelfTest {
                         try scene.setLocalLights(true)
                         try engine.setRenderFeatures(.tiledLighting)
                     },
-                    active: { $0.lightTiles > 0 && $0.localLights == lights },
+                    // The light grid (64 x 64 columns, `lightTiles`) is used only where it
+                    // culls, so it may be 0 here.
+                    active: {
+                        ($0.lightTiles == 0 || $0.lightTiles == 4096) && $0.localLights == lights
+                    },
                     off: {
                         try engine.setRenderFeatures([])
                         try scene.setLocalLights(false)

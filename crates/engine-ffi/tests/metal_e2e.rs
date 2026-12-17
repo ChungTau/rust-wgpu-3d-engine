@@ -572,7 +572,9 @@ fn passes_step(app: &mut App, engine: W3DEngine, target: W3DNode, coarse: W3DMes
         on.occlusion_tested_instances >= on.occlusion_culled_draws,
         "{on:?}"
     );
-    assert!(on.light_tiles > 0, "{on:?}");
+    // The light grid (64 x 64 columns) is used only where it culls; these few
+    // lights may cover too much of the scene, so 0 is right too.
+    assert!(matches!(on.light_tiles, 0 | 4096), "{on:?}");
     assert_eq!(on.local_lights, 3, "{on:?}");
     // Order-independent transparency needs an Apple GPU, which every Apple-silicon Mac has.
     if cfg!(all(feature = "experimental-metal", target_arch = "aarch64")) {
