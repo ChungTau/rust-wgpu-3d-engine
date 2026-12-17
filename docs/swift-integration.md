@@ -44,7 +44,7 @@ Options (`tools/build/build-xcframework.sh --help` prints them):
 
 Environment: `CARGO_TARGET_DIR` (default `<repo>/target`) and `MACOSX_DEPLOYMENT_TARGET` (default 12.0).
 
-The script checks that the tools and Rust targets exist and tells you what to install if not. It ends with `tools/build/link-matrix.sh`, which checks the final XCFramework the way an app consumes it: for every architecture of every slice, the slice's `w3d_engine.h` and module map must be identical to the repository's, the archive must export exactly the functions the header declares, and a minimal C, C++ and Swift client (`tools/build/fixtures/`) must link against it with default flags, without duplicate-symbol or deployment-target warnings. `tools/release/prepare-release.sh` runs it again on the unzipped release archive and `tools/release/verify-release.sh` on the downloaded asset. Slices of the result:
+The script checks that the tools and Rust targets exist and tells you what to install if not. It ends with `tools/build/link-matrix.sh`, which checks the final XCFramework the way an app consumes it: for every architecture of every slice, the slice's `w3d_engine.h` and module map must be identical to the repository's, the archive must export exactly the functions the header declares, and a minimal C, C++ and Swift client (`tools/build/fixtures/`) must link against it with default flags, without duplicate-symbol or deployment-target warnings. `tools/release/prepare-release.sh` runs it again on the unzipped release archive and `tools/release/verify-release.sh` on the downloaded asset. A successful build also writes `build/WGPU3DEngineFFI.stamp` beside the XCFramework (not inside it, so the release archive is unchanged): a fingerprint of the Rust sources it was built from, with the profile and commit. `tools/build/check-xcframework.sh` prints `fresh` or `stale` against the current sources, and the Swift tests fail when the build is stale (see [Troubleshooting](#troubleshooting)). Slices of the result:
 
 | Slice | Contents | Size (`--release`, not stripped) |
 |---|---|---:|
@@ -249,9 +249,9 @@ let mesh = try engine.makeMesh(
 
 Use `usage: .dynamic` for meshes that will be rewritten with `updateVertices(of:startingAt:with:)`.
 
-**Textures.** `makeTexture(rgba8:width:height:options:)` takes RGBA8 pixels (rows top to bottom, no padding) as `Data` or a raw buffer. `makeTexture(cgImage:options:)` converts a `CGImage` to RGBA8 in sRGB. `TextureOptions` sets `srgb`, `mipmaps`, `filter` and `addressMode`. Mip chains are generated on the CPU at creation.
+**Textures.** `makeTexture(rgba8:width:height:options:)` takes RGBA8 pixels (rows top to bottom, no padding) as `Data` or a raw buffer. `makeTexture(cgImage:options:)` converts a `CGImage` to RGBA8 in sRGB. A side may be 1 to 16384 pixels; a larger image throws `.invalidData` before it is converted or copied. `TextureOptions` sets `srgb`, `mipmaps`, `filter` and `addressMode`. Mip chains are generated on the CPU at creation.
 
-**Materials.** `makeMaterial(_ descriptor: MaterialDescriptor)`. The built-in kinds are `.unlit(color:texture:)` and `.lit(color:texture:)` (Lambert: one directional light plus ambient). A descriptor also carries up to four textures and four storage buffers, `blend` (`.opaque`, `.alpha`, `.premultiplied`, `.additive`, and the experimental `.programmable`), `cull`, `depthTest` and `depthWrite`. `setColor(_:of:)` changes a built-in material's colour afterwards.
+**Materials.** `makeMaterial(_ descriptor: MaterialDescriptor)`. The built-in kinds are `.unlit(color:texture:)` and `.lit(color:texture:)` (Lambert: one directional light, ambient light and the local point and spot lights). A descriptor also carries up to four textures and four storage buffers, `blend` (`.opaque`, `.alpha`, `.premultiplied`, `.additive`, and the experimental `.programmable`), `cull`, `depthTest` and `depthWrite`. `setColor(_:of:)` changes a built-in material's colour afterwards.
 
 **Custom WGSL and storage buffers.** `makeShader(wgsl:name:)` validates the source before returning and throws `EngineError` with code `.shaderError` and the diagnostic otherwise. The engine prepends nothing: start the source with `ShaderSource.prelude`, the prelude custom shaders are compiled with (frame globals, instance inputs, helpers). A custom material takes a uniform block of at most 256 bytes (a multiple of 16) in `@group(1) @binding(0)` and up to four read-only application storage buffers in bind group 2:
 
@@ -312,7 +312,7 @@ try engine.destroy(torch)
 
 **Camera.** The world is right-handed with +Y up and the camera looks down -Z. `setPerspective(fovY:near:far:)`, `setOrthographic(height:near:far:)`, `lookAt(eye:target:up:)`. The orbit controller: `setOrbit(target:distance:yaw:pitch:)`, `setOrbitLimits`, `orbitRotate`, `orbitPan`, `orbitZoom`, `frameSphere(center:radius:)`. `screenRay(atPixel:)` returns a world-space `Ray` for picking. `orbitPan`, `frameSphere` and `screenRay` need the view's size and throw `.refused` before the first tick with a sized view.
 
-**Gestures.** `EngineUIView` and `EngineView` install built-in gestures that drive the orbit controller: one finger orbits, two fingers pan, pinch zooms. Turn them off with `.cameraControls(false)` (SwiftUI) or `cameraControls = false` (UIKit), and call the orbit methods yourself.
+**Gestures.** `EngineUIView` and `EngineView` install built-in gestures that drive the orbit controller: one finger orbits, two fingers pan, pinch zooms. Turn them off with `.cameraControls(false)` (SwiftUI) or `cameraControls = false` (UIKit), and call the orbit methods yourself. A gesture that fails is reported in the view's `state.lastError`, at most once per gesture; the `.refused` of a pan before the first sized tick is expected and not reported.
 
 **Lights and background.** `setDirectionalLight(direction:color:intensity:)`, `setAmbientLight(color:intensity:)`, `setClearColor(_:)`. Colours are linear.
 
@@ -340,7 +340,7 @@ Everything in the package that talks to the library is `@MainActor`: `Engine`, `
 **The app must not:**
 
 - set or read the layer's `drawableSize`, or otherwise drive the `CAMetalLayer` itself: the render thread owns it;
-- host two live engine views at the same time. Only one surface can be live per process. A second view waits (its `state.isWaitingForAnotherView` is true and its refusal is `.noView`) until the first view has left its window and its surface has retired; then it opens its own;
+- host two live engine views at the same time. Only one surface can be live per process. A second view waits (its `state.isWaitingForAnotherView` is true and its refusal is `.noView`) until the first view has left its window and its surface has retired; then it opens its own. Hiding the first view does not release its surface: see [Switching between engine views](#switching-between-engine-views);
 - discard a view that is still in a window without `tearDown()`;
 - build the application with `panic = "abort"` in a Rust profile of its own (the host requires unwinding panics).
 
@@ -349,6 +349,57 @@ If you drive the lifecycle yourself (a custom host, or macOS), see the doc comme
 `EngineHost.onLifecycleEvent` and `onSurfaceEvent` report every lifecycle notification the observer handles and every surface opened, detached or retired, for logging. They must not call `close` or `setAppPhase`. A surface is reported `.detached` at most once, also when `EngineHost.detach(_:)` is called again before it retires. When `EngineUIView` reports a surface event, it has already given the surface up, so calling `tearDown()` or removing the view from its window inside `onSurfaceEvent` is safe: it detaches and retires nothing twice.
 
 **Capabilities.** `EngineHost.capabilities` (a `LibraryCapabilities` set: `.nativeMetal`, `.mslFragment`, `.orderIndependentTransparency`) says what the linked library has compiled in; it is constant for the process and may be read from any thread. In the iOS simulator only `.nativeMetal` is present. Without a capability the API still exists: `setNativeHooks(_:)` and `makeShader(wgsl:mslFragment:name:)` throw `.unsupported`, and `.orderIndependentTransparency` is accepted and ignored. See [capabilities of a build](getting-started.md#capabilities-of-a-build).
+
+### Switching between engine views
+
+One surface exists per process, and the view that holds it keeps it for as long as it stays in its window. Hiding is not leaving: `isHidden` on the view or on an ancestor, `.opacity(0)` and `.hidden()` do not release the surface, so a second view shown in its place waits forever. There is no visibility policy that releases a hidden view's surface and reclaims it when the view is shown again.
+
+To switch from one engine view to another:
+
+- take the old view out of its window: `removeFromSuperview()` in UIKit; in SwiftUI build only the selected view's `EngineView` (`if selected == .scene { EngineView(engine: engine) }`), so that SwiftUI dismantles the other one, instead of keeping both and hiding one;
+- or call `tearDown()` on the old view if it will not be shown again.
+
+The new view reports `state.isWaitingForAnotherView == true` (refusal `.noView`) until the old view's surface has retired (once its GPU work has finished), and then opens its surface by itself. Show a placeholder while the flag is true; `onStateChange` tells you when it changes.
+
+Read `state.lastError` in the same callback. Besides a failed tick it now also carries an error from a built-in camera gesture, for example `.invalidHandle` when a gesture reaches a view whose engine was destroyed during a switch. A gesture reports at most one error per gesture and never the transient `.refused` of a gesture before the view's first sized tick; the next successful tick clears it.
+
+UIKit:
+
+```swift
+func show(_ next: EngineUIView, replacing current: EngineUIView?) {
+    current?.removeFromSuperview()  // Gives up the surface; it retires in the background.
+    next.onStateChange = { [weak self] state in
+        self?.placeholder.isHidden = !state.isWaitingForAnotherView
+    }
+    container.addSubview(next)      // Opens a surface once the old one has retired.
+}
+```
+
+SwiftUI:
+
+```swift
+struct ContentView: View {
+    enum Tab { case scene, preview }
+    @State private var selected = Tab.scene
+    @State private var waiting = false
+    let sceneEngine: Engine
+    let previewEngine: Engine
+
+    var body: some View {
+        ZStack {
+            // Exactly one EngineView exists at a time: not .opacity(0) or .hidden().
+            if selected == .scene {
+                EngineView(engine: sceneEngine)
+                    .onStateChange { waiting = $0.isWaitingForAnotherView }
+            } else {
+                EngineView(engine: previewEngine)
+                    .onStateChange { waiting = $0.isWaitingForAnotherView }
+            }
+            if waiting { ProgressView() }
+        }
+    }
+}
+```
 
 ## Diagnostics
 
@@ -376,13 +427,13 @@ The first four must stay 0 whatever the app does. `framesDropped` counts frames 
 
 The header [`include/w3d_engine.h`](../include/w3d_engine.h) is authoritative; it compiles as C99 and as C++, and is imported by Swift as the module `WGPU3DEngineFFI` (module map: [`include/module.modulemap`](../include/module.modulemap)). Its conventions:
 
-- **Threads.** Unless a function says otherwise it must be called on the UI thread: on iOS the main thread, elsewhere the first thread that calls into the host. A call from another thread changes nothing and returns `W3D_STATUS_WRONG_THREAD`. No function blocks on the GPU, on a drawable or on the render thread.
+- **Threads.** Unless a function says otherwise it must be called on the UI thread: on iOS the main thread, elsewhere the first thread that calls into the host. A call from another thread changes nothing and returns `W3D_STATUS_WRONG_THREAD`. No function waits for GPU work, a drawable or a frame; `w3d_engine_poll_error` may wait briefly for a lock the render thread holds while it hands over messages.
 - **Handles.** Opaque 64-bit values; 0 is never valid. A destroyed or unknown handle is rejected with `W3D_STATUS_INVALID_HANDLE`.
 - **Ownership.** The library copies every buffer it is given (vertices, indices, pixels, shader source, parameter blocks) once, before the call returns. Output parameters are written only when the call returns `W3D_STATUS_OK`, unless stated otherwise.
 - **Errors.** Functions return a `W3DStatus`. After a failure `w3d_last_error_message` describes it for the calling thread. A Rust panic never crosses the boundary; it is reported as `W3D_STATUS_PANIC`. Errors found later on the render thread are read with `w3d_engine_poll_error`.
 - **Mathematics.** Column-major `float[16]` matrices, right-handed, +Y up, camera looking down -Z, radians, linear RGBA colours unless stated, screen positions in pixels from the top-left corner.
 - **Raw bytes.** Every byte of a buffer given as raw bytes (and the pixels, vertices and parameter blocks of descriptions) must be initialized, padding included, and stay unchanged for the duration of the call.
-- **Queue budget.** The functions that send a payload return `W3D_STATUS_REFUSED`, with the counts in `w3d_last_error_message`, when the engine's waiting changes would pass 512 MiB with it; nothing changed, retry later.
+- **Queue budget.** The functions that send a payload return `W3D_STATUS_REFUSED`, with the counts in `w3d_last_error_message`, when the engine's waiting changes would pass 512 MiB with it; nothing changed, retry later. `w3d_texture_create`, `w3d_mesh_create` and `w3d_mesh_create_standard` check the budget before they copy the payload (a refused call allocates nothing); the other payload functions copy first. A payload copy that cannot be allocated returns `W3D_STATUS_REFUSED` instead of aborting.
 - **Trust tiers.** The scene functions are restricted: they never hand out a device, a command queue or anything that leads to one. Native hooks (`w3d_engine_set_native_hooks`) are trusted: they receive the `id<MTLDevice>` and Metal encoders, and their contract is the application's to keep. MSL fragment stages are trusted input. See the header's preamble and [extension tiers](architecture.md#extension-tiers).
 - **Versioning.** `w3d_abi_version()` returns the revision of the linked library (this header: `W3D_ABI_VERSION` 1). Compare before calling anything else; a mismatch means the header and the library do not belong together. `Engine.init` does this check in Swift. What the build has compiled in is `w3d_library_capabilities()`, which does not change the revision.
 
@@ -441,6 +492,8 @@ Launch arguments: `--self-test` runs the 22-step automated self-test and prints 
 
 **`EngineError` with code `.unsupported` mentioning ABI revisions.** The linked library and the header differ: rebuild the XCFramework from the same checkout.
 
-**A second engine view shows nothing.** Only one surface can be live per process; the second view waits until the first has left its window and its surface has retired (see [Lifecycle](#lifecycle)).
+**A second engine view shows nothing.** Only one surface can be live per process; the second view waits until the first has left its window and its surface has retired. A first view that is only hidden keeps the surface: remove it from its window or call `tearDown()` (see [Switching between engine views](#switching-between-engine-views)).
+
+**`swift test` fails with `XCFrameworkFreshnessTests`.** The local XCFramework is older than the Rust sources: `tools/build/check-xcframework.sh` compares the stamp that `tools/build/build-xcframework.sh` writes beside it (`build/WGPU3DEngineFFI.stamp`) with the current sources and prints `fresh` or `stale`. Rebuild with `tools/build/build-xcframework.sh`. For a change that only touches Rust comments or inline tests, `W3D_ALLOW_STALE_XCFRAMEWORK=1` turns the failure into a skip.
 
 **The view stays black.** Read `EngineUIView.state` (or the demo overlay): `refusal` says why no surface opened (`.unsettled`: the app has not been active long enough; `.noView`: not in a window, hidden, no size, or another view holds the surface; `.halted`: see `halt`), and `engine.drainErrors()` returns problems found on the render thread.

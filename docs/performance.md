@@ -74,11 +74,11 @@ This run was made after the renderer API changes recorded in [CHANGELOG.md](../C
 | Engine initialisation, repeated | 0.606 ms | 10 | `Engine::new_headless` again in the same process. This row used to time `GpuContext::new_headless` + `Renderer::new`; it now also creates the offscreen target and probes the sample count, so it is not comparable with earlier runs |
 | First frame, 1 000 nodes | 7.62 ms | 10 | encode + flush + submit + wait; includes uploads and 1 pipeline creation |
 | Frame encode, 1 000 static nodes | 0.041 ms | 150 | `RenderStats::encode_time` (CPU); 24 draw calls, 1 000 instances, 435 576 triangles |
-| GPU submission, 1 000 static nodes | 0.397 ms | 150 | `RenderStats::submit_time` (flush + submit) + a blocking `poll(Wait)` |
+| Submit and wait (wall time), 1 000 static nodes | 0.397 ms | 150 | `RenderStats::submit_time` (flush + submit) + a blocking `poll(Wait)` |
 | Frame encode, 1 000 moving nodes | 0.041 ms | 150 | as above, every node transform updated each frame |
-| GPU submission, 1 000 moving nodes | 0.353 ms | 150 | |
+| Submit and wait (wall time), 1 000 moving nodes | 0.353 ms | 150 | |
 | Frame encode, 10 000 instances | 0.037 ms | 150 | 1 draw call, 10 000 instances, 120 000 triangles |
-| GPU submission, 10 000 instances | 0.329 ms | 150 | |
+| Submit and wait (wall time), 10 000 instances | 0.329 ms | 150 | |
 | Upload: 100k-vertex mesh to first frame using it | 1.30 ms | 150 | `add_mesh` + encode + flush + submit + wait |
 | Upload: 1024x1024 texture, CPU mip chain | 17.99 ms | 150 | `add_texture` with 11 mip levels generated on the CPU |
 | Upload: 1024x1024 texture to first frame using it | 1.58 ms | 150 | texture and mips staged, encode + flush + submit + wait |
@@ -103,20 +103,20 @@ Memory, as resident set size of the benchmark process:
 
 Later, with GPU timing added, the steady-state rows were measured again, with the GPU time of the main pass from timestamp queries (`EngineConfig::gpu_timing`, `RenderStats::gpu_main_pass_time`). Same machine on macOS 27.3, same resolution, MSAA and backend, release build; median of 200 samples after 30 warm-up frames, two runs. The fourth scene is new: 4 096 nodes (a 16x16x16 grid) with 8 meshes and 512 lit materials.
 
-| Scene | Frame encode (CPU) | GPU submission | Main pass GPU time | Draw calls, instances, triangles |
+| Scene | Frame encode (CPU) | Submit and wait (wall time) | Main pass GPU time | Draw calls, instances, triangles |
 |---|---:|---:|---:|---|
 | 1 000 static nodes | 0.093 / 0.055 ms | 0.558 / 0.464 ms | 0.191 / 0.188 ms | 24, 1 000, 435 576 |
 | 1 000 moving nodes | 0.082 / 0.057 ms | 0.544 / 0.473 ms | 0.190 / 0.188 ms | 24, 1 000, 435 576 |
 | 10 000 instances | 0.062 / 0.042 ms | 0.543 / 0.470 ms | 0.119 / 0.109 ms | 1, 10 000, 120 000 |
 | 4 096 nodes, 512 materials | 0.373 / 0.355 ms | 0.826 / 0.797 ms | 0.395 / 0.394 ms | 512, 4 096, 989 184 |
 
-Each cell gives the first run, then the second. Encode times varied more between the runs than the GPU times did. They are also higher than in the table above (0.041 ms there), but these rows have GPU timing on and differ in OS version and sample count, so the two tables must not be compared row by row; the cost of timing itself was not measured separately. The main-pass time is the GPU's time between the start and the end of the main render pass: draws, MSAA resolve, clears. It excludes uploads, frame hooks, frame stages and everything wgpu adds around the pass, which is why it is well below "GPU submission".
+Each cell gives the first run, then the second. Encode times varied more between the runs than the GPU times did. They are also higher than in the table above (0.041 ms there), but these rows have GPU timing on and differ in OS version and sample count, so the two tables must not be compared row by row; the cost of timing itself was not measured separately. The main-pass time is the GPU's time between the start and the end of the main render pass: draws, MSAA resolve, clears. It excludes uploads, frame hooks, frame stages and everything wgpu adds around the pass, which is why it is well below "Submit and wait (wall time)".
 
 #### Frustum culling
 
 The benchmark's field scene has 8 192 nodes (3 meshes, 8 lit materials) on a 128x64 ground grid, with the camera standing in the grid and looking along it, so most nodes are outside the view. It was rendered with culling on and off, under the same conditions as the GPU-time table above (macOS 27.3, release, 1920x1080, MSAA 4, median of 200 samples after 30 warm-up frames, two runs):
 
-| Field scene | Frame encode (CPU) | GPU submission | Main pass GPU time | Drawn |
+| Field scene | Frame encode (CPU) | Submit and wait (wall time) | Main pass GPU time | Drawn |
 |---|---:|---:|---:|---|
 | Culling off | 0.258 / 0.258 ms | 0.919 / 0.927 ms | 0.568 / 0.566 ms | 8 192 nodes, 3 571 380 triangles |
 | Culling on | 0.124 / 0.127 ms | 0.530 / 0.526 ms | 0.327 / 0.328 ms | 2 687 nodes (5 505 culled), 1 173 744 triangles |
@@ -127,7 +127,7 @@ The encode time includes the culling test for every node; the remaining GPU time
 
 The 1 000-static-node scene was also rendered with `ToneMapping::Aces` (an `Rgba16Float` scene colour, 4x MSAA resolved into it, then the tone-mapping pass into the `Rgba8UnormSrgb` output), under the same conditions as above (two runs):
 
-| 1 000 static nodes | Frame encode (CPU) | GPU submission | Main pass GPU time |
+| 1 000 static nodes | Frame encode (CPU) | Submit and wait (wall time) | Main pass GPU time |
 |---|---:|---:|---:|
 | No tone mapping | 0.042 / 0.042 ms | 0.417 / 0.427 ms | 0.186 / 0.186 ms |
 | HDR + ACES | 0.047 / 0.047 ms | 0.449 / 0.445 ms | 0.187 / 0.187 ms |
@@ -186,7 +186,7 @@ Encode CPU of the C ABI grid scenes on the iPhone (12 runs per build): 1 000 nod
 
 ### How to read the table
 
-- **"GPU submission" includes a blocking wait.** It is `RenderStats::submit_time` (`flush` and `submit`) plus a blocking `poll(Wait)`, so it contains the CPU-GPU round trip as well as GPU execution. It is the latency of one frame in isolation, not the GPU's busy time.
+- **"Submit and wait (wall time)" includes a blocking wait.** It is `RenderStats::submit_time` (`flush` and `submit`) plus a blocking `poll(Wait)`, so it contains the CPU-GPU round trip as well as GPU execution. It is the latency of one frame in isolation, not the GPU's busy time; the GPU's own time is the "Main pass GPU time" column, from timestamps. (Named "GPU submission", field `submit`, before 0.2.0; the numbers are the same.)
 - **Throughput rows overlap CPU and GPU work.** The frames/s rows do not wait per frame, so the CPU records the next frame while the GPU runs the previous one. Throughput therefore exceeds 1 / (encode + submission), and the two kinds of row must not be compared as if one derived from the other.
 - **Headless numbers do not transfer.** There is no window system, compositor or display in these runs, and one machine was measured. Nothing here predicts the frame time on a phone or on another GPU.
 - Encode times are CPU time on the calling thread (`RenderStats::encode_time`); they exclude the GPU work and the wait.

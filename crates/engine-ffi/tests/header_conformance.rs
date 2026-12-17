@@ -1,7 +1,8 @@
-//! `include/w3d_engine.h` and this crate agree: every function, every constant, and the size,
-//! alignment and field offsets of every structure. The layout is measured by a C compiler; the
-//! header alone must also compile as strict C99 and as C++. Without a C compiler those parts are
-//! skipped with a message, and the textual checks still run.
+//! `include/w3d_engine.h` and this crate agree: every function and callback with its parameter
+//! and return types, every constant, and the size, alignment and field offsets of every
+//! structure. The layout is measured by a C compiler; the header alone must also compile as
+//! strict C99 and as C++. Without a C compiler those parts are skipped with a message, and the
+//! textual checks (names, signatures, fields, values) still run.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -325,6 +326,602 @@ fn every_structure_has_the_rust_fields_in_order() {
     assert_eq!(structs, rust);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Signatures: both sides parsed as text (no C compiler, bindgen or regex needed) and reduced to
+// one small vocabulary: `void`, `u8`, `u32`, `u64`, `usize`, `f32`, `char`, a structure or
+// callback name, and `*const X` / `*mut X` around them. C `bool` is `u8` (as the Rust inputs
+// hold it), every C enumeration is `u32` (the compiled check below asserts both sizes), and the
+// handle typedefs are `u64`. A type outside the vocabulary is reported, never let through.
+// ---------------------------------------------------------------------------------------------
+
+/// A function or callback signature: canonical return type and parameter types, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Signature {
+    ret: String,
+    params: Vec<String>,
+}
+
+/// Signatures by name; an `Err` names a type the canonicaliser does not know.
+type Signatures = BTreeMap<String, Result<Signature, String>>;
+
+impl std::fmt::Display for Signature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "fn({}) -> {}", self.params.join(", "), self.ret)
+    }
+}
+
+/// Splits `text` at commas outside any brackets; empty pieces (a trailing comma) are dropped.
+fn split_top_level(text: &str) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut depth = 0i32;
+    let mut current = String::new();
+    for c in text.chars() {
+        match c {
+            '(' | '[' | '<' | '{' => depth += 1,
+            ')' | ']' | '>' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                pieces.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    pieces.push(current);
+    pieces
+        .into_iter()
+        .map(|piece| piece.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|piece| !piece.is_empty())
+        .collect()
+}
+
+/// The text between the `(` at `open` and its matching `)`, and the byte index after that `)`.
+fn parenthesised(text: &str, open: usize) -> (&str, usize) {
+    assert_eq!(&text[open..open + 1], "(");
+    let mut depth = 0;
+    for (index, c) in text[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (&text[open + 1..open + index], open + index + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unbalanced parentheses after {}", &text[open..]);
+}
+
+/// The names the header gives to C types: handle typedefs (`u64`), enumerations (`u32`),
+/// structures and callbacks (themselves).
+struct CTypes {
+    aliases: BTreeMap<String, String>,
+    named: BTreeSet<String>,
+}
+
+impl CTypes {
+    fn of(code: &str) -> Self {
+        let mut aliases = BTreeMap::new();
+        for statement in code.split(';') {
+            let words: Vec<&str> = statement.split_whitespace().collect();
+            if let [.., "typedef", "uint64_t", name] = words.as_slice() {
+                aliases.insert((*name).to_owned(), "u64".to_owned());
+            }
+        }
+        for (name, _) in blocks(code, "enum") {
+            aliases.insert(name, "u32".to_owned());
+        }
+        let mut named: BTreeSet<String> = blocks(code, "struct")
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        named.extend(header_callbacks(code, &Self::empty()).into_keys());
+        Self { aliases, named }
+    }
+
+    fn empty() -> Self {
+        Self {
+            aliases: BTreeMap::new(),
+            named: BTreeSet::new(),
+        }
+    }
+
+    /// The canonical form of one C declaration (`const float rgba[4]`, `W3DTick *out_tick`,
+    /// `void *`), its name dropped if `named`.
+    fn canonical(&self, declaration: &str, named: bool) -> Result<String, String> {
+        let unknown = || Err(format!("unrecognised C type `{declaration}`"));
+        let mut text = declaration.trim().to_owned();
+        // An array parameter is a pointer to its element.
+        let mut array = false;
+        if let Some(open) = text.find('[') {
+            if !text.ends_with(']') || text[open..].matches('[').count() != 1 {
+                return unknown();
+            }
+            text.truncate(open);
+            array = true;
+        }
+        let spaced = text.replace('*', " * ");
+        let mut tokens: Vec<&str> = spaced.split_whitespace().collect();
+        if named {
+            // The parameter name: the last word, after at least a type word.
+            if tokens.len() < 2 || tokens.last() == Some(&"*") {
+                return unknown();
+            }
+            tokens.pop();
+        }
+        // `const T *...`, `T const *...` or `T *...`: at most one level of indirection, plus the
+        // array's.
+        let mut constant = false;
+        let mut base = None;
+        let mut pointers = 0;
+        for token in tokens {
+            match token {
+                "const" if pointers == 0 => constant = true,
+                "*" => pointers += 1,
+                word if base.is_none() && pointers == 0 && word.chars().all(is_ident) => {
+                    base = Some(word)
+                }
+                _ => return unknown(),
+            }
+        }
+        let Some(base) = base else {
+            return unknown();
+        };
+        let base = match base {
+            "void" | "char" => base.to_owned(),
+            "bool" | "uint8_t" => "u8".to_owned(),
+            "uint32_t" => "u32".to_owned(),
+            "uint64_t" => "u64".to_owned(),
+            "size_t" => "usize".to_owned(),
+            "float" => "f32".to_owned(),
+            other => match self.aliases.get(other) {
+                Some(alias) => alias.clone(),
+                None if self.named.contains(other) => other.to_owned(),
+                None => return unknown(),
+            },
+        };
+        let pointers = pointers + usize::from(array);
+        Ok(match pointers {
+            0 => base,
+            1 if constant => format!("*const {base}"),
+            1 => format!("*mut {base}"),
+            _ => return unknown(),
+        })
+    }
+
+    /// A signature from its return type and parameter list as written.
+    fn signature(&self, ret: &str, params: &str) -> Result<Signature, String> {
+        let params = split_top_level(params);
+        let params = if params == ["void"] {
+            Vec::new()
+        } else {
+            params
+                .iter()
+                .map(|param| self.canonical(param, true))
+                .collect::<Result<_, _>>()?
+        };
+        Ok(Signature {
+            ret: self.canonical(ret, false)?,
+            params,
+        })
+    }
+}
+
+/// The `w3d_` prototypes of comment-free header code, by name: return type and parameters as
+/// written.
+fn header_prototypes(code: &str) -> BTreeMap<String, (String, String)> {
+    let mut found = BTreeMap::new();
+    let mut rest = code;
+    let mut offset = 0;
+    while let Some(start) = rest.find("w3d_") {
+        let at = offset + start;
+        let before = code[..at].chars().last();
+        let name: String = code[at..].chars().take_while(|c| is_ident(*c)).collect();
+        let after = &code[at + name.len()..];
+        let advance = start + name.len();
+        rest = &rest[advance..];
+        offset += advance;
+        if before.is_some_and(is_ident) || !after.trim_start().starts_with('(') {
+            continue;
+        }
+        let begin = code[..at]
+            .rfind([';', '}', '{'])
+            .map_or(0, |index| index + 1);
+        let ret: Vec<&str> = code[begin..at]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect();
+        let open = at + name.len() + (after.len() - after.trim_start().len());
+        let (params, _) = parenthesised(code, open);
+        let ret = ret.join(" ").trim().to_owned();
+        assert!(
+            found
+                .insert(name.clone(), (ret, params.to_owned()))
+                .is_none(),
+            "{name} declared twice"
+        );
+    }
+    found
+}
+
+/// The function-pointer typedefs (`typedef RET (*NAME)(PARAMS);`) of comment-free header code,
+/// canonical.
+fn header_callbacks(code: &str, types: &CTypes) -> Signatures {
+    let mut found = BTreeMap::new();
+    for statement in code.split(';') {
+        let statement = statement.trim();
+        let Some(rest) = statement.strip_prefix("typedef ") else {
+            continue;
+        };
+        let Some(star) = rest.find("(*") else {
+            continue;
+        };
+        if rest.starts_with("struct ") || rest.starts_with("enum ") {
+            continue;
+        }
+        let ret = &rest[..star];
+        let name: String = rest[star + 2..]
+            .trim_start()
+            .chars()
+            .take_while(|c| is_ident(*c))
+            .collect();
+        let open = rest[star + 2..].find('(').expect("a parameter list") + star + 2;
+        let (params, _) = parenthesised(rest, open);
+        found.insert(name, types.signature(ret, params));
+    }
+    found
+}
+
+/// The signatures of the header's functions and callbacks, canonical.
+fn header_signatures(code: &str) -> (Signatures, Signatures) {
+    let types = CTypes::of(code);
+    let functions = header_prototypes(code)
+        .into_iter()
+        .map(|(name, (ret, params))| {
+            let signature = types.signature(&ret, &params);
+            (name, signature)
+        })
+        .collect();
+    (functions, header_callbacks(code, &types))
+}
+
+/// The names Rust sources give to types: `pub type X = u32 | u64;` aliases, structures and
+/// callback aliases.
+struct RustTypes {
+    aliases: BTreeMap<String, String>,
+    named: BTreeSet<String>,
+}
+
+impl RustTypes {
+    /// From the text of `types.rs` (or a snippet in its style).
+    fn of(text: &str) -> Self {
+        let mut aliases = BTreeMap::new();
+        let mut named = BTreeSet::new();
+        for item in rust_type_items(text) {
+            let (name, value) = item;
+            match value.as_str() {
+                "u32" | "u64" => {
+                    aliases.insert(name, value);
+                }
+                _ if value.contains("extern \"C\" fn") => {
+                    named.insert(name);
+                }
+                _ => {}
+            }
+        }
+        for line in text.lines() {
+            if let Some(rest) = line.trim_start().strip_prefix("pub struct ") {
+                named.insert(rest.chars().take_while(|c| is_ident(*c)).collect());
+            }
+        }
+        Self { aliases, named }
+    }
+
+    /// The canonical form of one Rust type as written (`*const W3DMeshDesc`,
+    /// `*mut std::ffi::c_void`, `W3DEngine`).
+    fn canonical(&self, ty: &str) -> Result<String, String> {
+        let ty = ty.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (prefix, form) in [("*const ", "*const "), ("*mut ", "*mut ")] {
+            if let Some(inner) = ty.strip_prefix(prefix) {
+                let inner = self.canonical(inner)?;
+                return if inner.starts_with('*') {
+                    Err(format!("unrecognised Rust type `{ty}`"))
+                } else {
+                    Ok(format!("{form}{inner}"))
+                };
+            }
+        }
+        let base = ty.rsplit("::").next().unwrap_or_default();
+        if ty.contains("::")
+            && !["std::ffi::", "core::ffi::", "std::os::raw::"]
+                .iter()
+                .any(|path| ty.strip_prefix(path) == Some(base))
+        {
+            return Err(format!("unrecognised Rust type `{ty}`"));
+        }
+        Ok(match base {
+            "c_void" => "void".to_owned(),
+            "c_char" => "char".to_owned(),
+            "bool" | "u8" => "u8".to_owned(),
+            "u32" | "u64" | "usize" | "f32" => base.to_owned(),
+            other => match self.aliases.get(other) {
+                Some(alias) => alias.clone(),
+                None if self.named.contains(other) => other.to_owned(),
+                None => return Err(format!("unrecognised Rust type `{ty}`")),
+            },
+        })
+    }
+
+    /// A signature from a parameter list (`name: Type, ...`) and a return type (`None` for no
+    /// `->`).
+    fn signature(&self, params: &str, ret: Option<&str>) -> Result<Signature, String> {
+        let params = split_top_level(params)
+            .iter()
+            .map(|param| {
+                let (_, ty) = param
+                    .split_once(':')
+                    .ok_or_else(|| format!("unnamed parameter `{param}`"))?;
+                self.canonical(ty)
+            })
+            .collect::<Result<_, _>>()?;
+        let ret = match ret {
+            None => "void".to_owned(),
+            Some(ret) => self.canonical(ret)?,
+        };
+        Ok(Signature { ret, params })
+    }
+}
+
+/// `pub type NAME = VALUE;` items, joined across lines.
+fn rust_type_items(text: &str) -> Vec<(String, String)> {
+    let mut items = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("pub type ") {
+        let after = &rest[start + "pub type ".len()..];
+        let end = after.find(';').expect("a `;`");
+        let (name, value) = after[..end].split_once('=').expect("an `=`");
+        let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        items.push((name.trim().to_owned(), value));
+        rest = &after[end..];
+    }
+    items
+}
+
+/// The `extern "C" fn w3d_*` definitions of Rust source text: name, parameter list and return
+/// type as written, joined across lines up to the body's `{`.
+fn rust_definitions(text: &str) -> Vec<(String, String, Option<String>)> {
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("extern \"C\" fn w3d_") {
+        let after = &rest[start + "extern \"C\" fn ".len()..];
+        let name: String = after.chars().take_while(|c| is_ident(*c)).collect();
+        let (params, end) = parenthesised(after, name.len());
+        let body = after[end..].find('{').expect("a body") + end;
+        let ret = after[end..body]
+            .trim()
+            .strip_prefix("->")
+            .map(|ret| ret.trim().to_owned());
+        found.push((name, params.to_owned(), ret));
+        rest = &after[body..];
+    }
+    found
+}
+
+/// The callback aliases of Rust source text (`pub type NAME = Option<unsafe extern "C" fn(..)
+/// -> RET>;`), canonical.
+fn rust_callbacks(text: &str, types: &RustTypes) -> Signatures {
+    let mut found = BTreeMap::new();
+    for (name, value) in rust_type_items(text) {
+        let Some(at) = value.find("extern \"C\" fn") else {
+            continue;
+        };
+        let open = at + value[at..].find('(').expect("a parameter list");
+        let (params, end) = parenthesised(&value, open);
+        let tail = value[end..].trim_start();
+        // The return type ends at the `>` that closes `Option` (or a trailing comma before it).
+        let ret = tail
+            .strip_prefix("->")
+            .map(|ret| ret.split([',', '>']).next().unwrap_or_default().trim());
+        found.insert(name, types.signature(params, ret));
+    }
+    found
+}
+
+/// The crate's exported functions and callbacks, canonical.
+fn rust_signatures() -> (Signatures, Signatures) {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let types_text = std::fs::read_to_string(folder.join("types.rs")).unwrap();
+    let types = RustTypes::of(&types_text);
+    let mut functions = BTreeMap::new();
+    for path in rust_files(&folder) {
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (name, params, ret) in rust_definitions(&text) {
+            let signature = types.signature(&params, ret.as_deref());
+            assert!(
+                functions.insert(name.clone(), signature).is_none(),
+                "{name} twice"
+            );
+        }
+    }
+    (functions, rust_callbacks(&types_text, &types))
+}
+
+/// Every difference between the header's and Rust's signatures, one line each.
+fn signature_differences(kind: &str, header: &Signatures, rust: &Signatures) -> Vec<String> {
+    let mut differences = Vec::new();
+    for name in header.keys().filter(|name| !rust.contains_key(*name)) {
+        differences.push(format!(
+            "{kind} {name}: declared in the header, not in Rust"
+        ));
+    }
+    for name in rust.keys().filter(|name| !header.contains_key(*name)) {
+        differences.push(format!("{kind} {name}: defined in Rust, not in the header"));
+    }
+    for (name, c) in header {
+        let Some(rust) = rust.get(name) else {
+            continue;
+        };
+        let (c, rust) = match (c, rust) {
+            (Ok(c), Ok(rust)) => (c, rust),
+            (c, rust) => {
+                for error in [c.as_ref().err(), rust.as_ref().err()]
+                    .into_iter()
+                    .flatten()
+                {
+                    differences.push(format!("{kind} {name}: {error}"));
+                }
+                continue;
+            }
+        };
+        if c == rust {
+            continue;
+        }
+        let mut what = Vec::new();
+        if c.params.len() != rust.params.len() {
+            what.push(format!(
+                "{} parameters in C, {} in Rust",
+                c.params.len(),
+                rust.params.len()
+            ));
+        } else {
+            for (index, (c, rust)) in c.params.iter().zip(&rust.params).enumerate() {
+                if c != rust {
+                    what.push(format!(
+                        "parameter {} is `{c}` in C, `{rust}` in Rust",
+                        index + 1
+                    ));
+                }
+            }
+        }
+        if c.ret != rust.ret {
+            what.push(format!("returns `{}` in C, `{}` in Rust", c.ret, rust.ret));
+        }
+        differences.push(format!(
+            "{kind} {name}: {}\n    C:    {c}\n    Rust: {rust}",
+            what.join("; ")
+        ));
+    }
+    differences
+}
+
+#[test]
+fn every_function_has_the_declared_signature() {
+    let (header, _) = header_signatures(&code(&header()));
+    let (rust, _) = rust_signatures();
+    assert_eq!(header.len(), 72, "the header's function count");
+    let differences = signature_differences("function", &header, &rust);
+    assert!(differences.is_empty(), "\n{}", differences.join("\n"));
+    let parameters: usize = header
+        .values()
+        .map(|signature| signature.as_ref().unwrap().params.len())
+        .sum();
+    println!("{} functions, {parameters} parameters agree", header.len());
+}
+
+#[test]
+fn every_callback_has_the_declared_signature() {
+    let (_, header) = header_signatures(&code(&header()));
+    let (_, rust) = rust_signatures();
+    let names: Vec<&String> = header.keys().collect();
+    assert_eq!(
+        names,
+        [
+            "W3DNativeContextFn",
+            "W3DNativeDeviceReadyFn",
+            "W3DNativeEncodeFn",
+            "W3DNativeStagesFn"
+        ],
+        "the header's callbacks"
+    );
+    let differences = signature_differences("callback", &header, &rust);
+    assert!(differences.is_empty(), "\n{}", differences.join("\n"));
+}
+
+/// The comparison itself: each kind of drift in a small header and Rust snippet is reported, and
+/// what agrees is not.
+#[test]
+fn the_signature_check_reports_each_kind_of_drift() {
+    let c = code(
+        "typedef uint64_t W3DEngine;
+         typedef enum W3DStatus { W3D_STATUS_OK = 0 } W3DStatus;
+         typedef struct W3DThing { uint32_t a; } W3DThing;
+         /* w3d_commented(void); is not a declaration */
+         typedef void (*W3DSameFn)(void *context, const W3DThing *thing);
+         typedef bool (*W3DMutFn)(void *context, const W3DThing *thing);
+         W3DStatus w3d_same(W3DEngine engine, const float rgba[4], bool flag, char *buf,
+                            size_t cap);
+         W3DStatus w3d_swapped(W3DEngine engine, float x, uint32_t count);
+         W3DStatus w3d_width(W3DEngine engine, uint32_t value);
+         W3DStatus w3d_constness(W3DEngine engine, W3DThing *thing);
+         uint64_t w3d_returns(void);
+         W3DStatus w3d_count(W3DEngine engine);
+         W3DStatus w3d_unknown(W3DEngine engine, double value);
+         W3DStatus w3d_c_only(void);",
+    );
+    let rust = r#"
+pub type W3DStatus = u32;
+pub type W3DEngine = u64;
+pub struct W3DThing { pub a: u32 }
+pub type W3DSameFn = Option<unsafe extern "C" fn(context: *mut c_void, thing: *const W3DThing)>;
+pub type W3DMutFn =
+    Option<unsafe extern "C" fn(context: *mut c_void, thing: *mut W3DThing) -> bool>;
+#[no_mangle]
+pub unsafe extern "C" fn w3d_same(
+    engine: W3DEngine,
+    rgba: *const f32,
+    flag: u8,
+    buf: *mut std::ffi::c_char,
+    cap: usize,
+) -> W3DStatus {
+}
+#[no_mangle]
+pub extern "C" fn w3d_swapped(engine: W3DEngine, count: u32, x: f32) -> W3DStatus {}
+#[no_mangle]
+pub extern "C" fn w3d_width(engine: W3DEngine, value: u64) -> W3DStatus {}
+#[no_mangle]
+pub unsafe extern "C" fn w3d_constness(engine: W3DEngine, thing: *const W3DThing) -> W3DStatus {}
+#[no_mangle]
+pub extern "C" fn w3d_returns() -> u32 {}
+#[no_mangle]
+pub extern "C" fn w3d_count(engine: W3DEngine, extra: u32) -> W3DStatus {}
+#[no_mangle]
+pub extern "C" fn w3d_unknown(engine: W3DEngine, value: f32) -> W3DStatus {}
+#[no_mangle]
+pub extern "C" fn w3d_rust_only() {}
+"#;
+    let (header_functions, header_callbacks) = header_signatures(&c);
+    let types = RustTypes::of(rust);
+    let rust_functions: BTreeMap<_, _> = rust_definitions(rust)
+        .into_iter()
+        .map(|(name, params, ret)| (name, types.signature(&params, ret.as_deref())))
+        .collect();
+    let mut differences = signature_differences("function", &header_functions, &rust_functions);
+    differences.extend(signature_differences(
+        "callback",
+        &header_callbacks,
+        &rust_callbacks(rust, &types),
+    ));
+    let reported = |needle: &str| differences.iter().any(|line| line.contains(needle));
+    for needle in [
+        "function w3d_swapped: parameter 2 is `f32` in C, `u32` in Rust; parameter 3 is `u32` in C, `f32` in Rust",
+        "function w3d_width: parameter 2 is `u32` in C, `u64` in Rust",
+        "function w3d_constness: parameter 2 is `*mut W3DThing` in C, `*const W3DThing` in Rust",
+        "function w3d_returns: returns `u64` in C, `u32` in Rust",
+        "function w3d_count: 1 parameters in C, 2 in Rust",
+        "function w3d_unknown: unrecognised C type `double value`",
+        "function w3d_c_only: declared in the header, not in Rust",
+        "function w3d_rust_only: defined in Rust, not in the header",
+        "callback W3DMutFn: parameter 2 is `*const W3DThing` in C, `*mut W3DThing` in Rust",
+    ] {
+        assert!(reported(needle), "not reported: {needle}\n{}", differences.join("\n"));
+    }
+    assert_eq!(differences.len(), 9, "{}", differences.join("\n"));
+    assert!(!reported("w3d_same") && !reported("W3DSameFn"));
+    assert!(!reported("w3d_commented"));
+}
+
 /// The C compiler, or `None` (with a message) if there is none.
 fn compiler(name: &str, fallback: &str) -> Option<String> {
     let compiler = std::env::var(name).unwrap_or_else(|_| fallback.to_owned());
@@ -407,9 +1004,17 @@ fn the_c_compiler_sees_the_rust_layouts_and_values() {
     let Some(cc) = compiler("CC", "cc") else {
         return;
     };
-    let mut program = String::from(
-        "#include <stdio.h>\n#include <stddef.h>\n#include \"w3d_engine.h\"\nint main(void) {\n",
-    );
+    let mut program =
+        String::from("#include <stdio.h>\n#include <stddef.h>\n#include \"w3d_engine.h\"\n");
+    // The two equivalences the signature check assumes: C `bool` is one byte (`u8` in Rust) and
+    // every enumeration four (`u32`).
+    program.push_str("_Static_assert(sizeof(bool) == 1, \"bool\");\n");
+    for name in ALL_ENUMS {
+        program.push_str(&format!(
+            "_Static_assert(sizeof({name}) == 4, \"{name}\");\n"
+        ));
+    }
+    program.push_str("int main(void) {\n");
     for (name, _, _, fields) in ALL_LAYOUTS {
         program.push_str(&format!(
             "    printf(\"struct {name} %zu %zu\\n\", sizeof({name}), _Alignof({name}));\n"

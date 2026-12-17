@@ -49,6 +49,14 @@ Output:
   build/THIRD-PARTY-LICENSES.txt              The same third-party notices, written by
                                               tools/release/third-party-licenses.sh.
   build/WGPU3DEngineFFI.xcframework.zip       With --zip.
+  build/WGPU3DEngineFFI.stamp                 key=value lines: the fingerprint of the sources
+                                              it was built from (tools/build/
+                                              source-fingerprint.sh), the profile, the commit
+                                              and whether it is iOS only. Written last, when
+                                              the build has succeeded;
+                                              tools/build/check-xcframework.sh compares it with
+                                              the sources. Not part of the XCFramework or its
+                                              archive.
 
 Environment:
   CARGO_TARGET_DIR          Cargo's target directory (default: <repo>/target).
@@ -194,6 +202,7 @@ target_dir="${CARGO_TARGET_DIR:-$root/target}"
 out_dir="$root/build"
 stage="$out_dir/xcframework-staging"
 xcframework="$out_dir/${name}.xcframework"
+stamp="$out_dir/${name}.stamp"
 
 ios_device="aarch64-apple-ios"
 ios_sim_arm="aarch64-apple-ios-sim"
@@ -236,6 +245,13 @@ fi
 
 # ---------------------------------------------------------------------------------------------
 # Build
+
+# The fingerprint of the sources, taken before anything is compiled: a source edited during the
+# build then makes the result read as stale. The old stamp goes first, so a build that fails
+# never leaves one that matches.
+rm -f "$stamp"
+fingerprint="$("$root/tools/build/source-fingerprint.sh")"
+commit="$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)"
 
 # Cargo's output directory of the profile.
 profile_dir="$profile"
@@ -429,6 +445,12 @@ if [[ $link_check -eq 1 ]]; then
 else
     echo "warning: --skip-link-check: ${xcframework#"$root/"} was not link-checked" >&2
 fi
+
+# The stamp, once the XCFramework is complete and has passed the link matrix (if it ran).
+printf 'fingerprint=%s\nprofile=%s\ncommit=%s\nios_only=%s\n' \
+    "$fingerprint" "$profile" "$commit" "$ios_only" >"$stamp.tmp"
+mv -f "$stamp.tmp" "$stamp"
+echo "==> Stamp: ${stamp#"$root/"} (fingerprint ${fingerprint:0:12})"
 
 if [[ $zip -eq 1 ]]; then
     archive="$out_dir/${name}.xcframework.zip"

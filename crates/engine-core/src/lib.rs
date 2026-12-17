@@ -81,7 +81,7 @@ pub use environment::{ShIrradiance, SkyGradient};
 pub use frame::{FrameDecision, FramePacing, FrameScheduler, FrameStats, RenderMode};
 pub use frustum::Frustum;
 #[cfg(feature = "gltf")]
-pub use gltf_loader::GltfLoader;
+pub use gltf_loader::{GltfLimits, GltfLoader};
 pub use image::{GradientDirection, ImageData, ImageError, PixelFormat};
 pub use light::{AmbientLight, DirectionalLight, LocalLight, SpotCone, LOCAL_LIGHT_MIN_DISTANCE};
 pub use mesh::{
@@ -112,7 +112,7 @@ pub mod prelude {
     pub use crate::coords::{CoordinateSystem, Handedness, UpAxis, Viewport};
     pub use crate::frame::{FrameDecision, FramePacing, FrameScheduler, FrameStats, RenderMode};
     #[cfg(feature = "gltf")]
-    pub use crate::gltf_loader::GltfLoader;
+    pub use crate::gltf_loader::{GltfLimits, GltfLoader};
     pub use crate::image::{GradientDirection, ImageData, ImageError, PixelFormat};
     pub use crate::light::{AmbientLight, DirectionalLight, LocalLight};
     pub use crate::math::*;

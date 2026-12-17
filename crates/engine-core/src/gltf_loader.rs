@@ -30,6 +30,27 @@
 //! External resources (URIs that are not `data:` URIs) are rejected with
 //! [`AssetError::ExternalReference`]: the loader works on a byte slice and
 //! never touches the file system.
+//!
+//! # Untrusted input
+//!
+//! A file that breaks the glTF rules the loader relies on is an error, never a
+//! panic:
+//!
+//! * every accessor the loader reads (`POSITION`, `NORMAL`, `TANGENT`,
+//!   `TEXCOORD_0`, `COLOR_0` and indices) must have the type and component
+//!   type the specification allows for its use, at least one element, a
+//!   buffer view stride no smaller than one element and a sparse count from 1
+//!   to its own count ([`AssetError::Parse`]);
+//! * every node of the scene must be reached exactly once: a node listed twice
+//!   in its scene, a node with several parents and a cycle are
+//!   [`AssetError::Parse`], and so is a file without a scene whose nodes form
+//!   a cycle with no root;
+//! * the decoded geometry is bounded by [`GltfLimits`], checked from the
+//!   accessor counts before any vertex is decoded
+//!   ([`AssetError::Unsupported`]). [`ModelLoader::load`] uses
+//!   [`GltfLimits::DEFAULT`]; [`GltfLoader::load_with_limits`] takes others.
+//!   A mesh drawn by several nodes is converted, and counted, once per node.
+//!   Images are not counted: they are decoded before their size is known.
 
 use glam::Mat4;
 use gltf::mesh::Mode;
@@ -37,7 +58,7 @@ use gltf::mesh::Mode;
 use crate::asset::{AlphaMode, AssetError, MaterialDesc, ModelData, ModelLoader, ModelPrimitive};
 use crate::color::{linear_to_srgb, unorm_to_u8, Color};
 use crate::image::{ImageData, PixelFormat};
-use crate::mesh::{Indices, MeshBuilder, PrimitiveTopology, VertexSemantic};
+use crate::mesh::{Indices, MeshBuilder, PrimitiveTopology, VertexLayout, VertexSemantic};
 
 /// Loads static glTF 2.0 models (`.glb` and embedded `.gltf`). See the
 /// [module docs](self) for what is and is not imported.
@@ -50,20 +71,33 @@ impl GltfLoader {
     pub const fn new() -> Self {
         Self
     }
-}
 
-impl ModelLoader for GltfLoader {
-    fn load(&self, bytes: &[u8]) -> Result<ModelData, AssetError> {
+    /// Loads a model like [`ModelLoader::load`], with `limits` in place of
+    /// [`GltfLimits::DEFAULT`].
+    ///
+    /// # Errors
+    ///
+    /// [`AssetError::Unsupported`] when the decoded geometry would exceed
+    /// `limits` (nothing of it is decoded then), and every error of
+    /// [`ModelLoader::load`].
+    pub fn load_with_limits(
+        &self,
+        bytes: &[u8],
+        limits: &GltfLimits,
+    ) -> Result<ModelData, AssetError> {
         let gltf::Gltf { document, blob } =
             gltf::Gltf::from_slice(bytes).map_err(|e| AssetError::Parse(e.to_string()))?;
         let buffers = load_buffers(&document, blob)?;
         validate_ranges(&document, &buffers)?;
+        // Structure, accessor semantics and limits are checked before
+        // anything is decoded.
+        let instances = scene_instances(&document, limits)?;
         let (images, image_remap) = load_images(&document, &buffers)?;
         let materials = document
             .materials()
             .map(|m| convert_material(&m, &image_remap))
             .collect();
-        let primitives = load_scene(&document, &buffers)?;
+        let primitives = convert_instances(&instances, &buffers)?;
         let model = ModelData {
             primitives,
             materials,
@@ -72,9 +106,80 @@ impl ModelLoader for GltfLoader {
         model.validate()?;
         Ok(model)
     }
+}
+
+impl ModelLoader for GltfLoader {
+    fn load(&self, bytes: &[u8]) -> Result<ModelData, AssetError> {
+        self.load_with_limits(bytes, &GltfLimits::DEFAULT)
+    }
 
     fn extensions(&self) -> &[&str] {
         &["glb", "gltf"]
+    }
+}
+
+/// Bounds on what one glTF load may decode
+/// ([`GltfLoader::load_with_limits`]).
+///
+/// Exceeding a bound is [`AssetError::Unsupported`]. The check runs on the
+/// accessor counts before any geometry is decoded.
+///
+/// ```
+/// use engine_core::GltfLimits;
+///
+/// let limits = GltfLimits::DEFAULT.with_max_mesh_bytes(64 << 20);
+/// assert_eq!(limits.max_primitives, GltfLimits::DEFAULT.max_primitives);
+/// assert_eq!(GltfLimits::default(), GltfLimits::DEFAULT);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GltfLimits {
+    /// Most bytes of decoded geometry: vertices and indices of every
+    /// primitive, counted once per node that draws it. Each primitive is
+    /// estimated from above from its accessor counts: the standard vertex
+    /// stride (plus a tangent where the file has one or the material has a
+    /// normal texture) per vertex and 4 bytes per index after the topology
+    /// conversion.
+    pub max_mesh_bytes: u64,
+    /// Most primitives in the result.
+    pub max_primitives: usize,
+}
+
+impl GltfLimits {
+    /// 512 MiB of geometry and 65,536 primitives.
+    pub const DEFAULT: Self = Self {
+        max_mesh_bytes: 512 << 20,
+        max_primitives: 65_536,
+    };
+
+    /// No bound.
+    pub const UNLIMITED: Self = Self {
+        max_mesh_bytes: u64::MAX,
+        max_primitives: usize::MAX,
+    };
+
+    /// A copy with [`max_mesh_bytes`](Self::max_mesh_bytes) set to `bytes`.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_mesh_bytes(mut self, bytes: u64) -> Self {
+        self.max_mesh_bytes = bytes;
+        self
+    }
+
+    /// A copy with [`max_primitives`](Self::max_primitives) set to `count`.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_primitives(mut self, count: usize) -> Self {
+        self.max_primitives = count;
+        self
+    }
+}
+
+impl Default for GltfLimits {
+    /// [`GltfLimits::DEFAULT`].
+    #[inline]
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 
@@ -363,19 +468,28 @@ fn convert_material(material: &gltf::Material<'_>, image_remap: &ImageRemap) -> 
     }
 }
 
-/// Walks the scene graph, flattening node transforms into each primitive.
-fn load_scene(
-    document: &gltf::Document,
-    buffers: &[gltf::buffer::Data],
-) -> Result<Vec<ModelPrimitive>, AssetError> {
-    let roots: Vec<gltf::Node<'_>> = match document
+/// One node of the scene that draws a mesh, with its flattened world
+/// transform.
+type Instance<'a> = (gltf::Node<'a>, Mat4);
+
+/// Walks the scene graph and returns, in draw order, every node that draws a
+/// mesh with its world transform. Checks on the way, before anything is
+/// decoded, that each node is reached exactly once, that every primitive
+/// drawn has valid accessors ([`validate_primitive`]) and that the geometry
+/// to decode stays within `limits`.
+fn scene_instances<'a>(
+    document: &'a gltf::Document,
+    limits: &GltfLimits,
+) -> Result<Vec<Instance<'a>>, AssetError> {
+    let node_count = document.nodes().len();
+    let scene = document
         .default_scene()
-        .or_else(|| document.scenes().next())
-    {
+        .or_else(|| document.scenes().next());
+    let roots: Vec<gltf::Node<'_>> = match &scene {
         Some(scene) => scene.nodes().collect(),
         None => {
             // No scene: treat every node without a parent as a root.
-            let mut has_parent = vec![false; document.nodes().len()];
+            let mut has_parent = vec![false; node_count];
             for node in document.nodes() {
                 for child in node.children() {
                     if let Some(flag) = has_parent.get_mut(child.index()) {
@@ -390,43 +504,232 @@ fn load_scene(
         }
     };
 
-    let node_count = document.nodes().len();
-    let mut visits = 0usize;
-    let mut stack: Vec<(gltf::Node<'_>, Mat4)> = roots
+    let vertex_stride = u64::from(VertexLayout::standard().stride);
+    let mut budget = GeometryBudget {
+        limits,
+        bytes: 0,
+        primitives: 0,
+    };
+    let mut visited = vec![false; node_count];
+    let mut stack: Vec<Instance<'_>> = roots
         .into_iter()
         .rev()
         .map(|n| (n, Mat4::IDENTITY))
         .collect();
-    let mut primitives = Vec::new();
+    let mut instances = Vec::new();
     while let Some((node, parent)) = stack.pop() {
-        // In a valid glTF every node has at most one parent, so a traversal
-        // visits each node at most once; more visits mean a cycle.
-        visits += 1;
-        if visits > node_count {
-            return Err(AssetError::Parse(
-                "node hierarchy contains a cycle or a node with several parents".into(),
-            ));
+        // In a valid glTF every node has at most one parent and a scene lists
+        // each root once, so a traversal reaches each node at most once.
+        let seen = visited
+            .get_mut(node.index())
+            .ok_or_else(|| AssetError::Parse(format!("node {} does not exist", node.index())))?;
+        if std::mem::replace(seen, true) {
+            return Err(AssetError::Parse(format!(
+                "node {} is reached more than once: a cycle, a node with several parents, \
+                 or a node listed twice in its scene",
+                node.index()
+            )));
         }
         let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
         if let Some(mesh) = node.mesh() {
             for primitive in mesh.primitives() {
-                if let Some(mesh_data) = convert_primitive(&primitive, buffers)? {
-                    primitives.push(ModelPrimitive {
-                        mesh: mesh_data,
-                        material: primitive.material().index(),
-                        transform: world,
-                        name: mesh.name().or(node.name()).map(str::to_owned),
-                    });
+                validate_primitive(&primitive, mesh.index())?;
+                if let Some(bytes) = estimate_primitive_bytes(&primitive, vertex_stride) {
+                    budget.add(bytes)?;
                 }
             }
+            instances.push((node.clone(), world));
         }
-        let children: Vec<_> = node.children().collect();
-        stack.extend(children.into_iter().rev().map(|c| (c, world)));
+        stack.extend(
+            node.children()
+                .map(|c| (c, world))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev(),
+        );
+    }
+    if scene.is_none() && visited.iter().any(|&v| !v) {
+        // Without a scene, a node that no root reaches lies on a cycle (or
+        // under one).
+        return Err(AssetError::Parse("nodes form a cycle with no root".into()));
+    }
+    Ok(instances)
+}
+
+/// The geometry admitted so far against [`GltfLimits`].
+struct GeometryBudget<'l> {
+    limits: &'l GltfLimits,
+    bytes: u64,
+    primitives: usize,
+}
+
+impl GeometryBudget<'_> {
+    /// Admits one more primitive of `bytes` decoded bytes, or refuses it.
+    fn add(&mut self, bytes: u64) -> Result<(), AssetError> {
+        self.primitives = self.primitives.saturating_add(1);
+        if self.primitives > self.limits.max_primitives {
+            return Err(AssetError::Unsupported(format!(
+                "the model has more than {} primitives (GltfLimits::max_primitives)",
+                self.limits.max_primitives
+            )));
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > self.limits.max_mesh_bytes {
+            return Err(AssetError::Unsupported(format!(
+                "decoded geometry exceeds the limit of {} bytes (GltfLimits::max_mesh_bytes)",
+                self.limits.max_mesh_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// An upper bound of the bytes [`convert_primitive`] produces for
+/// `primitive`, from accessor counts only: `vertex_stride` (plus a tangent
+/// where one is read or computed) per vertex and 4 bytes per index after the
+/// topology conversion. `None` for a primitive without positions (it is not
+/// converted).
+fn estimate_primitive_bytes(primitive: &gltf::Primitive<'_>, vertex_stride: u64) -> Option<u64> {
+    let vertices = primitive.get(&gltf::Semantic::Positions)?.count() as u64;
+    let tangent = primitive.get(&gltf::Semantic::Tangents).is_some()
+        || primitive.material().normal_texture().is_some();
+    let stride = vertex_stride + if tangent { 16 } else { 0 };
+    let sequence = primitive.indices().map_or(vertices, |i| i.count() as u64);
+    let elements = match primitive.mode() {
+        // A line loop is closed with one more index, a fan becomes a list of
+        // `3 * (n - 2)`.
+        Mode::LineLoop => sequence.saturating_add(1),
+        Mode::TriangleFan => sequence.saturating_mul(3),
+        _ => sequence,
+    };
+    Some(
+        vertices
+            .saturating_mul(stride)
+            .saturating_add(elements.saturating_mul(4)),
+    )
+}
+
+/// Checks the accessors of `primitive` that [`convert_primitive`] reads
+/// against the uses the glTF specification allows, so the `gltf` reader never
+/// sees a combination it asserts against or does not handle.
+fn validate_primitive(primitive: &gltf::Primitive<'_>, mesh: usize) -> Result<(), AssetError> {
+    use gltf::accessor::{DataType as T, Dimensions as D};
+    use gltf::Semantic;
+
+    let check = |name: &str,
+                 accessor: &gltf::Accessor<'_>,
+                 dimensions: &[D],
+                 types: &[T]|
+     -> Result<(), AssetError> {
+        let fail = |what: String| {
+            Err(AssetError::Parse(format!(
+                "mesh {mesh} primitive {}: {name} accessor {}: {what}",
+                primitive.index(),
+                accessor.index()
+            )))
+        };
+        if !dimensions.contains(&accessor.dimensions()) {
+            return fail(format!(
+                "type {:?} is not allowed (expected one of {dimensions:?})",
+                accessor.dimensions()
+            ));
+        }
+        if !types.contains(&accessor.data_type()) {
+            return fail(format!(
+                "component type {:?} is not allowed (expected one of {types:?})",
+                accessor.data_type()
+            ));
+        }
+        if accessor.count() == 0 {
+            return fail("count is 0 (at least 1 is required)".into());
+        }
+        let size = accessor.size();
+        let stride_ok = |view: &gltf::buffer::View<'_>, size: usize| {
+            view.stride().is_none_or(|stride| stride >= size)
+        };
+        if let Some(view) = accessor.view() {
+            if !stride_ok(&view, size) {
+                return fail(format!(
+                    "byte stride {} of buffer view {} is smaller than one element ({size} bytes)",
+                    view.stride().unwrap_or(0),
+                    view.index()
+                ));
+            }
+        }
+        if let Some(sparse) = accessor.sparse() {
+            if sparse.count() == 0 || sparse.count() > accessor.count() {
+                return fail(format!(
+                    "sparse count {} is outside 1..={}",
+                    sparse.count(),
+                    accessor.count()
+                ));
+            }
+            let indices = sparse.indices();
+            let values = sparse.values();
+            if !stride_ok(&indices.view(), indices.index_type().size())
+                || !stride_ok(&values.view(), size)
+            {
+                return fail(
+                    "a sparse buffer view has a byte stride smaller than one element".into(),
+                );
+            }
+        }
+        Ok(())
+    };
+
+    for (semantic, accessor) in primitive.attributes() {
+        match semantic {
+            Semantic::Positions => check("POSITION", &accessor, &[D::Vec3], &[T::F32])?,
+            Semantic::Normals => check("NORMAL", &accessor, &[D::Vec3], &[T::F32])?,
+            Semantic::Tangents => check("TANGENT", &accessor, &[D::Vec4], &[T::F32])?,
+            Semantic::TexCoords(0) => check(
+                "TEXCOORD_0",
+                &accessor,
+                &[D::Vec2],
+                &[T::F32, T::U8, T::U16],
+            )?,
+            Semantic::Colors(0) => check(
+                "COLOR_0",
+                &accessor,
+                &[D::Vec3, D::Vec4],
+                &[T::F32, T::U8, T::U16],
+            )?,
+            // Not read.
+            _ => {}
+        }
+    }
+    if let Some(indices) = primitive.indices() {
+        check("indices", &indices, &[D::Scalar], &[T::U8, T::U16, T::U32])?;
+    }
+    Ok(())
+}
+
+/// Converts the primitives of every instance, in order.
+fn convert_instances(
+    instances: &[Instance<'_>],
+    buffers: &[gltf::buffer::Data],
+) -> Result<Vec<ModelPrimitive>, AssetError> {
+    let mut primitives = Vec::new();
+    for (node, world) in instances {
+        let Some(mesh) = node.mesh() else {
+            continue;
+        };
+        for primitive in mesh.primitives() {
+            if let Some(mesh_data) = convert_primitive(&primitive, buffers)? {
+                primitives.push(ModelPrimitive {
+                    mesh: mesh_data,
+                    material: primitive.material().index(),
+                    transform: *world,
+                    name: mesh.name().or(node.name()).map(str::to_owned),
+                });
+            }
+        }
     }
     Ok(primitives)
 }
 
-/// Converts one glTF primitive. Returns `Ok(None)` for primitives without
+/// Converts one glTF primitive whose accessors passed
+/// [`validate_primitive`]. Returns `Ok(None)` for primitives without
 /// positions (which glTF says should not be rendered).
 fn convert_primitive(
     primitive: &gltf::Primitive<'_>,
@@ -938,6 +1241,9 @@ mod tests {
         }
     }
 
+    /// Mutates the byte ranges only, so every broken case stops in `validate_ranges`. The
+    /// accessor semantics and the node hierarchy are covered by `tests/gltf_malformed.rs`
+    /// (`semantic_mutations_never_panic` and one fixture per known panic).
     #[test]
     fn mutated_documents_never_panic() {
         let valid = quad_ranges();

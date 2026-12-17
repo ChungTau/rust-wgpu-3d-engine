@@ -154,6 +154,16 @@ impl SceneClient {
         }
     }
 
+    /// Whether a change that carries `payload` bytes would be admitted now: `Ok`, or the
+    /// [`ClientError::Busy`] that [`create_mesh`](Self::create_mesh),
+    /// [`create_texture`](Self::create_texture) and the other payload calls would return. Lets a
+    /// caller ask before it builds the payload. The render thread only lowers the waiting
+    /// count, so after `Ok` the same payload is not refused as `Busy` by a call made right after
+    /// it on this thread.
+    pub fn admits(&self, payload: usize) -> Result<(), ClientError> {
+        self.room(payload)
+    }
+
     /// Bytes of waiting commands beyond which a change that carries data is refused with
     /// [`ClientError::Busy`]; [`DEFAULT_QUEUE_LIMIT`] unless set, `u64::MAX` for no limit. See
     /// the type's documentation.

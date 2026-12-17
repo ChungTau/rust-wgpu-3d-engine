@@ -14,6 +14,11 @@ pub enum IndexFormat {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Indices {
     /// 16-bit indices (preferred when every index fits).
+    ///
+    /// In a strip topology, index 65 535 is a primitive restart on the GPU,
+    /// so [`MeshData::validate`](super::MeshData::validate) rejects it there
+    /// ([`MeshError::StripRestartIndex`](super::MeshError::StripRestartIndex));
+    /// [`Indices::compact`] picks 32-bit indices in that case.
     U16(Vec<u16>),
     /// 32-bit indices.
     U32(Vec<u32>),

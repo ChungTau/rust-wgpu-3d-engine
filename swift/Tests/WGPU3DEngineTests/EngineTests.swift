@@ -336,6 +336,39 @@ final class EngineTests: XCTestCase {
         }
     }
 
+    // The library refuses a side above 16384; Swift refuses it before calling it (review H2).
+    func testMakeTextureAboveMaxSideThrows() throws {
+        let engine = try Engine()
+        assertEngineError(.invalidData) {
+            try engine.makeTexture(rgba8: Data(count: 16_385 * 4), width: 16_385, height: 1)
+        }
+        assertEngineError(.invalidData) {
+            try engine.makeTexture(rgba8: Data(count: 16_385 * 4), width: 1, height: 16_385)
+        }
+    }
+
+    // An image the library would refuse is not converted (review H2). The test image is
+    // 1 bit per pixel, so it is about 2 KiB; converted to RGBA8 it would be 64 KiB.
+    func testMakeTextureFromOversizedCGImageThrows() throws {
+        let engine = try Engine()
+        let width = 16_385
+        let rowBytes = (width + 7) / 8
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(count: rowBytes) as CFData))
+        let image = try XCTUnwrap(CGImage(
+            width: width, height: 1, bitsPerComponent: 1, bitsPerPixel: 1, bytesPerRow: rowBytes,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: 0),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        assertEngineError(.invalidData) { try engine.makeTexture(cgImage: image) }
+    }
+
+    func testRGBA8ByteCountChecksSidesAndOverflow() throws {
+        XCTAssertEqual(try Engine.rgba8ByteCount(width: 1, height: 1), 4)
+        XCTAssertEqual(try Engine.rgba8ByteCount(width: 16_384, height: 16_384), 1 << 30)
+        for (width, height) in [(0, 1), (1, 0), (-1, 1), (16_385, 1), (Int.max, Int.max)] {
+            assertEngineError(.invalidData) { try Engine.rgba8ByteCount(width: width, height: height) }
+        }
+    }
+
     func testNegativeFirstVertexThrows() throws {
         let engine = try Engine()
         let mesh = try engine.makeMesh(

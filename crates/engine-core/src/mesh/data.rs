@@ -96,6 +96,10 @@ impl MeshData {
     /// * there is at least one vertex (and at least one index if indexed);
     /// * `vertex_data.len() == stride × vertex_count`;
     /// * every index is `< vertex_count`;
+    /// * a 16-bit [`TriangleStrip`](PrimitiveTopology::TriangleStrip) or
+    ///   [`LineStrip`](PrimitiveTopology::LineStrip) has no index 65 535,
+    ///   which the GPU reads as a primitive restart
+    ///   ([`MeshError::StripRestartIndex`]; use [`Indices::compact`]);
     /// * the element count forms whole primitives: a multiple of 3 for
     ///   triangle lists, of 2 for line lists, at least 3 for triangle strips
     ///   and at least 2 for line strips.
@@ -120,6 +124,19 @@ impl MeshData {
                     index,
                     vertex_count: self.vertex_count,
                 });
+            }
+            // 32-bit strips need no check: the range check above already
+            // rules out 0xFFFF_FFFF, because `vertex_count` is a `u32`.
+            let strip = matches!(
+                self.topology,
+                PrimitiveTopology::TriangleStrip | PrimitiveTopology::LineStrip
+            );
+            if strip {
+                if let Indices::U16(values) = indices {
+                    if values.contains(&u16::MAX) {
+                        return Err(MeshError::StripRestartIndex);
+                    }
+                }
             }
         }
         let count = self.element_count();
@@ -331,5 +348,55 @@ mod tests {
             .collect();
         assert!(facing.iter().all(|&z| z < 0.0) || facing.iter().all(|&z| z > 0.0));
         assert_eq!(mesh.triangle_count(), 3);
+    }
+
+    #[test]
+    fn sixteen_bit_strips_reject_the_restart_index() {
+        // 65 536 vertices, so index 65 535 passes the range check.
+        let vertices = vec![StandardVertex::zeroed(); 1 << 16];
+        let strips = [
+            PrimitiveTopology::TriangleStrip,
+            PrimitiveTopology::LineStrip,
+        ];
+        let lists = [
+            PrimitiveTopology::TriangleList,
+            PrimitiveTopology::LineList,
+            PrimitiveTopology::PointList,
+        ];
+        let make = |indices: Indices, topology| {
+            MeshData::from_standard_vertices_with_topology(
+                vertices.clone(),
+                Some(indices),
+                topology,
+            )
+        };
+        let lists_indices = || Indices::U16(vec![0, 1, 65535, 2, 3, 65535]);
+
+        for topology in strips {
+            // Through `new`.
+            assert_eq!(
+                make(Indices::U16(vec![0, 1, 65535]), topology),
+                Err(MeshError::StripRestartIndex),
+                "{topology:?}"
+            );
+            // Through `validate` on edited public fields.
+            let mut mesh = make(Indices::U16(vec![0, 1, 2]), topology).unwrap();
+            mesh.indices = Some(Indices::U16(vec![0, 1, 65535]));
+            assert_eq!(mesh.validate(), Err(MeshError::StripRestartIndex));
+            // 32-bit strips keep 65 535 as an ordinary vertex.
+            let mesh = make(Indices::U32(vec![0, 1, 65535]), topology).unwrap();
+            assert_eq!(mesh.validate(), Ok(()));
+            if topology == PrimitiveTopology::TriangleStrip {
+                assert_eq!(mesh.triangles().collect::<Vec<_>>(), vec![[0, 1, 65535]]);
+            }
+            // `Indices::compact` picks 32-bit indices for it.
+            let compact = Indices::compact(vec![0, 1, 65535], topology);
+            assert!(matches!(compact, Indices::U32(_)));
+            assert!(make(compact, topology).is_ok());
+        }
+        // Lists have no restart: 65 535 is an ordinary 16-bit index.
+        for topology in lists {
+            assert!(make(lists_indices(), topology).is_ok(), "{topology:?}");
+        }
     }
 }

@@ -62,6 +62,10 @@ jobs:
       # GPU tests print "SKIPPED (no GPU adapter)" and pass when the machine
       # has no adapter. The job below makes a missing adapter a failure.
       - run: cargo test --workspace
+      # Malformed glTF documents must fail with an error, not a panic, in both
+      # profiles (overflow checks and debug assertions differ).
+      - run: cargo test -p engine-core --features gltf --test gltf_malformed --locked
+      - run: cargo test -p engine-core --features gltf --test gltf_malformed --locked --release
 
   gpu-tests:
     name: GPU tests (Metal)
@@ -75,6 +79,10 @@ jobs:
     env:
       W3D_REQUIRE_GPU: "1"
     steps:
+      - name: GPU failures do not block
+        if: vars.W3D_GPU_OPTIONAL == 'true'
+        run: |
+          echo "::warning::W3D_GPU_OPTIONAL is set: GPU and Swift test failures do not block this run."
       - uses: actions/checkout@v4
       - name: Install the toolchain from rust-toolchain.toml
         run: |
@@ -116,6 +124,10 @@ jobs:
     name: XCFramework and link matrix
     runs-on: macos-latest
     steps:
+      - name: GPU failures do not block
+        if: vars.W3D_GPU_OPTIONAL == 'true'
+        run: |
+          echo "::warning::W3D_GPU_OPTIONAL is set: GPU and Swift test failures do not block this run."
       - uses: actions/checkout@v4
       - name: Install the toolchain from rust-toolchain.toml
         run: |

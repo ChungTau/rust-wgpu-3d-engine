@@ -2,8 +2,8 @@ import CoreGraphics
 import Foundation
 
 /// Converts an image to RGBA8 in the sRGB colour space: straight (not premultiplied) alpha,
-/// rows top to bottom, 4 bytes per pixel, no row padding. Nil if the image is empty or cannot
-/// be drawn.
+/// rows top to bottom, 4 bytes per pixel, no row padding. Nil if the image is empty, its byte
+/// count overflows `Int`, or it cannot be drawn.
 ///
 /// Core Graphics only draws into premultiplied RGBA8 bitmaps, so the image is drawn premultiplied
 /// and divided back afterwards; colours of translucent pixels lose a little precision.
@@ -12,8 +12,12 @@ func rgba8Pixels(of image: CGImage) -> Data? {
     let height = image.height
     guard width > 0, height > 0,
           let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-    let rowBytes = width * 4
-    var pixels = Data(count: rowBytes * height)
+    // Overflow-checked: `width` and `height` come from the image and are not bounded here.
+    let (rowBytes, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+    guard !rowOverflow else { return nil }
+    let (byteCount, totalOverflow) = rowBytes.multipliedReportingOverflow(by: height)
+    guard !totalOverflow else { return nil }
+    var pixels = Data(count: byteCount)
     let drawn = pixels.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) -> Bool in
         guard let context = CGContext(
             data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,

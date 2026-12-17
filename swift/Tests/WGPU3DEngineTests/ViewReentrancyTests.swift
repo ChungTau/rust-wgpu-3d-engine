@@ -256,5 +256,47 @@ final class ViewReentrancyTests: XCTestCase {
         view.onStateChange = nil
         EngineHost.setAppPhase(.active)
     }
+
+    // A failing camera gesture reports its error through `state.lastError`, once per gesture
+    // (review M11). The view is not in a window, so no tick clears the error.
+    func testGestureErrorIsReportedOncePerGesture() throws {
+        let engine = try Engine()
+        let view = EngineUIView(engine: engine, cameraControls: true)
+        var published: [EngineError?] = []
+        view.onStateChange = { published.append($0.lastError) }
+        let gestures = view.gestures
+
+        gestures.beginGesture()
+        gestures.apply { try engine.orbitRotate(yaw: .nan, pitch: 0) }
+        let first = try XCTUnwrap(view.state.lastError)
+        XCTAssertEqual(first.code, .invalidArgument)
+        // A second, different failure in the same gesture is not published.
+        gestures.apply { throw EngineError(.invalidHandle, "second failure") }
+        XCTAssertEqual(view.state.lastError, first)
+        XCTAssertEqual(published.count, 1, "states published: \(published)")
+
+        // The next gesture reports again.
+        gestures.beginGesture()
+        gestures.apply { throw EngineError(.invalidHandle, "next gesture") }
+        XCTAssertEqual(view.state.lastError?.code, .invalidHandle)
+        XCTAssertEqual(published.count, 2, "states published: \(published)")
+        view.tearDown()
+    }
+
+    // A pan before the first tick with a sized view is refused: that transient is not an error
+    // of the view (review M11).
+    func testRefusedPanBeforeFirstTickIsNotReported() throws {
+        let engine = try Engine()
+        let view = EngineUIView(engine: engine, cameraControls: true)
+        var changes = 0
+        view.onStateChange = { _ in changes += 1 }
+        let gestures = view.gestures
+        gestures.beginGesture()
+        assertEngineError(.refused) { try engine.orbitPan(dxPixels: 4, dyPixels: 4) }
+        gestures.apply { try engine.orbitPan(dxPixels: 4, dyPixels: 4) }
+        XCTAssertNil(view.state.lastError)
+        XCTAssertEqual(changes, 0)
+        view.tearDown()
+    }
 }
 #endif

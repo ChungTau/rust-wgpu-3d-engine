@@ -8,7 +8,16 @@
 //! check says nothing about these.
 use std::ffi::c_void;
 
-use crate::guard::{invalid, Outcome};
+use crate::guard::{fail, invalid, Failure, Outcome};
+use crate::types::W3D_STATUS_REFUSED;
+
+/// A copy of `len` bytes that could not be allocated: refused, not aborted.
+fn no_memory(len: usize, what: &str) -> Failure {
+    fail(
+        W3D_STATUS_REFUSED,
+        format!("could not allocate {len} bytes for `{what}`"),
+    )
+}
 
 /// Fails unless `ptr` is non-null.
 pub(crate) fn non_null<T>(ptr: *const T, what: &str) -> Outcome {
@@ -52,7 +61,8 @@ pub(crate) unsafe fn floats<const N: usize>(ptr: *const f32, what: &str) -> Outc
     }
 }
 
-/// Copies `len` bytes. A null pointer is allowed only with `len` 0.
+/// Copies `len` bytes. A null pointer is allowed only with `len` 0. A copy that cannot be
+/// allocated is `W3D_STATUS_REFUSED` (as for [`values`] and [`integers`]), not an abort.
 ///
 /// # Safety
 ///
@@ -68,9 +78,52 @@ pub(crate) unsafe fn bytes(ptr: *const c_void, len: usize, what: &str) -> Outcom
     if len > isize::MAX as usize {
         return Err(invalid(format!("`{what}`: {len} bytes")));
     }
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(len)
+        .map_err(|_| no_memory(len, what))?;
     // SAFETY: non-null, readable and initialized for `len <= isize::MAX` bytes in one
     // allocation by the caller's contract; bytes need no alignment.
-    Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec())
+    copy.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) });
+    Ok(copy)
+}
+
+/// The integer types [`integers`] copies: every bit pattern is a valid value.
+pub(crate) trait PlainInteger: Copy {}
+impl PlainInteger for u16 {}
+impl PlainInteger for u32 {}
+
+/// Copies `count` integers straight into their `Vec`, in one allocation and one copy (no byte
+/// buffer in between). A null pointer is allowed only with `count` 0.
+///
+/// # Safety
+///
+/// `ptr` is null or valid for a read of `count * size_of::<T>()` initialized bytes, as for
+/// [`bytes`]; it needs no alignment.
+pub(crate) unsafe fn integers<T: PlainInteger>(
+    ptr: *const c_void,
+    count: usize,
+    what: &str,
+) -> Outcome<Vec<T>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    non_null(ptr, what)?;
+    let len = count
+        .checked_mul(std::mem::size_of::<T>())
+        .filter(|len| *len <= isize::MAX as usize)
+        .ok_or_else(|| invalid(format!("`{what}`: {count} values")))?;
+    let mut copy = Vec::<T>::new();
+    copy.try_reserve_exact(count)
+        .map_err(|_| no_memory(len, what))?;
+    // SAFETY: the source is readable for `len` bytes by the caller's contract and the
+    // destination has room for `count` values (`len` bytes); a byte copy needs no alignment of
+    // the source, and they cannot overlap (the destination was just allocated). Every bit
+    // pattern is a valid `T` (`PlainInteger`), so the `count` values are initialized.
+    unsafe {
+        std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), copy.as_mut_ptr().cast::<u8>(), len);
+        copy.set_len(count);
+    }
+    Ok(copy)
 }
 
 /// Copies `count` values of `T`.
@@ -84,12 +137,14 @@ pub(crate) unsafe fn values<T: Copy>(ptr: *const T, count: usize, what: &str) ->
         return Ok(Vec::new());
     }
     non_null(ptr, what)?;
-    (0..count)
-        .map(|index| {
-            // SAFETY: `index < count`, inside the readable range by the caller's contract.
-            Ok(unsafe { ptr.add(index).read_unaligned() })
-        })
-        .collect()
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(count)
+        .map_err(|_| no_memory(count.saturating_mul(std::mem::size_of::<T>()), what))?;
+    for index in 0..count {
+        // SAFETY: `index < count`, inside the readable range by the caller's contract.
+        copy.push(unsafe { ptr.add(index).read_unaligned() });
+    }
+    Ok(copy)
 }
 
 /// Writes `value` to a checked output pointer.

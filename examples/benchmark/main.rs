@@ -96,9 +96,9 @@ struct FrameTiming {
     /// `Renderer::encode` (CPU: sync resources, build and record draws),
     /// from `RenderStats::encode_time`.
     encode: Duration,
-    /// `UploadQueue::flush` + `Queue::submit` (`RenderStats::submit_time`)
-    /// + `Device::poll(Wait)`.
-    submit: Duration,
+    /// Submit and wait (wall time): `UploadQueue::flush` + `Queue::submit`
+    /// (`RenderStats::submit_time`) + a blocking `Device::poll(Wait)`.
+    submit_and_wait: Duration,
     stats: RenderStats,
 }
 
@@ -143,7 +143,7 @@ impl Bench {
         }
         Ok(FrameTiming {
             encode: stats.encode_time,
-            submit: stats.submit_time + wait,
+            submit_and_wait: stats.submit_time + wait,
             stats,
         })
     }
@@ -200,7 +200,7 @@ fn steady_state_with(
     }
     let stats = timings.last().map(|t| t.stats).unwrap_or_default();
     let encode: Vec<Duration> = timings.iter().map(|t| t.encode).collect();
-    let submit: Vec<Duration> = timings.iter().map(|t| t.submit).collect();
+    let submit_and_wait: Vec<Duration> = timings.iter().map(|t| t.submit_and_wait).collect();
     let note = format!(
         "{} draw calls, {} instances, {} triangles, {} nodes culled",
         stats.draw_calls, stats.instances, stats.triangles, stats.nodes_culled
@@ -211,9 +211,9 @@ fn steady_state_with(
         format!("`Renderer::encode` (CPU, `RenderStats::encode_time`); {note}"),
     ));
     rows.push(Row::ms(
-        &format!("GPU submission, {label}"),
-        &submit,
-        "`flush` + `submit` + `poll(Wait)`: GPU execution time as seen by the CPU",
+        &format!("Submit and wait (wall time), {label}"),
+        &submit_and_wait,
+        "`RenderStats::submit_time` (flush + submit) + a blocking `poll(Wait)`",
     ));
     let gpu: Vec<Duration> = timings
         .iter()
@@ -242,7 +242,7 @@ fn cold_start(config: &Config, rows: &mut Vec<Row>) -> Result<(), ExampleError> 
         scenes::nodes(bench.scene())?;
         build.push(started.elapsed());
         let timing = bench.frame()?;
-        first.push(timing.encode + timing.submit);
+        first.push(timing.encode + timing.submit_and_wait);
         pipelines = timing.stats.pipelines_created;
     }
     rows.push(Row::ms(

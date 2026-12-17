@@ -1,9 +1,10 @@
 //! Ownership and invalid input, through the C entry points. One test function: the thread that
 //! runs it becomes the UI thread, and its last step makes the host fail for good.
 use std::ffi::c_char;
-use std::ptr::{null, null_mut};
+use std::ptr::{null, null_mut, NonNull};
 
 use super::*;
+use crate::registry::with_engine;
 
 fn last_error() -> String {
     let mut buf = [0 as c_char; 512];
@@ -347,6 +348,68 @@ fn every_entry_point_checks_ownership_input_and_thread() {
             w3d_texture_create(a, &texture_desc, &mut out),
             W3D_STATUS_INVALID_ARGUMENT,
         );
+
+        // The queue budget is checked before the payload is copied. The payload pointers below
+        // dangle: had the copy come first (as it did before), the calls would read invalid
+        // memory instead of returning W3D_STATUS_REFUSED. To fill the queue, one texture is sent
+        // straight through the client, without waking anything: no surface is open, so no render
+        // thread runs, and without a host nothing applies it until the next change.
+        let queued = with_engine(a, |engine| {
+            engine.client.set_queue_limit(u64::MAX);
+            let image = engine_core::ImageData::solid(engine_core::Color::WHITE, 1024, 512)
+                .expect("2 MiB of pixels");
+            engine
+                .client
+                .create_texture(image, engine_render::TextureOptions::default())?;
+            engine.client.set_queue_limit(1 << 20);
+            assert!(engine.client.admits(4).is_err(), "the queue is held full");
+            Ok(engine.client.stats().queued_bytes)
+        })
+        .unwrap();
+        texture_desc.filter = W3D_FILTER_NEAREST;
+        texture_desc.width = 512;
+        texture_desc.height = 512;
+        texture_desc.pixels = NonNull::<u8>::dangling().as_ptr();
+        expect(
+            w3d_texture_create(a, &texture_desc, &mut out),
+            W3D_STATUS_REFUSED,
+        );
+        assert!(last_error().contains("busy"), "{}", last_error());
+        let dangling = NonNull::<u32>::dangling().as_ptr().cast_const();
+        let refused = W3DMeshDesc {
+            vertices: dangling.cast(),
+            vertex_bytes: 12 << 10,
+            attributes: &attribute,
+            indices: dangling.cast(),
+            index_count: 3 << 10,
+            index_format: W3D_INDEX_FORMAT_UINT32,
+            ..mesh_desc
+        };
+        expect(w3d_mesh_create(a, &refused, &mut out), W3D_STATUS_REFUSED);
+        expect(
+            w3d_mesh_create_standard(
+                a,
+                dangling.cast(),
+                1 << 10,
+                dangling,
+                3 << 10,
+                W3D_MESH_USAGE_STATIC,
+                &mut out,
+            ),
+            W3D_STATUS_REFUSED,
+        );
+        let still = with_engine(a, |engine| {
+            engine
+                .client
+                .set_queue_limit(engine_ios::DEFAULT_QUEUE_LIMIT);
+            engine.changed();
+            Ok(engine.client.stats().queued_bytes)
+        })
+        .unwrap();
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(still, queued, "the refused calls sent nothing");
+        #[cfg(not(target_vendor = "apple"))]
+        assert!(still < queued, "applied once the engine changed");
 
         let words = [0u32; 8];
         let mut buffer = 0;
