@@ -12,8 +12,8 @@ use common::*;
 use engine_core::{AmbientLight, Camera, DirectionalLight, LocalLight};
 use engine_render::prelude::*;
 use engine_render::{
-    OffscreenTarget, RenderMode, RenderSettings, RenderStats, Renderer, ShadowSettings,
-    INSTANCE_STRIDE,
+    FeatureStatus, OffscreenTarget, RenderMode, RenderSettings, RenderStats, Renderer,
+    ShadowSettings, INSTANCE_STRIDE,
 };
 
 const WIDTH: u32 = 96;
@@ -278,8 +278,7 @@ fn frames_match_the_reference_order_with_every_pass() {
         (false, false, true, 1),
         (true, true, true, 4),
     ] {
-        // Order-independent transparency needs passthrough shaders (Apple
-        // GPUs only; elsewhere the setting is ignored).
+        // The transparency composite uses a passthrough shader.
         let gpu = GpuConfig {
             passthrough_shaders: true,
             ..GpuConfig::default()
@@ -299,7 +298,20 @@ fn frames_match_the_reference_order_with_every_pass() {
         let Some(mut engine) = engine_from(&gpu, config) else {
             return;
         };
-        let transparency = transparency && engine.context().capabilities().msl_fragment_shaders;
+        let capabilities = engine.context().capabilities();
+        let expected_transparency = if !transparency {
+            FeatureStatus::Off
+        } else if !cfg!(feature = "experimental-metal") || cfg!(target_abi = "sim") {
+            FeatureStatus::UnsupportedBuild
+        } else if capabilities.msl_fragment_shaders
+            && capabilities.adapter_name.starts_with("Apple")
+        {
+            // The composite also needs framebuffer fetch, which Apple GPUs support.
+            FeatureStatus::On
+        } else {
+            FeatureStatus::UnsupportedDevice
+        };
+
         shadow_scene(&mut engine);
         // More blended layers over each other, where the order shows.
         let scene = engine.scene_mut();
@@ -329,7 +341,19 @@ fn frames_match_the_reference_order_with_every_pass() {
         let (_, current) = compare(&mut engine);
         assert!(current.draw_calls > 10);
         assert_eq!(current.occlusion_culled_draws > 0, culling);
-        assert_eq!(current.transparency_draw_calls > 0, transparency);
+        let features = engine
+            .effective_features()
+            .expect("encoded frame reports effective features");
+        assert_eq!(
+            features.order_independent_transparency,
+            expected_transparency,
+            "depth prepass={prepass}, culling={culling}, transparency={transparency}, samples={samples}"
+        );
+        assert_eq!(
+            current.transparency_draw_calls > 0,
+            expected_transparency == FeatureStatus::On,
+            "{current:?}"
+        );
     }
 }
 

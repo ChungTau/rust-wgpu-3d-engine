@@ -101,6 +101,9 @@ jobs:
           swift "$RUNNER_TEMP/metal-device.swift"
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features --locked --no-fail-fast
+      # Selecting only engine-render keeps engine-ffi's default features out of this run.
+      - name: Test engine-render with default features
+        run: cargo test -p engine-render --locked
       # The experimental Metal functions compiled out: the end-to-end test
       # must pass against the stubs too.
       - run: cargo test -p engine-ffi --no-default-features --locked --test metal_e2e
