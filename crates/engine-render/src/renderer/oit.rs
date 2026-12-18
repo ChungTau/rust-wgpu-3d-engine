@@ -236,44 +236,46 @@ mod tests {
         assert!(COMPOSITE_MSL.contains("fragment CompositeOutput fs_main("));
     }
 
-    /// Without the composite, blended draws are drawn sorted, as without the
-    /// setting, instead of adding to sums that never reach the target.
     #[cfg(feature = "experimental-metal")]
-    #[test]
-    fn without_the_composite_blended_draws_are_sorted() {
+    mod gpu {
+        use super::*;
         use crate::{
-            BlendMode, Engine, EngineConfig, GpuConfig, Material, Node, OffscreenTarget,
-            RenderMode, RenderSettings,
+            BlendMode, Engine, EngineConfig, FeatureStatus, GpuConfig, Material, Node,
+            OffscreenTarget, RenderError, RenderMode, RenderSettings, RenderStats, ToneMapping,
         };
-        use engine_core::prelude::*;
+        use engine_core::{
+            glam::{Mat4, Vec2, Vec3},
+            primitives, Camera, Color, ImageData,
+        };
 
         const SIZE: u32 = 32;
-        let engine = |oit: bool| {
+        const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+        fn engine(render: RenderSettings) -> Option<Engine> {
+            if !in_build() {
+                return None;
+            }
             let gpu = GpuConfig {
                 passthrough_shaders: true,
                 ..GpuConfig::default()
             };
             let config = EngineConfig {
-                render: RenderSettings {
-                    sample_count: 1,
-                    order_independent_transparency: oit,
-                    ..RenderSettings::default()
-                },
+                render,
                 mode: RenderMode::OnDemand,
                 headless_size: (SIZE, SIZE),
                 ..EngineConfig::default()
             };
             let required = std::env::var_os("W3D_REQUIRE_GPU").is_some();
-            match Engine::new_headless(&gpu, config) {
-                Ok(engine) if super::supported(engine.device()) => Some(engine),
+            let mut engine = match Engine::new_headless(&gpu, config) {
+                Ok(engine) if supported(engine.device()) => engine,
                 Ok(_) if required && cfg!(target_vendor = "apple") => {
                     panic!("Metal without order-independent transparency")
                 }
-                Err(e) if required => panic!("engine creation failed: {e}"),
-                _ => None,
-            }
-        };
-        let scene = |engine: &mut Engine| {
+                Err(e) if required && cfg!(target_vendor = "apple") => {
+                    panic!("engine creation failed: {e}")
+                }
+                _ => return None,
+            };
             let scene = engine.scene_mut();
             scene.set_camera(Camera::orthographic(2.0, 0.1, 100.0).looking_at(
                 Vec3::new(0.0, 0.0, 5.0),
@@ -282,8 +284,9 @@ mod tests {
             ));
             let mesh = scene.add_mesh(primitives::quad(Vec2::ONE)).expect("mesh");
             for (colour, blend, z) in [
-                (Color::rgb(0.2, 0.6, 0.2), BlendMode::Opaque, -1.0),
+                (Color::rgb(1.2, 0.6, 0.2), BlendMode::Opaque, -1.0),
                 (Color::new(1.0, 0.1, 0.1, 0.5), BlendMode::AlphaBlend, 0.0),
+                (Color::new(0.0, 0.1, 1.0, 0.5), BlendMode::AlphaBlend, 0.5),
             ] {
                 let material = scene
                     .add_material(Material::unlit(colour).with_blend(blend))
@@ -293,49 +296,222 @@ mod tests {
                         .with_transform(Mat4::from_translation(Vec3::new(0.0, 0.0, z))),
                 );
             }
-        };
-        let frame = |engine: &mut Engine| {
-            let target = OffscreenTarget::new(
-                engine.device(),
-                SIZE,
-                SIZE,
-                wgpu::TextureFormat::Rgba8UnormSrgb,
-            )
-            .expect("target");
+            Some(engine)
+        }
+
+        fn settings() -> RenderSettings {
+            RenderSettings {
+                order_independent_transparency: true,
+                sample_count: 1,
+                ..RenderSettings::default()
+            }
+        }
+
+        fn target(engine: &Engine, size: u32) -> OffscreenTarget {
+            OffscreenTarget::new(engine.device(), size, size, FORMAT).expect("target")
+        }
+
+        fn frame(engine: &mut Engine, size: u32) -> (RenderStats, ImageData) {
+            let target = target(engine, size);
             let stats = engine.render_to(&target).expect("render");
             let image = target
                 .read_pixels(engine.device(), engine.queue())
                 .expect("pixels");
+            let errors = engine.take_errors();
+            assert!(errors.is_empty(), "{errors:?}");
             (stats, image)
-        };
-        // Apple GPUs with passthrough shaders only (elsewhere the setting is
-        // ignored, which other tests check).
-        let (Some(mut broken), Some(mut working), Some(mut sorted)) =
-            (engine(true), engine(true), engine(false))
-        else {
-            return;
-        };
-        for engine in [&mut broken, &mut working, &mut sorted] {
-            scene(engine);
         }
-        // As if the composite could not be created for this target.
-        let key = TargetKey {
-            color: wgpu::TextureFormat::Rgba8UnormSrgb,
-            depth: broken.renderer().settings().depth_format,
-            samples: 1,
-            oit: true,
-        };
-        broken
-            .renderer_mut()
-            .composite
-            .pipelines
-            .insert((key, false), None);
-        let (stats, image) = frame(&mut broken);
-        let (working_stats, _) = frame(&mut working);
-        let (_, expected) = frame(&mut sorted);
-        assert_eq!(working_stats.transparency_draw_calls, 1);
-        assert_eq!(stats.transparency_draw_calls, 0);
-        assert_eq!(image.pixels, expected.pixels);
-        assert!(broken.take_errors().is_empty());
+
+        fn attempts(engine: &Engine) -> usize {
+            engine.renderer().attachments.oit_test.attempts
+        }
+
+        fn status(engine: &Engine) -> FeatureStatus {
+            engine
+                .effective_features()
+                .expect("features of encoded frame")
+                .order_independent_transparency
+        }
+
+        /// Without the composite, blended draws are drawn sorted, as without the
+        /// setting, instead of adding to sums that never reach the target.
+        #[test]
+        fn without_the_composite_blended_draws_are_sorted() {
+            let sorted_settings = RenderSettings {
+                order_independent_transparency: false,
+                ..settings()
+            };
+            let (Some(mut broken), Some(mut working), Some(mut sorted)) = (
+                engine(settings()),
+                engine(settings()),
+                engine(sorted_settings),
+            ) else {
+                return;
+            };
+            let key = TargetKey {
+                color: FORMAT,
+                depth: broken.renderer().settings().depth_format,
+                samples: 1,
+                oit: true,
+            };
+            broken
+                .renderer_mut()
+                .composite
+                .pipelines
+                .insert((key, false), None);
+            let (stats, image) = frame(&mut broken, SIZE);
+            let (working_stats, _) = frame(&mut working, SIZE);
+            let (_, expected) = frame(&mut sorted, SIZE);
+            assert_eq!(working_stats.transparency_draw_calls, 2);
+            assert_eq!(stats.transparency_draw_calls, 0);
+            assert_eq!(image.pixels, expected.pixels);
+            assert_eq!(status(&broken), FeatureStatus::UnsupportedDevice);
+        }
+
+        #[test]
+        fn rejected_attachments_keep_sorted_pixels_and_base_samples() {
+            let sorted_settings = RenderSettings {
+                order_independent_transparency: false,
+                ..settings()
+            };
+            let (Some(mut rejected), Some(mut sorted)) =
+                (engine(settings()), engine(sorted_settings))
+            else {
+                return;
+            };
+            rejected
+                .renderer_mut()
+                .attachments
+                .oit_test
+                .reject_revealage = true;
+            let mut allocations = 0;
+            for tone_mapping in [ToneMapping::None, ToneMapping::Reinhard] {
+                let mut resolved_counts = std::collections::BTreeSet::new();
+                for requested in [1, 4, 8] {
+                    let render = RenderSettings {
+                        sample_count: requested,
+                        tone_mapping,
+                        ..sorted_settings
+                    };
+                    sorted.renderer_mut().set_settings(render);
+                    rejected.renderer_mut().set_settings(RenderSettings {
+                        order_independent_transparency: true,
+                        ..render
+                    });
+
+                    let (reference, expected) = frame(&mut sorted, SIZE);
+                    let samples = reference.sample_count;
+                    eprintln!("{tone_mapping:?}: requested {requested}x, base {samples}x");
+                    allocations += usize::from(resolved_counts.insert(samples));
+                    let (stats, image) = frame(&mut rejected, SIZE);
+                    assert_eq!(stats.transparency_draw_calls, 0);
+                    assert_eq!(stats.sample_count, samples);
+                    assert_eq!(
+                        image.pixels, expected.pixels,
+                        "{tone_mapping:?}, {requested}x"
+                    );
+                    assert_eq!(status(&rejected), FeatureStatus::UnsupportedDevice);
+                    let features = rejected.renderer().effective_features().expect("features");
+                    assert_eq!(features.requested_sample_count, requested);
+                    assert_eq!(features.sample_count, samples);
+                    assert_eq!(attempts(&rejected), allocations);
+
+                    let generation = rejected.renderer().attachments.generation;
+                    let (repeated, repeated_image) = frame(&mut rejected, SIZE);
+                    assert_eq!(repeated.sample_count, samples);
+                    assert_eq!(repeated_image.pixels, expected.pixels);
+                    assert_eq!(rejected.renderer().attachments.generation, generation);
+                    assert_eq!(attempts(&rejected), allocations);
+                }
+            }
+        }
+
+        #[test]
+        fn attachment_rejections_follow_resize_trim_and_device_recreation() {
+            let Some(mut engine) = engine(settings()) else {
+                return;
+            };
+            engine.renderer_mut().attachments.oit_test.reject_revealage = true;
+            frame(&mut engine, SIZE);
+            assert_eq!(attempts(&engine), 1);
+            assert_eq!(status(&engine), FeatureStatus::UnsupportedDevice);
+
+            // A distinct size can use OIT, and revisiting the first size
+            // keeps its known rejection even after allocating new base textures.
+            engine.renderer_mut().attachments.oit_test.reject_revealage = false;
+            assert_eq!(frame(&mut engine, SIZE + 1).0.transparency_draw_calls, 2);
+            assert_eq!(status(&engine), FeatureStatus::On);
+            assert_eq!(attempts(&engine), 2);
+            assert_eq!(frame(&mut engine, SIZE).0.transparency_draw_calls, 0);
+            assert_eq!(status(&engine), FeatureStatus::UnsupportedDevice);
+            assert_eq!(attempts(&engine), 2);
+
+            engine.renderer_mut().trim();
+            assert_eq!(frame(&mut engine, SIZE).0.transparency_draw_calls, 2);
+            assert_eq!(status(&engine), FeatureStatus::On);
+            assert_eq!(attempts(&engine), 1);
+
+            engine.renderer_mut().attachments.oit_test.reject_revealage = true;
+            frame(&mut engine, SIZE + 1);
+            assert_eq!(status(&engine), FeatureStatus::UnsupportedDevice);
+            let generation = engine.renderer().device_generation();
+            let previous_device = engine.device().clone();
+            engine.recover_device().expect("recreate device");
+            assert_ne!(engine.renderer().device_generation(), generation);
+            assert_ne!(engine.device(), &previous_device);
+            assert!(engine.effective_features().is_none());
+            assert_eq!(frame(&mut engine, SIZE + 1).0.transparency_draw_calls, 2);
+            assert_eq!(status(&engine), FeatureStatus::On);
+            assert_eq!(attempts(&engine), 1);
+        }
+
+        #[test]
+        fn base_and_transient_attachment_failures_still_fail_the_frame() {
+            let Some(mut engine) = engine(settings()) else {
+                return;
+            };
+            let target = target(&engine, SIZE);
+            engine.renderer_mut().set_settings(RenderSettings {
+                // Even on a device that supports BC1, it cannot be rendered to.
+                depth_format: Some(wgpu::TextureFormat::Bc1RgbaUnorm),
+                ..settings()
+            });
+            let error = engine
+                .render_to(&target)
+                .expect_err("base attachment must fail");
+            assert!(
+                matches!(error, RenderError::InvalidTarget(message) if message.starts_with("cannot create 32x32 attachments"))
+            );
+            assert_eq!(attempts(&engine), 0);
+
+            engine.renderer_mut().set_settings(settings());
+            engine.renderer_mut().attachments.oit_test.reject_revealage = true;
+            let injected = [
+                wgpu::Error::OutOfMemory {
+                    source: "injected allocation failure".into(),
+                },
+                wgpu::Error::Internal {
+                    source: "injected backend failure".into(),
+                    description: "injected backend failure".into(),
+                },
+            ];
+            for (i, error) in injected.into_iter().enumerate() {
+                let message = error.to_string();
+                engine.renderer_mut().attachments.oit_test.device_error = Some(error);
+                let error = engine
+                    .render_to(&target)
+                    .expect_err("backend failure must reach caller");
+                assert_eq!(error, RenderError::InvalidTarget(message));
+                assert_eq!(attempts(&engine), i + 1);
+                assert!(engine.effective_features().is_none());
+            }
+
+            // A subsequent frame can use the same target and retry the OIT
+            // allocation. Neither transient error became a cached rejection.
+            engine.renderer_mut().attachments.oit_test.reject_revealage = false;
+            assert_eq!(frame(&mut engine, SIZE).0.transparency_draw_calls, 2);
+            assert_eq!(status(&engine), FeatureStatus::On);
+            assert_eq!(attempts(&engine), 3);
+        }
     }
 }

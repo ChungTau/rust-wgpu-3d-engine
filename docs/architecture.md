@@ -29,7 +29,7 @@ Platform-independent and GPU-free, with `#![forbid(unsafe_code)]`. It contains e
 
 `Scene` is a CPU-only description of what to draw: meshes, textures, shaders, storage buffers, materials, nodes, a camera, two lights and a clear colour. It is `Send`, never touches a device, and can be built or edited on any thread before a device exists. The one exception is a material's raw bind group (`RawBindGroup`): the application builds it on a device, the scene holds it, and after a device recovery the application must build and assign a new one (`Engine::device_generation` counts recoveries); the renderer re-creates everything else from the scene. Every resource is addressed by a generational handle (`MeshHandle`, `TextureHandle`, ...). Handles are scene-local: a handle of one scene given to another is not detected and may name a different live resource there. Applications with several scenes keep each handle with its scene, or carry it as a `Scoped<H>` (`Scene::scoped`), which `Scene::resolve` refuses in any other scene with `SceneError::ForeignHandle`. Every change bumps `Scene::revision`, which drives on-demand rendering; setters given a value equal to the current one change nothing and leave it alone (the `_mut` accessors always bump it).
 
-`Renderer` realises a scene on a device. It keeps GPU mirrors of scene resources keyed by slot and generation, creates them lazily on encode, and re-uploads only what changed (per-resource revisions and dirty byte ranges). Because the scene owns the CPU copies, the whole GPU state can be dropped and rebuilt on a new device. See [resource-lifecycle.md](resource-lifecycle.md).
+`Renderer` realises a scene on a device. It keeps GPU mirrors of scene resources keyed by slot and generation, creates them lazily on encode, and checks per-resource revisions before uploading a dirty byte range. A mirror that missed an edit catches up from the full CPU copy when available. Because the scene owns the CPU copies, the whole GPU state can be dropped and rebuilt on a new device. See [resource-lifecycle.md](resource-lifecycle.md).
 
 `Engine` is the batteries-included owner of a `GpuContext`, a `Renderer`, a `Scene`, an `UploadQueue`, a `FrameScheduler` and either a `RenderSurface` or an internal offscreen target. Applications that must control submission themselves (a host with lifecycle rules, an existing render loop) use `Renderer` and `UploadQueue` directly.
 
@@ -43,7 +43,7 @@ Platform-independent and GPU-free, with `#![forbid(unsafe_code)]`. It contains e
 
 Why the split exists: on some platforms, submitting or presenting at the wrong time is not just a bug but a fault. iOS can terminate a process, or error its GPU work, if it submits after entering the background. A host therefore needs to put a single gate in front of every queue operation. If the renderer wrote to the queue while encoding, that gate would have to wrap the whole of the renderer. With the split, the host encodes freely (encoding touches only the device) and takes its admission only around `flush` and `submit`. `engine-ios` does exactly this.
 
-The rule is enforced by tests rather than by convention: source-scan tests in `engine-render` walk `src/` recursively (covering directory modules such as `renderer/` and `scene/`) and fail if any file other than `upload.rs`, `engine.rs`, `offscreen.rs` and `context.rs` contains a queue write, submit, present, buffer mapping or poll, and a second one fails if the `renderer`, `hooks`, `pipeline`, `target` or `postfx` modules name `wgpu::Queue`. A third test forbids `unwrap`, `expect`, `panic!` and similar shortcuts in library code. A fourth checks that the restricted extension surface (`ext.rs`, `hooks.rs`, `postfx.rs`, `material.rs`) names no wgpu object in a public signature or field outside its `// trusted:` sections ([extension tiers](#extension-tiers)), and a fifth that the lockfile resolves the wgpu that boundary was audited against ([wgpu upgrade checklist](#wgpu-upgrade-checklist)). In addition, `engine-ios` scans every render-thread module of `engine-render` (including `ext`) recursively against the same queue and blocking rules, and its own painter surface (`painter.rs`, `queue.rs`, `painters.rs`) for wgpu objects.
+The rule is enforced by tests rather than by convention: source-scan tests in `engine-render` walk `src/` recursively (covering directory modules such as `renderer/` and `scene/`) and fail if any file other than `upload.rs`, `engine.rs`, `offscreen.rs` and `context.rs` contains a queue write, submit, present, buffer mapping or poll, and a second one fails if the `renderer`, `hooks`, `ext`, `pipeline`, `target` or `postfx` modules name `wgpu::Queue`. A third test forbids `unwrap`, `expect`, `panic!` and similar shortcuts in library code. A fourth checks that the restricted extension surface (every source under `ext/`, plus `hooks.rs`, `postfx.rs` and `material.rs`) names no wgpu object in a public signature or field outside its `// trusted:` sections ([extension tiers](#extension-tiers)), and a fifth that the lockfile resolves the wgpu that boundary was audited against ([wgpu upgrade checklist](#wgpu-upgrade-checklist)). In addition, `engine-ios` scans every render-thread module of `engine-render` (including `ext`) recursively against the same queue and blocking rules, and its own painter surface (`painter.rs`, `queue.rs`, `painters.rs`) for wgpu objects.
 
 Related rules:
 
@@ -58,7 +58,7 @@ Related rules:
 
 ### Bind-group and vertex-buffer contract
 
-Every material shader sees the same interface. The built-in shaders (`shaders/unlit.wgsl`, `shaders/standard.wgsl`) and the custom-shader prelude (`shaders/prelude.wgsl`, exported as `engine_render::shader::SHADER_PRELUDE`) declare it identically.
+Application material shaders use the following interface. `shaders/unlit.wgsl`, `shaders/standard.wgsl` and the custom-shader prelude (`shaders/prelude.wgsl`, exported as `engine_render::shader::SHADER_PRELUDE`) share its declarations.
 
 | Group | Binding | Content |
 |---|---|---|
@@ -67,6 +67,8 @@ Every material shader sees the same interface. The built-in shaders (`shaders/un
 | 1 | `1 + 2i` | `texture_2d<f32>` for slot `i` (0..=3); a 1x1 white texture when the slot is empty. |
 | 1 | `2 + 2i` | Filtering sampler for slot `i`. |
 | 2 | `i` | Application storage buffer `i` (read-only, up to four), or an application-built bind group. |
+
+[Cooked textures](texture-streaming.md) use private built-in variants when the material needs a two-channel normal, a standalone data preview or an emissive map. The emissive variant adds group 1 bindings 9 and 10 for its texture and sampler. The four application texture slots stay unchanged. A resident mip change replaces the sampled view and invalidates the affected material binding. The recorded pass keeps the old view alive until its last GPU read completes.
 
 | Vertex buffer | Step | Locations | Content |
 |---|---|---|---|

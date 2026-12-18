@@ -6,7 +6,9 @@ use std::collections::{hash_map::Entry, HashMap};
 use std::sync::Arc;
 
 use engine_core::glam::{Mat4, Vec2, Vec3};
-use engine_core::{primitives, Aabb, Camera, MeshData, OrbitController, Projection};
+use engine_core::{
+    primitives, Aabb, Camera, MeshData, ModelPrimitive, OrbitController, Projection,
+};
 use engine_render::{Engine, Material, Node, NodeHandle, Scene};
 use examples_common::{style, Example, ExampleError, ExampleInfo, Key, Setup};
 
@@ -62,6 +64,35 @@ pub fn shapes() -> Vec<(&'static str, MeshData, Mat4)> {
 /// Rests `bounds` on the ground (y = 0): the translation to apply.
 fn rest_on_ground(bounds: &Aabb) -> Mat4 {
     Mat4::from_translation(Vec3::new(0.0, -bounds.min.y, 0.0))
+}
+
+fn item_bounds(
+    parts: &[ModelPrimitive],
+    mut scan: impl FnMut(&MeshData, &Mat4) -> Option<Aabb>,
+) -> Option<Aabb> {
+    let mut bounds_by_transform = HashMap::new();
+    parts
+        .iter()
+        .filter_map(|part| {
+            let mesh = &part.mesh;
+            let transform = part.transform;
+            if parts.len() == 1 || Arc::strong_count(mesh) == 1 || !transform.is_finite() {
+                return scan(mesh, &transform);
+            }
+
+            // Transform the vertices themselves so rotated and sheared geometry
+            // still sits exactly on the ground. Reapply each instance's
+            // translation to its linear transform's extrema.
+            let translation = transform.w_axis.truncate();
+            let mut linear = transform;
+            linear.w_axis = Vec3::ZERO.extend(transform.w_axis.w);
+            let key = (Arc::as_ptr(mesh), linear.to_cols_array().map(f32::to_bits));
+            bounds_by_transform
+                .entry(key)
+                .or_insert_with(|| scan(mesh, &linear))
+                .map(|bounds| Aabb::new(bounds.min + translation, bounds.max + translation))
+        })
+        .reduce(|a, b| a.union(&b))
 }
 
 impl MeshViewer {
@@ -128,30 +159,34 @@ impl MeshViewer {
     fn add_item(
         scene: &mut Scene,
         name: &str,
-        parts: Vec<(Arc<MeshData>, Mat4, Material)>,
+        parts: Vec<ModelPrimitive>,
+        mut make_material: impl FnMut(Option<usize>) -> Material,
     ) -> Result<Item, ExampleError> {
-        // Exact world bounds of the placed meshes (a transformed bounding
-        // box would be conservative under rotation and the shape would
-        // float above the ground).
-        let bounds = parts
-            .iter()
-            .filter_map(|(mesh, transform, _)| mesh.bounds_transformed(transform))
-            .reduce(|a, b| a.union(&b))
+        let bounds = item_bounds(&parts, MeshData::bounds_transformed)
             .ok_or("an item needs at least one mesh with positions")?;
         let rest = rest_on_ground(&bounds);
-        let mut nodes = Vec::new();
+        let mut nodes = Vec::with_capacity(parts.len());
         let mut meshes = HashMap::new();
-        for (mesh, transform, material) in parts {
-            let key = Arc::as_ptr(&mesh);
+        let mut previous_material = None;
+        for part in parts {
+            let key = Arc::as_ptr(&part.mesh);
             let mesh = match meshes.entry(key) {
                 Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => *entry.insert(scene.add_shared_mesh(mesh)?),
+                Entry::Vacant(entry) => *entry.insert(scene.add_shared_mesh(part.mesh)?),
             };
-            let material = scene.add_material(material)?;
+            // Opaque draws sort by material slot and then mesh slot. Only
+            // share a handle within a contiguous run of the same source
+            // material and mesh, keeping the old order at equal depth.
+            let key = (mesh, part.material);
+            let material = match previous_material {
+                Some((previous, handle)) if previous == key => handle,
+                _ => scene.add_material(make_material(part.material))?,
+            };
+            previous_material = Some((key, material));
             nodes.push(
                 scene.add_node(
                     Node::new(mesh, material)
-                        .with_transform(rest * transform)
+                        .with_transform(rest * part.transform)
                         .with_visible(false),
                 ),
             );
@@ -183,33 +218,26 @@ impl MeshViewer {
     ) -> Result<Item, ExampleError> {
         use engine_render::TextureOptions;
 
-        let mut textures = Vec::new();
+        let mut textures = Vec::with_capacity(model.images.len());
         for image in model.images {
             textures.push(scene.add_texture(image, TextureOptions::default())?);
         }
-        let parts = model
-            .primitives
-            .into_iter()
-            .map(|primitive| {
-                let desc = primitive
-                    .material
-                    .and_then(|i| model.materials.get(i))
-                    .cloned()
-                    .unwrap_or_default();
-                let texture = |index: Option<usize>| index.and_then(|i| textures.get(i).copied());
-                let material = Material::from_desc_with_textures(
-                    &desc,
-                    [
-                        texture(desc.base_color_texture),
-                        texture(desc.metallic_roughness_texture),
-                        texture(desc.normal_texture),
-                        texture(desc.occlusion_texture),
-                    ],
-                );
-                (primitive.mesh, primitive.transform, material)
-            })
-            .collect();
-        Self::add_item(scene, name, parts)
+        let default_material = engine_core::MaterialDesc::default();
+        let texture = |index: Option<usize>| index.and_then(|i| textures.get(i).copied());
+        Self::add_item(scene, name, model.primitives, |material| {
+            let desc = material
+                .and_then(|i| model.materials.get(i))
+                .unwrap_or(&default_material);
+            Material::from_desc_with_textures(
+                desc,
+                [
+                    texture(desc.base_color_texture),
+                    texture(desc.metallic_roughness_texture),
+                    texture(desc.normal_texture),
+                    texture(desc.occlusion_texture),
+                ],
+            )
+        })
     }
 
     #[cfg(not(feature = "gltf"))]
@@ -236,15 +264,16 @@ impl Example for MeshViewer {
         style::apply(scene);
         let mut items = Vec::new();
         for (i, (name, mesh, transform)) in shapes().into_iter().enumerate() {
-            let mut material = Material::lit(style::palette(i));
-            if name == "plane" {
-                material = material.double_sided();
-            }
-            items.push(Self::add_item(
-                scene,
-                name,
-                vec![(mesh.into(), transform, material)],
-            )?);
+            let mut part = ModelPrimitive::new(mesh);
+            part.transform = transform;
+            items.push(Self::add_item(scene, name, vec![part], |_| {
+                let material = Material::lit(style::palette(i));
+                if name == "plane" {
+                    material.double_sided()
+                } else {
+                    material
+                }
+            })?);
         }
         if let Some(path) = &setup.options.model {
             items.push(Self::load_model(scene, path)?);
@@ -319,54 +348,6 @@ impl Example for MeshViewer {
     }
 }
 
-#[cfg(all(test, feature = "gltf"))]
-mod tests {
-    use super::*;
-    use engine_core::{GltfLoader, ModelLoader};
-    use engine_render::{EngineConfig, GpuConfig, GpuError, RenderError};
-
-    #[test]
-    fn gltf_instances_upload_one_mesh() {
-        const MODEL: &[u8] = br#"{
-            "asset": {"version": "2.0"},
-            "nodes": [{"mesh": 0}, {"mesh": 0, "translation": [1, 0, 0]}],
-            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
-            "buffers": [{"byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}],
-            "bufferViews": [{"buffer": 0, "byteLength": 36}],
-            "accessors": [{"bufferView": 0, "type": "VEC3", "componentType": 5126,
-                           "count": 3, "min": [0, 0, 0], "max": [1, 1, 0]}]
-        }"#;
-        let mut engine = match Engine::new_headless(&GpuConfig::default(), EngineConfig::default())
-        {
-            Ok(engine) => engine,
-            Err(error @ RenderError::Gpu(GpuError::NoAdapter(_) | GpuError::RequestDevice(_)))
-                if std::env::var("W3D_REQUIRE_GPU").as_deref() != Ok("1") =>
-            {
-                eprintln!("SKIPPED (no GPU adapter): {error}");
-                return;
-            }
-            Err(error) => panic!("headless engine: {error}"),
-        };
-
-        let model = GltfLoader.load(MODEL).unwrap();
-        let scene = engine.scene_mut();
-        let item = MeshViewer::add_model(scene, "shared triangle", model).unwrap();
-        let [first, second] = item.nodes.as_slice() else {
-            panic!("expected two nodes");
-        };
-        let first_node = scene.node(*first).unwrap();
-        let second_node = scene.node(*second).unwrap();
-        assert_eq!(first_node.mesh, second_node.mesh);
-        assert_ne!(first_node.transform, second_node.transform);
-        assert_eq!(scene.mesh_count(), 1);
-        for &node in &item.nodes {
-            scene.set_node_visible(node, true).unwrap();
-        }
-
-        engine.render_to_image(64, 64).unwrap();
-        assert!(engine.take_errors().is_empty());
-        let counts = engine.renderer().resource_counts();
-        eprintln!("mesh-viewer: {} realised GPU mesh", counts.meshes);
-        assert_eq!(counts.meshes, 1);
-    }
-}
+#[cfg(test)]
+#[path = "scene_tests.rs"]
+mod tests;

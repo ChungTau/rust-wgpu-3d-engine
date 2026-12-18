@@ -102,10 +102,56 @@ pub(crate) struct MeshLayoutKey {
     pub index_format: Option<IndexFormat>,
 }
 
+/// Private material module identity. The default uses the public shader module.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum CookedShaderKey {
+    #[default]
+    Public,
+    PbrNormalXy,
+    PbrEmissive,
+    PbrNormalXyEmissive,
+    PreviewScalar,
+    PreviewScalarLoad,
+    PreviewHeightLoad,
+    PreviewDirectLoad,
+    PreviewNormalXy,
+    PreviewNormalXyLoad,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MaterialLayout {
+    Public,
+    Emissive,
+    PreviewLoad,
+}
+
+impl CookedShaderKey {
+    pub(crate) const fn layout(self) -> MaterialLayout {
+        match self {
+            Self::PbrEmissive | Self::PbrNormalXyEmissive => MaterialLayout::Emissive,
+            Self::PreviewScalarLoad
+            | Self::PreviewHeightLoad
+            | Self::PreviewDirectLoad
+            | Self::PreviewNormalXyLoad => MaterialLayout::PreviewLoad,
+            _ => MaterialLayout::Public,
+        }
+    }
+}
+
+/// Group 3 contributes six sampled textures and two samplers to the fragment
+/// stage that also reads the five material pairs.
+pub(crate) fn supports_cooked_emissive(limits: &wgpu::Limits) -> bool {
+    limits.max_bind_groups >= 4
+        && limits.max_sampled_textures_per_shader_stage >= 11
+        && limits.max_samplers_per_shader_stage >= 7
+        && limits.max_bindings_per_bind_group >= 11
+}
+
 /// Everything a render pipeline depends on.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PipelineKey {
     pub shader: ShaderHandle,
+    pub cooked_shader: CookedShaderKey,
     /// Interned [`MeshLayoutKey`] id.
     pub mesh_layout: u32,
     pub state: RenderState,
@@ -386,6 +432,13 @@ pub(crate) fn frame_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 
 /// Layout of `@group(1)`: params uniform + 4 texture/sampler pairs.
 pub(crate) fn material_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    create_material_layout(device, MaterialLayout::Public)
+}
+
+pub(crate) fn create_material_layout(
+    device: &wgpu::Device,
+    shape: MaterialLayout,
+) -> wgpu::BindGroupLayout {
     let visibility = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
     let mut entries = vec![wgpu::BindGroupLayoutEntry {
         binding: 0,
@@ -397,17 +450,32 @@ pub(crate) fn material_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         },
         count: None,
     }];
-    for slot in 0..MATERIAL_TEXTURE_SLOTS as u32 {
+    let slots = match shape {
+        MaterialLayout::Public => MATERIAL_TEXTURE_SLOTS,
+        MaterialLayout::Emissive => 5,
+        MaterialLayout::PreviewLoad => 1,
+    };
+    for slot in 0..slots as u32 {
+        let visibility = if slot < MATERIAL_TEXTURE_SLOTS as u32 {
+            visibility
+        } else {
+            wgpu::ShaderStages::FRAGMENT
+        };
         entries.push(wgpu::BindGroupLayoutEntry {
             binding: 1 + 2 * slot,
             visibility,
             ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                sample_type: wgpu::TextureSampleType::Float {
+                    filterable: shape != MaterialLayout::PreviewLoad,
+                },
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
             count: None,
         });
+        if shape == MaterialLayout::PreviewLoad {
+            break;
+        }
         entries.push(wgpu::BindGroupLayoutEntry {
             binding: 2 + 2 * slot,
             visibility,
@@ -458,6 +526,7 @@ mod tests {
     fn key(state: RenderState, samples: u32) -> PipelineKey {
         PipelineKey {
             shader: ShaderHandle::STANDARD,
+            cooked_shader: CookedShaderKey::Public,
             mesh_layout: 0,
             state,
             group2: Group2Key::None,

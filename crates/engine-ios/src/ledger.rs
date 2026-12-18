@@ -54,7 +54,7 @@ pub enum Present {
     Error,
     /// The device is marked lost. As for `Error`.
     Lost,
-    /// Not a frame, and the device reported nothing.
+    /// No present took place and the device reported nothing.
     NotApplicable,
 }
 
@@ -264,6 +264,10 @@ pub trait Ledger {
     /// The frame was not submitted. Lets go of its records; never touches those of an Open or
     /// Rebuild section.
     fn drop_frame(&mut self, frame: u64);
+
+    /// A frame's section ended without a submit because upload preflight refused it.
+    /// The section has been swept and the frame's backend references have been dropped.
+    fn drop_refused_frame(&mut self, _frame: u64) {}
 
     /// Whether admission must be refused for lack of room.
     fn nearly_full(&self) -> bool;
@@ -659,6 +663,16 @@ pub mod fake {
             self.records().drop_frame(frame);
         }
 
+        fn drop_refused_frame(&mut self, frame: u64) {
+            assert_eq!((self.frame, self.section), (None, None));
+            self.dropped += 1;
+            for buffer in self.buffers.iter_mut().filter(|b| !b.committed) {
+                buffer.dropped |= buffer.frame == frame;
+            }
+            self.release();
+            self.records().drop_refused_frame(frame);
+        }
+
         fn nearly_full(&self) -> bool {
             self.records().nearly_full()
         }
@@ -715,6 +729,9 @@ pub mod fake {
         }
         fn drop_frame(&mut self, frame: u64) {
             self.borrow_mut().drop_frame(frame);
+        }
+        fn drop_refused_frame(&mut self, frame: u64) {
+            self.borrow_mut().drop_refused_frame(frame);
         }
         fn nearly_full(&self) -> bool {
             self.borrow().nearly_full()

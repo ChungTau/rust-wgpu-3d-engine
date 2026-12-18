@@ -3,10 +3,27 @@
 //! and instance buffers), created lazily by the first encode.
 
 use super::Renderer;
+use crate::handle::NodeHandle;
 use crate::pipeline::{self, DEFAULT_ATTRIBUTE_BYTES};
 use crate::texture::SamplerDesc;
 use crate::uniforms::INSTANCE_STRIDE;
 use crate::upload::UploadQueue;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct InstanceUploadKey {
+    pub(super) scene: u64,
+    pub(super) revision: u64,
+    pub(super) node: NodeHandle,
+    pub(super) count: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InstanceUpload {
+    /// The last successful encode staged the records in its pending batch.
+    Staged(InstanceUploadKey),
+    /// The batch flushed its writes to the device queue.
+    Resident(InstanceUploadKey),
+}
 
 pub(super) struct Core {
     pub(super) frame_layout: wgpu::BindGroupLayout,
@@ -30,6 +47,8 @@ pub(super) struct Core {
     pub(super) defaults_buffer: wgpu::Buffer,
     pub(super) instances: wgpu::Buffer,
     pub(super) instance_capacity: u64,
+    /// Applies only to this allocation of `instances`.
+    pub(super) instance_upload: Option<InstanceUpload>,
 }
 
 pub(super) fn create_buffer(
@@ -165,6 +184,7 @@ impl Renderer {
                 wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
             ),
             instance_capacity,
+            instance_upload: None,
         });
     }
 

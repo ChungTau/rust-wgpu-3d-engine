@@ -137,6 +137,27 @@ final class ViewReentrancyTests: XCTestCase {
         assertRetiredOnce(events, surface)
     }
 
+    func testReapingInsideDetachedCallbackDoesNotRestoreDetachingState() throws {
+        let (view, surface) = try showRunning()
+        let events = record(surface) { kind in
+            if kind == .detached {
+                XCTAssertTrue(view.state.isRetiringSurface)
+                XCTAssertTrue(pump(timeout: 10) {
+                    _ = try? EngineHost.destroy(surface)
+                    return !SurfaceArbiter.shared.isRetiring(surface)
+                }, "the surface did not retire during the detached callback")
+            } else if kind == .retired || kind == .retiredWithError {
+                XCTAssertFalse(view.state.isRetiringSurface)
+                XCTAssertFalse(SurfaceArbiter.shared.isRetiring(surface))
+            }
+        }
+        view.tearDown()
+        XCTAssertFalse(view.state.isRetiringSurface)
+        XCTAssertEqual(view.state.surfaceState, .none)
+        assertRetiredOnce(events, surface)
+        view.removeFromSuperview()
+    }
+
     // Tearing the view down while its surface retires (inside the arbiter's pass) changes
     // nothing: the surface is already given up.
     func testTearDownInsideRetiredEventIsANoOp() throws {
@@ -216,45 +237,118 @@ final class ViewReentrancyTests: XCTestCase {
         second.removeFromSuperview()
     }
 
-    func testRequestFrameInsideStateChangeKeepsTicking() throws {
+    private func showIdleOnDemand() throws -> EngineUIView {
         EngineHost.renderMode = .onDemand
-        defer { EngineHost.renderMode = .continuous }
-        let engine = try Engine()
-        let view = show(engine)
+        let view = show(try Engine())
+        XCTAssertTrue(pump(timeout: 15) {
+            view.state.surfaceState == .running && !view.isDisplayLinkRunning
+        }, "on-demand scene did not settle")
+        return view
+    }
+
+    func testRequestTickInsideOnDemandFrameKeepsTicking() throws {
+        let view = try showIdleOnDemand()
+        defer {
+            view.tearDown()
+            view.removeFromSuperview()
+            EngineHost.renderMode = .continuous
+        }
+        var frames = 0
+        view.onFrame = { _ in
+            frames += 1
+            if frames == 1 { view.setNeedsTick() }
+        }
+        view.setNeedsTick()
+        XCTAssertTrue(pump(timeout: 2) { !view.isDisplayLinkRunning })
+        XCTAssertEqual(frames, 2, "the wake inside onFrame must keep the next tick")
+    }
+
+    func testRequestTickInsideOnDemandStateChangeKeepsTicking() throws {
+        let view = try showIdleOnDemand()
+        defer {
+            view.onStateChange = nil
+            view.tearDown()
+            view.removeFromSuperview()
+            EngineHost.renderMode = .continuous
+        }
+        var frames = 0
+        var clearedError = false
+        view.onFrame = { _ in frames += 1 }
+        view.report(EngineError(.internal, "synthetic error cleared by the next host tick"))
+        view.onStateChange = { state in
+            if state.lastError == nil && !clearedError {
+                clearedError = true
+                view.setNeedsTick()
+            }
+        }
+        view.setNeedsTick()
+        XCTAssertTrue(pump(timeout: 2) { !view.isDisplayLinkRunning })
+        XCTAssertTrue(clearedError)
+        XCTAssertEqual(frames, 2, "the wake inside onStateChange must keep the next tick")
+    }
+
+    func testHiddenAncestorAndSameWindowReparentWakeContinuousView() throws {
+        let (view, _) = try showRunning()
         defer {
             view.tearDown()
             view.removeFromSuperview()
         }
+        let container = UIView(frame: view.frame)
+        let hiddenParent = UIView(frame: view.frame)
+        hiddenParent.isHidden = true
+        window?.addSubview(container)
+        window?.addSubview(hiddenParent)
+        container.addSubview(view)
         var frames = 0
         view.onFrame = { _ in frames += 1 }
-        let running = pump(timeout: 15) { view.state.surface != nil }
-        XCTAssertTrue(running, "no surface: \(view.state)")
-        // Idle: no tick for a while.
-        var last = frames
-        var stillSince = Date()
-        let idle = pump(timeout: 10) {
-            if frames != last {
-                last = frames
-                stillSince = Date()
-            }
-            return Date().timeIntervalSince(stillSince) > 0.5
-        }
-        XCTAssertTrue(idle, "on-demand mode never went idle")
 
-        // A state change whose callback asks for a frame, on a tick that wants no more ticks:
-        // the request must keep the display link running.
-        var changes = 0
-        view.onStateChange = { _ in
-            changes += 1
-            engine.requestFrame()
+        container.isHidden = true
+        XCTAssertTrue(pump(timeout: 2) { !view.isDisplayLinkRunning })
+        let pausedFrames = frames
+        view.engine.requestFrame()
+        XCTAssertFalse(view.isDisplayLinkRunning, "dirty work woke a hidden view")
+        container.isHidden = false
+        XCTAssertTrue(pump(timeout: 2) { frames > pausedFrames })
+
+        hiddenParent.addSubview(container)
+        XCTAssertTrue(pump(timeout: 2) { !view.isDisplayLinkRunning })
+        let reparentedFrames = frames
+        window?.addSubview(container)
+        XCTAssertTrue(pump(timeout: 2) { frames > reparentedFrames })
+    }
+
+    func testZeroSizeOnDemandResumesPendingFrameWhenSized() throws {
+        let (view, surface) = try showRunning()
+        defer {
+            view.tearDown()
+            view.removeFromSuperview()
         }
-        let before = frames
-        EngineHost.setAppPhase(.inactive)
-        pump(timeout: 1) { false }
-        XCTAssertGreaterThan(changes, 0, "the app becoming inactive changed no state")
-        XCTAssertGreaterThan(frames - before, 1, "the request inside onStateChange was lost")
-        view.onStateChange = nil
+        EngineHost.renderMode = .onDemand
+        let size = view.bounds.size
+        view.bounds.size = .zero
+        XCTAssertTrue(pump(timeout: 2) { !view.isDisplayLinkRunning })
+        let presented = EngineHost.status.presented
+        view.engine.requestFrame()
+        XCTAssertFalse(view.isDisplayLinkRunning, "dirty work woke a zero-size view")
+        view.bounds.size = size
+        XCTAssertTrue(pump(timeout: 2) { EngineHost.status.presented > presented })
+        XCTAssertEqual(view.state.surface, surface)
+    }
+
+    func testBackgroundPausesAndActivationRestartsVisibleView() throws {
+        let (view, _) = try showRunning()
+        defer {
+            view.tearDown()
+            view.removeFromSuperview()
+            EngineHost.setAppPhase(.active)
+        }
+        EngineHost.setAppPhase(.background)
+        XCTAssertFalse(view.isDisplayLinkRunning)
+        view.engine.requestFrame()
+        XCTAssertFalse(view.isDisplayLinkRunning)
         EngineHost.setAppPhase(.active)
+        XCTAssertTrue(view.isDisplayLinkRunning)
+        XCTAssertTrue(pump(timeout: 2) { view.state.surfaceState == .running })
     }
 
     // A failing camera gesture reports its error through `state.lastError`, once per gesture

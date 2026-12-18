@@ -14,8 +14,28 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
+use crate::error::RenderError;
+
 /// A panic's payload.
 type Panic = Box<dyn Any + Send + 'static>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkerError {
+    BatchStillHeld,
+    MissingResult,
+}
+
+impl From<WorkerError> for RenderError {
+    fn from(error: WorkerError) -> Self {
+        let reason = match error {
+            WorkerError::BatchStillHeld => "the batch is still held after the workers finished",
+            WorkerError::MissingResult => "a completed batch is missing a job result",
+        };
+        Self::Validation(format!(
+            "internal pipeline worker result validation failed: {reason}"
+        ))
+    }
+}
 
 /// The jobs of one [`run_jobs`] call, shared by the threads that run them.
 trait Work: Send + Sync {
@@ -31,6 +51,21 @@ struct Batch<J, T, F> {
     next: AtomicUsize,
     /// By position in `jobs`.
     results: Mutex<Vec<Option<T>>>,
+}
+
+impl<J, T, F> Batch<J, T, F> {
+    fn finish(self: Arc<Self>) -> Result<Vec<T>, WorkerError> {
+        // Workers release their batch reference before reporting completion.
+        // Any job panic has already been sent back to the caller.
+        let batch = Arc::into_inner(self).ok_or(WorkerError::BatchStillHeld)?;
+        batch
+            .results
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or(WorkerError::MissingResult)
+    }
 }
 
 impl<J, T, F> Work for Batch<J, T, F>
@@ -244,7 +279,9 @@ impl Drop for Join<'_> {
 /// work to the others. With one thread, or fewer than two jobs, no other
 /// thread takes part: `first`, then the jobs in order. Whatever happens,
 /// no thread runs a job of this call once it returns or unwinds. A panic
-/// in a job, or in `setup`, reaches the caller with its payload.
+/// in a job, or in `setup`, reaches the caller with its payload. A batch
+/// protocol failure returns an error with no partial results and does not
+/// repeat the jobs.
 pub(super) fn run_jobs<J, T, R>(
     pool: &mut WorkerPool,
     jobs: Vec<J>,
@@ -252,7 +289,7 @@ pub(super) fn run_jobs<J, T, R>(
     setup: Option<fn()>,
     run: impl Fn(&J) -> T + Send + Sync + 'static,
     first: impl FnOnce() -> R,
-) -> (R, Vec<T>)
+) -> (R, Result<Vec<T>, WorkerError>)
 where
     J: Send + Sync + 'static,
     T: Send + 'static,
@@ -260,7 +297,7 @@ where
     let helpers = threads.min(jobs.len()).saturating_sub(1);
     if helpers == 0 {
         let first = first();
-        return (first, jobs.iter().map(run).collect());
+        return (first, Ok(jobs.iter().map(run).collect()));
     }
     pool.grow(helpers, setup);
     let count = jobs.len();
@@ -300,17 +337,7 @@ where
     if let Some(panic) = join.finish() {
         panic::resume_unwind(panic);
     }
-    // Every thread let go of the batch before it reported, and every job
-    // ran (a job that panicked has unwound past this point).
-    let batch = Arc::into_inner(batch).expect("the pool's threads let go of the batch");
-    let results = batch
-        .results
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner)
-        .into_iter()
-        .map(|result| result.expect("every job ran"))
-        .collect();
-    (first, results)
+    (first, batch.finish())
 }
 
 #[cfg(test)]
@@ -335,7 +362,7 @@ mod tests {
             },
             || (),
         );
-        ids
+        ids.expect("completed batch")
     }
 
     #[test]
@@ -364,8 +391,32 @@ mod tests {
                 || "first",
             );
             assert_eq!(first, "first");
-            assert_eq!(out, (0..100).map(|i| i * 3).collect::<Vec<_>>());
+            assert_eq!(out, Ok((0..100).map(|i| i * 3).collect::<Vec<_>>()));
         }
+    }
+
+    #[test]
+    fn incomplete_batch_returns_no_partial_results() {
+        let batch = Arc::new(Batch {
+            jobs: vec![1u32, 2, 3],
+            run: |job: &u32| *job,
+            next: AtomicUsize::new(3),
+            results: Mutex::new(vec![Some(1), None, Some(3)]),
+        });
+        assert_eq!(batch.finish(), Err(WorkerError::MissingResult));
+    }
+
+    #[test]
+    fn batch_still_held_by_a_worker_returns_an_error() {
+        let batch = Arc::new(Batch {
+            jobs: vec![1u32],
+            run: |job: &u32| *job,
+            next: AtomicUsize::new(1),
+            results: Mutex::new(vec![Some(1)]),
+        });
+        let worker = batch.clone();
+        assert_eq!(batch.finish(), Err(WorkerError::BatchStillHeld));
+        assert_eq!(Arc::strong_count(&worker), 1);
     }
 
     #[test]
@@ -383,7 +434,7 @@ mod tests {
     fn setup_runs_once_per_thread() {
         let mut pool = WorkerPool::default();
         for _ in 0..10 {
-            run_jobs(
+            let ((), results) = run_jobs(
                 &mut pool,
                 (0..6).collect(),
                 3,
@@ -393,6 +444,7 @@ mod tests {
                 |&i: &i32| i,
                 || (),
             );
+            assert!(results.is_ok());
         }
         assert_eq!(SETUPS.load(Ordering::SeqCst), 2);
     }
@@ -429,7 +481,7 @@ mod tests {
             |&i: &i32| i + 1,
             || (),
         );
-        assert_eq!(out, (1..17).collect::<Vec<_>>());
+        assert_eq!(out, Ok((1..17).collect::<Vec<_>>()));
         assert!(pool.started() <= 4 + 1, "{}", pool.started());
     }
 

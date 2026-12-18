@@ -76,6 +76,7 @@ pub(crate) struct GridLayout {
 }
 
 /// The masks of one frame's lights.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GridMasks {
     pub layout: GridLayout,
@@ -83,6 +84,7 @@ pub(crate) struct GridMasks {
     pub texels: Vec<[u32; 4]>,
 }
 
+#[cfg(test)]
 impl GridMasks {
     /// Texels per texture row.
     pub(crate) fn width(&self) -> u32 {
@@ -93,23 +95,31 @@ impl GridMasks {
 /// The masks of `records` (in their order), or `None` when the grid would
 /// not pay or could not be exact: fewer than three lights, no ranged light,
 /// lights covering most of their bounds, or coordinates too large.
+#[cfg(test)]
 pub(crate) fn build(records: &[LocalLightRecord]) -> Option<GridMasks> {
+    let mut texels = Vec::new();
+    let layout = build_into(records, &mut texels)?;
+    Some(GridMasks { layout, texels })
+}
+
+pub(super) fn build_into(
+    records: &[LocalLightRecord],
+    out: &mut Vec<[u32; 4]>,
+) -> Option<GridLayout> {
+    out.clear();
     let records = &records[..records.len().min(MAX_TILED_LIGHTS)];
     if records.len() < MIN_LIGHTS {
         return None;
     }
     let size = f64::from(LIGHT_GRID_SIZE);
     // Each light's centre and reach (None: no range, reaches everywhere).
-    let lights: Vec<Option<([f64; 3], f64)>> = records
-        .iter()
-        .map(|r| {
-            let [x, y, z, range] = r.position_range.map(f64::from);
-            (range > 0.0).then_some(([x, y, z], range * 1.001 * 1.0001))
-        })
-        .collect();
+    let lights = records.iter().map(|r| {
+        let [x, y, z, range] = r.position_range.map(f64::from);
+        (range > 0.0).then_some(([x, y, z], range * 1.001 * 1.0001))
+    });
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
-    for (c, reach) in lights.iter().flatten() {
+    for (c, reach) in lights.clone().flatten() {
         for a in 0..3 {
             lo[a] = lo[a].min(c[a] - reach);
             hi[a] = hi[a].max(c[a] + reach);
@@ -128,14 +138,14 @@ pub(crate) fn build(records: &[LocalLightRecord]) -> Option<GridMasks> {
     };
     let area = extent[u] * extent[v];
     let fill: f64 = lights
-        .iter()
+        .clone()
         .map(|l| {
             l.map_or(1.0, |(_, reach)| {
                 (std::f64::consts::PI * reach * reach / area).min(1.0)
             })
         })
         .sum::<f64>()
-        / lights.len() as f64;
+        / records.len() as f64;
     if fill.is_nan() || fill > MAX_FILL {
         return None;
     }
@@ -147,8 +157,10 @@ pub(crate) fn build(records: &[LocalLightRecord]) -> Option<GridMasks> {
         let offset = (-lo[axis] * f64::from(scale)) as f32;
         let (s, w) = (f64::from(scale), f64::from(offset));
         let largest = lo[axis].abs().max(hi[axis].abs()) * s;
-        if !(scale > 0.0 && scale.is_finite())
-            || !(largest <= MAX_CELL_COORDINATE && w.abs() <= MAX_CELL_COORDINATE)
+        if !(scale > 0.0
+            && scale.is_finite()
+            && largest <= MAX_CELL_COORDINATE
+            && w.abs() <= MAX_CELL_COORDINATE)
         {
             return None;
         }
@@ -159,7 +171,7 @@ pub(crate) fn build(records: &[LocalLightRecord]) -> Option<GridMasks> {
     let texels = (records.len() as u32).div_ceil(128);
     let width = (LIGHT_GRID_SIZE * texels) as usize;
     let n = LIGHT_GRID_SIZE as usize;
-    let mut out = vec![[0u32; 4]; width * (n + 1)];
+    out.resize(width * (n + 1), [0; 4]);
     // The cells [first, last] covering [a, b] (cell coordinates), grown by
     // the guard and clamped to the grid.
     let span = |a: f64, b: f64| {
@@ -167,7 +179,7 @@ pub(crate) fn build(records: &[LocalLightRecord]) -> Option<GridMasks> {
         let last = (b + GUARD).floor().clamp(0.0, size - 1.0) as usize;
         (first, last)
     };
-    for (i, light) in lights.iter().enumerate() {
+    for (i, light) in lights.enumerate() {
         let texel = i / 128;
         let word = (i / 32) % 4;
         let bit = 1u32 << (i % 32);
@@ -214,10 +226,7 @@ pub(crate) fn build(records: &[LocalLightRecord]) -> Option<GridMasks> {
             }
         }
     }
-    Some(GridMasks {
-        layout: GridLayout { rows, texels },
-        texels: out,
-    })
+    Some(GridLayout { rows, texels })
 }
 
 /// The grid's texture.
@@ -251,6 +260,8 @@ pub(crate) struct LightGrid {
     built: Option<(Vec<[f32; 4]>, Option<GridLayout>)>,
     /// The records last staged into `lights`.
     staged: Vec<LocalLightRecord>,
+    /// CPU storage reused when the masks are rebuilt and staged for upload.
+    masks: Vec<[u32; 4]>,
     next_id: u64,
 }
 
@@ -289,25 +300,20 @@ impl LightGrid {
                     let mut lights = TiledLights::zeroed();
                     lights.lights[..count].copy_from_slice(&records[..count]);
                     uploads.stage_buffer(buffer, 0, bytemuck::bytes_of(&lights))?;
-                    self.staged = records[..count].to_vec();
+                    self.staged.clear();
+                    self.staged.extend_from_slice(&records[..count]);
                 }
             }
             frame.lights = id;
         }
-        let positions: Vec<[f32; 4]> = records
-            .iter()
-            .take(MAX_TILED_LIGHTS)
-            .map(|r| r.position_range)
-            .collect();
-        let layout = match &self.built {
-            Some((built, layout)) if *built == positions => *layout,
-            _ => {
-                let masks = build(records);
-                if let Some(masks) = &masks {
-                    self.upload(device, uploads, masks);
+        let layout = match self.cached_layout(records) {
+            Some(layout) => layout,
+            None => {
+                let layout = build_into(records, &mut self.masks);
+                if let Some(layout) = layout {
+                    self.upload(device, uploads, layout);
                 }
-                let layout = masks.map(|m| m.layout);
-                self.built = Some((positions, layout));
+                self.cache_layout(records, layout);
                 layout
             }
         };
@@ -318,19 +324,59 @@ impl LightGrid {
         Ok(frame)
     }
 
+    /// Looks up the layout for these lights in their current order. A hit
+    /// can also mean the grid was inapplicable.
+    pub(super) fn cached_layout(&self, records: &[LocalLightRecord]) -> Option<Option<GridLayout>> {
+        let (positions, layout) = self.built.as_ref()?;
+        positions
+            .iter()
+            .eq(records
+                .iter()
+                .take(MAX_TILED_LIGHTS)
+                .map(|r| &r.position_range))
+            .then_some(*layout)
+    }
+
+    pub(super) fn cache_layout(
+        &mut self,
+        records: &[LocalLightRecord],
+        layout: Option<GridLayout>,
+    ) {
+        let (positions, cached) = self.built.get_or_insert_with(|| (Vec::new(), None));
+        positions.clear();
+        positions.extend(
+            records
+                .iter()
+                .take(MAX_TILED_LIGHTS)
+                .map(|r| r.position_range),
+        );
+        *cached = layout;
+    }
+
+    pub(super) fn capacities(&self) -> [usize; 3] {
+        [
+            self.built
+                .as_ref()
+                .map_or(0, |(positions, _)| positions.capacity()),
+            self.staged.capacity(),
+            self.masks.capacity(),
+        ]
+    }
+
     /// Stages `masks` into the texture, made anew when its size changes.
     fn upload(
         &mut self,
         device: &wgpu::Device,
         uploads: &mut crate::upload::UploadQueue,
-        masks: &GridMasks,
+        layout: GridLayout,
     ) {
-        let texels = masks.layout.texels;
+        let texels = layout.texels;
+        let width = LIGHT_GRID_SIZE * texels;
         if self.texture.as_ref().is_none_or(|t| t.texels != texels) {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("engine light grid"),
                 size: wgpu::Extent3d {
-                    width: masks.width(),
+                    width,
                     height: LIGHT_GRID_SIZE + 1,
                     depth_or_array_layers: 1,
                 },
@@ -357,11 +403,11 @@ impl LightGrid {
                     mip_level: 0,
                     x: 0,
                     y: 0,
-                    width: masks.width(),
+                    width,
                     height: LIGHT_GRID_SIZE + 1,
                 },
-                masks.width() * 16,
-                bytemuck::cast_slice(&masks.texels),
+                width * 16,
+                bytemuck::cast_slice(&self.masks),
             );
         }
     }
@@ -387,7 +433,8 @@ impl LightGrid {
         self.texture = None;
         self.lights = None;
         self.built = None;
-        self.staged.clear();
+        self.staged = Vec::new();
+        self.masks = Vec::new();
     }
 }
 

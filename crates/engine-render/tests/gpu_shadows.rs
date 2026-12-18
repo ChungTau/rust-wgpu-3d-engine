@@ -7,7 +7,7 @@ mod common;
 
 use common::*;
 use engine_core::color::linear_to_srgb;
-use engine_core::{AmbientLight, Camera, DirectionalLight};
+use engine_core::{AmbientLight, Camera, DirectionalLight, LocalLight};
 use engine_render::prelude::*;
 use engine_render::shader::SHADER_PRELUDE;
 use engine_render::{OffscreenTarget, RenderSettings, RenderStats, ShadowSettings};
@@ -358,6 +358,97 @@ fn pbr_materials_receive_shadows() {
     );
     // In shadow only the ambient term is left.
     assert!(shadow + 40 < lit, "shadow {shadow}, lit {lit}");
+}
+
+#[test]
+fn pbr_backfaces_use_the_mapped_normal_for_shadowed_light() {
+    for sample_count in [1, 4] {
+        let Some(mut engine) = engine_with(
+            SIZE,
+            SIZE,
+            RenderSettings {
+                sample_count,
+                shadow_map_size: 512,
+                local_shadow_map_size: 512,
+                ..RenderSettings::default()
+            },
+        ) else {
+            return;
+        };
+        let scene = engine.scene_mut();
+        scene.set_camera(top_camera(Vec3::ZERO, VIEW));
+        scene.set_ambient(AmbientLight::new(Color::WHITE, AMBIENT));
+        scene.set_shadows(ShadowSettings {
+            distance: 12.0,
+            cascades: 2,
+            split_lambda: 0.0, // The ground at depth 6 is in the first blend band.
+            ..ShadowSettings::default()
+        });
+        // The camera sees the backface, with its geometric normal flipped up.
+        // The map points it down, towards the lights and the buried occluder.
+        let image = ImageData::new(1, 1, PixelFormat::Rgba8Unorm, vec![128, 128, 0, 255])
+            .expect("normal map");
+        let normal = scene
+            .add_texture(image, TextureOptions::NEAREST)
+            .expect("texture");
+        let mut material = PbrMaterial {
+            normal_texture: Some(normal),
+            roughness: 1.0,
+            ..PbrMaterial::new(Color::WHITE)
+        }
+        .into_material();
+        material.render_state.cull = CullMode::None;
+        let material = scene.add_material(material).expect("material");
+        let plane = scene
+            .add_mesh(primitives::plane(Vec2::splat(12.0), 1))
+            .expect("plane");
+        scene.add_node(
+            Node::new(plane, material)
+                .with_cast_shadows(false)
+                .with_transform(Mat4::from_rotation_x(std::f32::consts::PI)),
+        );
+        let cube = add(
+            &mut engine,
+            primitives::cube(0.6),
+            Material::lit(Color::WHITE),
+            Mat4::from_translation(Vec3::new(0.0, -1.5, 0.0)),
+        );
+
+        let position = Vec3::new(0.0, -3.0, 0.0);
+        let point = LocalLight::point(position, Color::WHITE, 8.0).with_range(8.0);
+        let spot =
+            LocalLight::spot(position, Vec3::Y, Color::WHITE, 8.0, 0.35, 0.5).with_range(8.0);
+        for (local, layers) in [(None, 0), (Some(point), 6), (Some(spot), 1)] {
+            let scene = engine.scene_mut();
+            let sun = if local.is_none() { SUN } else { 0.0 };
+            scene.set_directional(DirectionalLight::new(Vec3::Y, Color::WHITE, sun));
+            let light = local.map(|local| scene.add_light(local.with_shadows(true)));
+            scene.set_node_visible(cube, false).expect("hide caster");
+            let (_, lit) = render_with_stats(&mut engine);
+            engine
+                .scene_mut()
+                .set_node_visible(cube, true)
+                .expect("show caster");
+            let (stats, shadowed) = render_with_stats(&mut engine);
+            assert_eq!(stats.local_shadow_layers, layers);
+
+            let unoccluded = ground(&lit, Vec3::ZERO);
+            let shadow = ground(&shadowed, Vec3::ZERO);
+            assert!(
+                unoccluded.saturating_sub(shadow) > 30,
+                "MSAA {sample_count}, {layers} local layers: shadow {shadow}, lit {unoccluded}"
+            );
+            let beside = Vec3::new(0.8, 0.0, 0.0);
+            assert_eq!(ground(&shadowed, beside), ground(&lit, beside));
+
+            if let Some(light) = light {
+                engine
+                    .scene_mut()
+                    .remove_light(light)
+                    .expect("remove light");
+            }
+        }
+    }
 }
 
 #[test]

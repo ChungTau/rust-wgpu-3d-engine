@@ -283,7 +283,6 @@ final class HostLifecycleTests: XCTestCase {
         EngineHost.detach(opened)
         var retired = RetireResult.refused
         let done = try pump(timeout: 10) {
-            engine.tickWithoutLayer()
             retired = try EngineHost.destroy(opened)
             return retired != .refused
         }

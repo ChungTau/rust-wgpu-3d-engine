@@ -6,21 +6,25 @@ use std::time::Instant;
 use engine_core::color::linear_to_srgb;
 use engine_core::{Color, Frustum};
 
+use crate::streaming::session::{FrameUses, ResidentLease, SessionError};
+
 use super::features::{self, FeatureInputs, FeatureStatus};
-use super::mirrors::{Group2Bind, MeshMirror};
+use super::mirrors::{Group2Bind, MaterialBindings, MaterialGpu, MeshMirror, Mirrors};
 use super::occlusion::{self, List};
 use super::oit;
-use super::pipeline_cache::DrawStage;
+use super::pipeline_cache::{DrawStage, PipelineEntry, Pipelines};
 use super::samples::SampleKey;
-use super::shared::{create_buffer, instance_capacity};
+use super::shared::{create_buffer, instance_capacity, InstanceUpload, InstanceUploadKey};
+use super::streaming::{stream_error, DrawPass, DrawReads, PassPins, ReceiptView, Streaming};
 use super::tone_map::BloomInput;
-use super::{lights, shadows, LIGHT_GRID_SIZE};
+use super::{shadows, LIGHT_GRID_SIZE};
 use super::{FeatureNeeds, RenderStats, Renderer, ToneMapping};
 use crate::draw_list;
 use crate::error::{RenderError, SceneError};
 use crate::ext;
-use crate::hooks::{FrameContext, FrameHooks, FrameStage};
-use crate::pipeline::TargetKey;
+use crate::handle::{MaterialHandle, NodeHandle};
+use crate::hooks::{FrameContext, FrameHooks, FrameStage, FrameStages};
+use crate::pipeline::{Group2Key, TargetKey};
 use crate::scene::Scene;
 use crate::scope;
 use crate::target::{AttachmentKey, FrameTarget};
@@ -33,6 +37,9 @@ use crate::upload::UploadQueue;
 /// Zeros for the part of an immediate data block a node does not cover.
 static IMMEDIATE_ZEROS: [u8; crate::shader::MAX_IMMEDIATE_SIZE as usize] =
     [0; crate::shader::MAX_IMMEDIATE_SIZE as usize];
+
+/// The trial targets large single-node writes (at least 80 KiB).
+const MIN_REUSED_INSTANCES: u32 = 1024;
 
 /// The result of [`Renderer::encode`]: an unsubmitted command buffer.
 #[derive(Debug)]
@@ -52,6 +59,24 @@ pub struct EncodedFrames {
     pub commands: Vec<wgpu::CommandBuffer>,
     /// What was recorded.
     pub stats: RenderStats,
+}
+
+enum FrameCommands {
+    Single(wgpu::CommandBuffer),
+    Staged(Vec<wgpu::CommandBuffer>),
+}
+
+enum EncodeMode<'a> {
+    Single,
+    Staged(Option<(FrameUses, &'a ResidentLease)>),
+}
+
+/// Allocates a command list only when a hook splits the frame.
+fn stage_buffers(stages: FrameStages) -> Option<Vec<wgpu::CommandBuffer>> {
+    (!stages.is_empty()).then(|| {
+        let tail = usize::from(!stages.contains(FrameStage::AfterFrame));
+        Vec::with_capacity(2 * stages.bits().count_ones() as usize + tail)
+    })
 }
 
 /// Whether the built-in shaders must apply the sRGB transfer function
@@ -98,6 +123,87 @@ fn finish(
         (commands, None) => Ok(commands),
         (_, Some(message)) => Err(RenderError::Validation(message)),
     }
+}
+
+fn bind_material(
+    pass: &mut wgpu::RenderPass<'_>,
+    bindings: &MaterialBindings,
+    streaming: Option<&mut Streaming>,
+    used: &mut PassPins,
+    color_write: bool,
+) -> Result<(), RenderError> {
+    match bindings {
+        MaterialBindings::Group1(group1) => pass.set_bind_group(1, Some(group1), &[]),
+        MaterialBindings::Owned(group1, group2) => {
+            pass.set_bind_group(1, Some(group1), &[]);
+            pass.set_bind_group(2, Some(group2), &[]);
+        }
+        MaterialBindings::Raw(group1, group2) => {
+            pass.set_bind_group(1, Some(group1), &[]);
+            pass.set_bind_group(2, Some(group2.as_ref()), &[]);
+        }
+        MaterialBindings::Streamed(groups) => {
+            pass.set_bind_group(1, Some(&groups.group1), &[]);
+            match &groups.group2 {
+                Group2Bind::None => {}
+                Group2Bind::Owned(group2) => pass.set_bind_group(2, Some(group2), &[]),
+                Group2Bind::Raw(group2) => pass.set_bind_group(2, Some(group2.as_ref()), &[]),
+            }
+            let streaming = streaming.ok_or_else(|| stream_error(SessionError::HostNotAttached))?;
+            streaming.queue_draw_pins(&mut used.buffers, groups.pins.iter().flatten())?;
+            used.color_write = color_write;
+            for pin in groups.textures.iter().flatten() {
+                streaming.queue_texture_pin(used, pin)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum BatchPass {
+    Depth,
+    Main(Option<DrawStage>),
+}
+
+struct DrawableBatch<'a> {
+    entry: &'a PipelineEntry,
+    pipeline: &'a wgpu::RenderPipeline,
+    material: &'a MaterialGpu,
+    mesh: &'a MeshMirror,
+}
+
+/// The same check guards the admission estimate and the real material bind.
+fn drawable_batch<'a>(
+    mirrors: &'a Mirrors,
+    pipelines: &'a Pipelines,
+    batch: &draw_list::Batch,
+    pass: BatchPass,
+) -> Option<DrawableBatch<'a>> {
+    let pipeline = match pass {
+        BatchPass::Depth => batch.prepass?,
+        BatchPass::Main(_) => batch.pipeline,
+    };
+    let entry = pipelines.entries.get(pipeline as usize)?;
+    match pass {
+        BatchPass::Depth if entry.immediate_size != 0 => return None,
+        BatchPass::Main(Some(stage)) if entry.stage != stage => return None,
+        _ => {}
+    }
+    let pipeline = entry.pipeline.as_ref()?;
+    let material = mirrors
+        .materials
+        .get(batch.material as usize)?
+        .as_ref()?
+        .gpu
+        .as_ref()?;
+    let mesh = mirrors.meshes.get(batch.mesh as usize)?.as_ref()?;
+    Some(DrawableBatch {
+        entry,
+        pipeline,
+        material,
+        mesh,
+    })
 }
 
 /// Draws `mesh`: `instances` of the bound instance buffer, or as the
@@ -175,14 +281,11 @@ impl Renderer {
         hooks: &mut dyn FrameHooks,
         uploads: &mut UploadQueue,
     ) -> Result<EncodedFrame, RenderError> {
-        let frames = self.encode_frames(device, scene, target, hooks, uploads, false)?;
-        let mut commands = frames.commands;
-        match (commands.pop(), commands.is_empty()) {
-            (Some(commands), true) => Ok(EncodedFrame {
-                commands,
-                stats: frames.stats,
-            }),
-            _ => Err(RenderError::Hook(
+        let (commands, stats) =
+            self.encode_frames(device, scene, target, hooks, uploads, EncodeMode::Single)?;
+        match commands {
+            FrameCommands::Single(commands) => Ok(EncodedFrame { commands, stats }),
+            FrameCommands::Staged(_) => Err(RenderError::Hook(
                 "a frame of several command buffers".into(),
             )),
         }
@@ -201,7 +304,71 @@ impl Renderer {
         hooks: &mut dyn FrameHooks,
         uploads: &mut UploadQueue,
     ) -> Result<EncodedFrames, RenderError> {
-        self.encode_frames(device, scene, target, hooks, uploads, true)
+        let (commands, stats) = self.encode_frames(
+            device,
+            scene,
+            target,
+            hooks,
+            uploads,
+            EncodeMode::Staged(None),
+        )?;
+        let commands = match commands {
+            FrameCommands::Single(command) => vec![command],
+            FrameCommands::Staged(commands) => commands,
+        };
+        Ok(EncodedFrames { commands, stats })
+    }
+
+    /// Records a frame for a host that consumes its command buffers in
+    /// order. A frame without stages needs no command list.
+    #[doc(hidden)]
+    pub fn encode_commands(
+        &mut self,
+        device: &wgpu::Device,
+        scene: &mut Scene,
+        target: &FrameTarget<'_>,
+        hooks: &mut dyn FrameHooks,
+        uploads: &mut UploadQueue,
+    ) -> Result<
+        (
+            impl Iterator<Item = wgpu::CommandBuffer> + use<>,
+            RenderStats,
+        ),
+        RenderError,
+    > {
+        self.encode_commands_with_readback(device, scene, target, hooks, uploads, None)
+    }
+
+    /// Records the draw and the host's already reserved copy destination in the same receipt.
+    /// The host appends its actual copy after all returned command buffers.
+    pub(crate) fn encode_commands_with_readback(
+        &mut self,
+        device: &wgpu::Device,
+        scene: &mut Scene,
+        target: &FrameTarget<'_>,
+        hooks: &mut dyn FrameHooks,
+        uploads: &mut UploadQueue,
+        readback: Option<(FrameUses, &ResidentLease)>,
+    ) -> Result<
+        (
+            impl Iterator<Item = wgpu::CommandBuffer> + use<>,
+            RenderStats,
+        ),
+        RenderError,
+    > {
+        let (commands, stats) = self.encode_frames(
+            device,
+            scene,
+            target,
+            hooks,
+            uploads,
+            EncodeMode::Staged(readback),
+        )?;
+        let (single, staged) = match commands {
+            FrameCommands::Single(command) => (Some(command), Vec::new()),
+            FrameCommands::Staged(commands) => (None, commands),
+        };
+        Ok((single.into_iter().chain(staged), stats))
     }
 
     /// Records the frame; if its commands fail validation, nothing of it is
@@ -215,11 +382,18 @@ impl Renderer {
         target: &FrameTarget<'_>,
         hooks: &mut dyn FrameHooks,
         uploads: &mut UploadQueue,
-        allow_stages: bool,
-    ) -> Result<EncodedFrames, RenderError> {
-        let frames = self.record_frames(device, scene, target, hooks, uploads, allow_stages);
-        if let Err(RenderError::Validation(message)) = &frames {
-            self.quarantine_raw_materials(message);
+        mode: EncodeMode<'_>,
+    ) -> Result<(FrameCommands, RenderStats), RenderError> {
+        let frames = self.record_frames(device, scene, target, hooks, uploads, mode);
+        if let Err(error) = &frames {
+            self.abandon_stream_recording();
+            self.discard_cooked_bake();
+            if let Some(core) = &mut self.core {
+                core.instance_upload = None;
+            }
+            if let RenderError::Validation(message) = error {
+                self.quarantine_raw_materials(message);
+            }
         }
         frames
     }
@@ -237,7 +411,7 @@ impl Renderer {
             let raw = material
                 .gpu
                 .as_ref()
-                .is_some_and(|gpu| matches!(gpu.group2, Group2Bind::Raw(_)));
+                .is_some_and(|gpu| matches!(&gpu.group2_key, Group2Key::Raw(_)));
             if !raw {
                 continue;
             }
@@ -254,6 +428,82 @@ impl Renderer {
         }
     }
 
+    fn plan_stream_reads(
+        &self,
+        device: &wgpu::Device,
+        scene: &Scene,
+        view: ReceiptView,
+        culling: bool,
+    ) -> DrawReads {
+        let limits = device.limits();
+        let supports_emissive = crate::pipeline::supports_cooked_emissive(&limits);
+        let batches = &self.draw_batches;
+        let cullable = |batch: &draw_list::Batch| {
+            batch.cull
+                && scene.meshes.get_by_index(batch.mesh).is_some()
+                && self
+                    .mirrors
+                    .meshes
+                    .get(batch.mesh as usize)
+                    .is_some_and(Option::is_some)
+        };
+        let second_depth = culling
+            && self.occlusion.is_some()
+            && occlusion::frame_fits(
+                &limits,
+                self.draws
+                    .iter()
+                    .map(|draw| u64::from(draw.instances))
+                    .sum::<u64>() as u32,
+                batches.iter().filter(|batch| cullable(batch)).count(),
+            );
+        let draw_main =
+            |batch| drawable_batch(&self.mirrors, &self.pipelines, batch, BatchPass::Main(None));
+        let environment_reads = scene
+            .environment()
+            .filter(|_| {
+                self.environment
+                    .as_ref()
+                    .is_some_and(|baked| baked.is_cooked())
+            })
+            .map_or(0, |environment| {
+                let sky = environment.skybox && self.ibl.is_some();
+                usize::from(sky)
+                    + usize::from(sky || batches.iter().any(|batch| draw_main(batch).is_some()))
+            });
+        let mut reads = DrawReads::new(environment_reads, view.readback);
+        for batch in batches {
+            let mut note = |pass, gpu| {
+                if let Some(generation) = scene.materials.live_generation(batch.material) {
+                    self.plan_stream_material_reads(
+                        scene,
+                        MaterialHandle::from_raw_parts(batch.material, generation),
+                        gpu,
+                        pass,
+                        &mut reads,
+                        supports_emissive,
+                    );
+                }
+            };
+            if let Some(DrawableBatch { material, .. }) = draw_main(batch) {
+                note(DrawPass::Main, material);
+            }
+            if let Some(DrawableBatch { material, .. }) =
+                drawable_batch(&self.mirrors, &self.pipelines, batch, BatchPass::Depth)
+            {
+                note(DrawPass::DepthFirst, material);
+                if second_depth && cullable(batch) {
+                    note(DrawPass::DepthSecond, material);
+                }
+            }
+        }
+        reads
+    }
+
+    /// Records the frame; if its commands fail validation, nothing of it is
+    /// returned, and the materials with a raw bind group it drew are
+    /// skipped from then on until they change (wgpu cannot tell which draw
+    /// was invalid; the renderer checks everything else it binds itself).
     fn record_frames(
         &mut self,
         device: &wgpu::Device,
@@ -261,8 +511,12 @@ impl Renderer {
         target: &FrameTarget<'_>,
         hooks: &mut dyn FrameHooks,
         uploads: &mut UploadQueue,
-        allow_stages: bool,
-    ) -> Result<EncodedFrames, RenderError> {
+        mode: EncodeMode<'_>,
+    ) -> Result<(FrameCommands, RenderStats), RenderError> {
+        let (allow_stages, readback) = match mode {
+            EncodeMode::Single => (false, None),
+            EncodeMode::Staged(readback) => (true, readback),
+        };
         let max = device.limits().max_texture_dimension_2d;
         if target.width == 0 || target.height == 0 || target.width > max || target.height > max {
             return Err(RenderError::InvalidTarget(format!(
@@ -275,14 +529,10 @@ impl Renderer {
         // rolled back, a pending one refuses this frame.
         self.resolve_batches(scene)?;
         if self.device.as_ref() != Some(device) {
-            // A device given after `invalidate_device` keeps the generation
-            // that call made (owners may have stamped resources with it);
-            // replacing a device makes a new one.
-            let released = self.device.is_none();
-            let generation = self.device_generation;
-            self.invalidate_device();
-            if released {
-                self.device_generation = generation;
+            // Only replacing a live device makes a new generation. Explicit invalidation
+            // has already cleared the old state and may have been followed by stream rebinding.
+            if self.device.is_some() {
+                self.invalidate_device();
             }
             self.device = Some(device.clone());
         }
@@ -290,7 +540,10 @@ impl Renderer {
         let timestamp_destination = self.timestamp_destination.take();
         let capacities_before = (
             self.draws.capacity(),
+            self.draw_batches.capacity(),
             self.sort_scratch.capacities(),
+            self.light_selection.capacities(),
+            self.light_grid.capacities(),
             uploads.capacities(),
             self.shadow_scratch_capacities(),
         );
@@ -299,10 +552,25 @@ impl Renderer {
         // From here on this frame's writes are a batch: if this encode fails
         // below and the caller discards them, the next encode rolls back.
         self.open_batch(uploads);
+        if self.synced_scene != Some(scene.id()) {
+            self.clear_cooked_environment();
+        }
+        let hook_intermediate = hooks.intermediate_format();
+        let receipt_view = ReceiptView {
+            scene: scene.id(),
+            revision: scene.revision(),
+            generation: self.device_generation,
+            settings: self.settings,
+            size: [target.width, target.height],
+            format: target.format,
+            intermediate: hook_intermediate,
+            readback: readback.is_some(),
+        };
+        let readback =
+            self.begin_stream_recording(scene, device, uploads, readback, receipt_view)?;
         self.ensure_core(device, uploads);
         self.sync_resources(device, scene, uploads);
 
-        let hook_intermediate = hooks.intermediate_format();
         let ambient_occlusion = scene
             .ambient_occlusion()
             .copied()
@@ -338,7 +606,6 @@ impl Renderer {
         // Tiled lighting shades up to MAX_TILED_LIGHTS local lights.
         let tiled = features.tiled_lighting.is_effective();
         let prepass_on = features.depth_prepass.is_effective();
-        let mut transparency = features.order_independent_transparency.is_effective();
         let attachment_key = AttachmentKey {
             width: target.width,
             height: target.height,
@@ -355,7 +622,6 @@ impl Renderer {
                 crate::target::TRANSIENT
             },
             intermediate,
-            oit: transparency,
         };
         let reallocated = self
             .attachments
@@ -375,16 +641,25 @@ impl Renderer {
             self.scene_color_generation += 1;
         }
         let scene_color_generation = self.scene_color_generation;
+        let oit_requested = features.order_independent_transparency.is_effective();
+        let oit_ready = if oit_requested {
+            self.attachments
+                .ensure_oit(device, attachment_key)
+                .map_err(RenderError::InvalidTarget)?
+        } else {
+            self.attachments.oit = None;
+            false
+        };
         let mut target_key = TargetKey {
             color: main_format,
             depth: self.settings.depth_format,
             samples: self.attachments.samples,
-            oit: transparency,
+            oit: oit_ready,
         };
         // The blended draws that add to the transparency sums need the
         // composite to reach the target: without it (reported once, when
         // its creation fails) they are drawn sorted, as without the setting.
-        let composite = if transparency {
+        let composite = if oit_ready {
             let mut errors = Vec::new();
             let pipeline = self
                 .composite
@@ -406,9 +681,9 @@ impl Renderer {
         } else {
             None
         };
-        if composite.is_none() && transparency {
-            transparency = false;
-            target_key.oit = false;
+        let transparency = composite.is_some();
+        target_key.oit = transparency;
+        if oit_requested && !transparency {
             features.order_independent_transparency = FeatureStatus::UnsupportedDevice;
         }
 
@@ -428,10 +703,31 @@ impl Renderer {
         };
         // The passes this frame needs and does not have yet are created
         // while the draws are built.
-        self.with_feature_passes(device, needs, |renderer| {
-            renderer.build_draws(device, scene, target_key, aspect, prepass_on, &mut stats);
-            draw_list::sort(&mut renderer.draws, &mut renderer.sort_scratch);
-        })?;
+        self.invalidate_cooked_draw_snapshot();
+        let before_draws = stats;
+        let build_draws = |renderer: &mut Renderer, scene: &Scene, stats: &mut RenderStats| {
+            renderer.with_feature_passes(device, needs, |renderer| {
+                renderer.build_draws(device, scene, target_key, aspect, prepass_on, stats);
+                draw_list::sort(&mut renderer.draws, &mut renderer.sort_scratch);
+            })
+        };
+        build_draws(self, scene, &mut stats)?;
+        draw_list::collect_batches(&self.draws, &mut self.draw_batches);
+        if self.needs_stream_read_plan() {
+            let mut reads = self.plan_stream_reads(device, scene, receipt_view, culling);
+            if self.admit_stream_uploads(device, uploads, &mut reads, receipt_view)? {
+                self.sync_resources(device, scene, uploads);
+                stats = RenderStats {
+                    pipelines_created: stats.pipelines_created,
+                    ..before_draws
+                };
+                build_draws(self, scene, &mut stats)?;
+                draw_list::collect_batches(&self.draws, &mut self.draw_batches);
+                reads = self.plan_stream_reads(device, scene, receipt_view, culling);
+            }
+            self.verify_stream_read_plan(&reads, receipt_view)?;
+        }
+        self.observe_cooked_draws(scene, device, [target.width, target.height], target.format);
 
         let shadow = self.prepare_shadows(device, scene, aspect, &mut stats);
         let camera = scene.camera();
@@ -439,8 +735,8 @@ impl Renderer {
             .settings
             .frustum_culling
             .then(|| Frustum::from_view_projection(&camera.view_projection(aspect)));
-        let lights = lights::select(
-            scene.lights.iter().map(|(_, _, light)| light),
+        self.light_selection.select(
+            &scene.lights,
             frustum.as_ref(),
             camera.position(),
             if tiled {
@@ -449,16 +745,20 @@ impl Renderer {
                 MAX_LOCAL_LIGHTS
             },
         );
-        stats.local_lights = lights.records.len() as u32;
-        stats.local_lights_dropped = lights.dropped;
-        // Shadows stay with the nearest lights, those of `FrameGlobals`.
-        let nearest = &lights.lights[..lights.lights.len().min(MAX_LOCAL_LIGHTS)];
-        let local_shadow = self.prepare_local_shadows(device, scene, nearest, &mut stats);
-        let bake = self.prepare_environment(device, scene, uploads, &mut stats);
-        let environment = scene
-            .environment()
-            .zip(self.environment.as_ref())
-            .map(|(e, baked)| (*e, baked));
+        stats.local_lights = self.light_selection.records.len() as u32;
+        stats.local_lights_dropped = self.light_selection.dropped;
+        let local_shadow = self.prepare_local_shadows(device, scene, &mut stats);
+        let bake =
+            self.prepare_environment(device, scene, uploads, &mut stats, readback.is_some())?;
+        let lights = &self.light_selection;
+        let provisional = self
+            .cooked_environment
+            .as_ref()
+            .and_then(|state| state.pending.as_ref());
+        let baked = provisional
+            .map(|pending| &pending.baked)
+            .or(self.environment.as_ref());
+        let environment = scene.environment().zip(baked).map(|(e, baked)| (*e, baked));
         let environment_globals = environment.map(|(e, baked)| EnvironmentGlobals {
             intensity: e.intensity,
             max_specular_lod: baked.max_specular_lod(),
@@ -501,41 +801,76 @@ impl Renderer {
                 wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
             );
             core.instance_capacity = capacity;
+            core.instance_upload = None;
         }
-        let draws = self
-            .draws
-            .iter()
-            .map(|d| d.node)
-            .chain(self.shadow_draws.iter().map(|d| d.node))
-            .chain(self.local_shadow_draws.iter().map(|d| d.node));
-        let nodes = &scene.nodes;
-        uploads.stage_buffer_with(&core.instances, 0, instance_bytes as usize, |dst| {
-            let mut offset = 0;
-            let mut write = |record: InstanceRecord| {
-                dst[offset..offset + INSTANCE_STRIDE as usize]
-                    .copy_from_slice(bytemuck::bytes_of(&record));
-                offset += INSTANCE_STRIDE as usize;
-            };
-            for node in draws {
-                let Some(node) = nodes.get_by_index(node) else {
-                    continue;
+        // A single instanced node preserves the order within its only main
+        // draw even as the camera moves. Confirm the full layout is just
+        // that draw, in addition to requiring shadows and culling off.
+        // Outstanding deferrals can still write this buffer. Wait for
+        // them before recording any new key, regardless of flush order.
+        let instance_key = match self.draws.as_slice() {
+            [draw]
+                if draw.instances >= MIN_REUSED_INSTANCES
+                    && scene.node_count() == 1
+                    && instance_bytes == main_instance_bytes
+                    && self.settings.shadow_map_size == 0
+                    && self.settings.local_shadow_map_size == 0
+                    && !self.settings.occlusion_culling
+                    && self.deferred.is_empty() =>
+            {
+                scene
+                    .instance_data_revision()
+                    .zip(scene.nodes.live_generation(draw.node))
+                    .map(|(revision, generation)| InstanceUploadKey {
+                        scene: scene.id(),
+                        revision,
+                        node: NodeHandle::from_raw_parts(draw.node, generation),
+                        count: draw.instances,
+                    })
+            }
+            _ => None,
+        };
+        let reuse_instances = instance_key
+            .is_some_and(|key| core.instance_upload == Some(InstanceUpload::Resident(key)));
+        if !reuse_instances {
+            // A write can supersede the previous contents even if encoding
+            // fails later and the caller still flushes its partial batch.
+            core.instance_upload = None;
+            let draws = self
+                .draws
+                .iter()
+                .map(|d| d.node)
+                .chain(self.shadow_draws.iter().map(|d| d.node))
+                .chain(self.local_shadow_draws.iter().map(|d| d.node));
+            let nodes = &scene.nodes;
+            uploads.stage_buffer_with(&core.instances, 0, instance_bytes as usize, |dst| {
+                let mut offset = 0;
+                let mut write = |record: InstanceRecord| {
+                    dst[offset..offset + INSTANCE_STRIDE as usize]
+                        .copy_from_slice(bytemuck::bytes_of(&record));
+                    offset += INSTANCE_STRIDE as usize;
                 };
-                match &node.instances {
-                    None => write(InstanceRecord::new(&node.transform, node.tint)),
-                    Some(instances) => {
-                        for instance in instances {
-                            write(InstanceRecord::new(
-                                &(node.transform * instance.transform),
-                                mul_color(node.tint, instance.tint),
-                            ));
+                for node in draws {
+                    let Some(node) = nodes.get_by_index(node) else {
+                        continue;
+                    };
+                    match &node.instances {
+                        None => write(InstanceRecord::new(&node.transform, node.tint)),
+                        Some(instances) => {
+                            for instance in instances {
+                                write(InstanceRecord::new(
+                                    &(node.transform * instance.transform),
+                                    mul_color(node.tint, instance.tint),
+                                ));
+                            }
                         }
                     }
                 }
-            }
-        })?;
+            })?;
+        }
 
         // Occlusion culling: which batches the GPU tests.
-        let batches: Vec<draw_list::Batch> = draw_list::batches(&self.draws).collect();
+        let batches = &self.draw_batches;
         let cull_plan = match (culling, self.occlusion.as_mut()) {
             (true, Some(culler)) => {
                 let mirrors = &self.mirrors;
@@ -543,7 +878,7 @@ impl Renderer {
                 culler.prepare(
                     device,
                     uploads,
-                    &batches,
+                    batches,
                     |mesh| {
                         let bounds = meshes.get_by_index(mesh)?.info.bounds;
                         let elements = mirrors.meshes.get(mesh as usize)?.as_ref()?.element_count;
@@ -553,6 +888,7 @@ impl Renderer {
                     total_instances as u32,
                     scene.camera().view_projection(aspect),
                     (target.width, target.height),
+                    self.occlusion_counts.is_some(),
                 )?
             }
             _ => None,
@@ -607,7 +943,7 @@ impl Renderer {
         let new_encoder = |label| {
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
         };
-        let mut commands = Vec::with_capacity(1 + 2 * stages.bits().count_ones() as usize);
+        let mut staged_commands = stage_buffers(stages);
         // The environment bake, if any, comes first in the frame's encoder.
         let mut encoder = bake.unwrap_or_else(|| new_encoder("engine frame"));
         let scene_color = self
@@ -658,7 +994,8 @@ impl Renderer {
         // that records nothing more is dropped without a command buffer.
         macro_rules! stage {
             ($stage:expr) => {
-                if stages.contains($stage) {
+                if let Some(commands) = staged_commands.as_mut().filter(|_| stages.contains($stage))
+                {
                     let before = std::mem::replace(&mut encoder, new_encoder("engine frame"));
                     commands.push(finish(device, before)?);
                     let mut own = new_encoder("engine frame stage");
@@ -691,7 +1028,7 @@ impl Renderer {
                 stats.local_shadow_draw_calls = map.encode(
                     &mut encoder,
                     uploads,
-                    &plan.view_proj,
+                    plan.view_proj(),
                     &self.mirrors,
                     &core.instances,
                     shadow_instance_bytes..instance_bytes,
@@ -711,16 +1048,13 @@ impl Renderer {
             occlusion_target.as_ref().map_or(0, |t| t.id),
             grid.texture,
             shadow_map.map_or(0, |m| m.id),
-            self.environment
-                .as_ref()
-                .filter(|_| environment.is_some())
-                .map_or(0, |e| e.id),
+            environment.map_or(0, |(_, baked)| baked.id),
             local_shadow_map.map_or(0, |m| m.id),
             grid.lights,
         ];
         if self.group3.as_ref().is_none_or(|(k, _)| *k != ids) {
             let (cube, flat) = &core.environment_placeholders;
-            let baked = self.environment.as_ref().filter(|_| ids[3] != 0);
+            let baked = environment.map(|(_, baked)| baked);
             let group = shadows::group3(
                 device,
                 &core.shadow_layout,
@@ -788,6 +1122,7 @@ impl Renderer {
                     _ => {}
                 }
                 let first = phase == List::FirstPhase;
+                let mut streamed_pins = PassPins::default();
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("engine depth prepass"),
                     color_attachments: &[],
@@ -822,43 +1157,37 @@ impl Renderer {
                     };
                     let culled = cull_plan
                         .as_ref()
-                        .and_then(|plan| plan.slots[position].map(|slot| (plan, slot)))
-                        .zip(self.occlusion.as_ref());
+                        .and_then(|plan| plan.slots[position].map(|slot| (plan, slot)));
                     // The second phase draws only the culled batches.
                     if !first && culled.is_none() {
                         continue;
                     }
-                    let (Some(Some(pipeline)), Some(Some(material)), Some(Some(mesh))) = (
-                        self.pipelines
-                            .entries
-                            .get(prepass_pipeline as usize)
-                            .filter(|e| e.immediate_size == 0)
-                            .map(|e| e.pipeline.as_ref().map(|p| (p, e.needs_defaults))),
-                        self.mirrors
-                            .materials
-                            .get(batch.material as usize)
-                            .map(|m| m.as_ref().and_then(|m| m.gpu.as_ref())),
-                        self.mirrors
-                            .meshes
-                            .get(batch.mesh as usize)
-                            .map(Option::as_ref),
-                    ) else {
+                    let Some(DrawableBatch {
+                        entry,
+                        pipeline,
+                        material,
+                        mesh,
+                    }) = drawable_batch(&self.mirrors, &self.pipelines, batch, BatchPass::Depth)
+                    else {
                         continue;
                     };
                     if prepass_pipeline != current_pipeline {
-                        pass.set_pipeline(pipeline.0);
-                        if pipeline.1 {
+                        pass.set_pipeline(pipeline);
+                        if entry.needs_defaults {
                             pass.set_vertex_buffer(2, core.defaults_buffer.slice(..));
                         }
                         current_pipeline = prepass_pipeline;
                     }
+                    // All skips are above this point. This batch will issue a draw,
+                    // including when indirect culling later rejects every instance.
                     if batch.material != current_material {
-                        pass.set_bind_group(1, Some(&material.group1), &[]);
-                        match &material.group2 {
-                            Group2Bind::None => {}
-                            Group2Bind::Owned(g) => pass.set_bind_group(2, Some(g), &[]),
-                            Group2Bind::Raw(g) => pass.set_bind_group(2, Some(&**g), &[]),
-                        }
+                        bind_material(
+                            &mut pass,
+                            material.bindings(),
+                            self.streaming.as_deref_mut(),
+                            &mut streamed_pins,
+                            false,
+                        )?;
                         current_material = batch.material;
                     }
                     if batch.mesh != current_mesh {
@@ -869,13 +1198,10 @@ impl Renderer {
                         current_mesh = batch.mesh;
                     }
                     let indirect = match culled {
-                        Some(((plan, slot), culler)) => {
-                            pass.set_vertex_buffer(
-                                1,
-                                culler.instances(plan, phase, batch.first_instance),
-                            );
+                        Some((plan, slot)) => {
+                            pass.set_vertex_buffer(1, plan.instances(phase, batch.first_instance));
                             direct_bound = false;
-                            Some(culler.args(slot, phase))
+                            Some(plan.args(slot, phase))
                         }
                         None => {
                             if !direct_bound {
@@ -892,6 +1218,9 @@ impl Renderer {
                         batch.first_instance..batch.first_instance + batch.instance_count;
                     draw_mesh(&mut pass, mesh, instances, indirect);
                     stats.prepass_draw_calls += 1;
+                }
+                if let Some(streaming) = &mut self.streaming {
+                    streaming.record_pass_pins(&streamed_pins, false, None)?;
                 }
             }
         }
@@ -920,7 +1249,7 @@ impl Renderer {
                 Some(msaa) => (msaa, Some(scene_color), wgpu::StoreOp::Discard),
                 None => (scene_color, None, wgpu::StoreOp::Store),
             };
-            let mut color_attachments = vec![Some(wgpu::RenderPassColorAttachment {
+            let main_attachment = Some(wgpu::RenderPassColorAttachment {
                 view,
                 depth_slice: None,
                 resolve_target,
@@ -928,15 +1257,18 @@ impl Renderer {
                     load: wgpu::LoadOp::Clear(clear_color(scene.clear_color(), encode_srgb)),
                     store,
                 },
-            })];
+            });
+            let mut color_attachments = [main_attachment, None, None];
             // The transparency sums start empty (no colour, revealage 1)
             // and never leave tile memory.
-            if let Some((accum, reveal)) = self.attachments.oit.as_ref().filter(|_| transparency) {
-                for (view, clear) in [
+            let color_attachments = if let Some((accum, reveal)) =
+                self.attachments.oit.as_ref().filter(|_| transparency)
+            {
+                for (slot, (view, clear)) in color_attachments[1..].iter_mut().zip([
                     (accum, wgpu::Color::TRANSPARENT),
                     (reveal, wgpu::Color::WHITE),
-                ] {
-                    color_attachments.push(Some(wgpu::RenderPassColorAttachment {
+                ]) {
+                    *slot = Some(wgpu::RenderPassColorAttachment {
                         view,
                         depth_slice: None,
                         resolve_target: None,
@@ -944,12 +1276,16 @@ impl Renderer {
                             load: wgpu::LoadOp::Clear(clear),
                             store: wgpu::StoreOp::Discard,
                         },
-                    }));
+                    });
                 }
-            }
+                &color_attachments[..]
+            } else {
+                &color_attachments[..1]
+            };
+            let mut streamed_pins = PassPins::default();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("engine main pass"),
-                color_attachments: &color_attachments,
+                color_attachments,
                 depth_stencil_attachment: self.attachments.depth.as_ref().map(|depth| {
                     wgpu::RenderPassDepthStencilAttachment {
                         view: depth,
@@ -1012,40 +1348,29 @@ impl Renderer {
                     }
                 }
                 for (position, batch) in batches.iter().enumerate() {
-                    if stage.is_some_and(|stage| {
-                        self.pipelines
-                            .entries
-                            .get(batch.pipeline as usize)
-                            .is_none_or(|e| e.stage != stage)
-                    }) {
-                        continue;
-                    }
-                    let (Some(Some(pipeline)), Some(Some(material)), Some(Some(mesh))) = (
-                        self.pipelines
-                            .entries
-                            .get(batch.pipeline as usize)
-                            .map(|e| e.pipeline.as_ref().map(|p| (p, e.needs_defaults))),
-                        self.mirrors
-                            .materials
-                            .get(batch.material as usize)
-                            .map(|m| m.as_ref().and_then(|m| m.gpu.as_ref())),
-                        self.mirrors
-                            .meshes
-                            .get(batch.mesh as usize)
-                            .map(Option::as_ref),
-                    ) else {
+                    let Some(DrawableBatch {
+                        entry,
+                        pipeline,
+                        material,
+                        mesh,
+                    }) = drawable_batch(
+                        &self.mirrors,
+                        &self.pipelines,
+                        batch,
+                        BatchPass::Main(stage),
+                    )
+                    else {
                         continue;
                     };
                     if batch.pipeline != current_pipeline {
-                        pass.set_pipeline(pipeline.0);
-                        if pipeline.1 {
+                        pass.set_pipeline(pipeline);
+                        if entry.needs_defaults {
                             pass.set_vertex_buffer(2, core.defaults_buffer.slice(..));
                         }
                         current_pipeline = batch.pipeline;
                         stats.pipeline_switches += 1;
                     }
-                    let immediate_size =
-                        self.pipelines.entries[batch.pipeline as usize].immediate_size;
+                    let immediate_size = entry.immediate_size;
                     if immediate_size > 0
                         && current_immediates != Some((immediate_size, batch.immediates))
                     {
@@ -1067,13 +1392,16 @@ impl Renderer {
                         current_immediates = Some((immediate_size, batch.immediates));
                         stats.immediate_writes += 1;
                     }
+                    // All skips are above this point. This batch will issue a draw,
+                    // including when indirect culling later rejects every instance.
                     if batch.material != current_material {
-                        pass.set_bind_group(1, Some(&material.group1), &[]);
-                        match &material.group2 {
-                            Group2Bind::None => {}
-                            Group2Bind::Owned(g) => pass.set_bind_group(2, Some(g), &[]),
-                            Group2Bind::Raw(g) => pass.set_bind_group(2, Some(&**g), &[]),
-                        }
+                        bind_material(
+                            &mut pass,
+                            material.bindings(),
+                            self.streaming.as_deref_mut(),
+                            &mut streamed_pins,
+                            material.state.color_write,
+                        )?;
                         current_material = batch.material;
                     }
                     if batch.mesh != current_mesh {
@@ -1085,16 +1413,15 @@ impl Renderer {
                     }
                     let culled = cull_plan
                         .as_ref()
-                        .and_then(|plan| plan.slots[position].map(|slot| (plan, slot)))
-                        .zip(self.occlusion.as_ref());
+                        .and_then(|plan| plan.slots[position].map(|slot| (plan, slot)));
                     let indirect = match culled {
-                        Some(((plan, slot), culler)) => {
+                        Some((plan, slot)) => {
                             pass.set_vertex_buffer(
                                 1,
-                                culler.instances(plan, List::Main, batch.first_instance),
+                                plan.instances(List::Main, batch.first_instance),
                             );
                             direct_bound = false;
-                            Some(culler.args(slot, List::Main))
+                            Some(plan.args(slot, List::Main))
                         }
                         None => {
                             if !direct_bound && main_instance_bytes > 0 {
@@ -1118,10 +1445,24 @@ impl Renderer {
                     stats.triangles += mesh.triangles * u64::from(batch.instance_count);
                 }
             }
+            if let Some(streaming) = &mut self.streaming {
+                let environment = environment.and_then(|(_, baked)| {
+                    let cubes = baked.cubes.as_deref()?;
+                    let sky = sky.is_some();
+                    let specular = stats.draw_calls > 0;
+                    (sky || specular).then_some(super::streaming::EnvironmentRead {
+                        after: provisional.map(|pending| pending.after),
+                        cubes,
+                        sky,
+                        specular,
+                    })
+                });
+                streaming.record_pass_pins(&streamed_pins, true, environment)?;
+            }
         }
-        if let (Some(plan), Some(culler)) = (&cull_plan, self.occlusion.as_ref()) {
+        if let Some(plan) = &cull_plan {
             if let Some((buffer, offset)) = self.occlusion_counts.take() {
-                culler.encode_counts(&mut encoder, plan, &buffer, offset);
+                plan.encode_counts(&mut encoder, &buffer, offset);
             }
         }
 
@@ -1172,14 +1513,24 @@ impl Renderer {
         stage!(FrameStage::AfterMainPass);
         with_context!(&mut encoder, |ctx| hooks.after_main_pass(&mut ctx));
         stage!(FrameStage::AfterFrame);
-        if !stages.contains(FrameStage::AfterFrame) {
-            commands.push(finish(device, encoder)?);
-        }
+        let commands = match staged_commands {
+            Some(mut commands) => {
+                if !stages.contains(FrameStage::AfterFrame) {
+                    commands.push(finish(device, encoder)?);
+                }
+                FrameCommands::Staged(commands)
+            }
+            None => FrameCommands::Single(finish(device, encoder)?),
+        };
 
+        self.finish_stream_recording(readback)?;
         stats.upload_bytes = uploads.pending_bytes().saturating_sub(staged_before);
         let capacities = (
             self.draws.capacity(),
+            self.draw_batches.capacity(),
             self.sort_scratch.capacities(),
+            self.light_selection.capacities(),
+            self.light_grid.capacities(),
             uploads.capacities(),
             self.shadow_scratch_capacities(),
         );
@@ -1189,14 +1540,31 @@ impl Renderer {
         self.frame_index += 1;
         features.sample_count = stats.sample_count;
         self.effective_features = Some(features);
+        if !reuse_instances {
+            if let (Some(key), Some(core)) = (instance_key, &mut self.core) {
+                core.instance_upload = Some(InstanceUpload::Staged(key));
+            }
+        }
         stats.encode_time = started.elapsed();
-        Ok(EncodedFrames { commands, stats })
+        Ok((commands, stats))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_staged_command_recording_allocates_a_list() {
+        use super::super::scratch_tests::count_allocations;
+
+        let (commands, allocations) = count_allocations(|| stage_buffers(FrameStages::NONE));
+        assert!(commands.is_none());
+        assert_eq!(allocations, 0);
+        let (commands, allocations) = count_allocations(|| stage_buffers(FrameStages::ALL));
+        assert!(commands.unwrap().capacity() >= 6);
+        assert_eq!(allocations, 1);
+    }
 
     #[test]
     fn manual_srgb_only_for_unorm_display_formats() {

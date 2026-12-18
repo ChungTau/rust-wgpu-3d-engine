@@ -44,6 +44,11 @@ path = "on-demand-rendering/main.rs"
 name = "benchmark"
 path = "benchmark/main.rs"
 
+[[bin]]
+name = "texture-compiler"
+path = "texture-compiler/main.rs"
+required-features = ["gltf"]
+
 [[test]]
 name = "example_scenes"
 path = "tests/example_scenes.rs"

@@ -13,8 +13,11 @@ use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use engine_render::streaming::codec::{optional_texture_features, TextureCapabilities};
+
 use crate::gate::Section;
 use crate::render::Reported;
+use crate::streaming::{FrameStreamUploads, StreamUpload};
 
 /// Errors that wgpu reports outside a return value, of one device. Its callbacks run inside wgpu
 /// calls; they only store flags, and the first error's description.
@@ -92,6 +95,8 @@ pub(crate) struct Device {
     /// stamped on everything painters make on it, so that a handle of an earlier device is
     /// refused instead of reaching wgpu.
     generation: u64,
+    /// Queried from this adapter and device before any painter can use the generation.
+    texture_capabilities: Option<TextureCapabilities>,
     /// Where [`UploadSink::write_buffer`] and [`UploadSink::write_texture`] stage each write
     /// before performing it: empty between writes, and kept so that its capacity is reused
     /// (the steady state allocates nothing per write). It never asks for a batch ticket, so it
@@ -110,21 +115,23 @@ impl Device {
     pub(crate) fn open(
         adapter: &wgpu::Adapter,
         immediate_size: u32,
+        wanted: wgpu::Features,
         _: &Section<'_>,
     ) -> Result<Self, String> {
+        let offered = adapter.features();
         let adapter_limits = adapter.limits();
         let mut required_limits =
             wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
         let mut required_features = wgpu::Features::empty();
         engine_render::require_immediates(
             immediate_size,
-            adapter.features(),
+            offered,
             &adapter_limits,
             &mut required_features,
             &mut required_limits,
         )
         .map_err(|error| error.to_string())?;
-        required_features |= passthrough(adapter.features());
+        required_features |= passthrough(offered) | optional_texture_features(wanted, offered);
         let desc = wgpu::DeviceDescriptor {
             label: Some("engine-ios device"),
             required_features,
@@ -133,14 +140,16 @@ impl Device {
         };
         let opened = crate::observer::open_observed(adapter, &desc)?;
         // First: from here on, nothing drops either.
-        let this = Self {
+        let mut this = Self {
             device: ManuallyDrop::new(opened.0),
             queue: ManuallyDrop::new(opened.1),
             errors: Arc::default(),
             generation: engine_render::ext::next_generation(),
+            texture_capabilities: None,
             scratch: Mutex::default(),
         };
         this.errors.install(&this.device);
+        this.texture_capabilities = Some(TextureCapabilities::query(adapter, &this.device, wanted));
         Ok(this)
     }
 
@@ -152,6 +161,16 @@ impl Device {
     /// The device generation, for the `ext` handles painters are given.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn texture_capabilities(&self) -> Option<&TextureCapabilities> {
+        self.texture_capabilities
+            .as_ref()
+            .filter(|_| !self.errors.lost.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn clear_texture_capabilities(&mut self) {
+        self.texture_capabilities = None;
     }
 
     pub(crate) fn reported(&self) -> Option<Reported> {
@@ -175,8 +194,8 @@ impl Device {
     }
 
     /// The frame's command buffers, in order, by one submit in the frame's section.
-    pub(crate) fn submit_frame(&self, _: &Section<'_>, commands: Vec<wgpu::CommandBuffer>) {
-        self.queue.submit(commands);
+    pub(crate) fn submit_frame(&self, _: &Section<'_>, commands: Vec<wgpu::CommandBuffer>) -> bool {
+        self.queue.submit(commands).is_some()
     }
 
     /// The paired present of the frame's section.
@@ -185,12 +204,17 @@ impl Device {
     }
 
     /// Where a painter stages its writes, for the length of the section.
-    pub(crate) fn sink<'a>(&'a self, section: &'a Section<'_>) -> UploadSink<'a> {
+    pub(crate) fn sink<'a>(
+        &'a self,
+        section: &'a Section<'_>,
+        stream_uploads: &'a FrameStreamUploads,
+    ) -> UploadSink<'a> {
         UploadSink {
             queue: &self.queue,
             generation: self.generation,
             scratch: &self.scratch,
             _section: section,
+            stream_uploads,
         }
     }
 }
@@ -247,6 +271,7 @@ pub struct UploadSink<'a> {
     /// The device's reused staging queue ([`Device`]'s `scratch`).
     scratch: &'a Mutex<engine_render::UploadQueue>,
     _section: &'a Section<'a>,
+    stream_uploads: &'a FrameStreamUploads,
 }
 
 impl std::fmt::Debug for UploadSink<'_> {
@@ -258,6 +283,17 @@ impl std::fmt::Debug for UploadSink<'_> {
 }
 
 impl UploadSink<'_> {
+    pub(crate) fn admit_stream(
+        &self,
+        stream: StreamUpload,
+    ) -> Result<(), engine_render::streaming::session::SessionError> {
+        self.stream_uploads.admit(stream)
+    }
+
+    pub(crate) fn refuse_frame(&self) {
+        self.stream_uploads.refuse();
+    }
+
     /// The generation of the device the sink writes to ([`engine_render::ext::Gpu::generation`]).
     pub fn generation(&self) -> u64 {
         self.generation
@@ -436,11 +472,13 @@ mod tests {
         let epoch = gate.open().expect("opened");
         let section = gate.admit(epoch).expect("admitted");
         let scratch = Mutex::default();
+        let stream_uploads = FrameStreamUploads::default();
         let sink = UploadSink {
             queue: &queue,
             generation: current,
             scratch: &scratch,
             _section: &section,
+            stream_uploads: &stream_uploads,
         };
         let buffer = |generation: u64, usage: wgpu::BufferUsages| {
             ext::Gpu::new(&device, generation).create_buffer(&wgpu::BufferDescriptor {

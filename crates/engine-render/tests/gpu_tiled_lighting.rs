@@ -243,6 +243,13 @@ fn tiled_lighting_follows_resizes_settings_and_device_recovery() {
     pair.frame("resized");
     pair.tiled.renderer_mut().invalidate_device();
     pair.frame("recovered");
+    pair.tiled.renderer_mut().trim();
+    let before = pair.tiled.renderer().scratch_growth_events();
+    pair.frame("rebuilt after trim");
+    let rebuilt = pair.tiled.renderer().scratch_growth_events();
+    assert!(rebuilt > before);
+    pair.frame("warm after trim");
+    assert_eq!(pair.tiled.renderer().scratch_growth_events(), rebuilt);
     // Lights moved and removed.
     let lights: Vec<_> = pair
         .tiled
@@ -374,6 +381,52 @@ fn more_than_sixteen_lights_are_shaded_where_they_reach() {
         assert!(lit.iter().all(|&n| n > 100), "{lit:?}");
         assert_same(&image, &expected, &format!("strips-{samples}x"));
     }
+}
+
+#[test]
+fn camera_reorder_keeps_warm_grid_identical_to_a_fresh_grid() {
+    let size = (96, 32);
+    let settings = RenderSettings {
+        frustum_culling: false,
+        ..settings(1, true)
+    };
+    let Some(mut engine) = engine_with(size.0, size.1, settings) else {
+        return;
+    };
+    strips(engine.scene_mut(), &[0, 1, 2]);
+    for i in 0..4096 - 48 {
+        let position = Vec3::new((i % 64) as f32 - 32.0, 2.0, (i / 64) as f32 + 30.0);
+        engine
+            .scene_mut()
+            .add_light(LocalLight::point(position, Color::RED, 5.0).with_range(0.25));
+    }
+    let (initial, _) = frame(&mut engine, size, FORMAT);
+    assert_eq!(
+        (initial.local_lights, initial.local_lights_dropped),
+        (256, 3840)
+    );
+    assert_eq!(initial.light_tiles, 64 * 64);
+
+    engine
+        .scene_mut()
+        .set_camera(Camera::orthographic(12.0, 0.1, 50.0).looking_at(
+            Vec3::new(5.0, 20.0, 0.0),
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+        ));
+    let (moved, actual) = frame(&mut engine, size, FORMAT);
+    let (warm, repeated) = frame(&mut engine, size, FORMAT);
+    assert_same(&actual, &repeated, "camera-reordered grid, repeated");
+    assert_eq!(
+        (moved.local_lights, moved.local_lights_dropped),
+        (256, 3840)
+    );
+    assert_eq!(moved.light_tiles, 64 * 64);
+    assert!(moved.upload_bytes >= warm.upload_bytes + 64 * 65 * 32);
+
+    engine.renderer_mut().invalidate_device();
+    let (_, fresh) = frame(&mut engine, size, FORMAT);
+    assert_same(&actual, &fresh, "camera-reordered grid, fresh");
 }
 
 /// Draws, for each fragment of a surface, the number of lights its light

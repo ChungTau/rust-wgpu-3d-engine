@@ -34,6 +34,7 @@
 //! assert!(CubeLoader.supports_extension(".CUBE"));
 //! ```
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -167,16 +168,44 @@ impl ModelData {
     /// The union of all primitive bounds in model space
     /// ([`Aabb::EMPTY`] if there are no primitives).
     pub fn bounds(&self) -> Aabb {
-        self.primitives
-            .iter()
-            .fold(Aabb::EMPTY, |acc, p| acc.union(&p.bounds()))
+        self.bounds_with(MeshData::bounds)
+    }
+
+    fn bounds_with(&self, mut local_bounds: impl FnMut(&MeshData) -> Aabb) -> Aabb {
+        let mut bounds = HashMap::new();
+        self.primitives.iter().fold(Aabb::EMPTY, |acc, primitive| {
+            let mesh = &primitive.mesh;
+            let local = if self.primitives.len() == 1 || Arc::strong_count(mesh) == 1 {
+                local_bounds(mesh)
+            } else {
+                *bounds
+                    .entry(Arc::as_ptr(mesh))
+                    .or_insert_with(|| local_bounds(mesh))
+            };
+            acc.union(&local.transformed(&primitive.transform))
+        })
     }
 
     /// Checks every mesh and image, and that every material and texture
     /// index is in range.
     pub fn validate(&self) -> Result<(), AssetError> {
+        self.validate_with(MeshData::validate)
+    }
+
+    fn validate_with(
+        &self,
+        mut validate_mesh: impl FnMut(&MeshData) -> Result<(), MeshError>,
+    ) -> Result<(), AssetError> {
+        let mut validated = HashSet::new();
         for (index, primitive) in self.primitives.iter().enumerate() {
-            primitive.mesh.validate()?;
+            let mesh = &primitive.mesh;
+            // Each instance retains its own Arc throughout this borrow.
+            if self.primitives.len() == 1
+                || Arc::strong_count(mesh) == 1
+                || validated.insert(Arc::as_ptr(mesh))
+            {
+                validate_mesh(mesh)?;
+            }
             if let Some(material) = primitive.material {
                 if material >= self.materials.len() {
                     return Err(AssetError::InvalidMaterialIndex {
@@ -380,6 +409,99 @@ mod tests {
         assert_vec3(b.min, Vec3::new(-0.5, -1.0, -1.0), EPS);
         assert_vec3(b.max, Vec3::new(11.0, 1.0, 1.0), EPS);
         assert!(ModelData::default().bounds().is_empty());
+    }
+
+    #[test]
+    fn shared_geometry_is_scanned_once_per_borrow() {
+        let shared = Arc::new(primitives::cube(2.0));
+        let mut model = ModelData::default();
+        for count in [1, 100] {
+            model.primitives = (0..count)
+                .map(|i| {
+                    let mut primitive = ModelPrimitive::new(Arc::clone(&shared));
+                    primitive.transform = Mat4::from_translation(Vec3::X * i as f32);
+                    primitive
+                })
+                .collect();
+            let mut validations = 0;
+            model
+                .validate_with(|mesh| {
+                    validations += 1;
+                    mesh.validate()
+                })
+                .unwrap();
+            assert_eq!(validations, 1);
+            let mut bound_scans = 0;
+            let bounds = model.bounds_with(|mesh| {
+                bound_scans += 1;
+                mesh.bounds()
+            });
+            assert_eq!(bound_scans, 1);
+            assert_eq!(
+                bounds,
+                Aabb::new(-Vec3::ONE, Vec3::new(count as f32, 1.0, 1.0))
+            );
+        }
+
+        // Byte-identical geometry in a different allocation is independent.
+        model
+            .primitives
+            .push(ModelPrimitive::new((*shared).clone()));
+        let mut validations = 0;
+        model
+            .validate_with(|mesh| {
+                validations += 1;
+                mesh.validate()
+            })
+            .unwrap();
+        assert_eq!(validations, 2);
+        let mut bound_scans = 0;
+        model.bounds_with(|mesh| {
+            bound_scans += 1;
+            mesh.bounds()
+        });
+        assert_eq!(bound_scans, 2);
+
+        // A later call observes changes made through the public data.
+        let mut changed = primitives::cube(4.0);
+        changed.vertex_count = 0;
+        *Arc::get_mut(&mut model.primitives[100].mesh).unwrap() = changed;
+        assert_eq!(model.bounds().min, Vec3::splat(-2.0));
+        assert!(matches!(
+            model.validate(),
+            Err(AssetError::Mesh(MeshError::EmptyMesh))
+        ));
+    }
+
+    #[test]
+    fn shared_mesh_does_not_skip_instance_material_or_reorder_errors() {
+        let shared = Arc::new(primitives::triangle());
+        let mut first = ModelPrimitive::new(Arc::clone(&shared));
+        let mut second = ModelPrimitive::new(Arc::clone(&shared));
+        second.material = Some(1);
+        let mut invalid = primitives::triangle();
+        invalid.vertex_count = 0;
+        let later = ModelPrimitive::new(invalid);
+        let mut model = ModelData {
+            primitives: vec![first.clone(), second, later],
+            materials: vec![MaterialDesc::default()],
+            ..ModelData::default()
+        };
+        assert!(matches!(
+            model.validate(),
+            Err(AssetError::InvalidMaterialIndex {
+                primitive: 1,
+                material: 1,
+                material_count: 1
+            })
+        ));
+        first.material = Some(1);
+        Arc::make_mut(&mut first.mesh).vertex_count = 0;
+        model.primitives[0] = first;
+        assert!(matches!(
+            model.validate(),
+            Err(AssetError::Mesh(MeshError::EmptyMesh))
+        ));
     }
 
     #[test]

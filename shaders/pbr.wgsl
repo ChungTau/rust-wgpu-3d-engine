@@ -610,6 +610,21 @@ fn direct_light(
     if n_dot_l <= 0.0 {
         return vec3<f32>(0.0);
     }
+    return direct_light_facing(n, v, l, radiance, diffuse_color, f0, a, n_dot_v, n_dot_l);
+}
+
+// Direct lighting after the caller has found a positive N·L.
+fn direct_light_facing(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    radiance: vec3<f32>,
+    diffuse_color: vec3<f32>,
+    f0: vec3<f32>,
+    a: f32,
+    n_dot_v: f32,
+    n_dot_l: f32,
+) -> vec3<f32> {
     let h = safe_normalize(v + l);
     let n_dot_h = max(dot(n, h), 0.0);
     let v_dot_h = max(dot(v, h), 0.0);
@@ -706,11 +721,16 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     let a = roughness * roughness;
     let f0 = mix(vec3<f32>(0.04), base.rgb, metallic);
     let diffuse_color = base.rgb * (1.0 - metallic);
-    let shadow = directional_shadow(in.world_position, geometric);
-    var direct = direct_light(
-        n, v, frame.light_direction.xyz, frame.light_color.rgb * shadow, diffuse_color, f0, a,
-        n_dot_v,
-    );
+    // Light uses the perturbed normal; the shadow lookup uses the geometric bias.
+    var direct = vec3<f32>(0.0);
+    let n_dot_l = max(dot(n, frame.light_direction.xyz), 0.0);
+    if n_dot_l > 0.0 {
+        let shadow = directional_shadow(in.world_position, geometric);
+        direct = direct_light_facing(
+            n, v, frame.light_direction.xyz, frame.light_color.rgb * shadow, diffuse_color, f0, a,
+            n_dot_v, n_dot_l,
+        );
+    }
     if plain_local_lights() {
         if frame.local_light_count.z == 0u {
             for (var i = 0u; i < local_light_count(); i++) {
@@ -755,12 +775,16 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                         continue;
                     }
                     let sample = light_sample(local, in.world_position);
+                    let n_dot_l = max(dot(n, sample.direction), 0.0);
+                    if n_dot_l <= 0.0 {
+                        continue;
+                    }
                     var radiance = sample.radiance;
                     if shadows {
                         radiance *= local_light_shadow(i, in.world_position, geometric);
                     }
-                    direct += direct_light(
-                        n, v, sample.direction, radiance, diffuse_color, f0, a, n_dot_v,
+                    direct += direct_light_facing(
+                        n, v, sample.direction, radiance, diffuse_color, f0, a, n_dot_v, n_dot_l,
                     );
                 }
             }

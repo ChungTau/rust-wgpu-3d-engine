@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use engine_core::{ImageData, PixelFormat};
 
 use crate::error::RenderError;
+use crate::streaming::session::{PendingResource, ResidentLease};
 use crate::target::FrameTarget;
 
 /// Bytes per row of a texture-to-buffer copy: `width * bytes_per_pixel`
@@ -148,15 +149,56 @@ impl OffscreenTarget {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<PixelReadback, RenderError> {
+        let layout = self.readback_layout(device)?;
+        let ReadbackCopy { commands, mapping } = self.prepare_readback(device, layout, None)?;
+        let submission = queue
+            .submit([commands])
+            .ok_or_else(|| RenderError::Readback("copy submission failed".to_owned()))?;
+        Ok(mapping.start(device, submission))
+    }
+
+    pub(crate) fn readback_layout(
+        &self,
+        device: &wgpu::Device,
+    ) -> Result<ReadbackLayout, RenderError> {
         let (format, swizzle) = readback_format(self.format)
             .ok_or_else(|| RenderError::Readback(format!("cannot read back {:?}", self.format)))?;
-        let padded_row = padded_bytes_per_row(self.width, 4);
+        let padded_row = self
+            .width
+            .checked_mul(4)
+            .and_then(|row| row.checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT))
+            .ok_or_else(|| RenderError::Readback("copy row size overflow".to_owned()))?;
+        let layout = ReadbackLayout {
+            width: self.width,
+            height: self.height,
+            padded_row,
+            format,
+            swizzle,
+        };
+        if layout.byte_size() > device.limits().max_buffer_size {
+            return Err(RenderError::Readback(
+                "padded copy exceeds the device buffer limit".to_owned(),
+            ));
+        }
+        Ok(layout)
+    }
+
+    pub(crate) fn prepare_readback(
+        &self,
+        device: &wgpu::Device,
+        layout: ReadbackLayout,
+        reserved: Option<PendingResource>,
+    ) -> Result<ReadbackCopy, RenderError> {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("offscreen readback"),
-            size: u64::from(padded_row) * u64::from(self.height),
+            size: layout.byte_size(),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        let lease = reserved
+            .map(|reservation| reservation.retain_unstaged(buffer.clone()))
+            .transpose()
+            .map_err(|error| RenderError::Readback(error.to_string()))?;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("offscreen readback"),
         });
@@ -166,35 +208,23 @@ impl OffscreenTarget {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(padded_row),
-                    rows_per_image: Some(self.height),
+                    bytes_per_row: Some(layout.padded_row),
+                    rows_per_image: Some(layout.height),
                 },
             },
             wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
+                width: layout.width,
+                height: layout.height,
                 depth_or_array_layers: 1,
             },
         );
-        let submission = queue
-            .submit([encoder.finish()])
-            .ok_or_else(|| RenderError::Readback("copy submission failed".to_owned()))?;
-        let (sender, receiver) = mpsc::channel();
-        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
-            let _ = sender.send(result);
-        });
-        Ok(PixelReadback {
-            pending: Some(PendingReadback {
-                device: device.clone(),
+        Ok(ReadbackCopy {
+            commands: encoder.finish(),
+            mapping: ReadbackMapping {
                 buffer,
-                receiver,
-                submission,
-                width: self.width,
-                height: self.height,
-                padded_row,
-                format,
-                swizzle,
-            }),
+                layout,
+                lease,
+            },
         })
     }
 
@@ -207,6 +237,68 @@ impl OffscreenTarget {
     ) -> Result<ImageData, RenderError> {
         self.begin_read_pixels(device, queue)?
             .wait_without_deadline(device)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ReadbackLayout {
+    width: u32,
+    height: u32,
+    padded_row: u32,
+    format: PixelFormat,
+    swizzle: bool,
+}
+
+impl ReadbackLayout {
+    pub(crate) fn byte_size(&self) -> u64 {
+        u64::from(self.padded_row) * u64::from(self.height)
+    }
+}
+
+/// One recorded copy and the ownership needed to map its destination after submission.
+pub(crate) struct ReadbackCopy {
+    pub(crate) commands: wgpu::CommandBuffer,
+    pub(crate) mapping: ReadbackMapping,
+}
+
+pub(crate) struct ReadbackMapping {
+    buffer: wgpu::Buffer,
+    layout: ReadbackLayout,
+    lease: Option<ResidentLease>,
+}
+
+impl ReadbackMapping {
+    pub(crate) fn lease(&self) -> Option<&ResidentLease> {
+        self.lease.as_ref()
+    }
+
+    pub(crate) fn start(
+        self,
+        device: &wgpu::Device,
+        submission: wgpu::SubmissionIndex,
+    ) -> PixelReadback {
+        let Self {
+            buffer,
+            layout,
+            lease,
+        } = self;
+        let (sender, receiver) = mpsc::channel();
+        let mapping_lease = lease.clone();
+        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+            // The callback is independent of the ticket, including after unmap/cancellation.
+            let _mapping_lease = mapping_lease;
+            let _ = sender.send(result);
+        });
+        PixelReadback {
+            pending: Some(PendingReadback {
+                device: device.clone(),
+                buffer,
+                receiver,
+                submission,
+                layout,
+                _map_lease: lease,
+            }),
+        }
     }
 }
 
@@ -273,11 +365,8 @@ struct PendingReadback {
     buffer: wgpu::Buffer,
     receiver: Receiver<Result<(), wgpu::BufferAsyncError>>,
     submission: wgpu::SubmissionIndex,
-    width: u32,
-    height: u32,
-    padded_row: u32,
-    format: PixelFormat,
-    swizzle: bool,
+    layout: ReadbackLayout,
+    _map_lease: Option<ResidentLease>,
 }
 
 impl PendingReadback {
@@ -318,18 +407,23 @@ impl PendingReadback {
             .map_err(|e| RenderError::Readback(e.to_string()))?;
         let mut pixels = unpad_rows(
             &mapped,
-            self.height,
-            self.width as usize * 4,
-            self.padded_row as usize,
+            self.layout.height,
+            self.layout.width as usize * 4,
+            self.layout.padded_row as usize,
         );
-        if self.swizzle {
+        if self.layout.swizzle {
             for texel in pixels.chunks_exact_mut(4) {
                 texel.swap(0, 2);
             }
         }
-        ImageData::new(self.width, self.height, self.format, pixels)
-            .map(Some)
-            .map_err(|e| RenderError::Readback(e.to_string()))
+        ImageData::new(
+            self.layout.width,
+            self.layout.height,
+            self.layout.format,
+            pixels,
+        )
+        .map(Some)
+        .map_err(|e| RenderError::Readback(e.to_string()))
     }
 }
 

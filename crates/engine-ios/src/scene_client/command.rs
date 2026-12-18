@@ -1,6 +1,6 @@
 //! [`SceneCommand`]: one change to a scene, as it crosses the channel from the client to the
 //! inbox.
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 
 use engine_core::glam::Mat4;
 use engine_core::{
@@ -234,10 +234,74 @@ impl SceneCommand {
         bytes as u64
     }
 
+    /// Directly retained payload allocations for pressure diagnostics. The admission and
+    /// upload budget continue to use the logical lengths from `payload_bytes`.
+    pub(super) fn retained_payload_bytes(&self) -> usize {
+        match self {
+            Self::CreateMesh { mesh, .. } => {
+                let indices = match &mesh.indices {
+                    Some(Indices::U16(indices)) => vec_bytes(indices),
+                    Some(Indices::U32(indices)) => vec_bytes(indices),
+                    None => 0,
+                };
+                vec_bytes(&mesh.vertex_data) + vec_bytes(&mesh.layout.attributes) + indices
+            }
+            Self::UpdateMeshVertices { bytes, .. }
+            | Self::CreateBuffer { bytes, .. }
+            | Self::UpdateBuffer { bytes, .. } => vec_bytes(bytes),
+            Self::CreateTexture { image, .. } => vec_bytes(&image.pixels),
+            Self::CreateShader { shader, .. } => {
+                let info = shader.info();
+                shader_bytes(shader)
+                    + info.name.capacity()
+                    + info.vertex_entry.capacity()
+                    + info.fragment_entry.as_ref().map_or(0, String::capacity)
+                    + vec_bytes(&info.vertex_inputs)
+                    + vec_bytes(&info.storage_bindings)
+            }
+            Self::CreateMaterial { spec, .. } => vec_bytes(&spec.params) + vec_bytes(&spec.buffers),
+            Self::SetMaterialParams { params, .. } => vec_bytes(params),
+            Self::SetNodeInstances { instances, .. } => instances.as_ref().map_or(0, vec_bytes),
+            Self::SetNodeImmediates { immediates, .. } => {
+                immediates.as_ref().map_or(0, ImmediateData::len)
+            }
+            Self::SetNodeLod { lod, .. } => lod.as_ref().map_or(0, |lod| vec_bytes(&lod.levels)),
+            Self::SetFrameHooks(hooks) => hooks.as_ref().map_or(0, |hooks| size_of_val(&*hooks.0)),
+            Self::DestroyMesh(_)
+            | Self::DestroyTexture(_)
+            | Self::DestroyBuffer(_)
+            | Self::DestroyShader(_)
+            | Self::SetMaterialColor { .. }
+            | Self::DestroyMaterial(_)
+            | Self::CreateNode { .. }
+            | Self::SetNodeTransform { .. }
+            | Self::SetNodeTint { .. }
+            | Self::SetNodeVisible { .. }
+            | Self::SetNodeMaterial { .. }
+            | Self::DestroyNode(_)
+            | Self::SetCamera(_)
+            | Self::SetDirectionalLight(_)
+            | Self::SetAmbientLight(_)
+            | Self::CreateLight { .. }
+            | Self::SetLight { .. }
+            | Self::DestroyLight(_)
+            | Self::SetClearColor(_)
+            | Self::SetAmbientOcclusion(_)
+            | Self::SetLodBias(_)
+            | Self::SetRenderSettings(_)
+            | Self::SetUploadBudget(_)
+            | Self::RequestFrame => 0,
+        }
+    }
+
     /// What the command takes up while it waits: its own size and its payload.
     pub(super) fn queued_bytes(&self) -> u64 {
         queued(self.payload_bytes() as usize)
     }
+}
+
+fn vec_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity() * size_of::<T>()
 }
 
 /// The queued size of a command with `payload` bytes of payload.

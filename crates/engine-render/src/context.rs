@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::error::GpuError;
 use crate::shader::{device_immediate_size, MAX_IMMEDIATE_SIZE};
+use crate::streaming::codec::{optional_texture_features, TextureCapabilities};
 use crate::target::normalize_sample_count;
 
 /// Maximum number of uncaptured errors kept by [`GpuErrors`].
@@ -177,7 +178,29 @@ struct ErrorState {
     errors: Mutex<Vec<String>>,
     dropped: AtomicU64,
     lost: AtomicBool,
-    lost_reason: Mutex<Option<String>>,
+    loss: Mutex<DeviceLoss>,
+}
+
+#[derive(Default)]
+struct DeviceLoss {
+    reason: Option<(wgpu::DeviceLostReason, String)>,
+    destroyed: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ErrorState {
+    fn report_loss(&self, reason: wgpu::DeviceLostReason, message: String) {
+        let mut loss = self.loss.lock().unwrap_or_else(|e| e.into_inner());
+        let destroyed = reason == wgpu::DeviceLostReason::Destroyed;
+        loss.reason = Some((reason, message));
+        self.lost.store(true, Ordering::SeqCst);
+        let observer = loss.destroyed.take();
+        drop(loss);
+        if destroyed {
+            if let Some(observer) = observer {
+                observer();
+            }
+        }
+    }
 }
 
 /// Collects errors that escaped every error scope and records device loss.
@@ -213,9 +236,7 @@ impl GpuErrors {
         }));
         let state = Arc::clone(&errors.state);
         device.set_device_lost_callback(move |reason, message| {
-            state.lost.store(true, Ordering::SeqCst);
-            *state.lost_reason.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(format!("{reason:?}: {message}"));
+            state.report_loss(reason, message);
         });
         errors
     }
@@ -238,10 +259,26 @@ impl GpuErrors {
     /// The reason given when the device was lost.
     pub fn device_lost_reason(&self) -> Option<String> {
         self.state
-            .lost_reason
+            .loss
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .reason
+            .as_ref()
+            .map(|(reason, message)| format!("{reason:?}: {message}"))
+    }
+
+    // wgpu-core emits Destroyed only after the invalid device's queue is empty
+    // and release_gpu_resources has run. Unknown (including HAL loss) is not proof.
+    pub(crate) fn on_destroyed(&self, observer: impl FnOnce() + Send + 'static) {
+        let mut loss = self.state.loss.lock().unwrap_or_else(|e| e.into_inner());
+        match loss.reason.as_ref().map(|(reason, _)| reason) {
+            None => loss.destroyed = Some(Box::new(observer)),
+            Some(wgpu::DeviceLostReason::Destroyed) => {
+                drop(loss);
+                observer();
+            }
+            Some(_) => {}
+        }
     }
 }
 
@@ -254,6 +291,7 @@ pub struct GpuContext {
     queue: wgpu::Queue,
     errors: GpuErrors,
     config: GpuConfig,
+    wanted_textures: wgpu::Features,
 }
 
 fn instance_for(config: &GpuConfig) -> wgpu::Instance {
@@ -266,6 +304,7 @@ async fn open_device(
     instance: &wgpu::Instance,
     config: &GpuConfig,
     surface: Option<&wgpu::Surface<'_>>,
+    wanted_textures: wgpu::Features,
 ) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), GpuError> {
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
@@ -283,20 +322,18 @@ async fn open_device(
             wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone())
         }
     };
-    let mut required_features = config.required_features;
+    let offered = adapter.features();
+    let mut required_features =
+        config.required_features | optional_texture_features(wanted_textures, offered);
     require_immediates(
         config.immediate_size,
-        adapter.features(),
+        offered,
         &adapter_limits,
         &mut required_features,
         &mut required_limits,
     )?;
-    require_passthrough_shaders(
-        config.passthrough_shaders,
-        adapter.features(),
-        &mut required_features,
-    )?;
-    if config.timestamp_queries && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+    require_passthrough_shaders(config.passthrough_shaders, offered, &mut required_features)?;
+    if config.timestamp_queries && offered.contains(wgpu::Features::TIMESTAMP_QUERY) {
         required_features |= wgpu::Features::TIMESTAMP_QUERY;
     }
     let (device, queue) = adapter
@@ -323,14 +360,32 @@ impl GpuContext {
 
     /// Async version of [`GpuContext::new_headless`].
     pub async fn new_headless_async(config: &GpuConfig) -> Result<Self, GpuError> {
+        Self::new_headless_with_textures_async(config, wgpu::Features::empty()).await
+    }
+
+    /// Creates a headless context with the optional cooked texture features offered
+    /// by the adapter.
+    pub fn new_headless_with_textures(
+        config: &GpuConfig,
+        wanted: wgpu::Features,
+    ) -> Result<Self, GpuError> {
+        pollster::block_on(Self::new_headless_with_textures_async(config, wanted))
+    }
+
+    /// Async version of [`GpuContext::new_headless_with_textures`].
+    pub async fn new_headless_with_textures_async(
+        config: &GpuConfig,
+        wanted: wgpu::Features,
+    ) -> Result<Self, GpuError> {
         let instance = instance_for(config);
-        let (adapter, device, queue) = open_device(&instance, config, None).await?;
+        let (adapter, device, queue) = open_device(&instance, config, None, wanted).await?;
         Ok(Self::assemble(
             instance,
             adapter,
             device,
             queue,
             config.clone(),
+            wanted,
         ))
     }
 
@@ -341,11 +396,21 @@ impl GpuContext {
         target: impl Into<wgpu::SurfaceTarget<'static>>,
         config: &GpuConfig,
     ) -> Result<(Self, wgpu::Surface<'static>), GpuError> {
+        Self::with_surface_target_and_textures(target, config, wgpu::Features::empty())
+    }
+
+    /// Creates a context and surface with the optional cooked texture features
+    /// offered by the adapter.
+    pub fn with_surface_target_and_textures(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        config: &GpuConfig,
+        wanted: wgpu::Features,
+    ) -> Result<(Self, wgpu::Surface<'static>), GpuError> {
         let instance = instance_for(config);
         let surface = instance
             .create_surface(target)
             .map_err(|e| GpuError::CreateSurface(e.to_string()))?;
-        Self::finish_with_surface(instance, surface, config)
+        Self::finish_with_surface(instance, surface, config, wanted)
     }
 
     /// Like [`GpuContext::with_surface_target`] for raw handles (e.g. a
@@ -364,21 +429,22 @@ impl GpuContext {
         // SAFETY: forwarded to the caller.
         let surface = unsafe { instance.create_surface_unsafe(target) }
             .map_err(|e| GpuError::CreateSurface(e.to_string()))?;
-        Self::finish_with_surface(instance, surface, config)
+        Self::finish_with_surface(instance, surface, config, wgpu::Features::empty())
     }
 
     fn finish_with_surface(
         instance: wgpu::Instance,
         surface: wgpu::Surface<'static>,
         config: &GpuConfig,
+        wanted: wgpu::Features,
     ) -> Result<(Self, wgpu::Surface<'static>), GpuError> {
         let (adapter, device, queue) =
-            pollster::block_on(open_device(&instance, config, Some(&surface)))?;
+            pollster::block_on(open_device(&instance, config, Some(&surface), wanted))?;
         if !adapter.is_surface_supported(&surface) {
             return Err(GpuError::SurfaceUnsupported);
         }
         Ok((
-            Self::assemble(instance, adapter, device, queue, config.clone()),
+            Self::assemble(instance, adapter, device, queue, config.clone(), wanted),
             surface,
         ))
     }
@@ -391,7 +457,14 @@ impl GpuContext {
         device: wgpu::Device,
         queue: wgpu::Queue,
     ) -> Self {
-        Self::assemble(instance, adapter, device, queue, GpuConfig::default())
+        Self::assemble(
+            instance,
+            adapter,
+            device,
+            queue,
+            GpuConfig::default(),
+            wgpu::Features::empty(),
+        )
     }
 
     fn assemble(
@@ -400,6 +473,7 @@ impl GpuContext {
         device: wgpu::Device,
         queue: wgpu::Queue,
         config: GpuConfig,
+        wanted_textures: wgpu::Features,
     ) -> Self {
         let errors = GpuErrors::install(&device);
         Self {
@@ -409,6 +483,7 @@ impl GpuContext {
             queue,
             errors,
             config,
+            wanted_textures,
         }
     }
 
@@ -433,13 +508,22 @@ impl GpuContext {
     /// [`Renderer::invalidate_device`](crate::Renderer::invalidate_device)
     /// and reconfigure surfaces.
     pub fn recreate_device(&mut self, surface: Option<&wgpu::Surface<'_>>) -> Result<(), GpuError> {
-        let (adapter, device, queue) =
-            pollster::block_on(open_device(&self.instance, &self.config, surface))?;
+        let (adapter, device, queue) = pollster::block_on(open_device(
+            &self.instance,
+            &self.config,
+            surface,
+            self.wanted_textures,
+        ))?;
         self.errors = GpuErrors::install(&device);
         self.adapter = adapter;
         self.device = device;
         self.queue = queue;
         Ok(())
+    }
+
+    /// Queries native cooked texture support for the current device.
+    pub fn texture_capabilities(&self) -> TextureCapabilities {
+        TextureCapabilities::query(&self.adapter, &self.device, self.wanted_textures)
     }
 
     /// The instance.
@@ -545,5 +629,247 @@ impl GpuContext {
             .poll(wgpu::PollType::wait_indefinitely())
             .map(|_| ())
             .map_err(|e| crate::RenderError::Validation(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod streaming_loss_tests {
+    use super::*;
+
+    #[test]
+    fn only_destroyed_delivers_teardown_to_early_and_late_observers() {
+        for reason in [
+            wgpu::DeviceLostReason::Unknown,
+            wgpu::DeviceLostReason::Destroyed,
+        ] {
+            let destroyed = reason == wgpu::DeviceLostReason::Destroyed;
+            let errors = GpuErrors::default();
+            let count = Arc::new(AtomicU64::new(0));
+            let before = count.clone();
+            errors.on_destroyed(move || {
+                before.fetch_add(1, Ordering::Relaxed);
+            });
+            errors.state.report_loss(reason, String::new());
+            assert!(errors.is_device_lost());
+            assert_eq!(count.load(Ordering::Relaxed), u64::from(destroyed));
+
+            let after = count.clone();
+            errors.on_destroyed(move || {
+                after.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(count.load(Ordering::Relaxed), 2 * u64::from(destroyed));
+        }
+    }
+}
+
+#[cfg(test)]
+mod texture_capability_tests {
+    use super::*;
+    use crate::streaming::codec::TextureFormat;
+    use wgpu::{Features, TextureFormatFeatureFlags, TextureFormatFeatures, TextureUsages};
+
+    fn available(context: Result<GpuContext, GpuError>) -> Option<GpuContext> {
+        match context {
+            Ok(context) => Some(context),
+            Err(error @ GpuError::NoAdapter(_))
+                if std::env::var("W3D_REQUIRE_GPU").as_deref() != Ok("1") =>
+            {
+                eprintln!("SKIPPED (no GPU adapter): {error}");
+                None
+            }
+            Err(error) => panic!("failed to create texture test context: {error}"),
+        }
+    }
+
+    fn assert_device_caps(context: &GpuContext, wanted: Features) -> TextureCapabilities {
+        let snapshot = context.texture_capabilities();
+        assert_eq!(snapshot.wanted(), wanted);
+        let caps = snapshot.caps();
+        assert_eq!(caps.adapter_features, context.adapter().features());
+        assert_eq!(caps.device_features, context.device().features());
+        assert_eq!(
+            caps.max_texture_dimension_2d,
+            context.device().limits().max_texture_dimension_2d
+        );
+        snapshot
+    }
+
+    fn assert_effective_formats(context: &GpuContext, snapshot: &TextureCapabilities) {
+        let use_adapter = context
+            .device()
+            .features()
+            .contains(Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+            || !context
+                .adapter()
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT);
+        let empty = TextureFormatFeatures {
+            allowed_usages: TextureUsages::empty(),
+            flags: TextureFormatFeatureFlags::empty(),
+        };
+        let enabled = context.device().features();
+        let texture_usage = TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING;
+        for &native in TextureFormat::ALL {
+            let Some(format) = native.wgpu_format() else {
+                continue;
+            };
+            let actual = snapshot.format_features(format);
+            if !enabled.contains(format.required_features()) {
+                assert_eq!(actual, empty, "{native:?}");
+                continue;
+            }
+            let guaranteed = format.guaranteed_format_features(enabled);
+            let expected = if use_adapter {
+                let mut adapter = context.adapter().get_texture_format_features(format);
+                if matches!(native, TextureFormat::R32Float | TextureFormat::Rgba32Float)
+                    && !enabled.contains(Features::FLOAT32_FILTERABLE)
+                {
+                    adapter.flags.remove(TextureFormatFeatureFlags::FILTERABLE);
+                }
+                adapter
+            } else {
+                guaranteed
+            };
+            assert_eq!(actual, expected, "{native:?}");
+
+            if actual.allowed_usages.contains(texture_usage) {
+                let (width, height) = native.block_dimensions();
+                let (_, error) = crate::scope::capture(context.device(), || {
+                    context.device().create_texture(&wgpu::TextureDescriptor {
+                        label: Some("native texture capability test"),
+                        size: wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+                        format,
+                        usage: texture_usage,
+                        view_formats: &[],
+                    })
+                });
+                assert!(error.is_none(), "{native:?}: {error:?}");
+            }
+        }
+        for format in [
+            wgpu::TextureFormat::Bc5RgSnorm,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+        ] {
+            assert_eq!(TextureFormat::from_wgpu(format), None);
+            assert_eq!(snapshot.format_features(format), empty);
+        }
+    }
+
+    #[test]
+    fn texture_snapshot_matches_native_device_formats_before_and_after_recreation() {
+        let wanted = Features::all();
+        let config = GpuConfig::default();
+        let Some(mut context) = available(GpuContext::new_headless_with_textures(&config, wanted))
+        else {
+            return;
+        };
+        let before = assert_device_caps(&context, wanted);
+        let enabled = optional_texture_features(wanted, context.adapter().features());
+        assert_eq!(
+            context.device().features() - Features::CORE_FEATURES_AND_LIMITS,
+            enabled
+        );
+        let info = context.adapter_info();
+        eprintln!(
+            "Texture capabilities on {} ({:?}): requested all, optional offered/enabled {enabled:?}, max 2D {}",
+            info.name, info.backend, before.caps().max_texture_dimension_2d
+        );
+        assert_effective_formats(&context, &before);
+
+        let old_device = context.device().clone();
+        context.recreate_device(None).unwrap();
+        assert_ne!(*context.device(), old_device);
+        assert_eq!(
+            context.device().features() - Features::CORE_FEATURES_AND_LIMITS,
+            optional_texture_features(wanted, context.adapter().features())
+        );
+        let after = assert_device_caps(&context, wanted);
+        assert_effective_formats(&context, &after);
+        assert_eq!(before.caps().device_features, old_device.features());
+    }
+
+    #[test]
+    fn ordinary_and_explicitly_disabled_contexts_do_not_enable_optional_texture_features() {
+        let gpu = GpuConfig::default();
+        let wanted = Features::empty();
+        let Some(ordinary) = available(GpuContext::new_headless(&gpu)) else {
+            return;
+        };
+        let disabled = GpuContext::new_headless_with_textures(&gpu, wanted).unwrap();
+        for context in [&ordinary, &disabled] {
+            let snapshot = assert_device_caps(context, wanted);
+            assert_eq!(
+                snapshot.caps().device_features - Features::CORE_FEATURES_AND_LIMITS,
+                Features::empty()
+            );
+            assert_effective_formats(context, &snapshot);
+        }
+    }
+
+    #[test]
+    fn wrapping_parts_reports_device_limits_and_enabled_features_without_a_request() {
+        let Some(context) = available(GpuContext::new_headless(&GpuConfig::default())) else {
+            return;
+        };
+        let offered = context.adapter().features();
+        let use_adapter_features = offered & Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        let features = use_adapter_features | (offered & Features::TEXTURE_COMPRESSION_BC);
+        let max_2d = 512;
+        let (device, queue) =
+            pollster::block_on(context.adapter().request_device(&wgpu::DeviceDescriptor {
+                required_features: features,
+                required_limits: wgpu::Limits {
+                    max_texture_dimension_2d: max_2d,
+                    ..wgpu::Limits::downlevel_defaults()
+                },
+                ..Default::default()
+            }))
+            .unwrap();
+        let wrapped = GpuContext::from_parts(
+            context.instance().clone(),
+            context.adapter().clone(),
+            device,
+            queue,
+        );
+        let snapshot = assert_device_caps(&wrapped, Features::empty());
+        assert_eq!(
+            snapshot.caps().device_features - Features::CORE_FEATURES_AND_LIMITS,
+            features
+        );
+        assert_eq!(snapshot.caps().max_texture_dimension_2d, max_2d);
+        assert_effective_formats(&wrapped, &snapshot);
+    }
+
+    #[test]
+    fn requesting_optional_textures_does_not_relax_required_feature_rejection() {
+        let Some(context) = available(GpuContext::new_headless(&GpuConfig::default())) else {
+            return;
+        };
+        let offered = context.adapter().features();
+        let missing_optional =
+            optional_texture_features(Features::all(), Features::all() - offered);
+        let missing = missing_optional
+            .iter()
+            .next()
+            .or_else(|| (Features::all() - offered).iter().next())
+            .expect("adapter missing at least one wgpu feature for rejection test");
+        let config = GpuConfig {
+            required_features: missing,
+            ..GpuConfig::default()
+        };
+        let result = GpuContext::new_headless_with_textures(&config, Features::all());
+        assert!(
+            matches!(result, Err(GpuError::RequestDevice(_))),
+            "{result:?}"
+        );
     }
 }

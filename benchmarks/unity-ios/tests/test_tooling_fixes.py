@@ -194,6 +194,11 @@ class TestExitCodes(unittest.TestCase):
         self.assertEqual(deploy_ios.record_exit_code([]), 1)
 
     def test_startup_idle_run_and_pairs_commands(self) -> None:
+        builds = tempfile.TemporaryDirectory()
+        self.addCleanup(builds.cleanup)
+        builds_dir = Path(builds.name)
+        app = builds_dir / "DerivedData-unity" / "Build" / "Products" / "Release-iphoneos" / "UnityBench.app"
+        app.mkdir(parents=True)
         parser = cli.build_parser()
         commands = [
             ["startup", "--engine", "rust", "--trials", "3"],
@@ -213,7 +218,12 @@ class TestExitCodes(unittest.TestCase):
                 def fake(**kwargs: Any) -> dict:
                     return self._rec(next(seq))
 
-                with mock.patch.object(deploy_ios, "run_rust_device", fake), mock.patch.object(deploy_ios, "run_unity_device", fake), mock.patch("builtins.print"):
+                with (
+                    mock.patch.object(deploy_ios, "BUILDS_DIR", builds_dir),
+                    mock.patch.object(deploy_ios, "run_rust_device", fake),
+                    mock.patch.object(deploy_ios, "run_unity_device", fake),
+                    mock.patch("builtins.print"),
+                ):
                     args = parser.parse_args(argv)
                     self.assertEqual(args.func(args), expected, (argv, statuses))
 

@@ -6,17 +6,21 @@ use std::time::{Duration, Instant};
 
 use engine_core::{FrameDecision, FramePacing, FrameScheduler, ImageData, RenderMode};
 
-use crate::context::{GpuConfig, GpuContext};
+use crate::context::{GpuConfig, GpuContext, GpuErrors};
 use crate::error::RenderError;
 use crate::ext;
 use crate::hooks::{FrameHooks, NoHooks};
-use crate::offscreen::{OffscreenTarget, PixelReadback};
+use crate::offscreen::{OffscreenTarget, PixelReadback, ReadbackCopy};
 use crate::renderer::{EffectiveFeatures, RenderSettings, RenderStats, Renderer};
 use crate::scene::Scene;
+use crate::streaming::session::{CompletionToken, FrameUses, Retirement, SessionError};
 use crate::surface::{AcquireOutcome, RenderSurface, SurfaceConfig};
 use crate::target::FrameTarget;
 use crate::timing::GpuTimer;
 use crate::upload::UploadQueue;
+
+mod streaming;
+use streaming::{native_submission_evidence, stream_render_error, StreamHost};
 
 /// Engine configuration. Read it back with [`Engine::config`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,7 +72,7 @@ pub enum SkipReason {
     Idle,
     /// Rendering is paused.
     Paused,
-    /// Too soon for the frame-rate cap.
+    /// Too soon for the frame-rate cap, or a streamed frame slot is still in use.
     Paced,
     /// The surface has no texture to offer right now (timeout, occluded,
     /// outdated); the frame request is kept.
@@ -110,9 +114,9 @@ pub enum FrameOutcome {
 /// # Headless submissions
 ///
 /// Without a surface nothing presents frames and so nothing drives wgpu's
-/// reclamation of finished submissions. After every headless submission
-/// the engine therefore polls the device once without blocking;
-/// [`Engine::maintain`] does the same on request.
+/// reclamation of finished submissions. After headless drawing the engine
+/// polls once without blocking. For an asynchronous streamed image, the
+/// readback ticket, [`Engine::maintain`] or streaming service drives completion.
 pub struct Engine {
     context: GpuContext,
     renderer: Renderer,
@@ -133,6 +137,7 @@ pub struct Engine {
     timer: Option<GpuTimer>,
     /// Successful [`Engine::recover_device`] calls.
     device_generation: u64,
+    stream_host: Option<Box<StreamHost>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -154,6 +159,17 @@ impl Engine {
         Self::from_context(context, None, config.headless_size, config)
     }
 
+    /// Creates a headless engine with the optional cooked texture features
+    /// offered by the adapter.
+    pub fn new_headless_with_textures(
+        gpu: &GpuConfig,
+        config: EngineConfig,
+        wanted: wgpu::Features,
+    ) -> Result<Self, RenderError> {
+        let context = GpuContext::new_headless_with_textures(gpu, wanted)?;
+        Self::from_context(context, None, config.headless_size, config)
+    }
+
     /// Creates an engine presenting to a window (any type implementing the
     /// raw-window-handle traits) of `size` pixels.
     pub fn with_surface(
@@ -163,6 +179,19 @@ impl Engine {
         config: EngineConfig,
     ) -> Result<Self, RenderError> {
         let (context, surface) = GpuContext::with_surface_target(target, gpu)?;
+        Self::from_context(context, Some(surface), size, config)
+    }
+
+    /// Creates a surface engine with the optional cooked texture features
+    /// offered by the adapter.
+    pub fn with_surface_and_textures(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        size: (u32, u32),
+        gpu: &GpuConfig,
+        config: EngineConfig,
+        wanted: wgpu::Features,
+    ) -> Result<Self, RenderError> {
+        let (context, surface) = GpuContext::with_surface_target_and_textures(target, gpu, wanted)?;
         Self::from_context(context, Some(surface), size, config)
     }
 
@@ -211,6 +240,7 @@ impl Engine {
             image_target: None,
             timer,
             device_generation: 0,
+            stream_host: None,
         };
         engine.apply_sample_count();
         Ok(engine)
@@ -362,7 +392,9 @@ impl Engine {
     /// use this to decide whether to schedule a redraw at all.
     pub fn needs_frame(&self) -> bool {
         let scene_changed = self.rendered_revision != Some(self.scene_stamp());
-        !self.scheduler.is_paused() && (self.scheduler.needs_frame() || scene_changed)
+        !self.scheduler.is_paused()
+            && (self.scheduler.needs_frame() || scene_changed)
+            && self.renderer.cooked_frame_available()
     }
 
     /// `(scene id, revision)`: what [`Engine::render_frame`] compares to
@@ -381,8 +413,9 @@ impl Engine {
         self.headless.as_ref()
     }
 
-    /// Number of command buffer submissions made so far (frames, offscreen
-    /// renders and readbacks' copies excluded).
+    /// Number of frames submitted, including explicit offscreen renders.
+    /// A standalone pixel readback is outside this count. Streamed image
+    /// rendering includes the draw and copy in one submission.
     pub fn submissions(&self) -> u64 {
         self.submissions
     }
@@ -489,6 +522,7 @@ impl Engine {
     /// [`Engine::replace_surface`]), or an encoding error. After an error
     /// the frame request is kept.
     pub fn render_frame(&mut self, now: Duration) -> Result<FrameOutcome, RenderError> {
+        self.service_streaming_for_render();
         if self.context.is_device_lost() {
             return Err(RenderError::DeviceLost);
         }
@@ -505,6 +539,10 @@ impl Engine {
         if width == 0 || height == 0 {
             self.scheduler.frame_skipped();
             return Ok(FrameOutcome::Skipped(SkipReason::ZeroSize));
+        }
+        if !self.renderer.cooked_frame_available() {
+            self.scheduler.frame_skipped();
+            return Ok(FrameOutcome::Skipped(SkipReason::Paced));
         }
         let result = self.render_scheduled_frame();
         match result {
@@ -527,6 +565,7 @@ impl Engine {
             let frame = match surface.acquire(device)? {
                 AcquireOutcome::Frame(frame) => frame,
                 AcquireOutcome::Skip(_) => {
+                    self.renderer.clear_cooked_view(0);
                     return Ok(FrameOutcome::Skipped(SkipReason::SurfaceUnavailable));
                 }
             };
@@ -537,40 +576,33 @@ impl Engine {
                 width,
                 height,
             };
-            self.renderer.set_time(self.time);
-            let timing = self
-                .timer
-                .as_mut()
-                .map(|timer| timer.before_encode(device, &mut self.renderer));
-            let encoded = match self.renderer.encode_frame(
-                device,
+            if let Some(host) = &mut self.stream_host {
+                host.begin_present();
+            }
+            let result = Self::submit_frame(
+                &self.context,
+                &mut self.renderer,
                 &mut self.scene,
-                &target,
                 self.hooks.as_mut(),
                 &mut self.uploads,
-            ) {
-                Ok(encoded) => encoded,
-                Err(e) => {
-                    self.uploads.discard();
-                    if let (Some(timer), Some(timing)) = (&mut self.timer, timing) {
-                        timer.abandoned(timing);
-                    }
-                    return Err(e);
-                }
-            };
-            let started = Instant::now();
-            self.uploads.flush(queue);
-            let mut timing = timing;
-            let resolve = timing.as_mut().and_then(|timing| timing.resolve.take());
-            queue.submit(resolve.into_iter().chain(encoded.commands));
-            let mut stats = encoded.stats;
-            stats.submit_time = started.elapsed();
-            if let (Some(timer), Some(timing)) = (&mut self.timer, timing) {
-                timer.submitted(queue, &timing);
-                stats.gpu_main_pass_time = timer.latest();
+                &target,
+                self.time,
+                self.timer.as_mut(),
+                self.stream_host.as_deref_mut(),
+                None,
+            );
+            if result.is_ok() {
+                self.submissions += 1;
+                queue.present(frame.texture);
             }
-            self.submissions += 1;
-            queue.present(frame.texture);
+            if let Some(host) = &mut self.stream_host {
+                host.finish_present(
+                    result.is_ok() && !self.context.is_device_lost(),
+                    &mut self.renderer,
+                    &self.scene,
+                );
+            }
+            let (stats, _) = result?;
             if frame.suboptimal {
                 surface.reconfigure(device);
             }
@@ -579,7 +611,7 @@ impl Engine {
         let Some(target) = &self.headless else {
             return Ok(FrameOutcome::Skipped(SkipReason::ZeroSize));
         };
-        let stats = Self::submit_headless(
+        let (stats, _) = Self::submit_frame(
             &self.context,
             &mut self.renderer,
             &mut self.scene,
@@ -588,15 +620,18 @@ impl Engine {
             &target.frame_target(),
             self.time,
             self.timer.as_mut(),
+            self.stream_host.as_deref_mut(),
+            None,
         )?;
+        // Headless work has no presentation to drive backend maintenance.
+        let _ = poll_once(self.context.device());
         self.submissions += 1;
         Ok(FrameOutcome::Rendered(stats))
     }
 
-    /// Encodes at scene time `time`, flushes, submits and polls once
-    /// without blocking. With `timer`, the frame's main pass is timed.
+    /// Encodes, admits the stream receipt, flushes, and submits a frame.
     #[allow(clippy::too_many_arguments)]
-    fn submit_headless(
+    fn submit_frame(
         context: &GpuContext,
         renderer: &mut Renderer,
         scene: &mut Scene,
@@ -605,46 +640,119 @@ impl Engine {
         target: &FrameTarget<'_>,
         time: f64,
         mut timer: Option<&mut GpuTimer>,
-    ) -> Result<RenderStats, RenderError> {
+        streaming: Option<&mut StreamHost>,
+        readback: Option<(FrameUses, ReadbackCopy)>,
+    ) -> Result<(RenderStats, Option<PixelReadback>), RenderError> {
         renderer.set_time(time);
         let mut timing = timer
             .as_deref_mut()
             .map(|timer| timer.before_encode(context.device(), renderer));
-        let encoded = match renderer.encode_frame(context.device(), scene, target, hooks, uploads) {
-            Ok(encoded) => encoded,
-            Err(e) => {
+        let attempted = (|| {
+            let (frame, copy, mapping) = match readback {
+                Some((frame, ReadbackCopy { commands, mapping })) => {
+                    (Some(frame), Some(commands), Some(mapping))
+                }
+                None => (None, None, None),
+            };
+            let readback = frame
+                .map(|frame| {
+                    let lease = mapping
+                        .as_ref()
+                        .and_then(|mapping| mapping.lease())
+                        .ok_or_else(|| stream_render_error(SessionError::FrameState))?;
+                    Ok::<_, RenderError>((frame, lease))
+                })
+                .transpose()?;
+            let (commands, mut stats) = renderer.encode_commands_with_readback(
+                context.device(),
+                scene,
+                target,
+                hooks,
+                uploads,
+                readback,
+            )?;
+            let resolve = timing.as_mut().and_then(|timing| timing.resolve.take());
+            let (elapsed, submission) = Self::submit_encoded_frame(
+                context,
+                renderer,
+                scene,
+                uploads,
+                resolve.into_iter().chain(commands),
+                copy,
+                streaming,
+            )?;
+            stats.submit_time = elapsed;
+            let readback = mapping
+                .zip(submission)
+                .map(|(mapping, index)| mapping.start(context.device(), index));
+            Ok((stats, readback))
+        })();
+        let (mut stats, readback) = match attempted {
+            Ok(result) => result,
+            Err(error) => {
                 uploads.discard();
                 if let (Some(timer), Some(timing)) = (timer, timing) {
                     timer.abandoned(timing);
                 }
-                return Err(e);
+                return Err(error);
             }
         };
-        let started = Instant::now();
-        uploads.flush(context.queue());
-        let resolve = timing.as_mut().and_then(|timing| timing.resolve.take());
-        context
-            .queue()
-            .submit(resolve.into_iter().chain(encoded.commands));
-        let mut stats = encoded.stats;
-        stats.submit_time = started.elapsed();
         if let (Some(timer), Some(timing)) = (timer, timing) {
             timer.submitted(context.queue(), &timing);
             stats.gpu_main_pass_time = timer.latest();
         }
-        // Lets wgpu reclaim finished submissions; nothing else would
-        // without a surface. A failed poll shows up as device loss.
-        let _ = context.device().poll(wgpu::PollType::Poll);
-        Ok(stats)
+        Ok((stats, readback))
+    }
+
+    fn submit_encoded_frame(
+        context: &GpuContext,
+        renderer: &mut Renderer,
+        scene: &Scene,
+        uploads: &mut UploadQueue,
+        commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
+        copy: Option<wgpu::CommandBuffer>,
+        streaming: Option<&mut StreamHost>,
+    ) -> Result<(Duration, Option<wgpu::SubmissionIndex>), RenderError> {
+        let mut receipt = renderer.take_stream_receipt(scene)?;
+        let with_copy = copy.is_some();
+        if with_copy && receipt.is_none() {
+            return Err(stream_render_error(SessionError::FrameState));
+        }
+        if let Some(receipt) = &mut receipt {
+            if streaming.is_none() {
+                return Err(stream_render_error(SessionError::HostNotAttached));
+            }
+            receipt.mark_flushed().map_err(stream_render_error)?;
+        }
+        let started = Instant::now();
+        uploads.flush(context.queue());
+        let submission = context.queue().submit(commands.into_iter().chain(copy));
+        if submission.is_none() && (with_copy || native_submission_evidence(context)) {
+            // Dropping an armed receipt quarantines the writes. Nothing has been published.
+            return Err(if context.is_device_lost() {
+                RenderError::DeviceLost
+            } else {
+                RenderError::Validation("frame submission failed".to_owned())
+            });
+        }
+        let elapsed = started.elapsed();
+        if let Some(host) = streaming {
+            if let Some(receipt) = receipt {
+                host.submitted(context, renderer, scene, receipt);
+            }
+            host.geometry_submitted(renderer);
+        }
+        Ok((elapsed, submission))
     }
 
     /// Renders the scene into `target` now, at the current scene time
     /// ([`Engine::time`]), regardless of the scheduler.
     pub fn render_to(&mut self, target: &OffscreenTarget) -> Result<RenderStats, RenderError> {
+        self.service_streaming_for_render();
         if self.context.is_device_lost() {
             return Err(RenderError::DeviceLost);
         }
-        let stats = Self::submit_headless(
+        let (stats, _) = Self::submit_frame(
             &self.context,
             &mut self.renderer,
             &mut self.scene,
@@ -653,7 +761,11 @@ impl Engine {
             &target.frame_target(),
             self.time,
             self.timer.as_mut(),
+            self.stream_host.as_deref_mut(),
+            None,
         )?;
+        // Headless work has no presentation to drive backend maintenance.
+        let _ = poll_once(self.context.device());
         self.submissions += 1;
         Ok(stats)
     }
@@ -674,11 +786,18 @@ impl Engine {
     /// Renders at the current scene time, submits the readback copy, and
     /// returns without waiting for it. Reuses the same target as
     /// [`Engine::render_to_image`].
+    ///
+    /// With an attached stream, the device and global budgets must both fit
+    /// the padded GPU readback buffer before rendering. The draw and copy
+    /// share a native submission. The buffer stays charged until the copy
+    /// retires and the mapping/ticket releases it. A refused readback
+    /// returns before submission. The caller controls retrying the image.
     pub fn begin_render_to_image(
         &mut self,
         width: u32,
         height: u32,
     ) -> Result<PixelReadback, RenderError> {
+        self.service_streaming_for_render();
         if self.context.is_device_lost() {
             return Err(RenderError::DeviceLost);
         }
@@ -700,7 +819,21 @@ impl Engine {
         let Some(target) = &self.image_target else {
             return Err(RenderError::InvalidTarget("no image target".to_owned()));
         };
-        Self::submit_headless(
+        // Admit the frame and its padded copy allocation together before drawing.
+        let attached = self.stream_host.is_some();
+        let readback = if attached {
+            let layout = target.readback_layout(self.context.device())?;
+            let (frame, allocation) = self
+                .renderer
+                .prepare_stream_readback(layout.byte_size())
+                .map_err(stream_render_error)?
+                .ok_or_else(|| stream_render_error(SessionError::HostNotAttached))?;
+            let copy = target.prepare_readback(self.context.device(), layout, Some(allocation))?;
+            Some((frame, copy))
+        } else {
+            None
+        };
+        let (_, ticket) = Self::submit_frame(
             &self.context,
             &mut self.renderer,
             &mut self.scene,
@@ -709,9 +842,17 @@ impl Engine {
             &target.frame_target(),
             self.time,
             self.timer.as_mut(),
+            self.stream_host.as_deref_mut(),
+            readback,
         )?;
         self.submissions += 1;
-        target.begin_read_pixels(self.context.device(), self.context.queue())
+        if attached {
+            ticket.ok_or_else(|| stream_render_error(SessionError::FrameState))
+        } else {
+            // Preserve the ordinary draw, nonblocking maintenance, and standalone copy.
+            let _ = poll_once(self.context.device());
+            target.begin_read_pixels(self.context.device(), self.context.queue())
+        }
     }
 
     /// Polls an image readback without waiting for the GPU.
@@ -745,14 +886,12 @@ impl Engine {
 
     /// Polls the device once without blocking, letting wgpu finish its
     /// bookkeeping for completed submissions (freeing their resources and
-    /// running their callbacks). Headless rendering calls already do this
-    /// after each submission; call it when the engine sits idle with work
-    /// in flight, or after submitting work of your own through
+    /// running their callbacks). Use this for work left in flight while the
+    /// engine sits idle, including an asynchronous streamed image, or after
+    /// submitting work of your own through
     /// [`Engine::queue`]. Returns whether no submission is still in flight.
     pub fn maintain(&self) -> Result<bool, RenderError> {
-        self.context
-            .device()
-            .poll(wgpu::PollType::Poll)
+        poll_once(self.context.device())
             .map(|status| status.is_queue_empty())
             .map_err(|e| RenderError::Validation(e.to_string()))
     }
@@ -852,6 +991,7 @@ impl Engine {
     /// errors (as [`RenderError::Validation`]).
     pub fn take_errors(&mut self) -> Vec<RenderError> {
         let mut errors = self.renderer.take_errors();
+        errors.extend(self.stream_host.as_mut().and_then(|host| host.error.take()));
         errors.extend(
             self.context
                 .errors()
@@ -860,5 +1000,212 @@ impl Engine {
                 .map(RenderError::Validation),
         );
         errors
+    }
+}
+
+fn poll_once(device: &wgpu::Device) -> Result<wgpu::PollStatus, wgpu::PollError> {
+    device.poll(wgpu::PollType::Poll)
+}
+
+/// Register only after a successful native submission, along its real queue.
+fn observe_completion(
+    queue: &wgpu::Queue,
+    errors: &GpuErrors,
+    retirement: &Retirement,
+    token: CompletionToken,
+) {
+    let errors = errors.clone();
+    let retirement = retirement.clone();
+    queue.on_submitted_work_done(move || {
+        // Native queue teardown can dispatch these callbacks even when its idle wait failed
+        // with device loss. That is not completion evidence for a live allocation.
+        if !errors.is_device_lost() {
+            retirement.complete(token);
+        }
+    });
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::streaming::{
+        session::{SessionLimits, StreamSession},
+        Budget, Cost, Key, MemorySource, PackLimits, PackWriter, PageSpec, ResourceKey, SourceId,
+        StreamHub, StreamLimits,
+    };
+
+    #[test]
+    fn engine_recovery_preserves_optional_texture_feature_policy() {
+        use crate::streaming::codec::optional_texture_features;
+
+        let wanted = wgpu::Features::all();
+        let mut engine = match Engine::new_headless_with_textures(
+            &GpuConfig::default(),
+            EngineConfig {
+                headless_size: (16, 16),
+                ..EngineConfig::default()
+            },
+            wanted,
+        ) {
+            Ok(engine) => engine,
+            Err(RenderError::Gpu(error @ crate::error::GpuError::NoAdapter(_)))
+                if std::env::var("W3D_REQUIRE_GPU").as_deref() != Ok("1") =>
+            {
+                eprintln!("SKIPPED (no GPU adapter): {error}");
+                return;
+            }
+            Err(error) => panic!("failed to create texture test engine: {error}"),
+        };
+        let validate = |engine: &Engine| {
+            let snapshot = engine.context().texture_capabilities();
+            let offered = engine.context().adapter().features();
+            assert_eq!(snapshot.wanted(), wanted);
+            assert_eq!(
+                engine.device().features() - wgpu::Features::CORE_FEATURES_AND_LIMITS,
+                optional_texture_features(wanted, offered)
+            );
+            assert_eq!(snapshot.caps().device_features, engine.device().features());
+            assert_eq!(
+                snapshot.caps().max_texture_dimension_2d,
+                engine.device().limits().max_texture_dimension_2d
+            );
+        };
+        validate(&engine);
+        engine.recover_device().unwrap();
+        assert_eq!(engine.device_generation(), 1);
+        validate(&engine);
+    }
+
+    #[test]
+    fn native_submit_none_quarantines_the_flushed_candidate_until_destroyed() {
+        let mut engine = match Engine::new_headless(
+            &GpuConfig::default(),
+            EngineConfig {
+                headless_size: (16, 16),
+                ..EngineConfig::default()
+            },
+        ) {
+            Ok(engine) => engine,
+            Err(RenderError::Gpu(error))
+                if std::env::var("W3D_REQUIRE_GPU").as_deref() != Ok("1") =>
+            {
+                eprintln!("SKIPPED (no GPU adapter): {error}");
+                return;
+            }
+            Err(error) => panic!("failed to create native test engine: {error}"),
+        };
+        let pack_limits = PackLimits {
+            max_directory_bytes: 80,
+            max_entries: 1,
+            max_dependencies: 0,
+            max_page_bytes: 16,
+            max_decoded_bytes: 16,
+            max_dependency_depth: 1,
+        };
+        let key = Key {
+            asset: 1,
+            revision: 1,
+            variant: 0,
+            kind: 1,
+            part: 0,
+        };
+        let source = SourceId {
+            namespace: 1,
+            version: 1,
+        };
+        let dir =
+            std::env::var_os("CARGO_TARGET_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let path = dir.join(format!("w3d-submit-none-{}.w3d", std::process::id()));
+        let mut writer = PackWriter::new(pack_limits);
+        let pages = [PageSpec::whole(key, 16)];
+        writer.push_blob(&[1; 16], &pages).unwrap();
+        writer.finish(&path).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let budget = Cost {
+            cpu: 1 << 20,
+            staging: 64,
+            gpu: 64,
+            slots: 64,
+        };
+        let hub = StreamHub::new(
+            Budget::new(budget),
+            StreamLimits {
+                max_page_bytes: 16,
+                max_root_bytes: 16,
+                ..StreamLimits::default()
+            },
+        )
+        .unwrap();
+        let thread = std::thread::current();
+        let consumer = hub.subscribe(Arc::new(move || thread.unpark())).unwrap();
+        let device_budget = Budget::new(budget);
+        engine
+            .attach_streaming(
+                StreamSession::new(consumer, device_budget.clone(), SessionLimits::default())
+                    .unwrap(),
+            )
+            .unwrap();
+        hub.open(
+            Arc::new(MemorySource::new(source, data.into())),
+            pack_limits,
+        )
+        .unwrap();
+
+        let handle = engine.scene.add_buffer(vec![0; 16]);
+        let scoped = engine.scene.scoped(handle);
+        engine
+            .bind_stream_buffer(scoped, ResourceKey { source, key })
+            .unwrap();
+        let start = Instant::now();
+        while engine.streaming_stats().unwrap().ready_buffers == 0 {
+            engine.service_streaming(8, 16);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::park_timeout(Duration::from_millis(5));
+        }
+        let device = engine.device().clone();
+        let target = engine.headless.as_ref().unwrap().frame_target();
+        let (commands, _) = engine
+            .renderer
+            .encode_commands(
+                &device,
+                &mut engine.scene,
+                &target,
+                engine.hooks.as_mut(),
+                &mut engine.uploads,
+            )
+            .unwrap();
+
+        // No poll yet: wgpu will reject submit because destroy stopped admission,
+        // but there is not yet a Destroyed callback proving teardown.
+        device.destroy();
+        assert!(Engine::submit_encoded_frame(
+            &engine.context,
+            &mut engine.renderer,
+            &engine.scene,
+            &mut engine.uploads,
+            commands,
+            None,
+            engine.stream_host.as_deref_mut(),
+        )
+        .is_err());
+        let quarantined = engine.streaming_stats().unwrap();
+        assert_eq!(quarantined.resident_buffers, 0);
+        assert_eq!(quarantined.quarantined_frames, 1);
+        assert_eq!(quarantined.device.gpu, 16);
+        assert_eq!(quarantined.device.staging, 32);
+        assert_eq!(engine.submissions(), 0);
+
+        // Keep the queue live separately from Engine, so Drop cannot drive wgpu's callbacks early.
+        let queue = engine.queue().clone();
+        drop(engine);
+        assert_eq!(device_budget.used().gpu, 16);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert_eq!(device_budget.used(), Cost::default());
+        drop(queue);
     }
 }

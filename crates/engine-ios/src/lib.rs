@@ -208,6 +208,8 @@ mod queue;
 #[cfg(target_vendor = "apple")]
 mod scene_painter;
 #[cfg(target_vendor = "apple")]
+mod streaming;
+#[cfg(target_vendor = "apple")]
 mod sys;
 
 pub use acquire::{Acquired, NoDrawable, NoDrawablePolicy, SurfaceState};
@@ -224,6 +226,7 @@ pub use ledger::{
 };
 pub use painter::{PaintError, PainterId, RenderMode};
 pub use records::{Buffer, Counters, Outcome, Records};
+pub use scene_client::SceneQueuePressure;
 pub use scene_client::{
     scene_channel, BufferId, ClientError, LightId, LodLevelSpec, LodSpec, MaterialId, MaterialSpec,
     MeshId, NodeId, SceneClient, SceneCommand, SceneHooks, SceneInbox, ScenePainterConfig,
@@ -234,9 +237,9 @@ pub use time::{AtomicNanos, Clock, ManualClock, MonotonicClock, Nanos};
 
 #[cfg(target_vendor = "apple")]
 pub use api::{
-    app_phase, close, configure, contained, destroy, detach, diagnostics, is_ui_thread,
-    memory_warning, now, register_painter, request_frame, set_render_mode, simulate_device_loss,
-    status, tick, unregister_painter, wake,
+    app_phase, close, configure, configure_with_textures, contained, current_surface, destroy,
+    detach, diagnostics, is_ui_thread, memory_warning, now, register_painter, request_frame,
+    set_render_mode, simulate_device_loss, status, tick, unregister_painter, wake,
 };
 #[cfg(all(target_vendor = "apple", feature = "experimental-metal"))]
 pub use native::{

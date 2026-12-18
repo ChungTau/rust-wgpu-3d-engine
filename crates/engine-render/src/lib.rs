@@ -89,6 +89,7 @@ mod scene;
 mod scope;
 pub mod shader;
 mod source_fingerprint;
+pub mod streaming;
 mod surface;
 mod target;
 mod texture;
@@ -118,8 +119,8 @@ pub use postfx::restricted::{ComputeTask, FullscreenPass, FullscreenPassDesc};
 pub use postfx::{FULLSCREEN_OUTPUT_WGSL, FULLSCREEN_VERTEX_WGSL};
 pub use renderer::{
     needs_manual_srgb, EffectiveFeatures, EncodedFrame, EncodedFrames, FeatureStatus,
-    RenderFeatures, RenderSettings, RenderStats, Renderer, ResourceCounts, ToneMapping, HDR_FORMAT,
-    MAX_BLOOM_LEVELS, TONE_MAPPING_WGSL,
+    RenderFeatures, RenderSettings, RenderStats, Renderer, ResourceCounts, StreamFrameReceipt,
+    ToneMapping, HDR_FORMAT, MAX_BLOOM_LEVELS, TONE_MAPPING_WGSL,
 };
 pub use scene::{
     AmbientOcclusion, Bloom, Environment, EnvironmentSource, ImmediateData, InstanceTransform, Lod,
@@ -158,7 +159,11 @@ pub mod prelude {
 mod source_rules {
     //! Repository rules checked against the source text.
 
+    mod scan;
+
     use std::path::Path;
+
+    use scan::library_code;
 
     /// Calls that touch the queue or block on the GPU.
     const QUEUE_CALLS: &[&str] = &[
@@ -211,24 +216,33 @@ mod source_rules {
         out
     }
 
-    /// The top-level module file a source belongs to: `renderer/mod.rs`
-    /// and `renderer/sync.rs` both belong to `renderer.rs`.
-    fn module_file(name: &str) -> String {
+    /// The top-level module a path belongs to, by file or directory name.
+    fn top_level_module(name: &str) -> &str {
         match name.split_once('/') {
-            Some((module, _)) => format!("{module}.rs"),
-            None => name.to_owned(),
+            Some((module, _)) => module,
+            None => name.trim_end_matches(".rs"),
         }
     }
 
-    /// Strips `#[cfg(test)]` modules (everything from the first
-    /// `#[cfg(test)]` on; test modules sit at the end of each file) and
-    /// line comments.
-    fn library_code(text: &str) -> String {
-        let code = text.split("#[cfg(test)]").next().unwrap_or("");
+    const PANICKING_CALLS: &[&str] = &[
+        ".unwrap()",
+        ".expect(",
+        "panic!(",
+        "unreachable!(",
+        "todo!(",
+    ];
+
+    fn forbidden_calls<'a>(code: &str, patterns: &'a [&str]) -> Vec<(usize, &'a str)> {
         code.lines()
-            .map(|l| l.split("//").next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n")
+            .enumerate()
+            .flat_map(|(index, line)| {
+                patterns
+                    .iter()
+                    .copied()
+                    .filter(move |pattern| line.contains(pattern))
+                    .map(move |pattern| (index + 1, pattern))
+            })
+            .collect()
     }
 
     #[test]
@@ -237,31 +251,23 @@ mod source_rules {
             if ALLOWED.contains(&name.as_str()) {
                 continue;
             }
-            let code = library_code(&text);
-            for call in QUEUE_CALLS {
-                assert!(
-                    !code.contains(call),
-                    "{name} contains `{call}`; queue access belongs in {ALLOWED:?}"
-                );
-            }
+            let code = library_code(&text, false);
+            let calls = forbidden_calls(&code, QUEUE_CALLS);
+            assert!(
+                calls.is_empty(),
+                "{name} contains {calls:?}; queue access belongs in {ALLOWED:?}"
+            );
         }
     }
 
     #[test]
     fn renderer_never_names_the_queue() {
         for (name, text) in sources() {
-            if [
-                "renderer.rs",
-                "hooks.rs",
-                "ext.rs",
-                "pipeline.rs",
-                "target.rs",
-                "postfx.rs",
-            ]
-            .contains(&module_file(&name).as_str())
+            if ["renderer", "hooks", "ext", "pipeline", "target", "postfx"]
+                .contains(&top_level_module(&name))
             {
                 assert!(
-                    !library_code(&text).contains("wgpu::Queue"),
+                    !library_code(&text, false).contains("wgpu::Queue"),
                     "{name} names a queue type"
                 );
             }
@@ -271,21 +277,122 @@ mod source_rules {
     #[test]
     fn no_panicking_shortcuts_in_library_code() {
         for (name, text) in sources() {
-            let code = library_code(&text);
-            for pattern in [
-                ".unwrap()",
-                ".expect(",
-                "panic!(",
-                "unreachable!(",
-                "todo!(",
-            ] {
-                assert!(!code.contains(pattern), "{name} contains `{pattern}`");
-            }
+            let code = library_code(&text, false);
+            let calls = forbidden_calls(&code, PANICKING_CALLS);
+            assert!(calls.is_empty(), "{name} contains {calls:?}");
         }
     }
 
-    /// The files of the restricted extension surface.
-    const RESTRICTED_SURFACE: &[&str] = &["ext.rs", "hooks.rs", "postfx.rs", "material.rs"];
+    #[test]
+    fn production_after_gated_import_field_helper_and_module_is_scanned() {
+        let text = r##"
+#[cfg(test)]
+use test_support::{test_only, staging::StagingBelt};
+pub struct Example {
+    #[cfg(test)]
+    pub test_handle: wgpu::Buffer,
+    pub live_handle: wgpu::TextureView,
+}
+impl Example {
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn test_helper(&self) {
+        let quoted = r#" } "#;
+        let character = '}';
+        /*} /* nested */ } */
+        Some(quoted).unwrap();
+    }
+    pub fn queue(&self) -> &wgpu::Queue {
+        self.handle.expect("production queue")
+    }
+}
+#[cfg(test)]
+mod tests {
+    pub fn test_device() -> wgpu::Device { panic!("test-only device") }
+}
+pub fn after_module() { queue.submit([]); }
+"##;
+        let code = library_code(text, false);
+        assert_eq!(forbidden_calls(&code, QUEUE_CALLS), [(26, ".submit(")]);
+        assert_eq!(forbidden_calls(&code, PANICKING_CALLS), [(19, ".expect(")]);
+        assert!(code.contains("wgpu::Queue"));
+        let violations = surface_violations("ext/nested/example.rs", text);
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert!(violations.iter().any(|item| item.contains("live_handle")));
+        assert!(violations.iter().any(|item| item.contains("fn queue")));
+        assert!(code.contains("fn after_module"));
+    }
+
+    #[test]
+    fn cfg_and_trusted_markers_in_literals_do_not_hide_production() {
+        let text = r##"
+const TEST_LOOKALIKE: &str = r#"
+#[cfg(test)]
+// trusted: begin
+"#;
+#[cfg(any(test, feature = "experimental-metal"))]
+pub fn available() -> wgpu::Buffer { panic!("production") }
+// trusted: end
+#[cfg(all(test, feature = "experimental-metal"))]
+pub fn experimental_test() -> wgpu::Device { panic!("test") }
+/* #[cfg(test)] */
+pub fn still_available() -> wgpu::Texture { todo!() }
+"##;
+        let code = library_code(text, false);
+        assert_eq!(
+            forbidden_calls(&code, PANICKING_CALLS),
+            [(7, "panic!("), (12, "todo!(")]
+        );
+        let violations = surface_violations("ext/nested/example.rs", text);
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert!(violations.iter().any(|item| item.contains("fn available")));
+        assert!(violations
+            .iter()
+            .any(|item| item.contains("fn still_available")));
+    }
+
+    #[test]
+    fn streaming_production_and_separate_test_files_are_identified() {
+        let files = sources();
+        let source =
+            |path: &str| -> &str { &files.iter().find(|(name, _)| name == path).expect(path).1 };
+        for (path, production) in [
+            ("streaming/texture.rs", "pub use stats::"),
+            ("streaming/texture/load.rs", "fn touch_view"),
+            ("streaming/texture/selection.rs", "fn select"),
+            ("streaming/session/pages.rs", "fn notify_service"),
+            ("renderer/mod.rs", "fn create_feature_passes"),
+            ("renderer/workers.rs", "fn run_jobs"),
+        ] {
+            assert!(
+                library_code(source(path), false).contains(production),
+                "{path}: {production}"
+            );
+        }
+        for path in [
+            "renderer/ibl/cooked/tests.rs",
+            "renderer/materials/tests.rs",
+            "renderer/scratch_tests.rs",
+            "streaming/scheduler/tests.rs",
+            "streaming/session/textures/tests.rs",
+            "streaming/texture/load/playback_tests.rs",
+            "streaming/texture/load/playback_tests/keep_tail_tests.rs",
+            "streaming/texture/load/playback_tests/recovery.rs",
+            "streaming/texture/load/tests.rs",
+        ] {
+            assert!(
+                library_code(source(path), false).trim().is_empty(),
+                "{path}"
+            );
+        }
+    }
+
+    /// The single-file modules of the restricted surface. All of `ext/` is scanned too.
+    const RESTRICTED_FILES: &[&str] = &["hooks.rs", "postfx.rs", "material.rs"];
+
+    fn is_restricted_source(name: &str) -> bool {
+        name.starts_with("ext/") || RESTRICTED_FILES.contains(&name)
+    }
 
     /// wgpu types that are objects: each leads to its device and queue (or
     /// is one), so the restricted surface must not hand one out.
@@ -322,11 +429,8 @@ mod source_rules {
     /// Functions whose *parameters* may name wgpu objects: wrapping a raw
     /// object is safe (only its holder can), unwrapping is not.
     const WRAPPING: &[(&str, &str)] = &[
-        ("ext.rs", "new"),
-        ("ext.rs", "adopt_buffer"),
-        ("ext.rs", "adopt_texture_view"),
-        ("ext.rs", "adopt_bind_group"),
-        ("ext.rs", "adopt_bind_group_layout"),
+        ("ext/recorder/mod.rs", "new"),
+        ("ext/resource.rs", "new"),
         ("material.rs", "new"),
     ];
 
@@ -347,19 +451,7 @@ mod source_rules {
     /// public fields of `text`'s library code, outside `// trusted: begin`
     /// … `// trusted: end`.
     fn public_surface(text: &str) -> (Vec<(String, String)>, Vec<String>) {
-        let mut code = String::new();
-        let mut trusted = false;
-        for line in text.split("#[cfg(test)]").next().unwrap_or("").lines() {
-            match line.trim() {
-                "// trusted: begin" => trusted = true,
-                "// trusted: end" => trusted = false,
-                _ if trusted => {}
-                _ => {
-                    code.push_str(line.split("//").next().unwrap_or(""));
-                    code.push('\n');
-                }
-            }
-        }
+        let code = library_code(text, true);
         let mut functions = Vec::new();
         for (at, _) in code
             .match_indices("pub fn ")
@@ -424,18 +516,20 @@ mod source_rules {
     fn the_surface_rule_sees_what_it_must() {
         let bad = "pub fn f(device: &wgpu::Device) {}\npub struct S {\n    pub view: &'a wgpu::TextureView,\n}\n\
                    pub fn g(&self) -> Option<&wgpu::Buffer>;\npub fn new(x: wgpu::Sampler) -> wgpu::BindGroup {}";
-        assert_eq!(surface_violations("ext.rs", bad).len(), 4, "{bad}");
+        assert_eq!(surface_violations("ext/resource.rs", bad).len(), 4, "{bad}");
         let good = "pub fn f(format: wgpu::TextureFormat, d: &wgpu::BufferDescriptor<'_>) {}\n\
                     pub(crate) fn g(device: &wgpu::Device) {}\npub(crate) raw: wgpu::Buffer,\n\
                     pub fn new(device: &'a wgpu::Device) -> Self {}\n\
                     // trusted: begin\npub unsafe fn raw(&self) -> &wgpu::Buffer {}\n// trusted: end\n\
                     /// pub fn doc(d: &wgpu::Device)\n";
-        assert_eq!(surface_violations("ext.rs", good), Vec::<String>::new());
-        // The allowance is per file.
-        assert_eq!(
-            surface_violations("hooks.rs", "pub fn new(device: &wgpu::Device) -> Self {}").len(),
-            1
-        );
+        for &(file, _) in WRAPPING {
+            assert!(surface_violations(file, good).is_empty(), "{file}");
+            assert_eq!(surface_violations(file, bad).len(), 4, "{file}: {bad}");
+        }
+        // The allowance is per exact path.
+        for file in ["hooks.rs", "ext/recorder/pass.rs", "ext/nested/resource.rs"] {
+            assert_eq!(surface_violations(file, good).len(), 1, "{file}");
+        }
     }
 
     /// The restricted extension surface (`ext`, frame hooks, the postfx
@@ -447,17 +541,49 @@ mod source_rules {
     fn restricted_surface_names_no_wgpu_object() {
         let sources = sources();
         let mut seen = 0;
-        for file in RESTRICTED_SURFACE {
-            let (_, text) = sources
-                .iter()
-                .find(|(name, _)| name == file)
-                .expect("a restricted surface file");
+        for file in RESTRICTED_FILES {
+            assert!(sources.iter().any(|(name, _)| name == file), "{file}");
+        }
+        for (file, text) in sources
+            .iter()
+            .filter(|(name, _)| is_restricted_source(name))
+        {
             let (functions, fields) = public_surface(text);
             seen += functions.len() + fields.len();
             let violations = surface_violations(file, text);
             assert!(violations.is_empty(), "{violations:#?}");
         }
         assert!(seen > 80, "the scan saw the surface ({seen} items)");
+    }
+
+    #[test]
+    fn the_surface_rule_scans_every_extension_source() {
+        let sources = sources();
+        let extensions: Vec<_> = sources
+            .iter()
+            .filter(|(name, _)| is_restricted_source(name) && top_level_module(name) == "ext")
+            .collect();
+        for file in [
+            "ext/descriptors.rs",
+            "ext/handles.rs",
+            "ext/mod.rs",
+            "ext/recorder/mod.rs",
+            "ext/recorder/pass.rs",
+            "ext/resource.rs",
+            "ext/staging.rs",
+            "ext/validation.rs",
+        ] {
+            assert!(extensions.iter().any(|(name, _)| name == file), "{file}");
+        }
+        for (file, text) in extensions {
+            let fixture = format!(
+                "{text}\n#[cfg(test)]\nmod test_only {{}}\n\
+                                  pub fn leak() -> wgpu::Device {{}}"
+            );
+            let violations = surface_violations(file, &fixture);
+            assert_eq!(violations.len(), 1, "{file}: {violations:?}");
+            assert!(violations[0].starts_with(file), "{violations:?}");
+        }
     }
 
     /// The versions of package `name` in the workspace lockfile (`None`

@@ -12,6 +12,8 @@ struct LaunchOptions {
     var bench: Bool
     /// The one benchmark phase to run (`--bench-phase NAME`); implies `--bench`.
     var benchPhase: String?
+    /// Run a separate steady-state timing benchmark with the demo's fixed pose.
+    var fixedScene = false
     /// `--release-cpu-copies`: the engine drops its CPU copies once uploaded.
     var releaseCPUCopies = false
     /// `--stress-textures N`: N large textures at launch (see ``StressUploads``).
@@ -38,6 +40,7 @@ struct LaunchOptions {
                                     selfTest: arguments.contains("--self-test"),
                                     bench: arguments.contains("--bench") || phase != nil,
                                     benchPhase: phase)
+        options.fixedScene = arguments.contains("--fixed-scene")
         options.releaseCPUCopies = arguments.contains("--release-cpu-copies")
         options.stressReupload = arguments.contains("--stress-reupload")
         options.stressMipmaps = !arguments.contains("--stress-no-mipmaps")
@@ -53,11 +56,25 @@ struct LaunchOptions {
 
 @main
 struct DemoApp: App {
-    @StateObject private var model = DemoModel(options: .current)
+    private let options = LaunchOptions.current
 
     var body: some Scene {
         WindowGroup {
-            ContentView(model: model)
+            if options.fixedScene && !options.selfTest {
+                FixedSceneView()
+            } else {
+                InteractiveDemoView(options: options)
+            }
         }
     }
+}
+
+private struct InteractiveDemoView: View {
+    @StateObject private var model: DemoModel
+
+    init(options: LaunchOptions) {
+        _model = StateObject(wrappedValue: DemoModel(options: options))
+    }
+
+    var body: some View { ContentView(model: model) }
 }

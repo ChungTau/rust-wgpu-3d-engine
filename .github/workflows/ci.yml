@@ -21,6 +21,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check the shared WGSL interface
+        run: |
+          python3 tools/build/sync-shaders.py --check
+          python3 tools/build/tests/test_sync_shaders.py
+      - name: Test offline benchmark tooling
+        run: |
+          python3 tools/perf/test_pair.py
+          python3 tools/ci/ios-fixed-scene-test.py
+          python3 -m unittest discover -s benchmarks/unity-ios/tests -p test_energy.py
+          python3 -m unittest discover -s benchmarks/unity-ios/tests -p test_deploy_commands.py
       - name: Install the toolchain from rust-toolchain.toml
         run: |
           rustup show active-toolchain || rustup toolchain install
@@ -104,6 +114,8 @@ jobs:
       # Selecting only engine-render keeps engine-ffi's default features out of this run.
       - name: Test engine-render with default features
         run: cargo test -p engine-render --locked
+      - name: Test engine-render with experimental-metal only
+        run: cargo test -p engine-render --no-default-features --features experimental-metal --locked
       # The experimental Metal functions compiled out: the end-to-end test
       # must pass against the stubs too.
       - run: cargo test -p engine-ffi --no-default-features --locked --test metal_e2e
@@ -202,6 +214,7 @@ jobs:
       # releases that build on 1.87.
       - run: cargo +1.87.0 check --workspace --all-targets --locked
       - run: cargo +1.87.0 check -p engine-examples --all-targets --features gltf --locked
+      - run: cargo +1.87.0 test -p engine-core --no-default-features --features gltf --locked
 
   docs:
     name: Rustdoc (warnings are errors)

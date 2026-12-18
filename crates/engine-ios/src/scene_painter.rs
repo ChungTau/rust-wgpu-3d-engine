@@ -1,6 +1,11 @@
 //! The standard painter: an `engine-render` scene, drawn through the host.
+mod cooked;
+mod streaming;
+
 use std::sync::atomic::Ordering;
 
+use engine_render::streaming::session::{SessionError, SessionLimits, SessionStats};
+use engine_render::streaming::{Budget, Cost, ResourceKey, StreamHub};
 use engine_render::{
     FrameHooks, FrameTarget, NoHooks, RenderError, RenderSettings, Renderer, ResourceRetention,
     UploadQueue,
@@ -9,7 +14,10 @@ use engine_render::{
 use crate::painter::{PaintError, PaintFrame, Painter, TrustedPaint};
 use crate::scene_client::{scene_channel, SceneClient, SceneHooks, SceneInbox, ScenePainterConfig};
 use crate::time::Nanos;
+use crate::BufferId;
 use crate::UploadSink;
+use cooked::COOKED_BYTES;
+use streaming::{ServiceBudget, Streaming};
 
 /// Run first on every thread the renderer spawns to compile pipelines: gives it the render
 /// thread's QoS (user-interactive, `sys::raise_qos`). Threads do not inherit QoS from the
@@ -116,6 +124,10 @@ pub struct ScenePainter {
     /// An upload freed the allowance while commands still waited. Tell the host once on the
     /// next service pass, including when continuous mode is waiting for a tick.
     resume_after_upload: bool,
+    device_ready: bool,
+    streaming: Option<Streaming>,
+    cooked_rebuild_budget: Option<Cost>,
+    cooked_physical_device: Option<u64>,
 }
 
 impl ScenePainter {
@@ -140,6 +152,10 @@ impl ScenePainter {
             upload_budget: None,
             applied_since_upload: 0,
             resume_after_upload: false,
+            device_ready: false,
+            streaming: None,
+            cooked_rebuild_budget: None,
+            cooked_physical_device: None,
         };
         (painter, client)
     }
@@ -164,6 +180,98 @@ impl ScenePainter {
     /// command carrying payload per frame. Deferred writes reduce the allowance.
     pub fn set_upload_budget(&mut self, bytes: Option<u64>) {
         self.upload_budget = bytes.map(|bytes| bytes.max(1));
+    }
+
+    /// Enables opt-in storage-buffer streaming with a separate budget for the current device.
+    ///
+    /// Attach before opening a source to receive its notifications. Keep the hub alive while
+    /// using its sources. The host registers its own render-thread wake when it services this
+    /// painter. This API requires a scene that keeps CPU copies for fallback and recovery.
+    pub fn attach_streaming(
+        &mut self,
+        hub: &StreamHub,
+        device_budget: Budget,
+        limits: SessionLimits,
+    ) -> Result<(), SessionError> {
+        if self.streaming.is_some() {
+            return Err(SessionError::HostAlreadyAttached);
+        }
+        if self.inbox.scene().retention() != ResourceRetention::KeepCpuCopies {
+            return Err(SessionError::InvalidResource);
+        }
+        let mut streaming = Streaming::new(hub, device_budget, limits)?;
+        if self.device_ready {
+            if let Some(renderer) = &mut self.renderer {
+                streaming.attach(renderer, &mut self.inbox, self.upload_budget)?;
+            }
+        }
+        self.streaming = Some(streaming);
+        Ok(())
+    }
+
+    /// Binds a client's storage buffer to a whole-buffer streamed Bytes page.
+    ///
+    /// Applies the next permitted command prefix and resolves the buffer in the inbox. Before
+    /// the first encode, the exact applied buffer revision is kept until the device is ready.
+    /// An unapplied or removed ID is stale. Later CPU writes invalidate the stream binding.
+    /// A buffer that exceeds the configured per-frame upload target cannot be bound.
+    pub fn bind_stream_buffer(
+        &mut self,
+        id: BufferId,
+        key: ResourceKey,
+    ) -> Result<(), SessionError> {
+        self.apply();
+        self.streaming
+            .as_mut()
+            .ok_or(SessionError::HostNotAttached)?
+            .bind(
+                &self.inbox,
+                self.renderer.as_mut(),
+                id,
+                key,
+                self.upload_budget,
+            )
+    }
+
+    /// Current stream budgets and residency. Available after enabling streaming.
+    pub fn streaming_stats(&self) -> Option<SessionStats> {
+        self.streaming.as_ref()?.stats(self.renderer.as_ref())
+    }
+
+    /// Evicts streamed GPU residency toward `target_bytes` and requests the fallback frame.
+    ///
+    /// Returns the logical bytes evicted. Submitted frames keep their charges until the host's
+    /// Metal ledger observes completion. Rebind to request an evicted page again.
+    pub fn trim_streaming(&mut self, target_bytes: u64) -> u64 {
+        let removed = self
+            .renderer
+            .as_mut()
+            .map_or(0, |renderer| renderer.trim_streaming(target_bytes));
+        self.redraw |= removed != 0;
+        if removed != 0 {
+            crate::streaming::note_change();
+        }
+        removed
+    }
+
+    /// Enables streaming on the replacement device with that device's budget.
+    ///
+    /// After device loss the painter draws from CPU copies. Once the host supplies the new
+    /// device, select its separate ledger and explicitly bind the buffers to stream again.
+    /// Outstanding work on the old device keeps its original accounting.
+    pub fn replace_streaming_device(&mut self, budget: Budget) -> Result<(), SessionError> {
+        let streaming = self
+            .streaming
+            .as_mut()
+            .ok_or(SessionError::HostNotAttached)?;
+        if !self.device_ready {
+            return Err(SessionError::WrongDevice);
+        }
+        let renderer = self.renderer.as_mut().ok_or(SessionError::WrongDevice)?;
+        renderer.replace_streaming_device(budget.clone())?;
+        streaming.budget = budget;
+        streaming.active = true;
+        Ok(())
     }
 
     /// Writes kept from dropped frames, waiting for the next admitted one.
@@ -268,6 +376,45 @@ impl ScenePainter {
         })
     }
 
+    fn service_streaming(&mut self) -> bool {
+        let budget = ServiceBudget {
+            ceiling: self.upload_budget,
+            applied: &mut self.applied_since_upload,
+            deferred: self.deferred.pending_bytes(),
+        };
+        self.streaming.as_mut().is_some_and(|streaming| {
+            streaming.service(self.renderer.as_mut(), &mut self.inbox, budget)
+        })
+    }
+
+    fn reset_discarded_uploads(&mut self) {
+        self.uploads.discard();
+        self.deferred.discard();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.invalidate_device();
+            if let Some(streaming) = &mut self.streaming {
+                if streaming.active {
+                    // A dropped batch exceeded the cap. The renderer is rebuilt on the same
+                    // physical device, so its new logical generation shares the existing ledger.
+                    if let Err(error) = renderer.replace_streaming_device(streaming.budget.clone())
+                    {
+                        streaming.invalidate(&self.inbox);
+                        self.inbox
+                            .report(format!("resetting streamed storage buffers: {error}"));
+                    }
+                }
+                streaming.changed = false;
+                if let Some(cooked) = &mut streaming.cooked {
+                    cooked.invalidate(&self.inbox);
+                }
+            }
+        }
+        self.inbox.shared().publish_features(None);
+        self.publish_deferred();
+        self.encoded = None;
+        self.redraw = true;
+    }
+
     fn publish_deferred(&self) {
         let bytes = self.deferred.pending_bytes();
         let shared = self.inbox.shared();
@@ -318,6 +465,9 @@ impl ScenePainter {
             self.satisfied = covered;
             self.drawn = revision;
             self.redraw = false;
+            if let Some(streaming) = &mut self.streaming {
+                streaming.changed = false;
+            }
             self.inbox
                 .shared()
                 .satisfied
@@ -351,10 +501,15 @@ impl Painter for ScenePainter {
     fn device_ready(&mut self, _: engine_render::ext::Gpu<'_>, _: wgpu::TextureFormat) {
         // The renderer is made, or re-made after a loss, by the next encode, with the device
         // that encode is given.
+        self.device_ready = true;
         self.redraw = true;
     }
 
     fn device_lost(&mut self) {
+        self.device_ready = false;
+        if let Some(streaming) = &mut self.streaming {
+            streaming.invalidate(&self.inbox);
+        }
         if let Some(renderer) = &mut self.renderer {
             renderer.invalidate_device();
         }
@@ -373,7 +528,21 @@ impl Painter for ScenePainter {
 
     fn wants_frame(&mut self) -> bool {
         self.apply();
-        if self.redraw || (self.upload_budget.is_some() && !self.deferred.is_empty()) {
+        self.service_streaming();
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| !renderer.cooked_frame_available())
+        {
+            return false;
+        }
+        if self.redraw
+            || self
+                .streaming
+                .as_ref()
+                .is_some_and(|streaming| streaming.changed)
+            || (self.upload_budget.is_some() && !self.deferred.is_empty())
+        {
             return true;
         }
         let shared = self.inbox.shared();
@@ -403,13 +572,22 @@ impl Painter for ScenePainter {
         shared.satisfied.store(received, Ordering::Release);
         // No writes are owed for this prefix, so the next change has a fresh allowance.
         self.applied_since_upload = 0;
-        false
+        self.service_streaming();
+        self.streaming
+            .as_ref()
+            .is_some_and(|streaming| streaming.changed)
     }
 
     fn encode(&mut self, frame: &mut PaintFrame<'_>) -> Result<(), PaintError> {
         let target = frame.target;
+        let physical_generation = frame.gpu.generation();
+        let caps = self
+            .streaming
+            .as_ref()
+            .and_then(|streaming| streaming.cooked.as_ref())
+            .and_then(|_| frame.texture_capabilities().cloned());
         // SAFETY: the standard painter is host code of the trusted tier: it needs the device for
-        // `Renderer::encode_frame`. It keeps the contract of `PaintFrame::trusted`: the renderer
+        // `Renderer::encode_commands`. It keeps the contract of `PaintFrame::trusted`: the renderer
         // only creates and drops resources and records command buffers, which are pushed to the
         // frame's list here; every write is staged in `self.uploads` and performed by `upload`
         // through the section's sink; nothing here submits, presents, writes the queue, polls,
@@ -432,6 +610,51 @@ impl Painter for ScenePainter {
             renderer.set_compile_thread_setup(Some(compile_thread_setup));
             renderer
         });
+        if let Some(streaming) = &mut self.streaming {
+            if let Err(error) = streaming.attach(renderer, &mut self.inbox, self.upload_budget) {
+                self.inbox
+                    .report(format!("enabling streamed storage buffers: {error}"));
+            }
+        }
+        if let Some(streaming) = &mut self.streaming {
+            if let Some(cooked) = &mut streaming.cooked {
+                if !streaming.active
+                    && self
+                        .cooked_physical_device
+                        .is_some_and(|old| old != physical_generation)
+                {
+                    if let Some(cap) = self.cooked_rebuild_budget {
+                        self.cooked_physical_device = Some(physical_generation);
+                        let budget = Budget::new(cap);
+                        match renderer.replace_streaming_device(budget.clone()) {
+                            Ok(()) => {
+                                streaming.budget = budget;
+                                streaming.active = true;
+                            }
+                            Err(error) => self
+                                .inbox
+                                .report(format!("rebuilding the cooked stream ledger: {error}")),
+                        }
+                    }
+                }
+                if streaming.active {
+                    cooked.activate(
+                        renderer,
+                        &mut self.inbox,
+                        device,
+                        physical_generation,
+                        caps,
+                        self.upload_budget.unwrap_or(COOKED_BYTES),
+                    );
+                    self.cooked_physical_device = Some(physical_generation);
+                }
+            }
+        }
+        self.service_streaming();
+        let renderer = self.renderer.as_mut().expect("renderer initialized above");
+        if !renderer.cooked_frame_available() {
+            return Ok(());
+        }
         renderer.set_time(target.time.since(start) as f64 / 1e9);
         let frame = FrameTarget {
             color_view: view,
@@ -443,7 +666,7 @@ impl Painter for ScenePainter {
             Some(SceneHooks(hooks)) => hooks.as_mut(),
             None => &mut NoHooks,
         };
-        let encoded = renderer.encode_frame(
+        let encoded = renderer.encode_commands(
             device,
             self.inbox.scene_mut(),
             &frame,
@@ -458,11 +681,11 @@ impl Painter for ScenePainter {
             .fetch_add(1, Ordering::Relaxed);
         self.report_renderer_errors();
         match encoded {
-            Ok(frame) => {
-                self.publish(&frame.stats);
+            Ok((recorded, stats)) => {
+                self.publish(&stats);
                 self.encoded = Some(Covered { covered, revision });
                 self.encode_error = None;
-                commands.extend(frame.commands);
+                commands.extend(recorded);
                 Ok(())
             }
             Err(error) => {
@@ -483,6 +706,24 @@ impl Painter for ScenePainter {
     }
 
     fn upload(&mut self, sink: &UploadSink<'_>) {
+        if let (Some(streaming), Some(renderer)) = (&self.streaming, &mut self.renderer) {
+            let ready = streaming
+                .preflight(renderer, self.inbox.scene())
+                .map_err(|error| error.to_string())
+                .and_then(|stream| {
+                    stream.map_or(Ok(()), |stream| {
+                        sink.admit_stream(stream).map_err(|error| error.to_string())
+                    })
+                });
+            if let Err(error) = ready {
+                sink.refuse_frame();
+                self.reset_discarded_uploads();
+                self.applied_since_upload = 0;
+                self.report_encode_error(format!("admitting streamed frame: {error}"));
+                std::thread::current().unpark();
+                return;
+            }
+        }
         self.upload_with(|uploads| sink.flush(uploads));
     }
 
@@ -515,13 +756,8 @@ impl Painter for ScenePainter {
                 }
             }
             Deferred::Discard => {
-                self.deferred.discard();
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.invalidate_device();
-                }
-                // As for a device loss: the renderer starts over (and its hooks' device
-                // generation changes), so the last report describes none of what follows.
-                self.inbox.shared().publish_features(None);
+                // The renderer starts over and its hooks get a new generation.
+                self.reset_discarded_uploads();
                 self.inbox.report(format!(
                     "more than {limit} bytes of dropped frames: the scene is uploaded again"
                 ));
@@ -531,6 +767,7 @@ impl Painter for ScenePainter {
     }
 
     fn trim(&mut self) {
+        self.trim_streaming(0);
         if let Some(renderer) = &mut self.renderer {
             renderer.trim();
         }
@@ -544,7 +781,9 @@ impl Painter for ScenePainter {
 
     fn service(&mut self) -> bool {
         let applied = self.apply();
+        let stream_backlog = self.service_streaming();
         std::mem::take(&mut self.resume_after_upload)
+            || stream_backlog
             || (applied >= COMMANDS_PER_CALL && self.upload_allowance() != Some(0))
     }
 
@@ -606,6 +845,53 @@ mod tests {
             revision: painter.inbox.scene().revision(),
         });
         painter.admitted();
+    }
+
+    #[test]
+    fn streaming_bind_respects_the_fifo_prefix_and_the_frame_upload_ceiling() {
+        use engine_render::streaming::{Cost, Key, SourceId, StreamLimits};
+
+        let (mut painter, mut client) = painter();
+        let cap = Cost {
+            cpu: 32 << 20,
+            staging: 1024,
+            gpu: 1024,
+            slots: 128,
+        };
+        let hub = StreamHub::new(Budget::new(cap), StreamLimits::default()).unwrap();
+        painter
+            .attach_streaming(&hub, Budget::new(cap), SessionLimits::default())
+            .unwrap();
+        painter.set_upload_budget(Some(16));
+        let first = client.create_buffer(vec![0u8; 32]).unwrap();
+        let second = client.create_buffer(vec![1u8; 16]).unwrap();
+        let key = ResourceKey {
+            source: SourceId {
+                namespace: 19,
+                version: 2,
+            },
+            key: Key {
+                asset: 1,
+                revision: 1,
+                variant: 0,
+                kind: 1,
+                part: 0,
+            },
+        };
+        assert!(matches!(
+            painter.bind_stream_buffer(second, key),
+            Err(SessionError::StaleTarget)
+        ));
+        assert!(painter.inbox().buffer_handle(first).is_some());
+        assert!(painter.inbox().buffer_handle(second).is_none());
+        assert_eq!(client.stats().queued_commands, 1);
+        assert!(matches!(
+            painter.bind_stream_buffer(first, key),
+            Err(SessionError::TooLarge)
+        ));
+        painter.upload_with(|_| engine_render::UploadStats::default());
+        assert!(painter.bind_stream_buffer(second, key).is_ok());
+        assert_eq!(client.stats().queued_commands, 0);
     }
 
     #[test]
@@ -944,6 +1230,7 @@ mod tests {
                 &mut commands,
             );
             painter.encode(&mut target).unwrap();
+            assert_eq!(commands.len(), 1);
 
             let last = frame == 2;
             assert_eq!(painter.inbox().mesh_handle(mesh).is_some(), last);
@@ -1097,6 +1384,7 @@ mod tests {
                 .is_err_and(|e| e.0.contains("refused on purpose")),
             "{failed:?}"
         );
+        assert!(commands.is_empty(), "a failed stage leaves no commands");
         assert!(painter.hooks.is_none(), "dropped");
         assert_eq!(client.effective_features(), None);
     }

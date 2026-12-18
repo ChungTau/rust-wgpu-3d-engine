@@ -8,6 +8,11 @@ use std::sync::Arc;
 use engine_core::glam::Mat4;
 use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, LocalLight, MeshData};
 use engine_render::shader::{ValidatedShader, MATERIAL_BUFFER_SLOTS, MAX_IMMEDIATE_SIZE};
+use engine_render::streaming::{
+    manifest::AssetKey,
+    texture::{ResidentInfo, TextureStats},
+    SourceId,
+};
 use engine_render::{
     AmbientOcclusion, EffectiveFeatures, FrameHooks, ImmediateData, InstanceTransform, Material,
     MeshUsage, RenderSettings, ResourceRetention, Scene, SceneError, ShaderHandle, TextureOptions,
@@ -19,8 +24,8 @@ use super::shared::{Queued, Shared};
 use super::validate::{argument, check_camera, check_light, data, finite_color, finite_matrix};
 use super::{
     BufferId, ClientError, LightId, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId,
-    SceneCommand, SceneHooks, SceneInbox, SceneStats, ShaderId, TextureId, DEFAULT_QUEUE_LIMIT,
-    MAX_BUFFER_SIZE, MAX_TEXTURE_SIZE,
+    SceneCommand, SceneHooks, SceneInbox, SceneQueuePressure, SceneStats, ShaderId, TextureId,
+    DEFAULT_QUEUE_LIMIT, MAX_BUFFER_SIZE, MAX_TEXTURE_SIZE,
 };
 
 /// What the client knows of a mesh.
@@ -905,6 +910,33 @@ impl SceneClient {
     /// The counters, as last published.
     pub fn stats(&self) -> SceneStats {
         self.shared.stats()
+    }
+
+    /// Looks up one logical cooked texture in the last coherent render-thread snapshot.
+    pub fn cooked_texture_info(
+        &self,
+        source: SourceId,
+        key: AssetKey,
+        index: u32,
+    ) -> Option<ResidentInfo> {
+        self.shared.cooked_texture_info(source, key, index)
+    }
+
+    /// Cooked feature, residency and accounting diagnostics last published by the painter.
+    pub fn texture_stats(&self) -> Option<TextureStats> {
+        self.shared.texture_stats()
+    }
+
+    /// Starts recording queued envelopes and retained bytes once the queue is empty.
+    /// Returns `false` if commands still wait, or `true` if tracking is already enabled.
+    /// Tracking lasts for this channel and does not affect admission or upload budgets.
+    pub fn enable_queue_pressure(&mut self) -> bool {
+        self.shared.enable_queue_pressure()
+    }
+
+    /// Queue pressure, if [`enable_queue_pressure`](Self::enable_queue_pressure) succeeded.
+    pub fn queue_pressure(&self) -> Option<SceneQueuePressure> {
+        self.shared.queue_pressure()
     }
 
     /// Takes the oldest error that the render thread queued, if any.

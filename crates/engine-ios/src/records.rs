@@ -800,6 +800,10 @@ impl<B: Buffer> Ledger for Records<B> {
         self.totals.frames_dropped += 1;
     }
 
+    fn drop_refused_frame(&mut self, frame: u64) {
+        self.drop_frame(frame);
+    }
+
     fn nearly_full(&self) -> bool {
         Records::nearly_full(self)
     }

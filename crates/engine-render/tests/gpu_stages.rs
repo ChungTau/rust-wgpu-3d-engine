@@ -26,6 +26,7 @@ fn clear_value(stage: FrameStage) -> (wgpu::Color, [u8; 3]) {
 #[derive(Default)]
 struct Clears {
     stages: FrameStages,
+    stage_queries: usize,
     fail: Option<FrameStage>,
     calls: Vec<FrameStage>,
     after_main_pass: u32,
@@ -33,6 +34,7 @@ struct Clears {
 
 impl FrameHooks for Clears {
     fn stages(&mut self) -> FrameStages {
+        self.stage_queries += 1;
         self.stages
     }
 
@@ -115,6 +117,7 @@ fn every_stage_runs_once_in_frame_order() {
     assert_px(&image, 3, 3, clear_value(FrameStage::AfterFrame).1, 1);
     let hooks = engine.hooks::<Clears>().unwrap();
     assert_eq!(hooks.calls, FrameStage::ALL);
+    assert_eq!(hooks.stage_queries, 1);
     assert_eq!(hooks.after_main_pass, 1);
 }
 
@@ -152,6 +155,7 @@ fn a_frame_is_one_buffer_plus_two_per_stage_and_encode_refuses_stages() {
         OffscreenTarget::new(device, SIZE, SIZE, wgpu::TextureFormat::Rgba8Unorm).expect("target");
     let mut renderer = Renderer::new(device, RenderSettings::default());
     let mut scene = Scene::new();
+    scene.set_clear_color(RED);
     let mut uploads = UploadQueue::new();
     let cases = [
         (FrameStages::NONE, 1),
@@ -191,5 +195,24 @@ fn a_frame_is_one_buffer_plus_two_per_stage_and_encode_refuses_stages() {
     );
     assert!(matches!(refused, Err(RenderError::Hook(_))), "{refused:?}");
     assert!(hooks.calls.is_empty(), "nothing ran");
+    assert_eq!(hooks.stage_queries, 1);
     uploads.discard();
+
+    hooks.stages = FrameStages::NONE;
+    let frame = renderer
+        .encode(
+            device,
+            &mut scene,
+            &target.frame_target(),
+            &mut hooks,
+            &mut uploads,
+        )
+        .expect("single command after discarded staged encode");
+    assert_eq!(hooks.stage_queries, 2);
+    uploads.flush(context.queue());
+    context.queue().submit([frame.commands]);
+    let image = target
+        .read_pixels(device, context.queue())
+        .expect("readback");
+    assert_px(&image, SIZE / 2, SIZE / 2, [255, 0, 0], 1);
 }

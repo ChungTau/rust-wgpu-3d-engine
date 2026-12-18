@@ -1,14 +1,59 @@
 # Performance
 
-This document lists the design decisions in the renderer that matter for performance, then the measurements taken so far. Numbers exist for one machine only (macOS, below). Nothing here is a comparison with another engine, and headless numbers say nothing about a phone.
+This document covers renderer design and measurements on macOS, the iOS simulator and iPhone. Each result applies to its stated revision, workload, hardware and method. Compare a change with a fresh control on the same machine.
+
+For battery comparisons, [import paired whole-device Power Profiler captures](energy.md). Report energy separately from submission counts and frame timing.
+
+## Fixed-scene comparisons
+
+Build [the offscreen benchmark](../crates/engine-render/examples/fixed_scene_bench/main.rs) once per revision in a separate Cargo target directory. Keep each executable and its source fingerprint. With `CARGO_TARGET_DIR` already set to a checkout-specific directory, run the following from the repository root.
+
+```sh
+export CARGO_NET_OFFLINE=true W3D_REQUIRE_GPU=1
+export W3D_SOURCE_FINGERPRINT="$(tools/build/source-fingerprint.sh)"
+cargo build --release --locked --offline -p engine-render --example fixed_scene_bench
+python3 -B tools/perf/pair.py --a "$CARGO_TARGET_DIR/release/examples/fixed_scene_bench" \
+    --out out/aa-materials --pairs 10 -- --scene materials --count 1000 --dirty 1
+```
+
+Create `out` first if needed. The [comparison tool](../tools/perf/pair.py) alternates the order of two fresh processes per pair. Omit `--b` to measure noise with the same executable. For A/B, pass `--b PATH` before the separator and use a new output directory. Keep the scene arguments and hardware fixed. Check image hashes, effective features, sample counts and the absolute paired differences alongside relative differences. The default workload warms up for 192 frames and records 128 frames.
+
+`setter_encode_ns` includes scene edits and encoding. `encode_ns` covers encoding alone. The blocking flush, submission and wait run separately. Use `--allocations` in a separate run to count Rust allocation requests on the encoding thread, including wgpu. `--gpu-timing` requests a timestamp pair for each main-pass span. The span can include depth and occlusion work. It excludes passes outside the timestamp boundaries. Missing queries give no hardware timing.
+
+For the Apple host, the iOS demo accepts `--fixed-scene` at a requested 60 Hz with the camera and animation fixed. Use [the simulator runner](../tools/ci/ios-fixed-scene.py) with a booted iOS simulator, the built simulator app and its XCFramework stamp. It checks the installed executable and engine fingerprints. It requires 192 warm-up presentations, at least 256 further presentations and a drain with no work in flight. CPU percentiles cover the final 128 presented frames. The public GPU values are provisional because the ABI exposes neither the accepted sample count nor the split between Metal timestamps and handler intervals. Use the simulator to check behaviour. Measure device power separately.
+
+Use `--scene materials --count 10000 --visible 24 --dirty 1` to draw 24 materials while keeping 10,000 resident. Compare 0%, 1%, 10% and 100% edits. Add `--churn drawn` or `--churn unused` to replace material slots in the selected group. The setter interval includes rebinding drawn nodes. `--scene nodes --count 10000 --visible 24` tests frustum culling. `--scene instances --count 10000` draws one instanced node. Compare a static view, `--moving-camera` and `--dirty 1` instance tint changes. Check both replay checksums for a changing view. Raw samples include staged and flushed bytes, buffer and texture write counts, and separate setter and encoder counters with `--allocations`.
+
+Use `--staggered` at 1% or 10% to vary which unused material slots are edited each frame. With `--reveal`, the last two warm-up frames change every material. The first subsequent frame adds the previously absent nodes and draws all materials. Its timings, upload counters and image checksum are recorded separately from the steady-state samples and the replay. Readback runs outside the timed intervals.
+
+Use `--scene occlusion --occlusion --count 10000 --occlusion-visibility heavily-hidden --occlusion-batches short` to measure many GPU-culled batches. Counts of 1,000, 10,000 and 100,000 all add one occluder. Compare `almost-all-visible` with `heavily-hidden` and `single` with `short`, which uses up to 32 instances per batch. Capture `--occlusion-counts` separately to read the GPU's tested, two depth-pass and main-pass visible counts from one extra frame. The capture verifies that the image matches the last measured frame.
+
+Use `--scene shadows --shadows --local-shadows --count 4 --shadow-receiver half --size 512x512` to measure shadowed Lambert shading and add `--pbr` for PBR. The `all-lit`, `half` and `back-facing` receiver layouts vary the normals with identical geometry and casters. `half` alternates normal directions in a checkerboard. Use either shadow flag on its own to isolate that shadow pass.
+
+### Occlusion and shadow filtering on Apple M5 Pro
+
+Each workload used ten alternating A/A pairs to measure variation and ten A/B pairs to compare release executables. Each run warmed up for 192 frames and timed the next 128. All 600 runs returned Metal timestamps, identical final image checksums within each workload and matching draw and upload counters. The two changes were measured separately.
+
+**Occlusion.** Across seven 192×192 scenes with 1,000 to 100,000 instances, the paired GPU p95 differences stayed within the A/A absolute difference p90. The timestamp span begins at the first depth prepass, after the first culling dispatch. In a separate allocator run with 10,000 instances and an occluder, reusing the culling bind group saved a median of 16 allocations, two reallocations and 2,532 requested bytes per encode on the calling thread, including wgpu. This held for both a mostly visible single batch and heavily occluded short batches. Explicit readback still reported 9,799 and 501 visible instances respectively out of 10,001 tested.
+
+**Shadows.** With a 512×512 receiver, one directional shadow map and four local lights, the change skips texture filtering for lights facing away from the shading normal. The table gives the medians of paired differences in main-pass GPU p95. Fully lit results stayed within A/A variation. Whole-frame latency and energy use need separate measurements.
+
+| Shader | Fully lit | Half facing away | All facing away |
+|---|---:|---:|---:|
+| Lambert | +0.6 µs (+0.3%) | −44.7 µs (−24.7%) | −125.6 µs (−69.4%) |
+| PBR | +1.9 µs (+0.9%) | −46.0 µs (−23.9%) | −123.0 µs (−65.5%) |
+
+A separate image comparison of 12 frames with directional and local shadows at 1× and 4× MSAA found identical values for all 294,912 RGBA channels.
 
 ## Design decisions
 
 **Transient MSAA and depth attachments.** The multisampled colour texture and the depth texture are created with `TRANSIENT_ATTACHMENT` usage and are never stored: the MSAA colour is resolved into the target and stored as `Discard`, and depth is cleared and discarded. On tile-based GPUs (Apple, mobile) such attachments can live in tile memory and cost no bandwidth. They are allocated once and reallocated only when the target size, formats or sample count change. The depth prepass and ambient occlusion are the exceptions: with either, depth is stored for the main pass (and, for ambient occlusion, sampled), so the depth texture is an ordinary one. If a device rejects a multisampled format, the sample count steps down (8, 4, 2, 1).
 
-**One instance buffer, written once per frame.** All instance records of the frame (a 4x4 matrix and a tint, in the order of the sorted draw list) are written into a single vertex buffer through the upload queue. The buffer grows geometrically (at least doubling) when a frame needs more and is otherwise reused.
+**One instance buffer.** The renderer writes matrices and tints in sorted draw order to one vertex buffer. The buffer grows geometrically when a frame needs more space. For one live node with one main-pass draw of at least 1,024 instances and no directional shadows, local shadows or occlusion culling, the renderer can reuse the records after a successful encode and a committed upload batch. Camera changes still update frame globals. Node edits, mutable access, a different allocation or unsettled deferred writes require a full write. Each renderer tracks its own copy.
 
-**Draw-list reuse and no per-frame allocation in the steady state.** The draw list, the upload arena and every other scratch vector keep their capacity across frames. Encoding an unchanged scene allocates nothing in this crate (wgpu itself allocates while recording commands). `Renderer::scratch_growth_events()` counts frames in which any scratch buffer had to grow, and tests assert it stays constant.
+**Warm-frame storage.** The draw list, batch list, light selection, local shadow data and upload arena keep their capacity across frames. The renderer uses fixed arrays for attachments. A frame without staged hooks can pass one command buffer directly to the engine or Apple host. The public multi-command API still returns an owned vector. `Renderer::scratch_growth_events()` counts growth in tracked buffers. Temporary allocations can occur without changing that counter. Use allocation tests for individual CPU stages and a separate measurement for the full encode path.
+
+**Material updates.** Each renderer tracks revisions by resource type. Editing parameters through a validated setter can skip unrelated tables. When the parameter length and binding dependencies still match, the renderer stages the new bytes into the existing uniform buffer, keeps its bind groups and pipelines, and checks depth-prepass eligibility again. Structural changes, raw bind groups and recovery take the full validation path.
 
 **Frustum culling.** Before a node becomes a draw item, its mesh's bounds, transformed by the node's transform, are tested against the six planes of the camera's view volume (`engine_core::Frustum`); a node entirely outside is skipped and counted in `RenderStats::nodes_culled`. The test is conservative (a box that only grazes the volume near an edge or corner is drawn), so culling never changes a pixel. It applies only where the bounds are known to be right: nodes drawn with a built-in shader, not instanced, whose mesh is `MeshUsage::Static`. Custom shaders can place vertices anywhere, instanced nodes would need the union of every instance, and dynamic meshes change vertices without updating their bounds, so those are always drawn. `RenderSettings::frustum_culling` (on by default) and `Node::cull` turn it off.
 
@@ -26,9 +71,11 @@ This document lists the design decisions in the renderer that matter for perform
 
 **New pipelines are compiled in parallel.** A frame that meets pipelines the cache lacks (in practice the first frame, and the first after new materials or passes) first walks the scene to collect their keys, then compiles them together on up to 4 threads (`min(available_parallelism, 4)`, the encoding thread included) before it walks the scene again to build the draws; built-in passes needed for the first time (tone mapping, bloom, ambient occlusion, occlusion culling) create their pipelines on threads of their own at the same time. Entries, statistics and errors (each reported once, in node order) are the same as compiling one by one. Metal compiles shaders in a separate service process, so these threads mostly wait for it; how far it scales depends on the machine (on an M5 Pro, about 2.7x for 4 shaders and 3.8x for 8). The two sets of threads do not share a cap (up to 7 threads on a frame that creates both), because a shared cap of 4 made the first frame with every pass about 15% slower on the M5 Pro. The helper threads are a small pool the renderer keeps (started on first need, reused, stopped with the renderer), because wgpu keeps error-scope state for every thread that ever compiled, so a new thread per batch would grow it for the device's life; handing a batch to a parked thread costs microseconds, not a thread start, so two new pipelines are enough to use them. Warm frames walk the scene once and wake no thread. `Renderer::set_compile_threads(1)` (hidden, for hosts) compiles everything on the calling thread; `Renderer::set_compile_thread_setup` runs a function first on each compile thread, which the Apple host uses to give them the render thread's QoS.
 
-**Deferred uploads without copies.** `Renderer::encode` stages writes. Mesh, texture and storage-buffer bytes are not copied: the upload queue holds reference-counted handles to the scene's CPU copies until the flush. Partial updates (`update_mesh_vertices`, `update_buffer`) write only the changed byte range. Per-frame data (frame globals, instance records, hook writes) goes into one arena whose capacity is reused. See [resource-lifecycle.md](resource-lifecycle.md).
+**Deferred uploads without copies.** `Renderer::encode` stages writes. Mesh, texture and storage-buffer bytes are not copied: the upload queue holds reference-counted handles to the scene's CPU copies until the flush. Partial updates (`update_mesh_vertices`, `update_buffer`) write the combined dirty range when the GPU mirror matches its base revision. A lagging mirror can require a full vertex or storage-buffer upload. Per-frame data (frame globals, instance records, hook writes) goes into one arena whose capacity is reused. See [resource-lifecycle.md](resource-lifecycle.md).
 
 **On-demand rendering.** In `RenderMode::OnDemand`, an unchanged scene with no pending request makes `Engine::render_frame` return before touching the GPU: no acquire, no encode, no submit. This is the largest saving for static or interaction-driven content, because the frame costs nothing instead of a few hundred microseconds. The Apple host has the same mode, where an idle scene acquires no drawable and commits nothing; it is the Swift package's default render mode. In the host's continuous mode a scene change requests no frame of its own: the next display-link tick's frame draws every change made since the previous one, so changes between ticks no longer add frames (before, an iPhone 18 Pro ticking at 30 Hz presented 1.85 to 2.03 frames per tick while a scene was edited; now 1.00). If ticks stop, a change is drawn after at most 50 ms (one and a half tick periods for steady ticks slower than 30 Hz).
+
+**Desktop idle work.** Visible examples can opt into idle or overlay ticks. Blocked windows cancel those deadlines and preserve pending work. Windowed scripts keep one 15-second progress watchdog. Transient visible surface failures retry after a short delay. On macOS Metal, the `on-demand-rendering --idle-check --frames 12` example submitted no frames in each of two 12-tick idle periods and submitted once for the intervening change. This checks submission behaviour only. Power measurements require a separate device trace.
 
 **Mipmaps are generated on the CPU, at texture creation.** `add_texture` builds the full chain on the calling thread (box filter, sRGB images filtered in linear space), so the first frame that uses a texture only uploads. The cost moves to creation time (see the 1024x1024 row below); create textures off the render path, and pass `mipmaps: false` if you do not need them.
 
@@ -40,7 +87,9 @@ This document lists the design decisions in the renderer that matter for perform
 
 **Lights skipped beyond their range.** In both light loops the lit shaders first test whether the fragment is beyond a ranged light's range (`beyond_light_range`: squared distance against the range grown by 0.1%, about six operations) and skip the light before its falloff, cone, BRDF and shadow lookup if so. Beyond the range the window clamp(1 − (d / range)⁴, 0, 1)² is exactly 0, so the light's whole contribution was exactly 0 already and no pixel changes; the 0.1% covers rounding of `distance / range` under the Metal compiler's fast maths. Unbounded lights are never skipped. The test is per fragment, so it diverges within a SIMD group only along a range's edge, where the group runs the light for all its fragments. What it saves depends on how many lights miss each fragment and on the light's cost: on the M5 Pro, in an S07-like scene (24 × 24 ground, 25 pillars, 16 point lights of range 6.5, 1206 × 2622, MSAA 4) main-pass GPU time went from 0.513 to 0.471 ms for Lambert (−8%) and from 0.939 to 0.627 ms for PBR (−33%), with range 3 from 0.488 to 0.394 ms and 0.890 to 0.458 ms; with every light reaching every pixel (range 100) it costs 0.513 → 0.603 ms (+18%) and 0.939 → 0.999 ms (+6%), and in the S09-like scene above it is neutral for Lambert (0.448 → 0.451 ms) and saves 9% for PBR (0.670 → 0.613 ms). On the iPhone 18 Pro (benchmark suite, Lambert, GPU busy per frame, 3 runs each) S07-16 went from 4.73 to 4.24 ms (−10%), S07-64 from 7.57 to 7.46 ms (within noise) and S09 from 1.51 to 1.40 ms (−7.5%, against earlier baseline runs). A skipped Lambert light still costs about two thirds of a shaded one there (0.016 against 0.024 ms per light): most of a cheap light's cost is the loop iteration and its uniform loads, not its maths. Unrolling the plain loop by two lights (same order, same maths) took a further 7% off the Lambert case in a measurement and is not done; culling lights per region of the world ([the light grid](#light-culling-grid), which came later) is the way to stop paying per light at all.
 
-**Light culling grid.** Each frame with at least 3 local lights, the CPU marks which ranged lights can reach each cell of a world-space grid over the lights' spheres (64 × 64 columns and 64 slabs, one bit per light) and uploads it as a small texture; each fragment loops only over the lights of its column and slab (see [rust-api.md](rust-api.md#light-culling) and [below](#light-culling-grid)). It needs no depth prepass and no GPU pass, and it is rebuilt only when a light moves or changes range. With `RenderSettings::tiled_lighting`, up to 256 lights are shaded instead of 16 (see [rust-api.md](rust-api.md#tiled-lighting)); without it the grid still culls the first 16. Unbounded lights are in every cell.
+**Local light selection.** The renderer orders lights by distance and breaks ties by scene slot. With more than twice the light limit in view, it partitions the candidates and sorts only the selected prefix. Both paths preserve the order used to accumulate light and select shadows.
+
+**Light culling grid.** For scenes that benefit from a grid, the CPU marks which ranged lights can reach each cell of a world-space grid over the lights' spheres (64 × 64 columns and 64 slabs, one bit per light) and uploads it as a small texture; each fragment loops only over the lights of its column and slab (see [rust-api.md](rust-api.md#light-culling) and [below](#light-culling-grid)). It needs no depth prepass or GPU pass. Changes to the selected positions, ranges or order invalidate the grid. A camera move can therefore change the mask even with stationary lights. The renderer keeps the mask storage for reuse until trimmed. With `RenderSettings::tiled_lighting`, up to 256 lights are shaded instead of 16 (see [rust-api.md](rust-api.md#tiled-lighting)); without it the grid still culls the first 16. Unbounded lights are in every cell.
 
 **Order-independent transparency (optional, Apple GPUs).** With `RenderSettings::order_independent_transparency`, blended draws of the built-in shaders no longer need sorting (see [rust-api.md](rust-api.md#order-independent-transparency-experimental-apple-gpus)). They are grouped by state and merged like opaque draws, which cuts their draw calls (983 to 25 for the benchmark's 1 000 translucent nodes) and the CPU time to encode them. On the GPU it adds two memoryless colour targets to the main pass, which cost tile memory and no bandwidth, and one full-screen composite. Each translucent fragment writes three targets instead of one. Measure both ways with the benchmark's rows.
 
@@ -51,6 +100,140 @@ This document lists the design decisions in the renderer that matter for perform
 **What the renderer does not do.** Frustum culling on the CPU covers only the nodes described above, and occlusion culling (optional, below) only nodes of the depth prepass with static meshes; for the rest, culling is the application's job (`Node::visible`, `Frustum`, `Aabb`, `BoundingSphere`, camera helpers). Materials are still bound per batch (no bindless resources) and each culled batch is its own indirect draw (no multi-draw). Level-of-detail selection is by distance, per node, on the CPU (below); there is no GPU-driven rendering. Draw submission is a single main pass (after the optional depth prepass) on a single thread.
 
 ## Measured results
+
+### Texture streaming on Metal
+
+The [cooked playback example](texture-streaming.md#play-the-pack) rendered the compiler’s large two-panel fixture at 1280 × 960 on an Apple M5 Pro. It used five texture bindings with 480 × 240 source images. These are cumulative bytes requested from the pack through the first distant and close views, including the index, metadata and geometry. The upload column counts texture payloads sent across all replacements. A replacement uploads a complete chain, even when some of the pages are already cached.
+
+| Requested family | Read through distant view | Read through close view | Texture upload | Final chain bytes | Close-view SSIM vs raw |
+|---|---:|---:|---:|---:|---:|
+| Raw | 210,964 | 3,090,964 | 4,030,800 | 3,071,600 | 1.000000 |
+| ASTC | 53,840 | 562,000 | 713,760 | 542,816 | 0.998961 |
+| BC | 68,320 | 788,320 | 1,011,360 | 769,120 | 0.999544 |
+| ETC2/EAC | 87,028 | 1,095,028 | 1,412,976 | 1,075,792 | 0.998244 |
+
+Each run issued 44 reads through the distant view and 54 in total. ASTC reduced requested bytes by 81.8% relative to raw. The ETC2/EAC selection retained an uncompressed surface map. Final chain bytes count the logical payload at full detail. The retained coarse chain adds 191,600 bytes for raw, 34,656 for ASTC, 49,120 for BC or 67,792 for ETC2/EAC. Actual driver allocations can include padding and transient overlap. Foreground coverage matched the raw image in all three comparisons. The file, memory and delayed-memory ASTC runs produced identical pixels. The settled on-demand probe observed zero additional reads, submissions or wakes. These comparisons do not measure device power.
+
+#### Time to reach the close view
+
+On 2026-12-18 the same Apple M5 Pro ran ten raw/raw control pairs and ten raw/ASTC pairs in alternating order. Each process opened the large local pack, rendered the far view, moved to the near view and waited for the requested detail to settle. The near phase excludes the initial load. Steady frame timings use 192 warm-up frames and 128 measured frames per process. Each format reproduced its own reference image.
+
+| Metric | Raw median | ASTC median | Median paired change | Raw/raw absolute change, p90 |
+|---|---:|---:|---:|---:|
+| Time to settle after moving near | 9.50 ms | 8.32 ms | −1.20 ms | 0.56 ms |
+
+ASTC reached the requested detail sooner in all ten pairs. The median paired reduction was 12.5%. Steady CPU and GPU timing differences stayed within control variation. The test measures when the renderer reports a settled selection. Display latency, physical device power and total driver memory were outside this measurement.
+
+To repeat it, [build and play the large fixture](texture-streaming.md#play-the-pack) with `fixture --size large` at compilation. Keep the same file, asset and revision, and use `--source file --path camera --first-near --frames 128`. Compare `--mode raw` with `--mode astc --require-format 166` on a compatible device. Read `phase_ns` on the `first-near` row. Use the same mode on both sides for the control.
+
+#### Default renderer with streaming disabled
+
+Seven fixed scenes covered an empty frame, 24 and 1,000 batches, 10,000 resident materials with zero or one edit, 1,000 visible materials and a node with 10,000 instances. Each scene ran ten same-build control pairs and ten before/after pairs against the previous buffer-streaming build. The 280 processes contributed 35,840 measured frames. Every scene retained its image checksum. No p95 increase in setter and encode time, Metal main pass time or blocking submission time exceeded both 3% and the corresponding control p90.
+
+### Repeated placements
+
+On the same Mac, a separate scene with the example’s built-in blocks placed a mesh at a fixed distance. One, nine, 1,000 and 10,000 placements read the same 24 raw mip intervals totaling 76,544 bytes. With ASTC, one and 10,000 placements each needed 12,576 bytes. The 10,000-placement offscreen control read zero mip bytes. With a warm binding, an unchanged 10,000-placement view took three traversal calls at the default sample budget and two confirmation calls. The owner thread recorded no new allocations during those service calls. No additional reads, uploads or submissions were needed.
+
+At the deliberately low budget of one sample per call, the 1,000-placement desktop on-demand test needed 1,002 service calls. It submitted one requested repaint for the changed scene. The 50 ms window after settling recorded no extra reads, wakeups or submissions.
+
+### Warm frames and material updates
+
+On an Apple M5 Pro with Metal, the fixed-scene benchmark compared two isolated changes to a common control. Each cell used ten alternating process pairs, 192 warm-up frames and 128 measured frames per process at 96 × 96 with one sample per pixel. The benchmark checked the replayed image across runs. No hardware GPU timestamps were requested in this series.
+
+| Change | Control | Candidate |
+|---|---:|---:|
+| 1,000 batches, median bytes requested on the encode thread | 343,904 | 262,056 |
+| 64 stationary lights with the light grid enabled, median bytes requested | 16,556 | 6,132 |
+| Update 10% of 1,000 materials, median CPU p95 for setters and encode | 753 µs | 566 µs |
+| Update all 1,000 materials, median CPU p95 for setters and encode | 1,700 µs | 656 µs |
+
+The allocation runs include wgpu's Rust allocations and count requested bytes, including reallocations. They do not measure peak memory. The change in CPU p95 for scratch reuse stayed inside the A/A noise band. For material updates the median paired p95 reductions were 25.3% and 61.5%, respectively. At 1% dirty the paired reduction of 4.3% was within the 26.4% A/A band. The band is the 90th percentile of absolute paired percentage differences between executions of the control.
+
+### Material upload experiments
+
+The renderer keeps direct uniform writes for material updates. Two experiments reduced the number of writes for dense edits to previously undrawn materials, but both introduced a frame-time spike. For the comparison, 24 of 10,000 resident materials started on screen. The last two warm-up frames changed every material. The next frame brought all 10,000 into view. Then 128 frames drew the static scene. The test used a 192 × 192 Metal target, Rust 1.87 release builds on the M5 Pro and ten alternating process pairs per comparison. Upload bytes and image checksums matched.
+
+| Experimental path | Cost that prevented adoption | Median paired increase | Absolute A/A p90 |
+|---|---|---:|---:|
+| Copy one packed record into each visible uniform | Static frames after reveal, p95 | 6.03 ms (26.1%) | 0.33 ms |
+| Expand each visible page with a compute dispatch | First update, including replacement bind groups | 19.10 ms (47.1%) | 6.08 ms |
+
+These times add the host intervals for setters, encoding, flush, submission and a blocking wait. The compute experiment reduced the second update from 43.87 to 0.91 ms and the static p95 from 23.21 to 7.99 ms. A steady-state-only test would have missed the initial cost. To include those transitions in future comparisons, use `--scene materials --count 10000 --visible 24 --reveal --size 192x192 --warmup 192 --samples 128`.
+
+### Reusing instance records
+
+The M5 Pro Metal comparison used Rust 1.87 release binaries, ten alternating pairs per case, a 96 × 96 target, 192 warm-up frames and 128 measured frames. The change saved one write and exactly 800,000 bytes on each eligible frame, reducing total uploads from 802,896 to 2,896 bytes. Image checksums, draw counts and resource counts matched the control. A separate GPU readback test compared all pixels against a fresh renderer.
+
+| 10,000 instances in one node | Setter and encode p95 before | After | Paired change | Absolute A/A p90 |
+|---|---:|---:|---:|---:|
+| Static camera | 40.77 µs | 15.17 µs | −62.9% | 5.8% |
+| Moving camera | 40.27 µs | 14.58 µs | −63.8% | 4.3% |
+
+The table reports the median of each process's p95 and the median within-pair percentage change. For 1%, 10% and 100% edits, shadows, and two controls with 9,976 of 10,000 nodes outside the frustum, upload bytes stayed identical and paired CPU changes were within A/A noise. The blocking sum of setter, encode, flush, submit and wait fell by 28.2% for the static camera and 40.0% for the moving camera, with A/A bands of 25.0% and 22.1%. These are host-side intervals. GPU execution time and device energy were not measured.
+
+### Material bindings and streaming
+
+On the 64-bit Apple M5 Pro with Rust 1.87, a renderer material slot takes 192 bytes, the same as `a042f0f`. An intermediate version with parameter reuse used 208 bytes. Adding an unconditional vector for leases made that 232 bytes. Keeping ordinary bind groups inline and storing the validated parameter length and shader presence separately recovered all 40 bytes. A material with streamed bindings also allocates a separate owner. That payload was 88 bytes with buffer leases alone and reached 232 bytes with cooked textures and shader state.
+
+| Material count | Slot capacity | Table size | Saved over the 208-byte layout | Saved over the 232-byte layout |
+|---|---:|---:|---:|---:|
+| 1,000 | 1,024 | 192 KiB | 16 KiB | 40 KiB |
+| 10,000 | 16,384 | 3 MiB | 256 KiB | 640 KiB |
+
+A separate ordinary-scene probe created 10,000 unlit materials and drew one quad at 64 × 64, 1× MSAA. Two development builds each ran twice with 64 warm-up and 64 measured frames per run. The calling thread requested 44 allocations, one reallocation and 127,181 bytes per `Renderer::encode` at `a042f0f`. In the texture streaming build, with streaming disabled, it requested 41 allocations, one reallocation and 126,933 bytes. Both produced identical pixels. These counts exclude driver memory and the cost of retaining the material table.
+
+The optional streaming state moves to the heap on attachment. In the texture streaming build, this reduced the inline size of `Renderer` from 6,064 to 5,232 bytes and of the desktop `Engine` that contains it from 7,984 to 6,832 bytes. These two savings overlap. At `a042f0f` the sizes were 4,864 and 6,368 bytes. The desktop attach probe went from five allocations totalling 248 bytes to seven totalling 1,408 bytes. The 64 warmed frames of a separate attached scene still requested 71 allocations and three reallocations totalling 12,506 bytes per frame. These are build-specific object sizes and allocation requests.
+
+These are host table sizes. The accounting for resident GPU resources, staging and in-flight submissions is separate. A pass records the first use of each streamed buffer in draw order and validates the allocation identity at every material switch. A later pass records its own uses. A material with no streamed bindings bypasses this work.
+
+Two windows with identical release binaries gave different results for the original per-slot implementation. With streaming off, the paired change in CPU p95 for 1,000 batches was +21.4% in the first window and +2.4% in the second. The second change was within same-binary variation. The timings do not establish the cause of the first slowdown. The measured reduction above concerns memory.
+
+In the original buffer-streaming comparison with ordinary groups back inline, seven workloads with streaming disabled ran for 280 trials and 35,840 measured frames on the M5 Pro. Each scene produced the same image checksum across versions. In the 1,000-batch scene, the median paired difference in setter plus encode p95 was +0.19 µs. The 90th percentile of absolute differences between repeated runs of the same binary was 31.21 µs. Across the seven workloads, no increase in CPU, main-pass GPU or submission time exceeded both 3% and that workload's repeat-run variation.
+
+### Scene queue diagnostics
+
+A Rust 1.87 release probe on the M5 Pro compared the original queue with the new counters disabled, then compared disabled and enabled tracking. Each of ten alternating process pairs used 32 warm-up batches and 128 measured batches. The two threads sent and consumed 512 or 8,192 requests, with either zero or a quarter already queued. Times cover the whole batch divided by its command count.
+
+With tracking off, median paired changes in total p50 and p95 stayed within the same-executable A/A variation in all six workloads, including two sequential controls. Enabling tracking raised the concurrent median by 36–65% and the concurrent p95 by 23–67%. The extra allocation space was 272 bytes once per channel on this build. The queued envelope stayed at 208 bytes. In a follow-up with 20 pairs and 2,048 of 8,192 commands already queued, the producer's p95 with tracking disabled rose 4.7% against 14.3% A/A variation. End-to-end p95 rose 4.0% against 12.8% variation. These results cannot exclude a small slowdown. Use `SceneClient::enable_queue_pressure` for short diagnostic sessions and measure normal throughput with a fresh channel.
+
+### Local light selection
+
+The same offscreen benchmark compared the partitioned light selection and reusable mask storage with the previous full sort on an Apple M5 Pro. It checked nine workloads at 96 × 96, using 192 warm-up and 128 measured frames per process, with ten pairs for A/A and another ten for A/B. The replayed images matched. Only the two static 4,096-candidate cases exceeded both the 5% threshold and the corresponding A/A noise band.
+
+| Candidates and camera | Light cap | Control CPU p95 | Candidate CPU p95 | Median paired change | A/A absolute p90 |
+|---|---:|---:|---:|---:|---:|
+| 4,096 static | 16 | 88.35 µs | 56.46 µs | −35.1% | 5.1% |
+| 4,096 static | 256 | 91.08 µs | 62.48 µs | −31.8% | 9.6% |
+| 4,096 moving | 256 | 245.62 µs | 218.92 µs | −11.1% | 11.8% |
+
+The CPU span includes setters and encoding. Movement can reorder the selected lights and require an upload even with reusable mask storage. The 16-, 64- and 256-candidate controls remained inside their A/A bands.
+
+### CPU mip generation
+
+The CPU filter converts sRGB colour to linear values using a 256-entry table and keeps alpha linear. It uses a direct 2 × 2 filter for even levels and fixed-size fractional weights at odd sizes. It writes half-float results directly to the output buffer. Across ten release probe fixtures, 31,800,905 generated pixel bytes matched the previous filter byte for byte. These included odd dimensions, single-column and 4,096 × 4,096 images.
+
+| 1,024 × 1,024 source | Allocations and reallocations before | After | Peak live bytes before | After |
+|---|---:|---:|---:|---:|
+| sRGB RGBA8 | 2,077 + 3 | 11 + 0 | 1,400,640 | 1,398,540 |
+| Linear RGBA16F | 2,087 + 3 | 11 + 0 | 6,348,840 | 2,796,640 |
+
+The probe counts requested allocation sizes while building the full mip chain on one thread. It excludes the source allocation and GPU work. For RGBA8 the output itself dominates the peak. The larger peak reduction for RGBA16F comes from eliminating a full intermediate array of 32-bit floats.
+
+A separate release run on an Apple M5 Pro used ten A/A and ten A/B pairs per image, alternating the order of the processes. Each process warmed up four times and measured 128 full chains. The table shows the median of process p95 times and the median of paired changes. A/A noise is the 90th percentile of absolute paired differences. The interval excludes source setup, checksums, destruction and upload. Each level had the same checksum across all runs.
+
+| Source | Before (ms) | After (ms) | Paired change (ms) | Paired change | A/A noise (ms) |
+|---|---:|---:|---:|---:|---:|
+| sRGB RGBA8, 256 × 256 | 1.552 | 0.274 | -1.279 | -82.4% | 0.019 |
+| sRGB RGBA8, 1,024 × 1,024 | 24.576 | 4.202 | -20.376 | -82.9% | 0.116 |
+| sRGB RGBA8, 1,023 × 769 | 32.442 | 4.514 | -27.904 | -86.1% | 0.653 |
+| sRGB RGBA8, 1 × 1,025 | 0.073 | 0.017 | -0.055 | -76.4% | 0.003 |
+| Linear RGBA8, 1,024 × 1,024 | 5.193 | 1.058 | -4.135 | -79.6% | 0.176 |
+| Linear RGBA16F, 1,024 × 1,024 | 12.689 | 9.899 | -2.814 | -22.2% | 0.279 |
+| Linear RGBA16F, 1,023 × 769 | 15.090 | 12.854 | -2.180 | -14.6% | 0.112 |
+| R8, 1,024 × 1,024 | 1.436 | 0.465 | -0.969 | -67.6% | 0.031 |
+| R8, 1,023 × 769 | 1.636 | 1.451 | -0.189 | -11.5% | 0.011 |
+
+### Initial benchmark setup
 
 The initial renderer benchmarks used `examples/benchmark` with this configuration.
 
@@ -214,7 +397,41 @@ Three warmed release-mode trials on the M5 Pro using Rust 1.98.1 measured the sp
 
 Targets without hardware fused multiply-add still need timing measurements.
 
+The extreme-input checks in the current triangle test cost additional CPU time. A separate Rust 1.87 release comparison on an Apple M5 Pro used ten A/A and ten A/B pairs of fresh processes per workload against the triangle code in `a042f0f`. Each process warmed each workload for at least 100 ms, then measured 256 batches of 262,144 calls. The p95 below is taken over batch averages in each process. The two times are medians of those process p95s. The changes are medians of within-pair differences. A/A noise is the 90th percentile of absolute paired percentage changes.
+
+| Workload | Before (ns/call) | After (ns/call) | Paired change (ns/call) | Paired change | A/A noise |
+|---|---:|---:|---:|---:|---:|
+| Hit | 3.81 | 5.29 | +1.48 | +38.8% | 13.0% |
+| Miss | 3.01 | 3.85 | +0.86 | +28.7% | 10.7% |
+| Hits with 11 extreme cases per 1,024 | 3.99 | 5.45 | +1.48 | +37.3% | 5.1% |
+| Extreme hits | 2.89 | 8.08 | +5.19 | +179.8% | 2.6% |
+| Oblique hit | 3.86 | 5.29 | +1.43 | +37.1% | 11.5% |
+| First barycentric rejection | 2.78 | 3.56 | +0.74 | +26.4% | 2.3% |
+| Second barycentric rejection | 3.03 | 3.91 | +0.87 | +28.8% | 2.8% |
+| Shuffled mix | 3.28 | 4.43 | +1.16 | +35.5% | 4.5% |
+
+The old implementation missed all 262,144 intended hits per batch in the extreme-only workload. It also missed the extreme subset of the two mixed workloads. These rows include the cost of returning the corrected hits. Other workloads show the overhead of the range checks. These timings measure CPU picking in isolation.
+
+#### glTF vertex packing
+
+The following comparison isolates vertex packing. Both builds used the same flat-normal and mirrored-UV rules, before the separate shared-mesh validation change. Each fixture contained 100,000 triangles. On the M5 Pro, Rust 1.87 release binaries ran in ten alternating process pairs. Each process loaded the same in-memory input 32 times to warm up, then timed 128 loads. Vertex and index fingerprints matched in all six comparisons. The table gives the median of process p95s and the median paired percentage change. A/A used the same executable on both sides.
+
+| Fixture | Control p95 | Packed p95 | Paired change | Absolute A/A p90 |
+|---|---:|---:|---:|---:|
+| Indexed, supplied tangents, 1 node | 6.29 ms | 4.11 ms | −34.4% | 2.0% |
+| Same geometry, 100 nodes | 13.35 ms | 11.17 ms | −16.4% | 2.9% |
+| Embedded data URI | 13.18 ms | 10.94 ms | −16.6% | 1.4% |
+| Sparse accessor | 6.42 ms | 4.16 ms | −34.6% | 3.1% |
+| Generated flat normals | 2.83 ms | 2.45 ms | −13.7% | 2.4% |
+| Generated tangents at mirrored UVs | 10.72 ms | 8.94 ms | −16.4% | 2.5% |
+
+The counting allocator ran separately. Peak live bytes requested on the loader thread fell in all six cases, from 42,004,855 to 28,005,351 for one indexed node and from 48,405,873 to 47,205,809 for generated tangents. Retained bytes at return were unchanged. For the point fixture described below, the 100-node peak fell to 13,257,863 bytes with 10,574,512 retained. These figures exclude the input already held by the caller.
+
 #### Shared glTF geometry
+
+A separate CPU probe on the same Mac isolated `ModelData::validate` and `ModelData::bounds` on an indexed 100,352-triangle plane. The control repeated the scan per instance. Each of ten alternating process pairs measured 128 calls per operation after eight warm-ups. For 100 instances sharing one mesh, the median validation p95 fell from 7.05 ms to 74 µs, and bounds from 12.14 ms to 129 µs. The one-instance and ten-distinct-mesh controls changed by at most 1.2% at p95. These are standalone CPU operations, so their savings overlap with the loader’s final validation.
+
+In a separate Metal viewer test, 100 consecutive instances of one shared mesh and material used one material and draw instead of 100 of each. A mixed opaque, masked and blended scene went from nine draws to six. Each 64 × 64 result matched the reference with independent material copies, including separate coplanar ordering fixtures.
 
 The macOS counting allocator tracked requested bytes on the loader thread during each synchronous load. Measurement began after constructing the GLB input and ended with the returned model still live. Each fixture used one mesh with 10 560 000 bytes of vertex data and either one or 100 nodes. The Phase 3 baseline used `GltfLimits::UNLIMITED` so the 100-node fixture could load under per-instance byte accounting. The shared-geometry build used `GltfLimits::DEFAULT`.
 

@@ -9,8 +9,8 @@
 //!
 //! # One pass
 //!
-//! 1. Take in painters, let every painter apply what waits for it (CPU work only), finish what
-//!    the GPU finished.
+//! 1. Take in painters, finish what the GPU finished, then let every painter apply what waits
+//!    for it (CPU work only).
 //! 2. Unless the app is in the background: meet a new epoch (and begin its generation), then work
 //!    while the epoch is open: create the surface, open the device in an Open or Rebuild
 //!    section, configure (only once the generation's GPU work finished, so that a configure never
@@ -46,7 +46,7 @@ use crate::barrier::{Barrier, BarrierConfig, Halt, Release, LOOK_AGAIN_NS};
 use crate::frame_times::FrameSamples;
 use crate::gate::{Phase, Section, Word};
 use crate::host::{Mailbox, State};
-use crate::ledger::{Finished, Ledger, Present, SectionKind};
+use crate::ledger::{Finished, Ledger, Present, SectionId, SectionKind, Swept};
 use crate::painter::{PainterId, Painters, RenderMode};
 use crate::time::Nanos;
 
@@ -60,6 +60,13 @@ pub(crate) enum Reported {
     Error,
     /// The device is lost: rebuilt once per process.
     Lost,
+}
+
+/// Results of a CPU-only painter service pass.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PaintService {
+    pub(crate) more: bool,
+    pub(crate) changed: bool,
 }
 
 /// What the render thread does with wgpu, so that tests can do it instead. A call that may commit
@@ -90,9 +97,20 @@ pub(crate) trait Gpu {
     /// The frame's command buffers; false if the painter made none.
     fn encode(&mut self, painter: &mut Self::Painter, scale: f32, time: Nanos) -> bool;
     /// Staged writes, inside the frame's section.
-    fn upload(&mut self, painter: &mut Self::Painter, section: &Section<'_>);
-    fn submit_frame(&mut self, section: &Section<'_>);
+    fn upload(&mut self, painter: &mut Self::Painter, section: &Section<'_>) -> bool;
+    fn submit_frame(&mut self, section: &Section<'_>) -> bool;
     fn present_frame(&mut self, section: &Section<'_>);
+    /// Associate exact stream receipts with a swept admitted frame section.
+    fn frame_section_ended(
+        &mut self,
+        _swept: Swept,
+        _submitted: bool,
+        _present: Present,
+        _ledger: &impl Ledger,
+    ) {
+    }
+    /// A section whose real completion the barrier just consumed.
+    fn section_finished(&mut self, _section: SectionId, _ledger: &impl Ledger) {}
     /// Nothing if there are none, like the next; neither commits anything.
     fn drop_commands(&mut self);
     /// Unpresented.
@@ -109,9 +127,9 @@ pub(crate) trait Gpu {
     fn park_device(&mut self);
 
     /// Lets `painter` apply what waits for it, on the CPU only: no wgpu call that could reach
-    /// the GPU. True if it has more waiting than one call applies.
-    fn service(&mut self, _painter: &mut Self::Painter) -> bool {
-        false
+    /// the GPU.
+    fn service(&mut self, _painter: &mut Self::Painter, _drawable: bool) -> PaintService {
+        PaintService::default()
     }
     /// What the device's first error said, if it reported one and kept it.
     fn error_message(&self) -> Option<String> {
@@ -126,6 +144,13 @@ pub(crate) trait Gpu {
 pub(crate) enum Pause {
     UntilWoken,
     For(Duration),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameOutcome {
+    Unadmitted,
+    RefusedUpload,
+    Admitted,
 }
 
 /// The running generation.
@@ -222,10 +247,32 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         // the next pass, so no frame that misses it can clear it.
         self.change |= self.mail.take_change();
         self.painters.receive();
-        let backlog = self.service();
+        // A completed stream receipt can free the last session slot. Service sees that capacity
+        // before this pass decides whether an idle Continuous painter needs another frame.
+        let gpu = &mut self.gpu;
+        self.barrier
+            .finish_with(gpu.now(), phase, &mut self.ledger, |id, ledger| {
+                gpu.section_finished(id, ledger);
+            });
+        let size = self.mail.geometry();
+        let drawable = if word.is_open()
+            && phase != Phase::Background
+            && self.id == self.mail.generation()
+            && self.gpu.reported().is_none()
+            && self.barrier.halt() == Halt::None
+            && size.0 != 0
+            && size.1 != 0
+        {
+            self.generation
+                .as_ref()
+                .filter(|generation| !generation.over)
+                .map(|generation| generation.painter)
+        } else {
+            None
+        };
+        let backlog = self.service(drawable);
         // What is left waits like a change.
         self.change |= backlog;
-        self.barrier.finish(self.gpu.now(), phase, &mut self.ledger);
         if self.mail.take_trim() {
             self.trim();
         }
@@ -256,11 +303,14 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
     /// any phase and whatever the gate says. A painter that cannot draw (no view, a hidden one,
     /// another view attached) would otherwise keep every change sent to it. True if one has
     /// more waiting.
-    fn service(&mut self) -> bool {
-        let Self { painters, gpu, .. } = self;
+    fn service(&mut self, drawable: Option<PainterId>) -> bool {
         let mut backlog = false;
-        for slot in painters.iter_mut() {
-            backlog |= gpu.service(&mut slot.painter);
+        for slot in self.painters.iter_mut() {
+            let result = self
+                .gpu
+                .service(&mut slot.painter, drawable == Some(slot.id));
+            backlog |= result.more;
+            self.change |= result.changed;
         }
         backlog
     }
@@ -340,11 +390,12 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
 
     /// The sweep, then the end of the section, then its record. After an error or a loss the
     /// observer lets go of what the section left uncommitted: no call can commit it any more.
-    fn end(&mut self, section: Section<'_>, kind: SectionKind, present: Present) {
+    fn end(&mut self, section: Section<'_>, kind: SectionKind, present: Present) -> Swept {
         let end = self.gpu.now();
         let swept = self.ledger.section_end(present);
         drop(section);
         self.barrier.section_ended(kind, end, swept);
+        swept
     }
 
     fn fail(&mut self) {
@@ -608,44 +659,51 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         self.frame += 1;
         self.ledger.frame_begin(self.frame, self.epoch, self.id);
         let mut encoded = false;
-        let ran = G::pool(|| {
-            let ran = self.run_frame(painter, &mut encoded);
-            if !ran {
+        let result = G::pool(|| {
+            let result = self.run_frame(painter, &mut encoded);
+            if result == FrameOutcome::Unadmitted {
                 self.gpu.drop_commands();
                 self.gpu.drop_texture();
             }
-            ran
+            result
         });
-        if !ran {
-            // With the pool drained, wgpu's last references are gone too.
-            self.ledger.drop_frame(self.frame);
-            let Self { painters, gpu, .. } = self;
-            if let Some(slot) = painters.get_mut(painter).filter(|_| encoded) {
-                gpu.frame_dropped(&mut slot.painter);
+        // With the pool drained, wgpu's last command-buffer references are gone too.
+        match result {
+            FrameOutcome::Unadmitted => self.ledger.drop_frame(self.frame),
+            FrameOutcome::RefusedUpload => self.ledger.drop_refused_frame(self.frame),
+            FrameOutcome::Admitted => {}
+        }
+        if encoded && result != FrameOutcome::Admitted {
+            if let Some(slot) = self.painters.get_mut(painter) {
+                self.gpu.frame_dropped(&mut slot.painter);
             }
         }
-        ran && self.gpu.reported().is_none()
+        self.presented
     }
 
     /// The word is read before and after acquiring and after encoding; `admit` decides.
-    fn run_frame(&mut self, painter: PainterId, encoded: &mut bool) -> bool {
+    fn run_frame(&mut self, painter: PainterId, encoded: &mut bool) -> FrameOutcome {
         if !self.is_open() || !self.is_sound() || !self.acquire() {
-            return false;
+            return FrameOutcome::Unadmitted;
         }
         if !self.is_open() || !self.is_sound() {
-            return false;
+            return FrameOutcome::Unadmitted;
         }
         let (scale, time) = (self.mail.scale(), self.gpu.now());
         let Self { painters, gpu, .. } = self;
         let Some(slot) = painters.get_mut(painter) else {
-            return false;
+            return FrameOutcome::Unadmitted;
         };
         // From here on the painter hears of a dropped frame, also if its encode failed.
         *encoded = true;
         let made = gpu.encode(&mut slot.painter, scale, time);
         // The frame's CPU time begins with the encode: acquiring the drawable is not counted.
         let encode_ns = self.gpu.now().since(time);
-        made && self.is_sound() && self.is_open() && self.submit_and_present(painter, encode_ns)
+        if made && self.is_sound() && self.is_open() {
+            self.submit_and_present(painter, encode_ns)
+        } else {
+            FrameOutcome::Unadmitted
+        }
     }
 
     fn acquire(&mut self) -> bool {
@@ -684,37 +742,56 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
     /// The Frame section: the painter's writes, one submit and, unless the device reported
     /// anything, its present, whatever the UI thread does meanwhile. A presented frame's CPU time
     /// is `encode_ns` and the section's.
-    fn submit_and_present(&mut self, painter: PainterId, encode_ns: u64) -> bool {
+    fn submit_and_present(&mut self, painter: PainterId, encode_ns: u64) -> FrameOutcome {
         let Some(section) = self.admit() else {
-            return false;
+            return FrameOutcome::Unadmitted;
         };
         let begun = self.gpu.now();
         self.ledger
             .section_begin(SectionKind::Frame, self.epoch, self.id);
-        let Self { painters, gpu, .. } = self;
-        if let Some(slot) = painters.get_mut(painter) {
-            gpu.upload(&mut slot.painter, &section);
+        let can_submit = self
+            .painters
+            .get_mut(painter)
+            .is_some_and(|slot| self.gpu.upload(&mut slot.painter, &section));
+        if !can_submit {
+            self.gpu.drop_commands();
+            self.gpu.drop_texture();
+            let present = Present::NotApplicable;
+            let swept = self.end(section, SectionKind::Frame, present);
+            self.gpu
+                .frame_section_ended(swept, false, present, &self.ledger);
+            self.is_sound();
+            return FrameOutcome::RefusedUpload;
         }
-        if self.gpu.reported().is_none() {
-            self.gpu.submit_frame(&section);
+        let submitted = if self.gpu.reported().is_none() {
+            self.gpu.submit_frame(&section)
         } else {
             self.gpu.drop_commands();
-        }
-        if self.gpu.reported().is_none() {
+            false
+        };
+        let sound = if submitted && self.gpu.reported().is_none() {
             self.gpu.present_frame(&section);
+            Present::Ok
         } else {
             self.gpu.drop_texture();
-        }
-        let present = self.outcome(Present::Ok);
-        self.end(section, SectionKind::Frame, present);
-        if self.is_sound() {
+            Present::Error
+        };
+        let present = self.outcome(sound);
+        let swept = self.end(section, SectionKind::Frame, present);
+        self.gpu
+            .frame_section_ended(swept, submitted, present, &self.ledger);
+        if self.is_sound() && submitted {
             let now = self.gpu.now();
             self.mail.note_present(now);
             self.times
                 .push_cpu(encode_ns.saturating_add(now.since(begun)));
             self.presented = true;
+        } else if !submitted && self.gpu.reported().is_none() {
+            // Missing native submit evidence cannot authorize a paired present or another try
+            // on the same apparently healthy device. Loss recovery follows its existing path.
+            self.fail();
         }
-        true
+        FrameOutcome::Admitted
     }
 
     /// Drops or retains a detached generation, if the barrier says so.

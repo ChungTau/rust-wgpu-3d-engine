@@ -78,7 +78,7 @@ struct CullParams {
     view_proj: [[f32; 4]; 4],
     /// `[width, height, Hi-Z levels, instances]`.
     screen: [u32; 4],
-    /// `[batches, 0, 0, 0]`.
+    /// `[batches, collect_counts, 0, 0]`.
     counts: [u32; 4],
     /// Hi-Z level sizes, two per entry.
     levels: [[u32; 4]; MAX_LEVELS / 2],
@@ -277,7 +277,9 @@ fn append(b: u32, list: u32, record: Record) {
     let slot = atomicAdd(&batches[base + list * ARGS_WORDS + 1u], 1u);
     let first = atomicLoad(&batches[base + FIRST_INSTANCE_WORD]);
     culled[list * params.screen.w + first + slot] = record;
-    atomicAdd(&batches[params.counts.x * BATCH_WORDS + 1u + list], 1u);
+    if (params.counts.y != 0u) {
+        atomicAdd(&batches[params.counts.x * BATCH_WORDS + 1u + list], 1u);
+    }
 }
 
 @compute @workgroup_size(64)
@@ -309,7 +311,9 @@ fn second_phase(@builtin(global_invocation_id) id: vec3<u32>) {
     if (b == NOT_CULLED) {
         return;
     }
-    atomicAdd(&batches[params.counts.x * BATCH_WORDS], 1u);
+    if (params.counts.y != 0u) {
+        atomicAdd(&batches[params.counts.x * BATCH_WORDS], 1u);
+    }
     let record = records[i];
     let clip = corners(b, record.model);
     let visible = !outside(clip) && !occluded(clip);
@@ -393,37 +397,39 @@ struct Pyramid {
 
 /// A growable GPU buffer.
 struct Growable {
-    buffer: wgpu::Buffer,
-    capacity: u64,
+    buffer: Option<wgpu::Buffer>,
     label: &'static str,
     usage: wgpu::BufferUsages,
 }
 
 impl Growable {
-    fn new(device: &wgpu::Device, label: &'static str, usage: wgpu::BufferUsages) -> Self {
+    fn new(label: &'static str, usage: wgpu::BufferUsages) -> Self {
         Self {
-            buffer: create_buffer(device, label, 256, usage),
-            capacity: 256,
+            buffer: None,
             label,
             usage,
         }
     }
 
-    /// Makes room for `size` bytes (at most the device's `max_buffer_size`,
-    /// which [`fits_limits`] checks); returns whether the buffer was
-    /// re-created. Growth doubles the capacity, but never past the limit.
-    fn ensure(&mut self, device: &wgpu::Device, size: u64) -> bool {
-        if size <= self.capacity {
-            return false;
+    /// Makes room for `size` bytes, within the limit checked by
+    /// [`fits_limits`]. Returns the buffer and whether it was replaced.
+    fn ensure(&mut self, device: &wgpu::Device, size: u64) -> (&wgpu::Buffer, bool) {
+        let previous = self.buffer.as_ref().map_or(256, wgpu::Buffer::size);
+        if size > previous {
+            let limit = device.limits().max_buffer_size;
+            let capacity = size.max(previous * 2).next_multiple_of(256).min(limit);
+            let buffer = self
+                .buffer
+                .insert(create_buffer(device, self.label, capacity, self.usage));
+            (buffer, true)
+        } else {
+            let recreated = self.buffer.is_none();
+            let buffer = self.buffer.get_or_insert_with(|| {
+                let capacity = previous.min(device.limits().max_buffer_size);
+                create_buffer(device, self.label, capacity, self.usage)
+            });
+            (buffer, recreated)
         }
-        let limit = device.limits().max_buffer_size;
-        let capacity = size
-            .max(self.capacity * 2)
-            .next_multiple_of(256)
-            .min(limit.max(size));
-        self.buffer = create_buffer(device, self.label, capacity, self.usage);
-        self.capacity = capacity;
-        true
     }
 }
 
@@ -447,6 +453,16 @@ fn fits_limits(limits: &wgpu::Limits, instances: u32, batch_bytes: u64) -> bool 
         && instances.div_ceil(WORKGROUP) <= limits.max_compute_workgroups_per_dimension
 }
 
+/// Whether the frame can run a second depth phase for its eligible batches.
+pub(super) fn frame_fits(limits: &wgpu::Limits, instances: u32, culled_batches: usize) -> bool {
+    culled_batches != 0
+        && fits_limits(
+            limits,
+            instances,
+            ((culled_batches * BATCH_WORDS + COUNTERS) * 4) as u64,
+        )
+}
+
 /// One frame's culling: which batches are culled, by index in the frame's
 /// batch order.
 pub(super) struct Plan {
@@ -457,6 +473,28 @@ pub(super) struct Plan {
     /// Instances in cullable batches.
     pub(super) tested: u32,
     group: wgpu::BindGroup,
+    batches: wgpu::Buffer,
+    culled: wgpu::Buffer,
+}
+
+/// Bindings that can change between cull passes. The layout and uniform
+/// buffer are fixed for this Occlusion's lifetime, and every offset is zero.
+struct CullGroup {
+    buffers: [wgpu::Buffer; 4],
+    sizes: [u64; 4],
+    hiz: wgpu::TextureView,
+    group: wgpu::BindGroup,
+}
+
+impl CullGroup {
+    fn matches(
+        &self,
+        buffers: [&wgpu::Buffer; 4],
+        sizes: [u64; 4],
+        hiz: &wgpu::TextureView,
+    ) -> bool {
+        self.sizes == sizes && &self.hiz == hiz && self.buffers.iter().eq(buffers)
+    }
 }
 
 pub(super) struct Occlusion {
@@ -472,6 +510,7 @@ pub(super) struct Occlusion {
     /// Builds level 0 from the depth buffer, keyed by the depth buffer's
     /// generation and variant.
     depth_group: Option<(u64, wgpu::BindGroup)>,
+    cull_group: Option<CullGroup>,
     batches: Growable,
     state: Growable,
     culled: Growable,
@@ -633,14 +672,13 @@ impl OcclusionPlan {
             ),
             pyramid: None,
             depth_group: None,
+            cull_group: None,
             batches: Growable::new(
-                device,
                 "engine occlusion culling batches",
                 storage_usage | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_SRC,
             ),
-            state: Growable::new(device, "engine occlusion culling state", storage_usage),
+            state: Growable::new("engine occlusion culling state", storage_usage),
             culled: Growable::new(
-                device,
                 "engine occlusion culling instances",
                 storage_usage | wgpu::BufferUsages::VERTEX,
             ),
@@ -742,6 +780,7 @@ impl Occlusion {
         instances: u32,
         view_proj: Mat4,
         size: (u32, u32),
+        collect_counts: bool,
     ) -> Result<Option<Plan>, RenderError> {
         let mut slots = Vec::with_capacity(batches.len());
         let mut layout = Vec::with_capacity(batches.len());
@@ -777,10 +816,10 @@ impl Occlusion {
         }
         let batch_count = (self.words.len() / BATCH_WORDS) as u32;
         self.words.extend_from_slice(&[0; COUNTERS]);
-        let batch_bytes = (self.words.len() * 4) as u64;
-        if !fits_limits(&device.limits(), instances, batch_bytes) {
+        if !frame_fits(&device.limits(), instances, batch_count as usize) {
             return Ok(None);
         }
+        let batch_bytes = (self.words.len() * 4) as u64;
         self.ensure_pyramid(device, size);
         let Some(pyramid) = &self.pyramid else {
             return Ok(None);
@@ -793,25 +832,26 @@ impl Occlusion {
         let params = CullParams {
             view_proj: view_proj.to_cols_array_2d(),
             screen: [size.0, size.1, pyramid.levels.len() as u32, instances],
-            counts: [batch_count, 0, 0, 0],
+            counts: [batch_count, u32::from(collect_counts), 0, 0],
             levels,
         };
         uploads.stage_buffer(&self.params, 0, bytemuck::bytes_of(&params))?;
-        let mut recreated = self.batches.ensure(device, batch_bytes);
-        uploads.stage_buffer(&self.batches.buffer, 0, bytemuck::cast_slice(&self.words))?;
+        let (batch_buffer, batches_recreated) = self.batches.ensure(device, batch_bytes);
+        uploads.stage_buffer(batch_buffer, 0, bytemuck::cast_slice(&self.words))?;
         let instance_bytes = u64::from(instances) * INSTANCE_STRIDE;
-        self.culled.ensure(device, 3 * instance_bytes);
-        recreated |= self.state.ensure(device, u64::from(instances) * 4);
+        let (culled, _) = self.culled.ensure(device, 3 * instance_bytes);
+        let state_bytes = u64::from(instances) * 4;
+        let (state_buffer, state_recreated) = self.state.ensure(device, state_bytes);
         // A new batch layout (or a new state buffer) starts from "every
         // instance visible".
-        if recreated || layout != self.layout {
+        if batches_recreated || state_recreated || layout != self.layout {
             let mut state = vec![NOT_CULLED; instances as usize];
             for &(first, count, slot) in &layout {
                 if let Some(slot) = slot {
                     state[first as usize..(first + count) as usize].fill(slot);
                 }
             }
-            uploads.stage_buffer(&self.state.buffer, 0, bytemuck::cast_slice(&state))?;
+            uploads.stage_buffer(state_buffer, 0, bytemuck::cast_slice(&state))?;
             self.layout = layout;
         }
         fn buffer(binding: u32, buffer: &wgpu::Buffer, size: u64) -> wgpu::BindGroupEntry<'_> {
@@ -824,29 +864,49 @@ impl Occlusion {
                 }),
             }
         }
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("engine occlusion culling"),
-            layout: &self.cull_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params.as_entire_binding(),
-                },
-                buffer(1, records, instance_bytes),
-                buffer(2, &self.culled.buffer, 3 * instance_bytes),
-                buffer(3, &self.batches.buffer, batch_bytes),
-                buffer(4, &self.state.buffer, u64::from(instances) * 4),
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&pyramid.all),
-                },
-            ],
+        let buffers = [records, culled, batch_buffer, state_buffer];
+        let sizes = [instance_bytes, 3 * instance_bytes, batch_bytes, state_bytes];
+        let hiz = &pyramid.all;
+        if self
+            .cull_group
+            .as_ref()
+            .is_some_and(|group| !group.matches(buffers, sizes, hiz))
+        {
+            self.cull_group = None;
+        }
+        let bindings = self.cull_group.get_or_insert_with(|| {
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("engine occlusion culling"),
+                layout: &self.cull_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.params.as_entire_binding(),
+                    },
+                    buffer(1, records, instance_bytes),
+                    buffer(2, culled, 3 * instance_bytes),
+                    buffer(3, batch_buffer, batch_bytes),
+                    buffer(4, state_buffer, state_bytes),
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(hiz),
+                    },
+                ],
+            });
+            CullGroup {
+                buffers: buffers.map(Clone::clone),
+                sizes,
+                hiz: hiz.clone(),
+                group,
+            }
         });
         Ok(Some(Plan {
             slots,
             instances,
             tested,
-            group,
+            group: bindings.group.clone(),
+            batches: batch_buffer.clone(),
+            culled: culled.clone(),
         }))
     }
 
@@ -935,28 +995,38 @@ impl Occlusion {
         self.dispatch(encoder, plan, &self.second);
     }
 
+    /// Releases re-creatable GPU state. Command buffers already recorded
+    /// still own their resource references, so no buffers are destroyed here.
+    pub(super) fn trim(&mut self) {
+        self.pyramid = None;
+        self.depth_group = None;
+        self.cull_group = None;
+        self.batches.buffer = None;
+        self.state.buffer = None;
+        self.culled.buffer = None;
+        self.layout = Vec::new();
+        self.words = Vec::new();
+    }
+}
+
+impl Plan {
     /// The indirect arguments of `list` for cull slot `slot`: the buffer and
     /// the byte offset (indexed or not, the instance count is the second
     /// word and the first instance 0).
     pub(super) fn args(&self, slot: u32, list: List) -> (&wgpu::Buffer, u64) {
         (
-            &self.batches.buffer,
+            &self.batches,
             u64::from(slot) * BATCH_BYTES + (list as u64) * ARGS_WORDS as u64 * 4,
         )
     }
 
     /// The compacted instance records of `list` for the batch whose
     /// instances start at `first_instance`.
-    pub(super) fn instances(
-        &self,
-        plan: &Plan,
-        list: List,
-        first_instance: u32,
-    ) -> wgpu::BufferSlice<'_> {
+    pub(super) fn instances(&self, list: List, first_instance: u32) -> wgpu::BufferSlice<'_> {
         let start =
-            (list as u64 * u64::from(plan.instances) + u64::from(first_instance)) * INSTANCE_STRIDE;
-        let end = (list as u64 + 1) * u64::from(plan.instances) * INSTANCE_STRIDE;
-        self.culled.buffer.slice(start..end)
+            (list as u64 * u64::from(self.instances) + u64::from(first_instance)) * INSTANCE_STRIDE;
+        let end = (list as u64 + 1) * u64::from(self.instances) * INSTANCE_STRIDE;
+        self.culled.slice(start..end)
     }
 
     /// Copies the frame's counters (`[tested, drawn by the first prepass
@@ -965,24 +1035,17 @@ impl Occlusion {
     pub(super) fn encode_counts(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        plan: &Plan,
         buffer: &wgpu::Buffer,
         offset: u64,
     ) {
-        let batches = plan.slots.iter().flatten().count() as u64;
+        let batches = self.slots.iter().flatten().count() as u64;
         encoder.copy_buffer_to_buffer(
-            &self.batches.buffer,
+            &self.batches,
             batches * BATCH_BYTES,
             buffer,
             offset,
             Some(COUNTERS as u64 * 4),
         );
-    }
-
-    /// Drops the pyramid (re-created by the next frame that culls).
-    pub(super) fn trim(&mut self) {
-        self.pyramid = None;
-        self.depth_group = None;
     }
 }
 
@@ -990,6 +1053,227 @@ impl Occlusion {
 mod tests {
     use super::*;
     use crate::shader::validate_wgsl_with_info;
+
+    fn gpu_context() -> Option<crate::GpuContext> {
+        match crate::GpuContext::new_headless(&crate::GpuConfig::default()) {
+            Ok(context) => Some(context),
+            Err(error) => {
+                if std::env::var("W3D_REQUIRE_GPU").is_ok_and(|v| v == "1") {
+                    panic!("W3D_REQUIRE_GPU=1 but no GPU is available: {error}");
+                }
+                eprintln!("SKIPPED (no GPU adapter): {error}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn cull_binding_cache_tracks_resources_and_ranges_and_releases_on_trim() {
+        let Some(context) = gpu_context() else { return };
+        let device = context.device();
+        if !supported(device) {
+            return;
+        }
+        let mut culler = Occlusion::new(device).expect("occlusion");
+        let records = || create_buffer(device, "test records", 4096, wgpu::BufferUsages::STORAGE);
+        let record_buffer = records();
+        let batch = |first_instance, instance_count| Batch {
+            pipeline: 0,
+            material: 0,
+            mesh: 0,
+            first_instance,
+            instance_count,
+            immediates: None,
+            prepass: Some(0),
+            cull: true,
+        };
+        let prepare =
+            |culler: &mut Occlusion, batches: &[Batch], records: &wgpu::Buffer, instances, size| {
+                culler
+                    .prepare(
+                        device,
+                        &mut UploadQueue::new(),
+                        batches,
+                        |_| {
+                            Some((
+                                Aabb {
+                                    min: engine_core::glam::Vec3::ZERO,
+                                    max: engine_core::glam::Vec3::ONE,
+                                },
+                                3,
+                            ))
+                        },
+                        records,
+                        instances,
+                        Mat4::IDENTITY,
+                        size,
+                        false,
+                    )
+                    .expect("prepare")
+            };
+        let two_batches = [batch(0, 1), batch(1, 2)];
+        let size = (32, 32);
+        let group = prepare(&mut culler, &two_batches, &record_buffer, 3, size)
+            .unwrap()
+            .group;
+        let reused = prepare(&mut culler, &two_batches, &record_buffer, 3, size)
+            .unwrap()
+            .group;
+        assert_eq!(reused, group);
+
+        let replacement_records = records();
+        let new_records = prepare(&mut culler, &two_batches, &replacement_records, 3, size)
+            .unwrap()
+            .group;
+        assert_ne!(new_records, reused);
+        // The new target size has the same level-0 extent, but creates a different Hi-Z view.
+        let size = (33, 33);
+        let new_view = prepare(&mut culler, &two_batches, &replacement_records, 3, size)
+            .unwrap()
+            .group;
+        assert_ne!(new_view, new_records);
+
+        let bound_buffers = culler.cull_group.as_ref().unwrap().buffers.clone();
+        let fewer_batches = [batch(0, 3)];
+        let new_batch_range = prepare(&mut culler, &fewer_batches, &replacement_records, 3, size)
+            .unwrap()
+            .group;
+        assert_eq!(culler.cull_group.as_ref().unwrap().buffers, bound_buffers);
+        assert_ne!(new_batch_range, new_view, "batch binding range");
+
+        let fewer_instances = [batch(0, 2)];
+        let new_instance_ranges =
+            prepare(&mut culler, &fewer_instances, &replacement_records, 2, size)
+                .unwrap()
+                .group;
+        assert_eq!(culler.cull_group.as_ref().unwrap().buffers, bound_buffers);
+        assert_ne!(
+            new_instance_ranges, new_batch_range,
+            "instance binding ranges"
+        );
+
+        let mut previous = new_instance_ranges;
+        // Replace each output identity independently while keeping every range constant.
+        for binding in 1..=3 {
+            let buffer = match binding {
+                1 => &mut culler.culled,
+                2 => &mut culler.batches,
+                _ => &mut culler.state,
+            };
+            buffer.buffer = None;
+            let next = prepare(&mut culler, &fewer_instances, &replacement_records, 2, size)
+                .unwrap()
+                .group;
+            assert_ne!(next, previous, "buffer binding {binding}");
+            previous = next;
+        }
+
+        culler.trim();
+        assert!(culler.pyramid.is_none());
+        assert!(culler.depth_group.is_none());
+        assert!(culler.cull_group.is_none());
+        assert!(culler.batches.buffer.is_none());
+        assert!(culler.state.buffer.is_none());
+        assert!(culler.culled.buffer.is_none());
+        assert_eq!(culler.layout.capacity(), 0);
+        assert_eq!(culler.words.capacity(), 0);
+        assert!(prepare(&mut culler, &[], &replacement_records, 0, size).is_none());
+        assert!(culler.cull_group.is_none());
+        let after_trim = prepare(&mut culler, &fewer_instances, &replacement_records, 2, size)
+            .unwrap()
+            .group;
+        assert_ne!(after_trim, previous);
+        assert!(context.errors().take().is_empty());
+    }
+
+    #[test]
+    fn diagnostic_atomics_only_write_when_counts_are_requested() {
+        use crate::{
+            Engine, EngineConfig, GpuConfig, Material, Node, OffscreenTarget, RenderSettings,
+        };
+        use engine_core::{
+            glam::{Vec2, Vec3},
+            primitives, Camera, Color,
+        };
+        let render = RenderSettings {
+            sample_count: 1,
+            occlusion_culling: true,
+            ..RenderSettings::default()
+        };
+        let mut engine = match Engine::new_headless(
+            &GpuConfig::default(),
+            EngineConfig {
+                render,
+                headless_size: (32, 32),
+                ..EngineConfig::default()
+            },
+        ) {
+            Ok(engine) => engine,
+            Err(error) if std::env::var("W3D_REQUIRE_GPU").is_ok_and(|v| v == "1") => {
+                panic!("W3D_REQUIRE_GPU=1 but no GPU is available: {error}")
+            }
+            Err(error) => {
+                eprintln!("SKIPPED (no GPU adapter): {error}");
+                return;
+            }
+        };
+        if !supported(engine.device()) {
+            return;
+        }
+        let scene = engine.scene_mut();
+        scene.set_camera(Camera::orthographic(2.0, 0.1, 10.0).looking_at(
+            Vec3::Z * 3.0,
+            Vec3::ZERO,
+            Vec3::Y,
+        ));
+        let mesh = scene.add_mesh(primitives::quad(Vec2::ONE)).unwrap();
+        let material = scene.add_material(Material::unlit(Color::WHITE)).unwrap();
+        scene.add_node(Node::new(mesh, material));
+        let target =
+            OffscreenTarget::new(engine.device(), 32, 32, wgpu::TextureFormat::Rgba8UnormSrgb)
+                .unwrap();
+        let destination = engine.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("diagnostic readback"),
+            size: 32,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        for requested in [false, true, false] {
+            if requested {
+                engine
+                    .renderer_mut()
+                    .write_occlusion_culling_counts(&destination, 16);
+            }
+            let stats = engine.render_to(&target).expect("render");
+            assert_eq!(stats.occlusion_tested_instances, 1);
+            let culler = engine.renderer().occlusion.as_ref().expect("culler");
+            let batch = culler.batches.buffer.as_ref().expect("batch buffer");
+            let mut encoder = engine
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            // Inspect the same counter words even when the frame carried no user request.
+            encoder.copy_buffer_to_buffer(batch, BATCH_BYTES, &destination, 0, Some(16));
+            engine
+                .queue()
+                .submit([encoder.finish()])
+                .expect("submit readback");
+            let slice = destination.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |result| result.expect("map"));
+            engine
+                .device()
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll");
+            let bytes = slice.get_mapped_range().expect("mapped");
+            let raw: &[u32] = bytemuck::cast_slice(&bytes);
+            assert_eq!(&raw[..4], if requested { &[1, 1, 0, 1] } else { &[0; 4] });
+            if requested {
+                assert_eq!(&raw[4..], &raw[..4]);
+            }
+            drop(bytes);
+            destination.unmap();
+            assert!(engine.take_errors().is_empty());
+        }
+    }
 
     #[test]
     fn frames_past_the_device_limits_are_not_culled() {
@@ -1001,6 +1285,14 @@ mod tests {
         assert!(fits_limits(&limits, most, 1024));
         assert!(!fits_limits(&limits, most + 1, 1024));
         assert!(!fits_limits(&limits, 1000, binding + 4));
+        let instance_limit = 3 * 1_000 * INSTANCE_STRIDE;
+        let mut small_buffer = wgpu::Limits {
+            max_buffer_size: instance_limit,
+            ..limits.clone()
+        };
+        assert!(fits_limits(&small_buffer, 1_000, 1024));
+        small_buffer.max_buffer_size -= 4;
+        assert!(!fits_limits(&small_buffer, 1_000, 1024));
         // The dispatch limit, with the bindings out of the way.
         let roomy = wgpu::Limits {
             max_storage_buffer_binding_size: u64::MAX,
@@ -1135,16 +1427,7 @@ fn fs_main(
     /// multiples of its 16-pixel workgroup.
     #[test]
     fn the_pixel_build_matches_the_texel_build() {
-        let context = match crate::GpuContext::new_headless(&crate::GpuConfig::default()) {
-            Ok(context) => context,
-            Err(error) => {
-                if std::env::var("W3D_REQUIRE_GPU").is_ok_and(|v| v == "1") {
-                    panic!("W3D_REQUIRE_GPU=1 but no GPU is available: {error}");
-                }
-                eprintln!("SKIPPED (no GPU adapter): {error}");
-                return;
-            }
-        };
+        let Some(context) = gpu_context() else { return };
         let device = context.device();
         let occlusion = Occlusion::new(device).expect("occlusion");
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {

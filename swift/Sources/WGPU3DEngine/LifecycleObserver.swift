@@ -57,17 +57,17 @@ final class LifecycleObserver: NSObject {
 
     private func seedPhase() {
         guard let application = Self.application else {
-            _ = w3d_host_app_phase(W3D_APP_PHASE_ACTIVE)
+            EngineHost.setAppPhase(.active)
             return
         }
         switch application.applicationState {
         case .active:
-            _ = w3d_host_app_phase(W3D_APP_PHASE_ACTIVE)
+            EngineHost.setAppPhase(.active)
         case .background:
-            _ = w3d_host_close(W3D_CLOSE_REASON_BACKGROUND)
-            _ = w3d_host_app_phase(W3D_APP_PHASE_BACKGROUND)
+            EngineHost.close(.background)
+            EngineHost.setAppPhase(.background)
         default:
-            _ = w3d_host_app_phase(W3D_APP_PHASE_INACTIVE)
+            EngineHost.setAppPhase(.inactive)
         }
     }
 
@@ -92,29 +92,28 @@ final class LifecycleObserver: NSObject {
     // UIKit posts these on the main thread.
 
     @objc private func willResignActive() {
-        _ = w3d_host_close(W3D_CLOSE_REASON_RESIGN)
+        EngineHost.close(.resign)
         EngineHost.report(.willResignActive, .afterClose)
-        _ = w3d_host_app_phase(W3D_APP_PHASE_INACTIVE)
+        EngineHost.setAppPhase(.inactive)
         EngineHost.report(.willResignActive, .after)
     }
 
     @objc private func didEnterBackground() {
-        _ = w3d_host_close(W3D_CLOSE_REASON_BACKGROUND)
+        EngineHost.close(.background)
         EngineHost.report(.didEnterBackground, .afterClose)
-        _ = w3d_host_app_phase(W3D_APP_PHASE_BACKGROUND)
+        EngineHost.setAppPhase(.background)
         EngineHost.report(.didEnterBackground, .after)
     }
 
     @objc private func willEnterForeground() {
         EngineHost.report(.willEnterForeground, .before)
-        _ = w3d_host_app_phase(W3D_APP_PHASE_INACTIVE)
+        EngineHost.setAppPhase(.inactive)
         EngineHost.report(.willEnterForeground, .after)
     }
 
     @objc private func didBecomeActive() {
         EngineHost.report(.didBecomeActive, .before)
-        _ = w3d_host_app_phase(W3D_APP_PHASE_ACTIVE)
-        SurfaceArbiter.shared.wakeAll()
+        EngineHost.setAppPhase(.active)
         EngineHost.report(.didBecomeActive, .after)
     }
 

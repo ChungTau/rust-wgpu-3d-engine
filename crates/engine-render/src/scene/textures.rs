@@ -84,6 +84,7 @@ impl Scene {
         entry.levels = Some(Arc::new(levels));
         entry.info = info;
         entry.revision = revision;
+        self.forget_cooked_texture(handle);
         Ok(())
     }
 
@@ -93,6 +94,7 @@ impl Scene {
         self.textures
             .remove(handle.index(), handle.generation())
             .ok_or(SceneError::StaleHandle)?;
+        self.forget_cooked_texture(handle);
         self.bump_removal();
         Ok(())
     }

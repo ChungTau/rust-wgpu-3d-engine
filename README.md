@@ -2,7 +2,7 @@
 
 A lightweight, modular 3D rendering engine built with Rust and wgpu, with native platform integration and extensible rendering pipelines.
 
-The engine draws scenes and nothing else. A scene is plain data (meshes, textures, materials, nodes, a camera, lights) that is edited on any thread and realised on a GPU device by a renderer. The renderer records commands and stages every buffer and texture write without touching the GPU queue, so a host can gate all queue access. This is what makes the Apple-platform host (iOS and macOS, `CAMetalLayer`) possible.
+The engine renders scenes and includes offline tools for preparing local assets. A scene is plain data (meshes, textures, materials, nodes, a camera, lights) that is edited on any thread and realised on a GPU device by a renderer. The renderer records commands and stages every buffer and texture write without touching the GPU queue, so a host can gate all queue access. This is what makes the Apple-platform host (iOS and macOS, `CAMetalLayer`) possible.
 
 | | | |
 |:---:|:---:|:---:|
@@ -22,6 +22,7 @@ The images are output of the examples (960x640).
 
 - **Scene model**: a device-free, `Send` `Scene` with generational handles. Stale handles are rejected, never reused for another resource.
 - **Geometry**: meshes with arbitrary interleaved vertex layouts, application-defined vertex attributes, procedural primitives (triangle, quad, plane, cube, cuboid, UV sphere, cylinder, torus), normal and tangent generation, instanced nodes. Static glTF 2.0 geometry and metallic-roughness materials through the optional `gltf` feature.
+- **Asset streaming** uses [local files, memory or a custom source](docs/streaming.md). A bounded worker reads priority requests, and the renderer tracks CPU, staging and GPU budgets. [Texture streaming](docs/texture-streaming.md) starts with coarse mip levels and uploads compatible ASTC, BC or ETC2 blocks directly as coverage grows.
 - **Materials**: built-in unlit, Lambert-lit and metallic-roughness PBR shaders (one directional light with optional filtered shadows, up to 16 point and spot lights per frame with optional shadows, or 256 with tiled light culling, ambient, and image-based lighting from an equirectangular image or a sky gradient; PBR adds normal maps, occlusion and emission, and glTF materials map to it), four texture slots per material, blend modes (blended surfaces sorted back to front, or experimental order-independent transparency on Apple GPUs), cull and depth state, alpha test. Custom WGSL materials are validated on the CPU with naga before they reach a device. Application storage buffers or a raw bind group can be bound per material.
 - **Rendering**: MSAA and depth, HDR rendering with tone mapping (Reinhard, an ACES fit, Khronos PBR Neutral), exposure and bloom, a skybox, screen-space ambient occlusion, an optional depth prepass, frustum culling of nodes with built-in shaders, optional GPU occlusion culling (two-phase, against a depth pyramid, with indirect draws), distance-based levels of detail, draw-list sorting and batching, offscreen targets with pixel readback, surface presentation. Each frame reports which optional features it actually ran and why a requested one did not (`Engine::effective_features`; C `w3d_engine_effective_render_features`, Swift `Engine.effectiveRenderFeatures`).
 - **Extension points**: frame hooks that run inside the frame's command encoder, a fullscreen-pass helper for post-processing, a compute-task helper, and custom painters on the Apple host. Hooks and painters are restricted by default: they create resources, record and stage writes through opaque `engine_render::ext` handles and are never given a device, a queue or any wgpu object that leads to one. Raw wgpu takes `unsafe` (`FrameContext::trusted`), and that code, like native Metal stages, is trusted and outside the host's guarantees (see [Extension tiers](docs/architecture.md#extension-tiers)).
@@ -32,7 +33,7 @@ The images are output of the examples (960x640).
 
 ## Scope and non-goals
 
-The engine is rendering only. It has no entity-component system, scripting, physics or animation system, no skeletal or morph-target support, no audio, no asset pipeline and no editor. Applications decide what the geometry means and where it moves; the engine draws what it is given.
+Applications own scene behaviour, simulation and animation. The engine includes a local asset compiler and a renderer. It has no editor, entity-component system, scripting runtime, physics, audio, skeletal animation or morph targets.
 
 Skinning and post-processing effects other than tone mapping and bloom are not included. Post-processing and compute work are possible through the extension points (see [docs/custom-rendering.md](docs/custom-rendering.md)). See [docs/roadmap.md](docs/roadmap.md) for known limitations.
 
@@ -120,9 +121,36 @@ try engine.setOrbit(target: [0, 0, 0], distance: 4, yaw: 0.6, pitch: 0.4)
 
 Requirements, a full SwiftUI and UIKit example, lifecycle rules and the C ABI are in [docs/swift-integration.md](docs/swift-integration.md). A working app is in [`examples/ios-demo`](examples/ios-demo).
 
+### Upgrading an existing scene
+
+- Renderers that share a scene now catch up on storage-buffer and dynamic vertex edits independently. Keep [CPU copies](docs/resource-lifecycle.md#retention) when a renderer may fall behind.
+- The glTF importer generates flat normals for triangles that lack them. This can change shading and vertex counts. Supply authored normals for smooth surfaces.
+- On Apple platforms, hidden and zero-sized views pause display ticks and `onFrame`. A visible view with a drawable size resumes. Keep simulation work that must continue independently of presentation outside that callback.
+
+See the [measured results](docs/performance.md#measured-results) for upload bytes, allocation costs and timing controls, and the [changelog](CHANGELOG.md#unreleased) for migration details.
+
+### Try texture streaming
+
+This headless example creates a small pack and renders it through a deliberately slow source. It needs a GPU and the locked Cargo dependencies in your local cache. The sample supplies its own texture data.
+
+```sh
+work=$(mktemp -d)
+cargo run --locked --offline -p engine-render --example cooked_streaming -- \
+  --write-fixture "$work/example.pack"
+cargo run --locked --offline -p engine-render --example cooked_streaming -- \
+  --pack "$work/example.pack" --asset 5237 --revision 1 \
+  --source slow --mode raw --first-near --frames 0
+```
+
+Look for five textures progressing from 60×60 to 240×240 as the camera approaches. The `idle` row should show zero additional reads, submissions and wakes. The `unload` row reports the remaining GPU and staging bytes. `--frames 0` skips the steady-state timing batch. The example still draws the camera sequence. For a comparison on your GPU, repeat the second command with `--mode auto` and check the selected format for each texture.
+
+For your own model, [compile a glTF or GLB](docs/texture-streaming.md#try-an-authored-scene) into a new directory. The compiler keeps the originals, builds mip levels by material use and writes a quality report. Native compressed encoding uses Xcode’s TextureConverter on macOS. Automatic selection can fall back to uncompressed data. [Playback](docs/texture-streaming.md#play-the-pack) uses the asset and revision printed by `inspect`. This path loads static geometry at installation and streams texture detail as needed.
+
+Streaming is opt-in through [Rust on desktop and Apple platforms](docs/texture-streaming.md#load-through-a-host). Existing applications keep the default wgpu path and the Swift and C ABI at revision 1.
+
 ## Examples
 
-All examples are in [`examples/`](examples) and run with `cargo run -p engine-examples --bin <name>`. The windowed examples accept `--frames N` (present N frames, print a summary, exit), `--screenshot PATH`, `--size WxH` and `--help`; `offscreen-rendering` and `benchmark` have their own options. The per-example READMEs list the rest.
+The application examples live in [`examples/`](examples). Run them with `cargo run -p engine-examples --bin <name>`. The renderer crate also includes headless streaming examples. The windowed examples accept `--frames N` (present N frames, print a summary, exit), `--screenshot PATH`, `--size WxH` and `--help`; `offscreen-rendering` and `benchmark` have their own options. The per-example READMEs list the rest.
 
 | Example | Command | Shows |
 |---|---|---|
@@ -132,6 +160,9 @@ All examples are in [`examples/`](examples) and run with `cargo run -p engine-ex
 | [`custom-shader`](examples/custom-shader) | `cargo run -p engine-examples --bin custom-shader` | Custom WGSL material, custom vertex attributes, application storage buffers, a compute pass and a post-processing pass. |
 | [`offscreen-rendering`](examples/offscreen-rendering) | `cargo run -p engine-examples --bin offscreen-rendering` | No window: headless engine, instanced draw, PNG output (`out/offscreen.png`). |
 | [`on-demand-rendering`](examples/on-demand-rendering) | `cargo run -p engine-examples --bin on-demand-rendering -- --frames 120 --idle-check` | An idle scene submits no GPU work; one change submits exactly one frame. |
+| [`streaming`](crates/engine-render/examples/streaming) | `cargo run --locked --offline -p engine-render --example streaming -- all` | Read two material buffers from a file, memory and a custom source. Check the rendered colors and idle submissions. |
+| [`texture-compiler`](examples/texture-compiler) | `cargo run --locked --offline -p engine-examples --features gltf --bin texture-compiler -- --help` | [Compile glTF or individual images](docs/texture-streaming.md) into packs with native mip levels, quality reports and fallbacks. |
+| [`cooked_streaming`](crates/engine-render/examples/cooked_streaming) | [Create and play a sample pack](#try-texture-streaming) | Compare mip requests, bytes read, GPU uploads and resident formats as the camera moves. |
 | [`benchmark`](examples/benchmark) | `cargo run --release -p engine-examples --bin benchmark` | Headless measurements on the local GPU (see [docs/performance.md](docs/performance.md)). |
 
 ## Platform support
@@ -155,9 +186,12 @@ CI also runs `cargo check -p engine-core --target wasm32-unknown-unknown`, which
 | [docs/getting-started.md](docs/getting-started.md) | Prerequisites, building, running examples, a windowed and a headless first program, the `gltf` feature, using the crates as dependencies. |
 | [docs/architecture.md](docs/architecture.md) | Crate layering, scene/renderer split, the encode/upload split, bind-group and vertex-buffer contract, frame flow, threading on Apple platforms, C ABI conventions, extension points and their trust tiers, the wgpu upgrade checklist. |
 | [docs/rust-api.md](docs/rust-api.md) | Guided tour of the main types with short snippets. |
+| [docs/streaming.md](docs/streaming.md) | Local packs, asynchronous workers, memory budgets, Metal submission and retirement. |
+| [docs/texture-streaming.md](docs/texture-streaming.md) | Offline asset compiler, per-use texture formats, quality checks, mip selection and device configuration. |
 | [docs/custom-rendering.md](docs/custom-rendering.md) | Custom WGSL materials, vertex attributes, storage buffers, raw bind groups, frame hooks (restricted and trusted), post-processing, compute. |
 | [docs/resource-lifecycle.md](docs/resource-lifecycle.md) | Handles, CPU copies and GPU realisation, deferred uploads, device loss, trimming, and the Apple surface lifecycle guarantees. |
 | [docs/coordinate-systems.md](docs/coordinate-systems.md) | Handedness, axes, depth range, winding, matrices, colour spaces, conversion from other conventions. |
+| [docs/energy.md](docs/energy.md) | Compare whole-device Power Profiler captures separately from frame timings. |
 | [docs/performance.md](docs/performance.md) | Performance-relevant design decisions and measured results. |
 | [docs/swift-integration.md](docs/swift-integration.md) | C ABI and Swift package integration: building the XCFramework, SwiftUI and UIKit examples, scene API, lifecycle, diagnostics, the demo app, troubleshooting. |
 | [docs/verification.md](docs/verification.md) | Dated record of what was run, on which machines, with PASS / NOT RUN status. |
@@ -180,7 +214,9 @@ This runs, across the workspace:
 GPU tests need an adapter. Without one, they print `SKIPPED (no GPU adapter)` and return, so the test run still passes. Set `W3D_REQUIRE_GPU=1` to turn a missing adapter into a failure:
 
 ```sh
-W3D_REQUIRE_GPU=1 cargo test --workspace
+W3D_REQUIRE_GPU=1 cargo test --locked --offline -p engine-render
+W3D_REQUIRE_GPU=1 cargo test --locked --offline -p engine-render --no-default-features --features experimental-metal
+W3D_REQUIRE_GPU=1 cargo test --locked --offline --workspace --all-features
 ```
 
 Only the exact value `1` enables this. A skipped test is not evidence that anything works; use the strict form to check a machine that is supposed to have a GPU.

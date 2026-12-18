@@ -95,14 +95,46 @@ use engine_render::MeshUsage;
 
 let mesh = scene.add_mesh_with(primitives::plane(Vec2::new(2.0, 2.0), 8), MeshUsage::Dynamic)?;
 let one_vertex = [0u8; 48]; // whole vertices, in the mesh layout
-scene.update_mesh_vertices(mesh, 0, &one_vertex)?; // only the changed byte range is uploaded
+scene.update_mesh_vertices(mesh, 0, &one_vertex)?; // partial upload when the renderer has the preceding revision
 ```
 
 `replace_mesh` swaps a mesh wholesale; `mesh_info` returns metadata (`layout`, counts, `bounds`, triangle count) even after the CPU copy was released.
 
+### Optional glTF resource limits
+
+With the `gltf` feature, `GltfLoader::load_with_resource_limits` accepts separate budgets for the input, parsed document, resolved buffers and images. For example, an application can choose these limits for one load.
+
+```rust
+use engine_core::{GltfLimits, GltfLoader, GltfResourceLimits};
+
+let mut resources = GltfResourceLimits::UNLIMITED;
+resources.max_input_bytes = 64 << 20;
+resources.max_document_bytes = Some(128 << 20);
+resources.max_buffer_bytes = 96 << 20;
+resources.max_image_width = 4096;
+resources.max_image_height = 4096;
+resources.max_image_bytes = 128 << 20;
+resources.max_image_transient_bytes = 160 << 20;
+let model = GltfLoader::new().load_with_resource_limits(bytes, &GltfLimits::DEFAULT, &resources)?;
+```
+
+The loader checks the input length before parsing. It then estimates the document, parser scratch and diagnostic storage before decoding JSON. `max_document_bytes = None` applies a 256 MiB ceiling when `max_input_bytes` is finite and leaves the estimate disabled otherwise. Use `Some(u64::MAX)` to disable it explicitly. The [compiler guide](texture-streaming.md#build-requirements-and-limits) describes the bounded parser’s depth and validation rules.
+
+Buffer bytes accumulate across embedded payloads. The image budget counts retained RGBA8 bytes across the load, including both copies when one source supplies colour and data textures. The transient limit covers estimated encoded copies and native pixels for one decode. Codec scratch, metadata and allocator overhead fall outside it. Measure process memory separately.
+
+`ModelLoader::load` keeps the default limits of 512 MiB of decoded geometry and 65,536 drawable instances. It leaves the extra resource limits unset. Malformed references, sparse indices and mismatched vertex counts fail validation even when limits are unset.
+
+### glTF triangle attributes
+
+When a triangle primitive omits `NORMAL`, the importer generates a face normal for each triangle, following the [glTF 2.0 mesh rules](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#meshes-overview). It ignores any supplied tangent in that case. A strip or fan keeps its winding. The result is an unindexed triangle list, so adjacent faces can have distinct normals and unreferenced source positions no longer contribute to its bounds. This can change the appearance of models that previously relied on smoothing during import. Supply vertex normals to preserve authored smoothing. `MeshBuilder::build_standard` retains its own normal generation policy.
+
+For a normal map without usable tangents, the importer generates tangents and separates vertices shared by opposite UV orientations where necessary. A strip that needs this split becomes a triangle list. The importer normalizes per-face UV derivatives before accumulating them. This can change the generated tangent direction even within one UV island. For exact agreement with an external authoring tool, supply both normals and tangents. Admission checks the source and the potential expanded vertex and index counts before conversion. The default memory limit can therefore reject an otherwise small file that expands into a large mesh.
+
 ### Migrating glTF mesh ownership
 
 `ModelPrimitive::mesh` now holds an `Arc<MeshData>`. The glTF loader decodes each referenced mesh primitive once per load. Each node keeps its own primitive instance and transform while sharing the decoded geometry. `GltfLimits::max_mesh_bytes` counts each distinct mesh primitive once and `GltfLimits::max_primitives` counts every drawable primitive instance.
+
+During each call to `ModelData::validate` or `ModelData::bounds`, instances of the same `Arc` share the geometry scan. Each instance still validates its own material reference and contributes its own transform. The viewer keeps its precise ground placement under rotation, shear and negative scale. It shares material handles within consecutive runs of the same mesh and source material, including the default material. This preserves draw order for opaque surfaces at equal depth.
 
 Import `std::sync::Arc` for the ownership operations below.
 
@@ -178,9 +210,17 @@ let gold = scene.add_material(
 )?;
 ```
 
-Normal maps use the mesh's tangents (`VertexSemantic::Tangent`, `Float32x4`, handedness in `w`): `MeshData::with_tangent_attribute` adds the attribute and `MeshData::compute_tangents` fills it. Without tangents the shader derives a frame from screen-space derivatives, which is less smooth across triangles. The glTF loader reads `TANGENT` and otherwise computes tangents for primitives whose material has a normal texture. `set_material_color` and `with_alpha_cutoff` work on PBR materials too. PBR nodes are frustum culled like the other built-in shaders.
+Normal maps use the mesh's tangents (`VertexSemantic::Tangent`, `Float32x4`, handedness in `w`): `MeshData::with_tangent_attribute` adds the attribute and `MeshData::compute_tangents` fills it. Without tangents the shader derives a frame from screen-space derivatives, which is less smooth across triangles. See [glTF triangle attributes](#gltf-triangle-attributes) for the import rules when normals or tangents are missing. `set_material_color` and `with_alpha_cutoff` work on PBR materials too. PBR nodes are frustum culled like the other built-in shaders.
 
 `Scene::add_material` validates the material (parameter block size, slot counts, buffers vs raw bind group). References to resources are resolved at render time: a node whose material, mesh or shader is gone is skipped, and a missing texture binds the default white texture.
+
+## Streaming local assets
+
+For a packed scene, [load cooked materials through Engine or ScenePainter](texture-streaming.md#load-through-a-host). The host publishes residency after submission. Query the effective image and its source mip when deciding whether a texture has reached the requested resolution.
+
+[Streaming local assets](streaming.md) shows how to build an asset pack and read individual pages with `engine_render::streaming`. Run synchronous pack and file operations off the render thread. The [texture compiler](texture-streaming.md) prepares native mip levels and per-material data from glTF, GLB and standalone images.
+
+On Apple, create a `ScenePainter` with CPU copies, attach a `StreamHub` with a separate device budget and bind a client's `BufferId` to a whole-buffer page once the `SceneInbox` has applied its creation. A [forwarding painter](streaming.md#apple-host) can handle bind, trim and statistics requests on the render thread. A buffer waiting behind the FIFO upload allowance remains unavailable until its creation takes effect.
 
 ## Textures
 
@@ -248,6 +288,8 @@ scene.set_camera(
 
 Beyond the matrices (`view_matrix`, `projection_matrix(aspect)`, `view_projection(aspect)`), a camera projects and unprojects: `world_to_ndc`, `world_to_screen`, `screen_to_world`, and `screen_to_ray` for picking, with a `Viewport` that defines the pixel rectangle. `Ray` has intersection tests against planes, boxes, spheres and triangles.
 
+`Ray::intersect_triangle` accepts hits from either side and returns the nonnegative parameter along the supplied direction. It uses single precision and hardware fused multiply-add where available. The test checks the determinant and intermediate magnitudes before accepting a hit or miss. It recomputes at-risk cases in double precision from the original coordinates and checks the parameter range in the working precision before returning `f32`. Near an edge or the representable limit, rounding can still affect the result. See [ray measurements](performance.md#ray-intersections).
+
 `OrbitController` keeps a camera on a sphere around a target. It is driven by plain deltas, so any input source can feed it; the examples map the mouse to it.
 
 ```rust
@@ -298,7 +340,7 @@ The standard and PBR shaders shade each frame with up to `MAX_LOCAL_LIGHTS` (16)
 
 ### Light culling
 
-With three or more lights whose ranges cover little of the area they span, the renderer culls them per fragment with a light grid built on the CPU, with or without tiled lighting. The grid spans the bounds of the frame's ranged lights: its two widest axes are cut into 64 × 64 columns and the third into 64 slabs, and each column and slab lists, as one bit per light, the lights whose range (grown by a small margin) can reach it. A fragment loops over the lights listed for both its column and its slab, in the same order as without the grid, and a light adds nothing beyond its range, so the grid changes no pixel. It needs no depth prepass, compute pass or device feature; it is rebuilt and uploaded (66 KB, or 133 KB above 128 lights) only in frames whose lights moved or changed order, and left off when the lights' ranges cover most of their bounds (more than 60% on average), with fewer than three lights, or when the lights are so far from the origin that the shaders' `f32` cell lookup could be off. `RenderStats::light_tiles` is 64 × 64 in frames that use it, else 0.
+With three or more lights whose ranges cover little of the area they span, the renderer culls them per fragment with a light grid built on the CPU, with or without tiled lighting. The grid spans the bounds of the frame's ranged lights: its two widest axes are cut into 64 × 64 columns and the third into 64 slabs, and each column and slab lists, as one bit per light, the lights whose range (grown by a small margin) can reach it. A fragment loops over the lights listed for both its column and its slab, in the same order as without the grid, and a light adds nothing beyond its range, so the grid changes no pixel. It needs no depth prepass, compute pass or device feature; it is rebuilt and uploaded (66 KB, or 133 KB above 128 lights) when the ordered list of selected positions or ranges changes, and left off when the lights' ranges cover most of their bounds (more than 60% on average), with fewer than three lights, or when the lights are so far from the origin that the shaders' `f32` cell lookup could be off. `RenderStats::light_tiles` is 64 × 64 in frames that use it, else 0.
 
 Custom shaders read the same values from the frame globals (`frame.ambient`, `frame.light_direction`, `frame.light_color`, and the local lights through `local_light_sample`; see [custom-rendering.md](custom-rendering.md#the-prelude)).
 
@@ -330,6 +372,7 @@ The main pass gets two more colour targets, memoryless, so they live in tile mem
 - **What it gives.** One layer looks as it does sorted, to within rounding. Where layers overlap, the result is an average weighted towards the nearer layer rather than exact layering, and it does not depend on drawing order. As the order does not matter, these draws are grouped by state like opaque ones, and equal ones merge: in the benchmark's 1 000 translucent nodes, 983 draw calls become 25.
 - **Which draws.** Draws with `BlendMode::AlphaBlend` or `BlendMode::Premultiplied` and a built-in shader are summed, and `RenderStats::transparency_draw_calls` counts them. On targets whose format is not sRGB and not tone mapped, where the shaders encode sRGB themselves, premultiplied draws stay sorted: sorted blending adds their encoded colour, which an average cannot reproduce. Additive, programmable and custom-shader draws stay sorted too, after the composite.
 - **Requirements.** The composite reads colour attachments, which WGSL cannot, so it is a Metal Shading Language stage. The setting needs the `experimental-metal` feature, `GpuConfig::passthrough_shaders`, the Metal backend and an Apple GPU (not the iOS simulator); elsewhere it is ignored and blending stays sorted. If the composite cannot be created for a target, its frames are drawn sorted too, and the failure is reported once (`take_errors`).
+- **Rejected attachments.** If validation rejects an extra transparency attachment, the renderer draws the frame sorted at the MSAA count selected for the base target and reports `UnsupportedDevice`. It remembers recent target and sample-count rejections on the current device and clears them on trim or device recreation. Allocation and internal errors still end the frame.
 - **Custom MSL fragment stages.** Under this setting, colour attachments 1 and 2 of the main pass hold the sums, so custom MSL fragment stages must not write them.
 
 `TargetKey::oit` tells pipelines made for the main pass that it has these targets.
@@ -352,6 +395,8 @@ The part of the view nearer to the camera than `ShadowSettings::distance` (20 by
 The standard and PBR shaders pick the cascade by view depth and multiply the directional light by a 3×3 percentage-closer filter of its layer, so shadow edges are about two texels soft. Over the last `cascade_blend` (0.1) of each cascade the result is blended with the next one's, hiding the change of resolution. Ambient light is not shadowed; point and spot lights have [their own shadows](#point-and-spot-light-shadows). Two biases keep lit surfaces free of self-shadowing ("acne"), both in texels of each cascade: `normal_bias` (1.5) moves the lookup off the surface along its normal, and `depth_bias` (1.0) moves the compared depth towards the light. Raise them if acne appears; lower them if shadows detach from their casters ("peter-panning").
 
 Nodes cast shadows when they are visible, `Node::cast_shadows` is true (the default; `Node::with_cast_shadows`), their material uses a built-in shader and is not blended, and their mesh is a triangle mesh. Alpha-tested materials cast as solid. Casters outside the camera's view still cast; static, non-instanced nodes are drawn only into the cascades whose box they reach. `RenderStats::shadow_casters` counts the nodes drawn into the map (once each) and `shadow_draw_calls` the draw calls of all cascades.
+
+**Shadow filtering.** Lambert and PBR skip directional and local shadow lookups when N·L is zero or negative. PBR tests the normal-mapped shading normal and uses the geometric normal for shadow bias. Fragments that receive direct light still use the 3×3 filter, including both cascades in a blend band.
 
 ### Point and spot light shadows
 
@@ -439,7 +484,9 @@ let settings = RenderSettings { occlusion_culling: true, ..RenderSettings::defau
 
 It turns the depth prepass on and tests every instance of the prepass's nodes whose mesh is `MeshUsage::Static` and whose `Node::cull` is set (instanced nodes included, each instance on its own). Each frame, a compute pass copies the instances that were visible in the previous frame, and are in the view, into a compacted instance buffer and the prepass draws them with indirect draws. A hierarchical depth buffer (each level the farthest depth of the texels below it) is then built from their depth. A second compute pass tests every instance's bounds against the view and that pyramid: the visible ones go to the main pass's list, and those the first phase did not draw are added to the depth buffer before the main pass. So an object that comes into view is drawn in the same frame, and no pixel changes: an instance is skipped only when the nearest point of its bounds lies behind every depth the pyramid holds over its screen rectangle (widened by a pixel). Material shaders need no change, since they read the compacted records through the usual instance attributes; custom shaders are not culled.
 
-`RenderStats::occlusion_culled_draws` and `occlusion_tested_instances` count the draws and instances tested; `draw_calls`, `instances` and `triangles` count every tested instance, since how many were drawn is known on the GPU only. `Renderer::write_occlusion_culling_counts` copies a frame's GPU counters (tested, drawn by each prepass phase, drawn by the main pass) into a buffer of yours. Culling needs a depth buffer and compute shaders (four storage buffers per stage); without them the setting is ignored. The history is kept per batch layout, so adding, removing or re-ordering nodes starts it afresh (the next frame's first phase draws everything in view). Instances of one draw are written in the order the GPU finds them, so coplanar surfaces of instances of one draw may swap which is in front. A frame whose culling buffers would pass the device's storage-binding or buffer-size limit, or whose cull dispatch would pass the workgroup limit, is drawn without culling (about 559 000 instances in the frame's draw list with the default 128 MiB binding limit): its stats show no culled draws.
+`RenderStats::occlusion_culled_draws` and `occlusion_tested_instances` count the draws and instances tested; `draw_calls`, `instances` and `triangles` count every tested instance, since how many were drawn is known on the GPU only. `Renderer::write_occlusion_culling_counts` copies a frame's GPU counters (tested, drawn by each prepass phase, drawn by the main pass) into a buffer of yours. The renderer collects these diagnostics on frames with a pending counts request. It reuses the culling bind group while its buffers, binding ranges and depth pyramid view match. Trimming releases the culling buffers and depth pyramid, and the next culled frame starts with fresh visibility history.
+
+Culling needs a depth buffer and compute shaders (four storage buffers per stage); without them the setting is ignored. The history is kept per batch layout, so adding, removing or re-ordering nodes starts it afresh (the next frame's first phase draws everything in view). Instances of one draw are written in the order the GPU finds them, so coplanar surfaces of instances of one draw may swap which is in front. A frame whose culling buffers would pass the device's storage-binding or buffer-size limit, or whose cull dispatch would pass the workgroup limit, is drawn without culling (about 559 000 instances in the frame's draw list with the default 128 MiB binding limit): its stats show no culled draws.
 
 ## Levels of detail
 
