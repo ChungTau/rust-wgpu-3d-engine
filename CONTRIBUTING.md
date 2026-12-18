@@ -23,6 +23,7 @@ cargo build --workspace --release
 
 Notes:
 
+- Edit the built-in shader interface in `shaders/shared/interface.wgsl`, then run `python3 tools/build/sync-shaders.py`. Include the generated WGSL changes with the shared interface edit. Run `python3 tools/build/sync-shaders.py --check` to check for drift.
 - GPU tests skip with a `SKIPPED (no GPU adapter)` message when no adapter is available. Set `W3D_REQUIRE_GPU=1` to make a missing adapter a failure; use it on a machine with a GPU.
 - Source-scan tests enforce architectural rules: the renderer must not touch the queue except in a few files, and library code must not use `unwrap`, `expect` or `panic!`. Handle errors by returning them.
 - Public items need documentation (`missing_docs` is a warning, and CI builds the docs with warnings denied).

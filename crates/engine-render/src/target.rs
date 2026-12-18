@@ -1,5 +1,7 @@
 //! Render targets and the renderer's transient attachments.
 
+use std::collections::VecDeque;
+
 use crate::scope;
 
 /// Where a frame is rendered: a colour view (a surface texture, an
@@ -43,13 +45,12 @@ pub(crate) struct AttachmentKey {
     pub depth_usage: wgpu::TextureUsages,
     /// Format of the engine-owned intermediate colour texture, if used.
     pub intermediate: Option<wgpu::TextureFormat>,
-    /// The main pass has the order-independent transparency targets.
-    pub oit: bool,
 }
 
 /// The per-size textures the main pass needs besides the caller's target:
 /// MSAA colour, depth and (optionally) an intermediate colour texture.
-/// Reallocated only when the key changes.
+/// Base attachments are reallocated when the key changes. OIT attachments
+/// are allocated on demand at the sample count the base target supports.
 #[derive(Default)]
 pub(crate) struct Attachments {
     pub key: Option<AttachmentKey>,
@@ -65,9 +66,23 @@ pub(crate) struct Attachments {
     /// revealage), memoryless where the device allows: they live in tile
     /// memory for the main pass only.
     pub oit: Option<(wgpu::TextureView, wgpu::TextureView)>,
+    /// Recent OIT validation rejections, keyed by the target with the actual
+    /// sample count in place of the request.
+    /// Cleared with the attachments on trim and device invalidation.
+    oit_rejections: VecDeque<AttachmentKey>,
+    #[cfg(all(test, feature = "experimental-metal"))]
+    pub oit_test: OitTestState,
     /// Counts reallocations (kept across [`Attachments::clear`]), so bind
     /// groups of the attachments can tell they are stale.
     pub generation: u64,
+}
+
+#[cfg(all(test, feature = "experimental-metal"))]
+#[derive(Default)]
+pub(crate) struct OitTestState {
+    pub reject_revealage: bool,
+    pub device_error: Option<wgpu::Error>,
+    pub attempts: usize,
 }
 
 /// A texture's default view; see [`create_texture_with`].
@@ -108,22 +123,34 @@ fn create_texture_with<R>(
     views: impl FnOnce(&wgpu::Texture) -> R,
 ) -> (R, Option<String>) {
     scope::capture(device, || {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: samples,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
+        let texture = create_attachment(device, label, width, height, format, samples, usage);
         views(&texture)
+    })
+}
+
+fn create_attachment(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    samples: u32,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: samples,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -263,30 +290,79 @@ impl Attachments {
             }
             self.intermediate = Some(view);
         }
-        if key.oit {
-            let mut views = [
-                crate::pipeline::OIT_ACCUM_FORMAT,
-                crate::pipeline::OIT_REVEAL_FORMAT,
-            ]
-            .map(|format| {
-                create_view(
-                    device,
-                    "engine transparency sums",
-                    key.width,
-                    key.height,
-                    format,
-                    samples,
-                    TRANSIENT,
-                )
-            });
-            if let Some(err) = views.iter_mut().find_map(|(_, err)| err.take()) {
-                return Err(err);
-            }
-            let [(accum, _), (reveal, _)] = views;
-            self.oit = Some((accum, reveal));
-        }
         self.samples = samples;
         self.key = Some(key);
+        Ok(true)
+    }
+
+    /// Creates the optional OIT attachments after the base attachments are
+    /// ready. A validation rejection leaves the base attachments available
+    /// for sorted transparency at the same sample count.
+    pub(crate) fn ensure_oit(
+        &mut self,
+        device: &wgpu::Device,
+        key: AttachmentKey,
+    ) -> Result<bool, String> {
+        if self.oit.is_some() {
+            return Ok(true);
+        }
+        let samples = self.samples;
+        let rejection_key = AttachmentKey {
+            requested_samples: samples,
+            ..key
+        };
+        if self.oit_rejections.contains(&rejection_key) {
+            return Ok(false);
+        }
+        #[cfg(all(test, feature = "experimental-metal"))]
+        let (reject_revealage, injected_device_error) = {
+            self.oit_test.attempts += 1;
+            (
+                self.oit_test.reject_revealage,
+                self.oit_test.device_error.take(),
+            )
+        };
+        #[cfg(not(all(test, feature = "experimental-metal")))]
+        let reject_revealage = false;
+
+        let reveal_width = if reject_revealage { 0 } else { key.width };
+        let create_view = |label, width, format| {
+            create_attachment(device, label, width, key.height, format, samples, TRANSIENT)
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let ((accum, reveal), [validation, oom, internal]) = scope::capture_errors(device, || {
+            (
+                create_view(
+                    "engine transparency accumulation",
+                    key.width,
+                    crate::pipeline::OIT_ACCUM_FORMAT,
+                ),
+                create_view(
+                    "engine transparency revealage",
+                    reveal_width,
+                    crate::pipeline::OIT_REVEAL_FORMAT,
+                ),
+            )
+        });
+        // Creating a view of a texture that failed allocation can also
+        // raise validation. Treat the backend failure as the root cause.
+        let device_error = oom.or(internal);
+        #[cfg(all(test, feature = "experimental-metal"))]
+        let device_error = device_error.or(injected_device_error);
+        if let Some(error) = device_error {
+            return Err(error.to_string());
+        }
+        if validation.is_some() {
+            // Live resize can produce arbitrary target sizes. Keep a small
+            // cache so revisiting one does not cause repeated GPU allocations.
+            const REJECTION_LIMIT: usize = 8;
+            if self.oit_rejections.len() == REJECTION_LIMIT {
+                self.oit_rejections.pop_front();
+            }
+            self.oit_rejections.push_back(rejection_key);
+            return Ok(false);
+        }
+        self.oit = Some((accum, reveal));
         Ok(true)
     }
 

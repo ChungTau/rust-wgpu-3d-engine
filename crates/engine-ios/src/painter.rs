@@ -175,9 +175,11 @@ pub use apple::{PaintFrame, PaintTarget, Painter, TrustedPaint};
 
 #[cfg(target_vendor = "apple")]
 mod apple {
+    use engine_render::streaming::codec::TextureCapabilities;
     use engine_render::{ext, RenderError};
 
     use super::PaintError;
+    use crate::queue::Device;
     use crate::time::Nanos;
     use crate::UploadSink;
 
@@ -292,6 +294,7 @@ mod apple {
         device: &'a wgpu::Device,
         view: &'a wgpu::TextureView,
         commands: &'a mut Vec<wgpu::CommandBuffer>,
+        texture_capabilities: Option<&'a TextureCapabilities>,
     }
 
     impl std::fmt::Debug for PaintFrame<'_> {
@@ -331,7 +334,22 @@ mod apple {
                 device,
                 view,
                 commands,
+                texture_capabilities: None,
             }
+        }
+
+        pub(crate) fn set_texture_capabilities(&mut self, device: &'a Device) {
+            self.texture_capabilities =
+                if self.device == device.device() && self.gpu.generation() == device.generation() {
+                    device.texture_capabilities()
+                } else {
+                    None
+                };
+        }
+
+        /// Native texture support for this frame's exact host device and physical generation.
+        pub(crate) fn texture_capabilities(&self) -> Option<&TextureCapabilities> {
+            self.texture_capabilities
         }
 
         /// Records one command buffer of the frame: the host opens an encoder, `record` records

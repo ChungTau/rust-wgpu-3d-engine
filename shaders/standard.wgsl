@@ -589,11 +589,13 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     if !front_facing {
         n = -n;
     }
-    let n_dot_l = max(dot(n, frame.light_direction.xyz), 0.0);
-    let shadow = directional_shadow(in.world_position, n);
+    var lit = max(dot(n, frame.light_direction.xyz), 0.0);
+    if lit > 0.0 {
+        lit *= directional_shadow(in.world_position, n);
+    }
     let ambient = (frame.ambient.rgb + environment_irradiance(n))
         * screen_ambient_occlusion(in.clip_position, in.world_position);
-    var light = ambient + frame.light_color.rgb * (n_dot_l * shadow);
+    var light = ambient + frame.light_color.rgb * lit;
     if plain_local_lights() {
         if frame.local_light_count.z == 0u {
             for (var i = 0u; i < local_light_count(); i++) {
@@ -635,7 +637,7 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                     }
                     let sample = light_sample(local, in.world_position);
                     var lit = max(dot(n, sample.direction), 0.0);
-                    if shadows {
+                    if shadows && lit > 0.0 {
                         lit *= local_light_shadow(i, in.world_position, n);
                     }
                     light += sample.radiance * lit;

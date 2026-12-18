@@ -8,6 +8,9 @@
 //! placeholders without an environment); the irradiance and the
 //! environment's parameters travel in `FrameGlobals`.
 
+mod cooked;
+pub(super) use cooked::CookedEnvironmentState;
+
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -217,10 +220,129 @@ struct BakeParams {
     params: [f32; 4],
 }
 
+use super::streaming::CubeShape;
+
+#[derive(Clone, Copy)]
+enum BakeLevel {
+    Convert,
+    Downsample(u32),
+    Prefilter(u32),
+}
+
+struct BakePlan {
+    env: CubeShape,
+    specular: CubeShape,
+    stride: u64,
+    source_lod: f32,
+    gradient: Option<[[f32; 4]; 3]>,
+}
+
+impl BakePlan {
+    fn new(
+        device: &wgpu::Device,
+        environment: &Environment,
+        source_width: u32,
+        stride: u64,
+    ) -> Self {
+        let size = environment
+            .cube_size
+            .min(device.limits().max_texture_dimension_2d);
+        let specular = size.min(SPECULAR_SIZE);
+        let gradient = match environment.source {
+            EnvironmentSource::Gradient(sky) => {
+                Some([sky.zenith, sky.horizon, sky.ground].map(|c| [c.r, c.g, c.b, 1.0]))
+            }
+            EnvironmentSource::Equirect(_) => None,
+        };
+        Self {
+            env: CubeShape {
+                size,
+                mips: crate::texture::mip_level_count(size, size),
+            },
+            specular: CubeShape {
+                size: specular,
+                mips: SPECULAR_MIPS.min(crate::texture::mip_level_count(specular, specular)),
+            },
+            stride,
+            source_lod: if source_width > 0 {
+                (source_width as f32 / (4.0 * size as f32)).log2().max(0.0)
+            } else {
+                0.0
+            },
+            gradient,
+        }
+    }
+
+    fn uniform_size(&self) -> u64 {
+        u64::from(6 * (self.env.mips + self.specular.mips)) * self.stride
+    }
+
+    fn params(&self, level: BakeLevel, face: u32) -> BakeParams {
+        let (source_lod, roughness, face_size) = match level {
+            BakeLevel::Convert => (self.source_lod, 0.0, self.env.size),
+            BakeLevel::Downsample(mip) => (0.0, 0.0, (self.env.size >> mip).max(1)),
+            BakeLevel::Prefilter(mip) => (
+                0.0,
+                mip as f32 / (self.specular.mips - 1).max(1) as f32,
+                self.env.size,
+            ),
+        };
+        let [zenith, horizon, ground] = self.gradient.unwrap_or_default();
+        BakeParams {
+            face,
+            mode: u32::from(self.gradient.is_some()),
+            source_lod,
+            roughness,
+            zenith,
+            horizon,
+            ground,
+            params: [face_size as f32, PREFILTER_SAMPLES as f32, 0.0, 0.0],
+        }
+    }
+
+    fn create_cubes(&self, device: &wgpu::Device) -> [wgpu::Texture; 2] {
+        let mut usage =
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        if cfg!(test) {
+            usage |= wgpu::TextureUsages::COPY_SRC;
+        }
+        [
+            texture(
+                device,
+                "engine environment",
+                self.env.size,
+                6,
+                self.env.mips,
+                usage,
+            ),
+            texture(
+                device,
+                "engine environment specular",
+                self.specular.size,
+                6,
+                self.specular.mips,
+                usage,
+            ),
+        ]
+    }
+}
+
+struct BakeInput<'a> {
+    source: SourceKey,
+    sh: ShIrradiance,
+    source_view: Option<&'a wgpu::TextureView>,
+    plan: BakePlan,
+    textures: [wgpu::Texture; 2],
+    params: &'a wgpu::Buffer,
+    cooked: Option<cooked::Conversion<'a>>,
+    cube_size: u32,
+}
+
 /// What an environment was baked from.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 enum SourceKey {
     Gradient(SkyGradient),
+    Cooked(Box<cooked::CookedSourceKey>),
     Texture {
         index: u32,
         generation: u32,
@@ -239,6 +361,7 @@ pub(super) struct BakedEnvironment {
     sky_group: wgpu::BindGroup,
     pub(super) specular_view: wgpu::TextureView,
     _textures: [wgpu::Texture; 2],
+    pub(super) cubes: Option<Box<super::streaming::BakeCubes>>,
 }
 
 /// Per-device IBL objects: the BRDF table, the bake and skybox pipelines.
@@ -255,6 +378,7 @@ pub(super) struct IblResources {
     sky_pipelines: HashMap<TargetKey, wgpu::RenderPipeline>,
     placeholder_2d: wgpu::TextureView,
     placeholder_cube: wgpu::TextureView,
+    cooked_convert: Option<Box<cooked::CookedConvert>>,
 }
 
 /// The BRDF table as `Rgba16Float` bytes (scale, bias, 0, 1), computed once
@@ -482,6 +606,7 @@ impl IblResources {
             sky_pipelines: HashMap::new(),
             placeholder_2d,
             placeholder_cube,
+            cooked_convert: None,
         }
     }
 
@@ -565,78 +690,67 @@ impl IblResources {
                 )
             }
         };
-        let size = environment
-            .cube_size
-            .min(device.limits().max_texture_dimension_2d);
-        let env_mips = crate::texture::mip_level_count(size, size);
-        let spec_size = size.min(SPECULAR_SIZE);
-        let spec_mips = SPECULAR_MIPS.min(crate::texture::mip_level_count(spec_size, spec_size));
-        let mut attach =
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        if cfg!(test) {
-            // Read back by the unit tests.
-            attach |= wgpu::TextureUsages::COPY_SRC;
-        }
-        let env = texture(device, "engine environment", size, 6, env_mips, attach);
-        let specular = texture(
-            device,
-            "engine environment specular",
-            spec_size,
-            6,
-            spec_mips,
-            attach,
-        );
-
-        // One uniform slot per pass.
-        let passes = 6 * (env_mips + spec_mips) as u64;
+        let plan = BakePlan::new(device, environment, source_width, SLOT);
+        let [env, specular] = plan.create_cubes(device);
         let params = create_buffer(
             device,
             "engine environment bake",
-            passes * SLOT,
+            plan.uniform_size(),
             wgpu::BufferUsages::UNIFORM,
         );
-        let (mode, colors) = match environment.source {
-            EnvironmentSource::Gradient(sky) => (
-                1,
-                [sky.zenith, sky.horizon, sky.ground].map(|c| [c.r, c.g, c.b, 1.0]),
-            ),
-            EnvironmentSource::Equirect(_) => (0, [[0.0; 4]; 3]),
+        let bake = BakeInput {
+            source,
+            sh,
+            source_view: source_view.as_ref(),
+            plan,
+            textures: [env, specular],
+            params: &params,
+            cooked: None,
+            cube_size: environment.cube_size,
         };
-        // The equirectangular image spans 2π in its width; a cube texel
-        // covers about (π/2)/size.
-        let source_lod = if source_width > 0 {
-            (source_width as f32 / (4.0 * size as f32)).log2().max(0.0)
-        } else {
-            0.0
-        };
+        self.encode_bake(device, encoder, bake, Some(uploads))
+    }
+
+    fn encode_bake(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        bake: BakeInput<'_>,
+        mut uploads: Option<&mut UploadQueue>,
+    ) -> Option<BakedEnvironment> {
+        let BakeInput {
+            source,
+            sh,
+            source_view,
+            plan,
+            textures: [env, specular],
+            params,
+            cooked,
+            cube_size,
+        } = bake;
         let mut slot = 0u64;
-        let mut stage = |uploads: &mut UploadQueue, p: BakeParams| -> Option<u32> {
-            let offset = slot * SLOT;
-            uploads
-                .stage_buffer(&params, offset, bytemuck::bytes_of(&p))
-                .ok()?;
+        let mut stage = |p: BakeParams| -> Option<u32> {
+            let offset = slot * plan.stride;
+            if let Some(uploads) = &mut uploads {
+                uploads
+                    .stage_buffer(params, offset, bytemuck::bytes_of(&p))
+                    .ok()?;
+            }
             slot += 1;
-            Some(offset as u32)
+            u32::try_from(offset).ok()
         };
-        let base = |face: u32, source_lod: f32, roughness: f32, source_size: u32| BakeParams {
-            face,
-            mode,
-            source_lod,
-            roughness,
-            zenith: colors[0],
-            horizon: colors[1],
-            ground: colors[2],
-            params: [source_size as f32, PREFILTER_SAMPLES as f32, 0.0, 0.0],
-        };
-        let group = |source_2d: &wgpu::TextureView, source_cube: &wgpu::TextureView| {
+        let group = |source_2d: &wgpu::TextureView,
+                     source_cube: &wgpu::TextureView,
+                     layout: &wgpu::BindGroupLayout,
+                     sampler: &wgpu::Sampler| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("engine environment bake"),
-                layout: &self.bake_layout,
+                layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &params,
+                            buffer: params,
                             offset: 0,
                             size: wgpu::BufferSize::new(std::mem::size_of::<BakeParams>() as u64),
                         }),
@@ -651,7 +765,7 @@ impl IblResources {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        resource: wgpu::BindingResource::Sampler(sampler),
                     },
                 ],
             })
@@ -683,25 +797,35 @@ impl IblResources {
         };
 
         // Level 0 from the source, then each level from the one above.
+        let (layout, pipeline, sampler) = match cooked {
+            Some(convert) => (convert.layout, convert.pipeline, convert.sampler),
+            None => (&self.bake_layout, &self.convert, &self.sampler),
+        };
         let convert_group = group(
-            source_view.as_ref().unwrap_or(&self.placeholder_2d),
+            source_view.unwrap_or(&self.placeholder_2d),
             &self.placeholder_cube,
+            layout,
+            sampler,
         );
         for face in 0..6 {
-            let offset = stage(uploads, base(face, source_lod, 0.0, size))?;
+            let offset = stage(plan.params(BakeLevel::Convert, face))?;
             pass(
                 encoder,
-                &self.convert,
+                pipeline,
                 &face_view(&env, face, 0),
                 &convert_group,
                 offset,
             );
         }
-        for mip in 1..env_mips {
-            let above = group(&self.placeholder_2d, &cube_view(&env, mip - 1, Some(1)));
-            let destination = (size >> mip).max(1);
+        for mip in 1..plan.env.mips {
+            let above = group(
+                &self.placeholder_2d,
+                &cube_view(&env, mip - 1, Some(1)),
+                &self.bake_layout,
+                &self.sampler,
+            );
             for face in 0..6 {
-                let offset = stage(uploads, base(face, 0.0, 0.0, destination))?;
+                let offset = stage(plan.params(BakeLevel::Downsample(mip), face))?;
                 pass(
                     encoder,
                     &self.downsample,
@@ -712,11 +836,15 @@ impl IblResources {
             }
         }
         let env_view = cube_view(&env, 0, None);
-        let prefilter_group = group(&self.placeholder_2d, &env_view);
-        for mip in 0..spec_mips {
-            let roughness = mip as f32 / (spec_mips - 1).max(1) as f32;
+        let prefilter_group = group(
+            &self.placeholder_2d,
+            &env_view,
+            &self.bake_layout,
+            &self.sampler,
+        );
+        for mip in 0..plan.specular.mips {
             for face in 0..6 {
-                let offset = stage(uploads, base(face, 0.0, roughness, size))?;
+                let offset = stage(plan.params(BakeLevel::Prefilter(mip), face))?;
                 pass(
                     encoder,
                     &self.prefilter,
@@ -742,12 +870,13 @@ impl IblResources {
         });
         Some(BakedEnvironment {
             source,
-            cube_size: environment.cube_size,
+            cube_size,
             id: 0,
             sh,
             sky_group,
             specular_view: cube_view(&specular, 0, None),
             _textures: [env, specular],
+            cubes: None,
         })
     }
 
@@ -776,20 +905,37 @@ impl super::Renderer {
         scene: &Scene,
         uploads: &mut UploadQueue,
         stats: &mut super::RenderStats,
-    ) -> Option<wgpu::CommandEncoder> {
+        readback: bool,
+    ) -> Result<Option<wgpu::CommandEncoder>, crate::RenderError> {
+        self.discard_cooked_bake();
         let Some(environment) = scene.environment() else {
+            self.clear_cooked_environment();
             self.environment = None;
-            return None;
+            return Ok(None);
         };
+        if matches!(environment.source, EnvironmentSource::Equirect(handle) if scene.cooked_texture(handle).is_some())
+        {
+            return self.prepare_cooked_environment(
+                device,
+                scene,
+                environment,
+                uploads,
+                stats,
+                readback,
+            );
+        }
+        self.clear_cooked_environment();
         if self
             .environment
             .as_ref()
             .is_some_and(|baked| baked.matches(scene, environment))
         {
-            return None;
+            return Ok(None);
         }
         self.environment = None;
-        let core = self.core.as_ref()?;
+        let Some(core) = self.core.as_ref() else {
+            return Ok(None);
+        };
         let ibl = self
             .ibl
             .get_or_insert_with(|| IblResources::new(device, uploads, &core.frame_layout));
@@ -820,14 +966,14 @@ impl super::Renderer {
                     )));
                 }
             }
-            return None;
+            return Ok(None);
         };
         self.unbakeable_environment = None;
         self.next_group3_id += 1;
         baked.id = self.next_group3_id;
         self.environment = Some(baked);
         stats.environment_bakes += 1;
-        Some(encoder)
+        Ok(Some(encoder))
     }
 }
 
@@ -837,8 +983,8 @@ impl BakedEnvironment {
         if self.cube_size != environment.cube_size {
             return false;
         }
-        match (environment.source, self.source) {
-            (EnvironmentSource::Gradient(a), SourceKey::Gradient(b)) => a == b,
+        match (environment.source, &self.source) {
+            (EnvironmentSource::Gradient(a), SourceKey::Gradient(b)) => a == *b,
             (
                 EnvironmentSource::Equirect(handle),
                 SourceKey::Texture {
@@ -847,12 +993,12 @@ impl BakedEnvironment {
                     revision,
                 },
             ) => {
-                handle.index() == index
-                    && handle.generation() == generation
+                handle.index() == *index
+                    && handle.generation() == *generation
                     && scene
                         .textures
-                        .get(index, generation)
-                        .is_some_and(|e| e.revision == revision)
+                        .get(*index, *generation)
+                        .is_some_and(|e| e.revision == *revision)
             }
             _ => false,
         }

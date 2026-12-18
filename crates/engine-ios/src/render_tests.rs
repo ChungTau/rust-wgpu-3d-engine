@@ -38,6 +38,7 @@ struct Brush {
     writes: bool,
     /// What it was told of device errors.
     device_errors: Vec<String>,
+    service_drawable: Option<bool>,
 }
 
 struct FakePainter(Rc<RefCell<Brush>>);
@@ -50,6 +51,15 @@ impl Drop for FakePainter {
 
 /// Something happens just before a call.
 type Hook = (&'static str, Box<dyn FnOnce()>);
+
+/// Models a streaming session with max_frames = 1 and one waiting upgrade.
+#[derive(Debug, Default)]
+struct OneFrameStream {
+    in_flight: Option<SectionId>,
+    upgrade_ready: bool,
+    observed_room: Vec<bool>,
+    upgrades_drawn: usize,
+}
 
 /// What the test makes of wgpu.
 #[derive(Default)]
@@ -69,6 +79,11 @@ struct World {
     size: (u32, u32),
     /// The pools open at each encode.
     pools_at_encode: Vec<u32>,
+    refused_upload: bool,
+    absent_submit: bool,
+    stream_sweeps: Vec<(Swept, bool, Present)>,
+    stream_completions: Vec<SectionId>,
+    one_frame_stream: Option<OneFrameStream>,
 }
 
 struct FakeGpu {
@@ -202,25 +217,81 @@ impl Gpu for FakeGpu {
         let mut world = self.world.borrow_mut();
         world.commands = true;
         world.pools_at_encode.push(POOLS.with(Cell::get));
+        if let Some(stream) = &mut world.one_frame_stream {
+            if stream.upgrade_ready && stream.in_flight.is_none() {
+                stream.upgrade_ready = false;
+                stream.upgrades_drawn += 1;
+            }
+        }
         true
     }
 
-    fn upload(&mut self, painter: &mut FakePainter, _: &Section<'_>) {
+    fn upload(&mut self, painter: &mut FakePainter, _: &Section<'_>) -> bool {
         self.call("upload");
         let writes = Self::brush(painter).writes;
         let mut world = self.world.borrow_mut();
+        if world.refused_upload {
+            return false;
+        }
         if writes && !std::mem::replace(&mut world.pending, true) {
             self.ledger.borrow_mut().create();
         }
+        true
     }
 
-    fn submit_frame(&mut self, _: &Section<'_>) {
+    fn submit_frame(&mut self, _: &Section<'_>) -> bool {
         self.call("submit");
         let mut world = self.world.borrow_mut();
         assert!(std::mem::take(&mut world.commands), "one");
+        if world.absent_submit {
+            return false;
+        }
         world.pending = false;
         drop(world);
         self.commit(0);
+        self.reported().is_none()
+    }
+
+    fn frame_section_ended(
+        &mut self,
+        swept: Swept,
+        submitted: bool,
+        present: Present,
+        _: &impl Ledger,
+    ) {
+        let mut world = self.world.borrow_mut();
+        world.stream_sweeps.push((swept, submitted, present));
+        if submitted {
+            if let Some(stream) = &mut world.one_frame_stream {
+                assert!(stream.in_flight.replace(swept.section).is_none());
+            }
+        }
+    }
+
+    fn section_finished(&mut self, id: SectionId, ledger: &impl Ledger) {
+        let mut world = self.world.borrow_mut();
+        world.stream_completions.push(id);
+        if let Some(stream) = &mut world.one_frame_stream {
+            if stream.in_flight == Some(id) && ledger.missing().is_none() {
+                stream.in_flight = None;
+            }
+        }
+    }
+
+    fn service(&mut self, painter: &mut FakePainter, drawable: bool) -> PaintService {
+        Self::brush(painter).service_drawable = Some(drawable);
+        let mut world = self.world.borrow_mut();
+        let Some(stream) = &mut world.one_frame_stream else {
+            return PaintService::default();
+        };
+        let has_room = stream.in_flight.is_none();
+        stream.observed_room.push(has_room);
+        let changed = stream.upgrade_ready && has_room;
+        Self::brush(painter).wants |= changed;
+        PaintService {
+            more: false,
+            changed,
+        }
     }
 
     fn present_frame(&mut self, _: &Section<'_>) {
@@ -654,6 +725,89 @@ fn a_submit_error_presents_nothing_and_fails() {
 }
 
 #[test]
+fn an_admitted_upload_refusal_ends_the_section_once_without_submitting() {
+    let mut rig = Rig::running();
+    rig.world.borrow_mut().refused_upload = true;
+    rig.frame(16.0);
+    assert_eq!(
+        rig.calls(),
+        [
+            "frame_begin",
+            "acquire",
+            "encode",
+            "section_begin",
+            "upload",
+            "drop_commands",
+            "drop_texture",
+            "section_end",
+        ]
+    );
+    assert_eq!(
+        rig.ended(),
+        Some((SectionKind::Frame, Present::NotApplicable))
+    );
+    assert_eq!(rig.events(), ["encode", "frame_dropped"]);
+    assert_eq!(rig.uncommitted(), 0);
+    assert_eq!(rig.halt(), Halt::None);
+    rig.world.borrow_mut().refused_upload = false;
+    rig.frame(32.0);
+    assert_eq!(rig.presented(), 2);
+}
+
+#[test]
+fn native_submit_without_evidence_does_not_present_or_prove_retirement() {
+    let mut rig = Rig::running();
+    let completed = rig.world.borrow().stream_completions.len();
+    rig.world.borrow_mut().absent_submit = true;
+    rig.brush.borrow_mut().writes = true;
+    rig.frame(16.0);
+    let (swept, submitted, present) = *rig.world.borrow().stream_sweeps.last().unwrap();
+    assert_eq!(swept.committed, 0);
+    assert!(!submitted);
+    assert_eq!(present, Present::Error);
+    assert!(!rig.calls().contains(&"present"));
+    assert_eq!(rig.halt(), Halt::Failed);
+    rig.turn(17.0);
+    assert_eq!(rig.presented(), 1);
+    assert_eq!(rig.world.borrow().stream_completions.len(), completed);
+}
+
+#[test]
+fn a_section_completion_is_delivered_once_to_the_host_after_removing_the_painter() {
+    let mut rig = Rig::running();
+    rig.world.borrow_mut().stream_completions.clear();
+    rig.frame(16.0);
+    rig.frame(32.0);
+    let ids: Vec<_> = rig
+        .world
+        .borrow()
+        .stream_sweeps
+        .iter()
+        .rev()
+        .take(2)
+        .map(|(swept, _, _)| swept.section)
+        .collect();
+    let second = rig.ledger.borrow().buffers.len();
+    for index in second - 2..second {
+        rig.ledger.borrow_mut().complete(index, at(33.0));
+    }
+    rig.painters
+        .send(PainterMail::Unregister(rig.painter))
+        .unwrap();
+    rig.phase(Phase::Background, 33.0);
+    rig.turn(34.0);
+    assert!(rig.events().contains(&"dropped"));
+    assert!(rig.world.borrow().stream_completions.is_empty());
+    rig.phase(Phase::Inactive, 35.0);
+    rig.turn(36.0);
+    assert_eq!(rig.world.borrow().stream_completions, [ids[0]]);
+    rig.finish(37.0);
+    rig.turn(38.0);
+    rig.turn(39.0);
+    assert_eq!(rig.world.borrow().stream_completions, ids);
+}
+
+#[test]
 fn a_device_error_reaches_every_painter() {
     let mut rig = Rig::running();
     // Another engine's painter, registered but not attached.
@@ -955,6 +1109,46 @@ fn nothing_is_acquired_for_zero_size_or_a_hidden_view_but_the_epoch_stays_open()
 }
 
 #[test]
+fn cpu_service_distinguishes_drawable_hidden_closed_and_detached_painters() {
+    let mut rig = Rig::running();
+    let other = Rc::new(RefCell::new(Brush::default()));
+    rig.painters
+        .send(PainterMail::Register(
+            PainterId(2),
+            FakePainter(Rc::clone(&other)),
+        ))
+        .unwrap();
+
+    rig.turn(3.0);
+    assert_eq!(rig.brush.borrow().service_drawable, Some(true));
+    assert_eq!(other.borrow().service_drawable, Some(false));
+    rig.tick_with(
+        16.0,
+        View {
+            hidden: true,
+            ..VIEW
+        },
+    );
+    rig.turn(16.5);
+    assert_eq!(rig.brush.borrow().service_drawable, Some(false));
+    rig.size = (0, 0);
+    rig.frame(32.0);
+    assert_eq!(rig.brush.borrow().service_drawable, Some(false));
+    rig.size = VIEW.size;
+    rig.frame(48.0);
+    assert_eq!(rig.brush.borrow().service_drawable, Some(true));
+
+    rig.resign(50.0);
+    rig.phase(Phase::Background, 51.0);
+    rig.turn(52.0);
+    assert_eq!(rig.brush.borrow().service_drawable, Some(false));
+    rig.detach(53.0);
+    rig.turn(54.0);
+    assert_eq!(rig.brush.borrow().service_drawable, Some(false));
+    assert_eq!(other.borrow().service_drawable, Some(false));
+}
+
+#[test]
 fn a_view_that_never_shows_opens_nothing() {
     let mut rig = Rig::new();
     let empty = View {
@@ -1071,6 +1265,40 @@ fn a_detach_waits_then_drops_and_destroy_retires() {
     assert_eq!(rig.layer.retains(), retains - 1);
     assert_eq!(rig.destroy(handle), Destroyed::Refused, "stale");
     assert!(!rig.ui.status().live);
+}
+
+#[test]
+fn a_failed_generation_waits_for_proof_and_retires_after_background() {
+    let mut rig = Rig::running();
+    rig.frame(16.0);
+    rig.report_in("acquire", Reported::Error);
+    rig.frame(32.0);
+    assert_eq!(rig.halt(), Halt::Failed);
+    rig.calls();
+
+    let handle = rig.ui.handle();
+    let retains = rig.layer.retains();
+    rig.detach(33.0);
+    rig.turn(34.0);
+    assert_eq!(rig.state(), State::Detaching);
+    assert_eq!(rig.destroy(handle), Destroyed::Refused);
+    assert_eq!(rig.layer.retains(), retains);
+
+    rig.phase(Phase::Background, 35.0);
+    rig.ledger.borrow_mut().buffers.last_mut().unwrap().error = true;
+    rig.finish(36.0);
+    rig.turn(37.0);
+    assert_eq!(rig.destroy(handle), Destroyed::Refused);
+    assert!(!rig.calls().contains(&"drop_surface"));
+    assert_eq!(rig.layer.retains(), retains);
+
+    rig.phase(Phase::Inactive, 38.0);
+    rig.turn(39.0);
+    assert_eq!(rig.halt(), Halt::Failed);
+    assert_eq!(rig.state(), State::DroppedWithError);
+    assert_eq!(rig.destroy(handle), Destroyed::RetiredWithError);
+    assert_eq!(rig.layer.retains(), retains - 1);
+    assert_eq!(rig.destroy(handle), Destroyed::Refused);
 }
 
 #[test]
@@ -1544,6 +1772,92 @@ fn continuous_without_ticks_changes_are_drawn_as_on_demand_once_past_the_grace()
     rig.finish(91.0);
     assert_eq!(change(&mut rig, true, 92.0), wait(48));
     assert_eq!(rig.presented(), presented + 5);
+}
+
+#[test]
+fn continuous_loads_a_ready_upgrade_when_the_last_stream_section_finishes() {
+    let mut rig = Rig::running();
+    rig.world.borrow_mut().one_frame_stream = Some(OneFrameStream::default());
+    rig.frame(16.0);
+    let presented = rig.presented();
+    assert_eq!(rig.turn(67.0), Pause::For(LOOK_AGAIN));
+    assert_eq!(rig.presented(), presented);
+    {
+        let mut world = rig.world.borrow_mut();
+        world.stream_completions.clear();
+        let stream = world.one_frame_stream.as_mut().unwrap();
+        assert_eq!(stream.observed_room, [true, false]);
+        stream.observed_room.clear();
+        stream.upgrade_ready = true;
+    }
+
+    // No client change, display tick, or other wake after this pass. With service before
+    // retirement the final ledger completion would leave nothing to wake the host.
+    let previous = rig
+        .world
+        .borrow()
+        .one_frame_stream
+        .as_ref()
+        .unwrap()
+        .in_flight
+        .unwrap();
+    rig.finish(68.0);
+    rig.turn(69.0);
+    assert_eq!(
+        rig.presented(),
+        presented + 1,
+        "the upgrade draws in the completion pass"
+    );
+    {
+        let world = rig.world.borrow();
+        let stream = world.one_frame_stream.as_ref().unwrap();
+        assert_eq!(world.stream_completions, [previous]);
+        assert_eq!(stream.observed_room, [true]);
+        assert_eq!(stream.upgrades_drawn, 1);
+        assert!(!stream.upgrade_ready);
+    }
+
+    rig.finish(70.0);
+    assert_eq!(rig.turn(71.0), Pause::UntilWoken);
+    assert_eq!(rig.turn(500.0), Pause::UntilWoken);
+    assert_eq!(rig.presented(), presented + 1);
+}
+
+#[test]
+fn partial_background_and_missing_completion_keep_the_last_stream_slot() {
+    let mut rig = Rig::running();
+    rig.world.borrow_mut().one_frame_stream = Some(OneFrameStream::default());
+    rig.frame(16.0);
+    let presented = rig.presented();
+    let previous = {
+        let mut world = rig.world.borrow_mut();
+        world.stream_completions.clear();
+        let stream = world.one_frame_stream.as_mut().unwrap();
+        stream.observed_room.clear();
+        stream.upgrade_ready = true;
+        stream.in_flight.unwrap()
+    };
+
+    let first_buffer = rig.ledger.borrow().buffers.len() - 2;
+    rig.ledger.borrow_mut().complete(first_buffer, at(67.0));
+    assert_eq!(rig.turn(68.0), Pause::For(LOOK_AGAIN));
+    assert!(rig.world.borrow().stream_completions.is_empty());
+
+    rig.phase(Phase::Background, 69.0);
+    rig.finish(70.0);
+    assert_eq!(rig.turn(71.0), Pause::UntilWoken);
+    assert!(rig.world.borrow().stream_completions.is_empty());
+
+    rig.ledger.borrow_mut().missing = Some(MissingReason::Unseen);
+    rig.phase(Phase::Inactive, 72.0);
+    assert_eq!(rig.turn(73.0), Pause::UntilWoken);
+    let world = rig.world.borrow();
+    let stream = world.one_frame_stream.as_ref().unwrap();
+    assert_eq!(world.stream_completions, [previous]);
+    assert_eq!(stream.observed_room, [false, false, false]);
+    assert_eq!(stream.in_flight, Some(previous));
+    assert_eq!(stream.upgrades_drawn, 0);
+    assert_eq!(rig.presented(), presented);
 }
 
 // Frame times.

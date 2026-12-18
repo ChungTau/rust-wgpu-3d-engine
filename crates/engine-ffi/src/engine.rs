@@ -127,12 +127,11 @@ pub extern "C" fn w3d_engine_destroy(engine: W3DEngine) -> W3DStatus {
             }
             #[cfg(target_vendor = "apple")]
             {
-                let current = engine_ios::status().handle;
-                let open = registry
-                    .surfaces
-                    .iter()
-                    .any(|(surface, owner)| *owner == engine && *surface == current);
-                if open {
+                let owns_surface = registry.surfaces.values().any(|owner| *owner == engine);
+                if owns_surface
+                    && engine_ios::current_surface()
+                        .is_none_or(|current| registry.surfaces.get(&current) == Some(&engine))
+                {
                     return Err(fail(
                         W3D_STATUS_REFUSED,
                         "a surface of this engine is not retired: detach it and destroy it first",
@@ -378,16 +377,17 @@ pub unsafe extern "C" fn w3d_surface_destroy(
             if !known {
                 return Err(bad_handle("surface"));
             }
-            let result = if engine_ios::status().handle != surface {
+            let result = match engine_ios::current_surface() {
+                // An unavailable UI borrow cannot prove the generation's layer was released.
+                None => W3D_DESTROY_REFUSED,
                 // The host retired it by itself (after a loss); its layer was released.
-                W3D_DESTROY_RETIRED
-            } else {
+                Some(current) if current != surface => W3D_DESTROY_RETIRED,
                 // Outside the registry's borrow: releasing a layer may call back.
-                match engine_ios::destroy(surface) {
+                Some(_) => match engine_ios::destroy(surface) {
                     engine_ios::Destroyed::Refused => W3D_DESTROY_REFUSED,
                     engine_ios::Destroyed::Retired => W3D_DESTROY_RETIRED,
                     engine_ios::Destroyed::RetiredWithError => W3D_DESTROY_RETIRED_WITH_ERROR,
-                }
+                },
             };
             if result != W3D_DESTROY_REFUSED {
                 with_registry(|registry| {

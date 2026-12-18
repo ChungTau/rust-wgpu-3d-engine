@@ -104,6 +104,23 @@ struct SelfTest {
                 return details
             }
 
+            try await step("on-demand-animate") {
+                let before = EngineHost.status.presented
+                model.animate = true
+                try await waitUntil("on-demand-animate", timeout: 5) {
+                    EngineHost.status.presented >= before + 30
+                }
+                model.animate = false
+                try await waitStable("on-demand-animate", timeout: 8, interval: 0.5)
+                let presented = EngineHost.status.presented
+                let committed = committedBuffers()
+                try await sleep(1)
+                guard EngineHost.status.presented == presented, committedBuffers() == committed else {
+                    throw Failure(step: "on-demand-animate", reason: "frames after stopping animation")
+                }
+                return ["animationFrames": presented - before]
+            }
+
             try await step("continuous") {
                 model.setRenderMode(.continuous)
                 model.animate = true

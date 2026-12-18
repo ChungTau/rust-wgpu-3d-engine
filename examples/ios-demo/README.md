@@ -96,7 +96,8 @@ nothing may run before the close, so their `before` snapshot is the latest one t
 1. wait until the surface is running, then until 120 frames are presented;
 2. switch to on-demand rendering with the animation off and check that for 2 s nothing is
    presented and no command buffer is committed;
-3. change the scene once and check that exactly one frame follows;
+3. change the scene once and check that exactly one frame follows. Start animation from idle,
+   wait for 30 presentations, stop animation and check that presentations and commits settle again.
 4. back to continuous rendering;
 5. five times: remove the engine view, wait until its surface is retired, put a new view back,
    wait until it runs and presents;

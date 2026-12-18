@@ -535,6 +535,225 @@ fn a_shader_in_a_reused_slot_does_not_revive_the_old_material() {
     assert_eq!(stats.nodes_skipped, 1);
 }
 
+#[test]
+fn removing_a_shader_keeps_surviving_pipelines_and_recorded_draws() {
+    let Some(context) = context() else { return };
+    let device = context.device();
+    let queue = context.queue();
+    let mut renderer = Renderer::new(
+        device,
+        RenderSettings {
+            sample_count: 1,
+            ..RenderSettings::default()
+        },
+    );
+    let mut scene = Scene::new();
+    scene.set_camera(ortho_camera());
+    scene.set_clear_color(Color::BLACK);
+    let mesh = scene
+        .add_mesh(primitives::quad(Vec2::splat(0.6)))
+        .expect("mesh");
+    let source = engine_render::shader::UNLIT_WGSL;
+    let retired = scene.add_shader("retired", source).expect("shader");
+    let retained = scene.add_shader("retained", source).expect("shader");
+    let [_, _, survivor] = [
+        (retired, Color::RED, Vec3::new(-0.5, 0.5, 0.0)),
+        (retired, Color::BLUE, Vec3::new(-0.5, -0.5, 0.0)),
+        (retained, Color::GREEN, Vec3::new(0.5, 0.5, 0.0)),
+    ]
+    .map(|(shader, color, offset)| {
+        let mut material = Material::unlit(color);
+        material.shader = shader;
+        // Two pipeline variants of the retiring shader, followed by the survivor.
+        material.render_state.depth_write = offset.y > 0.0;
+        let material = scene.add_material(material).expect("material");
+        scene.add_node(Node::new(mesh, material).with_transform(Mat4::from_translation(offset)));
+        material
+    });
+    let target = || {
+        OffscreenTarget::new(device, 64, 64, wgpu::TextureFormat::Rgba8UnormSrgb).expect("target")
+    };
+    let before = target();
+    let after = target();
+    let mut uploads = UploadQueue::new();
+    let recorded = renderer
+        .encode(
+            device,
+            &mut scene,
+            &before.frame_target(),
+            &mut NoHooks,
+            &mut uploads,
+        )
+        .expect("first encode");
+    assert_eq!(recorded.stats.pipelines_created, 3);
+    assert!(renderer.take_errors().is_empty());
+    uploads.flush(queue);
+
+    scene.remove_shader(retired).expect("remove");
+    let abandoned = renderer
+        .encode(
+            device,
+            &mut scene,
+            &after.frame_target(),
+            &mut NoHooks,
+            &mut uploads,
+        )
+        .expect("encode after removal");
+    assert_eq!(abandoned.stats.pipelines_created, 0);
+    assert_eq!(renderer.resource_counts().pipelines, 1);
+    let errors = renderer.take_errors();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors.iter().all(|error| matches!(error,
+            RenderError::Scene(SceneError::InvalidMaterial(message)) if message.contains("shader")
+        )),
+        "{errors:?}"
+    );
+    drop(abandoned);
+    drop(uploads);
+
+    // Submission takes place after the two pipelines have left the cache.
+    queue.submit([recorded.commands]);
+    let image = before
+        .read_pixels(device, queue)
+        .expect("recorded readback");
+    assert_px(&image, 16, 16, [255, 0, 0], 1);
+    assert_px(&image, 16, 48, [0, 0, 255], 1);
+    assert_px(&image, 48, 16, [0, 255, 0], 1);
+
+    // The renderer must also retry after dropping the next frame's uploads.
+    let mut uploads = UploadQueue::new();
+    for (retry, expected) in [(true, [0, 255, 0]), (false, [255, 255, 255])] {
+        if !retry {
+            scene
+                .set_material_color(survivor, Color::WHITE)
+                .expect("surviving material");
+        }
+        let frame = renderer
+            .encode(
+                device,
+                &mut scene,
+                &after.frame_target(),
+                &mut NoHooks,
+                &mut uploads,
+            )
+            .expect("retry and partial material sync");
+        assert_eq!(frame.stats.pipelines_created, 0);
+        assert_eq!((frame.stats.nodes_drawn, frame.stats.nodes_skipped), (1, 2));
+        assert_eq!(renderer.resource_counts().pipelines, 1);
+        uploads.flush(queue);
+        queue.submit([frame.commands]);
+        let image = after.read_pixels(device, queue).expect("readback");
+        assert_px(&image, 16, 16, [0, 0, 0], 1);
+        assert_px(&image, 16, 48, [0, 0, 0], 1);
+        assert_px(&image, 48, 16, expected, 1);
+    }
+    assert!(context.errors().take().is_empty());
+}
+
+// Valid WGSL with a fragment output incompatible with a normalized color target.
+const INTEGER_OUTPUT_WGSL: &str = r"
+@vertex
+fn vs_main(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(position, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<u32> {
+    return vec4<u32>(255u);
+}
+";
+
+#[test]
+fn reloading_a_shader_reclaims_successful_and_failed_entries() {
+    let Some(mut engine) = engine_with(
+        64,
+        64,
+        RenderSettings {
+            sample_count: 1,
+            ..RenderSettings::default()
+        },
+    ) else {
+        return;
+    };
+    let original = custom_shader_scene(&mut engine);
+    let mesh = engine.scene().nodes().next().expect("original node").1.mesh;
+    let target = OffscreenTarget::new(engine.device(), 64, 64, wgpu::TextureFormat::Rgba8UnormSrgb)
+        .expect("target");
+    let first = engine.render_to(&target).expect("initial draw");
+    assert_eq!(first.pipelines_created, 1);
+    assert!(engine.take_errors().is_empty());
+    engine
+        .scene_mut()
+        .remove_shader(original)
+        .expect("remove original shader");
+
+    // The original material stays in the scene as the same shader slot is reused.
+    for round in 0..32 {
+        let failing = round % 4 == 0;
+        let (name, source) = if failing {
+            ("integer output", INTEGER_OUTPUT_WGSL)
+        } else {
+            ("replacement", engine_render::shader::UNLIT_WGSL)
+        };
+        let scene = engine.scene_mut();
+        let shader = scene.add_shader(name, source).expect("valid WGSL");
+        assert_eq!(shader.index(), original.index(), "round {round}");
+        assert_ne!(shader, original);
+        let mut material = Material::unlit(Color::BLUE);
+        material.shader = shader;
+        let material = scene.add_material(material).expect("material");
+        let node = scene.add_node(Node::new(mesh, material));
+
+        let stats = engine.render_to(&target).expect("reload draw");
+        assert_eq!(
+            stats.pipelines_created,
+            u32::from(!failing),
+            "round {round}"
+        );
+        assert_eq!(stats.nodes_drawn, u32::from(!failing), "round {round}");
+        assert_eq!(stats.nodes_skipped, 1 + u32::from(failing), "round {round}");
+        assert_eq!(
+            engine.renderer().resource_counts().pipelines,
+            1,
+            "round {round}"
+        );
+        let errors = engine.take_errors();
+        assert_eq!(
+            errors.len(),
+            usize::from(failing) + usize::from(round == 0),
+            "{errors:?}"
+        );
+        if failing {
+            assert!(errors.iter().any(|error| matches!(error,
+                RenderError::Shader(ShaderError::Device { name, .. }) if name == "integer output"
+            )), "{errors:?}");
+        }
+        let warm = engine.render_to(&target).expect("same shader again");
+        assert_eq!(warm.pipelines_created, 0, "round {round}");
+        assert_eq!(warm.nodes_drawn, stats.nodes_drawn, "round {round}");
+        assert_eq!(warm.nodes_skipped, stats.nodes_skipped, "round {round}");
+        assert!(engine.take_errors().is_empty());
+        if round == 0 || round == 31 {
+            let expected = if failing { [0, 0, 0] } else { [0, 0, 255] };
+            let image = target
+                .read_pixels(engine.device(), engine.queue())
+                .expect("readback");
+            assert_px(&image, 32, 32, expected, 1);
+        }
+
+        let scene = engine.scene_mut();
+        scene.remove_node(node).expect("node");
+        scene.remove_material(material).expect("material");
+        scene.remove_shader(shader).expect("shader");
+    }
+
+    let stats = engine.render_to(&target).expect("draw after final removal");
+    assert_eq!((stats.nodes_drawn, stats.nodes_skipped), (0, 1));
+    assert_eq!(engine.renderer().resource_counts().pipelines, 0);
+    assert!(engine.take_errors().is_empty());
+}
+
 /// A scene with one unlit quad of `color` in front of an orthographic camera.
 fn quad_scene(color: Color) -> Scene {
     let mut scene = Scene::new();

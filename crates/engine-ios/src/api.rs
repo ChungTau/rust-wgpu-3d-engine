@@ -17,9 +17,9 @@
 //!
 //! The render thread's end of the painter channel sits behind a mutex too, the "desk". The render
 //! thread takes it once, as its first act, to swap its own handle in for the receiver. An
-//! unregistration holds it to wake the render thread, or, before that thread exists, to move the
-//! queued mail out and back in. It is never held across a drop, a wgpu call or a wait, so the UI
-//! thread still never waits for the GPU, a drawable or the render thread beyond a bounded move.
+//! unregistration holds it to send the cancellation and wake the render thread, or, before that
+//! thread exists, to move the queued mail out and back in. It is never held across a drop, a wgpu
+//! call or a wait. The UI thread only waits for the desk long enough to move the queued mail.
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -54,7 +54,19 @@ type Mail = PainterMail<Box<dyn Painter>>;
 
 static MAIL: OnceLock<Mailbox> = OnceLock::new();
 /// Where painters are sent, and the render thread's end of it.
-type Channel = (Sender<Mail>, Mutex<Desk>);
+struct Channel {
+    sender: Sender<Mail>,
+    desk: Mutex<Desk>,
+    #[cfg(test)]
+    unregister_hook: Option<Box<dyn Fn(PainterId, UnregisterPoint) + Send + Sync>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnregisterPoint {
+    BeforeLock,
+    BeforeRequeue,
+}
 
 /// The render thread's end of the painter channel.
 enum Desk {
@@ -75,15 +87,71 @@ fn mail() -> &'static Mailbox {
 }
 
 fn painters() -> &'static Channel {
-    PAINTERS.get_or_init(|| {
-        let (sender, receiver) = channel();
-        (sender, Mutex::new(Desk::Waiting(receiver)))
-    })
+    PAINTERS.get_or_init(Channel::new)
 }
 
-/// The desk, locked. Only ever held to move mail or a thread handle (see the module's docs).
-fn desk() -> MutexGuard<'static, Desk> {
-    painters().1.lock().unwrap_or_else(PoisonError::into_inner)
+impl Channel {
+    fn new() -> Self {
+        let (sender, receiver) = channel();
+        Self {
+            sender,
+            desk: Mutex::new(Desk::Waiting(receiver)),
+            #[cfg(test)]
+            unregister_hook: None,
+        }
+    }
+
+    /// The desk, locked. Only ever held to move mail or a thread handle.
+    fn desk(&self) -> MutexGuard<'_, Desk> {
+        self.desk.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take_receiver(&self) -> Option<Receiver<Mail>> {
+        let mut desk = self.desk();
+        match std::mem::replace(&mut *desk, Desk::Running(thread::current())) {
+            Desk::Waiting(receiver) => Some(receiver),
+            running @ Desk::Running(_) => {
+                *desk = running;
+                None
+            }
+        }
+    }
+
+    fn unregister(&self, id: PainterId) {
+        #[cfg(test)]
+        self.at_unregister(id, UnregisterPoint::BeforeLock);
+        let removed = {
+            let desk = self.desk();
+            // Serialize the send with both the replay of registrations and the handoff to
+            // the render thread. A cancellation must never overtake a replayed registration.
+            let _ = self.sender.send(PainterMail::Unregister(id));
+            match &*desk {
+                Desk::Running(thread) => {
+                    thread.unpark();
+                    Vec::new()
+                }
+                Desk::Waiting(receiver) => {
+                    let (kept, removed) = settle(receiver.try_iter().collect());
+                    #[cfg(test)]
+                    self.at_unregister(id, UnregisterPoint::BeforeRequeue);
+                    for mail in kept {
+                        // Cannot fail: the receiver is right here.
+                        let _ = self.sender.send(mail);
+                    }
+                    removed
+                }
+            }
+        };
+        // Outside the lock: a painter's destructor may call back into the host or library.
+        drop(removed);
+    }
+
+    #[cfg(test)]
+    fn at_unregister(&self, id: PainterId, point: UnregisterPoint) {
+        if let Some(hook) = &self.unregister_hook {
+            hook(id, point);
+        }
+    }
 }
 
 thread_local! {
@@ -91,6 +159,16 @@ thread_local! {
     /// at thread exit would release a layer that the render thread may still use.
     static UI: ManuallyDrop<RefCell<Ui<Retained<CAMetalLayer>>>> =
         ManuallyDrop::new(RefCell::new(Ui::new(mail())));
+    /// A layer removed from UI may still be releasing off-borrow, where callbacks can reenter.
+    static LAYER_RELEASE: RefCell<()> = const { RefCell::new(()) };
+}
+
+fn with_layer_release(release: impl FnOnce()) {
+    LAYER_RELEASE.with(|state| {
+        // A nested release inherits the outer borrow. Unwinding also drops the borrow.
+        let _releasing = state.try_borrow_mut();
+        release();
+    });
 }
 
 /// Whether the calling thread is the UI thread: on iOS the main thread, elsewhere the first thread
@@ -136,32 +214,22 @@ fn with_ui<R>(failure: R, body: impl FnOnce(&mut Ui<Retained<CAMetalLayer>>) -> 
     ran.unwrap_or(failure)
 }
 
-fn spawn(mail: &'static Mailbox, config: HostConfig) -> Option<Thread> {
+fn spawn(mail: &'static Mailbox, config: HostConfig, wanted: wgpu::Features) -> Option<Thread> {
     // One render thread per process. The thread takes the receiver itself, so a failed spawn
     // leaves it (and the mail in it) where unregistrations still find it.
-    if !matches!(*desk(), Desk::Waiting(_)) {
+    if !matches!(*painters().desk(), Desk::Waiting(_)) {
         return None;
     }
     let spawned = thread::Builder::new()
         .name("w3d-render".to_owned())
-        .spawn(move || run(mail, config));
+        .spawn(move || run(mail, config, wanted));
     // Detached: the thread never ends.
     spawned.ok().map(|handle| handle.thread().clone())
 }
 
-fn run(mail: &'static Mailbox, config: HostConfig) -> ! {
+fn run(mail: &'static Mailbox, config: HostConfig, wanted: wgpu::Features) -> ! {
     // First: take the painters' receiver, leaving this thread for unregistrations to wake.
-    let receiver = {
-        let mut desk = desk();
-        match std::mem::replace(&mut *desk, Desk::Running(thread::current())) {
-            Desk::Waiting(receiver) => Some(receiver),
-            running @ Desk::Running(_) => {
-                *desk = running;
-                None
-            }
-        }
-    };
-    let Some(receiver) = receiver else {
+    let Some(receiver) = painters().take_receiver() else {
         // Another render thread has the painters; never the case, as only one is started.
         loop {
             thread::park();
@@ -176,7 +244,7 @@ fn run(mail: &'static Mailbox, config: HostConfig) -> ! {
     let mut owner = Owner::new(
         mail,
         barrier,
-        Wgpu::new(config.immediate_size),
+        Wgpu::new_with_textures(config.immediate_size, wanted),
         ledger,
         Painters::new(receiver),
     );
@@ -197,9 +265,16 @@ pub fn now() -> Nanos {
 /// already (the first configuration stays) or off the UI thread. On success, starts Metal's
 /// compiler service on a helper thread unless `W3D_PREWARM=0`.
 pub fn configure(config: HostConfig) -> bool {
+    configure_with_textures(config, wgpu::Features::empty())
+}
+
+/// Configures the host like [`configure`], with optional cooked texture features.
+/// Each device, including a replacement after loss, enables only the requested texture
+/// features its adapter offers. The first successful configuration sets the policy.
+pub fn configure_with_textures(config: HostConfig, wanted: wgpu::Features) -> bool {
     let started_at = sys::now();
     with_ui(false, |ui| {
-        if !ui.configure(config, started_at) {
+        if !ui.configure_with_textures(config, started_at, wanted) {
             return false;
         }
         crate::prewarm::start();
@@ -256,13 +331,15 @@ pub unsafe fn tick(
         let candidate = unsafe { metal_layer(layer) }.map(|layer| (layer, view));
         // SAFETY: as above; and it is a CAMetalLayer. The retain is the host's from here on.
         let retain = || unsafe { Retained::retain(layer.cast::<CAMetalLayer>()) };
-        let config = ui.config();
-        let start = || config.and_then(|config| spawn(mail(), config));
+        let config = ui.device_config();
+        let start = || config.and_then(|(config, wanted)| spawn(mail(), config, wanted));
         let ticked = ui.tick(candidate, scale, painter, now, retain, start);
         (ticked, ui.take_retired())
     });
     // Outside the borrow: releasing a layer may call back.
-    drop(retired);
+    if !retired.is_empty() {
+        with_layer_release(|| drop(retired));
+    }
     ticked
 }
 
@@ -277,6 +354,15 @@ unsafe fn metal_layer(layer: *mut c_void) -> Option<*mut c_void> {
     // SAFETY: `isKindOfClass:` is an NSObject method with this type, sent to a live object.
     let metal: bool = unsafe { msg_send![object, isKindOfClass: CAMetalLayer::class()] };
     metal.then_some(layer)
+}
+
+/// The current generation (0 for none) for callers that must distinguish a missing surface
+/// from an unavailable UI borrow. Returns None off the UI thread, during a layer release, or
+/// when the UI state is already borrowed.
+pub fn current_surface() -> Option<u64> {
+    with_ui(None, |ui| {
+        LAYER_RELEASE.with(|state| state.try_borrow().ok().map(|_| ui.handle()))
+    })
 }
 
 /// The host's status. Off the UI thread, a failure.
@@ -320,7 +406,9 @@ pub fn detach(handle: u64) {
 pub fn destroy(handle: u64) -> Destroyed {
     let (destroyed, entry) = with_ui((Destroyed::Refused, None), |ui| ui.destroy(handle));
     // Outside the borrow: releasing a layer may call back.
-    drop(entry);
+    if entry.is_some() {
+        with_layer_release(|| drop(entry));
+    }
     destroyed
 }
 
@@ -378,7 +466,7 @@ pub fn diagnostics() -> Option<Diagnostics> {
 pub fn register_painter(painter: Box<dyn Painter>) -> PainterId {
     let id = PainterId(NEXT_PAINTER.fetch_add(1, Ordering::Relaxed));
     // Fails only if the render thread's receiver is gone, which it never is.
-    let _ = painters().0.send(PainterMail::Register(id, painter));
+    let _ = painters().sender.send(PainterMail::Register(id, painter));
     id
 }
 
@@ -390,34 +478,175 @@ pub fn register_painter(painter: Box<dyn Painter>) -> PainterId {
 /// of mail (see the module's docs), never while a painter is dropped, a wgpu call is made or the
 /// GPU is waited for.
 pub fn unregister_painter(id: PainterId) {
-    let (sender, _) = painters();
-    // Fails only if the render thread's receiver is gone, which it never is.
-    let _ = sender.send(PainterMail::Unregister(id));
-    let removed = {
-        let desk = desk();
-        match &*desk {
-            Desk::Running(thread) => {
-                thread.unpark();
-                Vec::new()
-            }
-            Desk::Waiting(receiver) => {
-                let (kept, removed) = settle(receiver.try_iter().collect());
-                for mail in kept {
-                    // Cannot fail: the receiver is right here.
-                    let _ = sender.send(mail);
-                }
-                removed
-            }
-        }
-    };
-    // Outside the lock: a painter's destructor may call back into the host or the library.
-    drop(removed);
+    painters().unregister(id);
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Barrier};
+
     use super::*;
     use crate::Refusal;
+
+    struct ProbePainter {
+        services: Arc<AtomicU64>,
+        on_drop: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    impl Painter for ProbePainter {
+        fn device_ready(&mut self, _: engine_render::ext::Gpu<'_>, _: wgpu::TextureFormat) {}
+        fn device_lost(&mut self) {}
+        fn wants_frame(&mut self) -> bool {
+            false
+        }
+        fn encode(&mut self, _: &mut crate::PaintFrame<'_>) -> Result<(), crate::PaintError> {
+            Ok(())
+        }
+        fn upload(&mut self, _: &crate::UploadSink<'_>) {}
+
+        fn service(&mut self) -> bool {
+            self.services.fetch_add(1, Ordering::SeqCst);
+            false
+        }
+    }
+
+    impl Drop for ProbePainter {
+        fn drop(&mut self) {
+            self.on_drop.take().unwrap()();
+        }
+    }
+
+    #[test]
+    fn delayed_start_gets_the_first_configuration_and_texture_request() {
+        use crate::host::tests::{mailbox, FakeLayer, VIEW};
+
+        let config = HostConfig::default();
+        let other = HostConfig {
+            immediate_size: 16,
+            ..config
+        };
+        let texture = wgpu::Features::TEXTURE_COMPRESSION_ASTC;
+        let empty = wgpu::Features::empty();
+
+        for (wanted, rejected) in [(texture, empty), (empty, texture)] {
+            let now = Nanos::from_millis(1_000);
+            let mut ui = Ui::new(mailbox());
+            assert!(ui.device_config().is_none());
+            assert!(ui.configure_with_textures(config, now, wanted));
+            assert!(!ui.configure_with_textures(other, now, rejected));
+
+            let later = Nanos::from_millis(2_000);
+            ui.phase(Phase::Active, now);
+            let layer = FakeLayer::new();
+            let device_config = ui.device_config();
+            let ticked = ui.tick(
+                Some((layer.pointer(), VIEW)),
+                1.0,
+                PainterId(1),
+                later,
+                || Some(layer.clone()),
+                || {
+                    let (accepted, saved) = device_config.expect("configured");
+                    assert_eq!(accepted.immediate_size, config.immediate_size);
+                    assert_eq!(saved, wanted);
+                    Some(thread::current())
+                },
+            );
+            assert_ne!(ticked.opened, 0);
+        }
+    }
+
+    #[test]
+    fn unregister_does_not_overtake_startup_replay() {
+        let [first, second] = [PainterId(1), PainterId(2)];
+        let first_drained = Arc::new(Barrier::new(2));
+        let first_resume = Arc::new(Barrier::new(2));
+        let second_entered = Arc::new(Barrier::new(2));
+        let second_resume = Arc::new(Barrier::new(2));
+        let hook = {
+            let first_drained = Arc::clone(&first_drained);
+            let first_resume = Arc::clone(&first_resume);
+            let second_entered = Arc::clone(&second_entered);
+            let second_resume = Arc::clone(&second_resume);
+            move |id, point| {
+                if id == first && point == UnregisterPoint::BeforeRequeue {
+                    first_drained.wait();
+                    first_resume.wait();
+                }
+                if id == second && point == UnregisterPoint::BeforeLock {
+                    second_entered.wait();
+                    second_resume.wait();
+                }
+            }
+        };
+        let channel = Arc::new(Channel {
+            unregister_hook: Some(Box::new(hook)),
+            ..Channel::new()
+        });
+        let services = Arc::new(AtomicU64::new(0));
+        let (dropped, drops) = std::sync::mpsc::channel();
+        for id in [first, second] {
+            let host = Arc::downgrade(&channel);
+            let dropped = dropped.clone();
+            let painter = ProbePainter {
+                services: Arc::clone(&services),
+                on_drop: Some(Box::new(move || {
+                    let host = host.upgrade().unwrap();
+                    assert!(
+                        host.desk.try_lock().is_ok(),
+                        "the destructor can take the desk"
+                    );
+                    host.unregister(PainterId(3));
+                    dropped.send((id, thread::current().id())).unwrap();
+                })),
+            };
+            assert!(channel
+                .sender
+                .send(PainterMail::Register(id, Box::new(painter)))
+                .is_ok());
+        }
+        let first_thread = {
+            let host = Arc::clone(&channel);
+            thread::spawn(move || host.unregister(first))
+        };
+        let first_thread_id = first_thread.thread().id();
+        first_drained.wait(); // Both registrations are out of the channel.
+        let second_thread = {
+            let host = Arc::clone(&channel);
+            thread::spawn(move || host.unregister(second))
+        };
+        second_entered.wait(); // The old ordering had already sent Unregister(second).
+        first_resume.wait();
+        first_thread.join().unwrap();
+
+        let (take, took) = std::sync::mpsc::channel();
+        let (service, ready) = std::sync::mpsc::channel();
+        let render = {
+            let host = Arc::clone(&channel);
+            thread::spawn(move || {
+                let mut painters = Painters::new(host.take_receiver().unwrap());
+                take.send(()).unwrap();
+                ready.recv().unwrap();
+                painters.receive();
+                for slot in painters.iter_mut() {
+                    slot.painter.service();
+                }
+                assert!(painters.iter_mut().next().is_none());
+            })
+        };
+        let render_id = render.thread().id();
+        took.recv().unwrap(); // Force startup to take the desk before the second unregistration.
+        second_resume.wait();
+        second_thread.join().unwrap();
+        service.send(()).unwrap();
+        render.join().unwrap();
+
+        assert_eq!(services.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            drops.try_iter().collect::<Vec<_>>(),
+            [(first, first_thread_id), (second, render_id)]
+        );
+    }
 
     /// The only test here that uses the process-wide host.
     #[test]
@@ -429,6 +658,39 @@ mod tests {
                 "only one successful configure"
             );
             app_phase(Phase::Active);
+            assert_eq!(current_surface(), Some(0));
+            UI.with(|ui| {
+                let _borrow = ui.borrow_mut();
+                assert_eq!(
+                    current_surface(),
+                    None,
+                    "reentry cannot prove a surface is gone"
+                );
+            });
+            with_layer_release(|| {
+                assert_eq!(
+                    current_surface(),
+                    None,
+                    "a layer release is still in flight"
+                );
+                with_layer_release(|| assert_eq!(current_surface(), None));
+                assert_eq!(
+                    current_surface(),
+                    None,
+                    "the outer release is still in flight"
+                );
+                assert_eq!(status().halt, Halt::None, "host queries can still reenter");
+            });
+            assert_eq!(current_surface(), Some(0));
+            let panicked = std::panic::catch_unwind(|| {
+                with_layer_release(|| panic!("test unwind during layer release"));
+            });
+            assert!(panicked.is_err());
+            assert_eq!(
+                current_surface(),
+                Some(0),
+                "the release marker was cleared on unwind"
+            );
             (configured, status())
         });
         let (configured, own) = ui.join().unwrap();
@@ -437,6 +699,7 @@ mod tests {
         assert_eq!(own.startup, crate::StartupMarks::default());
         // This thread came second.
         assert!(!configure(HostConfig::default()));
+        assert_eq!(current_surface(), None);
         let refused = status();
         assert_eq!(refused.halt, Halt::Failed);
         assert_eq!(refused.startup, crate::StartupMarks::default());

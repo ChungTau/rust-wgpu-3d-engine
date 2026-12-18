@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use engine_core::{Aabb, IndexFormat, MeshData, PrimitiveTopology, VertexLayout};
 
-use super::{union, Scene};
+use super::{DirtySpan, ResourceChange, Scene};
 use crate::error::SceneError;
 use crate::handle::MeshHandle;
 use crate::uniforms::MAX_MESH_LOCATION;
@@ -82,8 +82,9 @@ pub(crate) struct MeshEntry {
     pub revision: u64,
     /// Scene revision of the last vertex change.
     pub vertex_revision: u64,
-    /// Byte range changed since the renderer last took it.
-    pub dirty: Option<(u64, u64)>,
+    pub dirty: Option<DirtySpan>,
+    /// Vertex revision before the first pending patch of a released mesh.
+    pub patch_base_revision: Option<u64>,
     /// Partial updates of a released mesh, waiting for upload.
     pub patches: Vec<(u64, Vec<u8>)>,
 }
@@ -150,6 +151,7 @@ impl Scene {
             revision,
             vertex_revision: revision,
             dirty: None,
+            patch_base_revision: None,
             patches: Vec::new(),
         });
         Ok(MeshHandle::from_raw_parts(index, generation))
@@ -157,9 +159,11 @@ impl Scene {
 
     /// Overwrites vertices of a [`MeshUsage::Dynamic`] mesh, starting at
     /// `first_vertex`. `bytes` must hold whole vertices in the mesh layout.
-    /// Only the changed byte range is re-uploaded. Returns whether anything
-    /// changed: bytes equal to the CPU copy change nothing (a mesh whose
-    /// bytes were released cannot be compared and always changes).
+    /// A renderer with the matching base revision can upload only the changed
+    /// byte range. A renderer that missed an earlier update needs the full CPU
+    /// copy. Returns whether anything changed: bytes equal to the CPU copy
+    /// change nothing (a mesh whose bytes were released cannot be compared
+    /// and always changes).
     pub fn update_mesh_vertices(
         &mut self,
         handle: MeshHandle,
@@ -195,19 +199,29 @@ impl Scene {
         if len == 0 || unchanged {
             return Ok(false);
         }
-        let revision = self.bump_resource();
+        let revision = self.bump_resource_change(ResourceChange::MeshVertices);
         let Some(entry) = self.meshes.get_mut(handle.index(), handle.generation()) else {
             return Err(SceneError::StaleHandle);
         };
-        entry.vertex_revision = revision;
         match &mut entry.data {
             Some(data) => {
                 let start = offset as usize;
                 Arc::make_mut(data).vertex_data[start..start + bytes.len()].copy_from_slice(bytes);
-                entry.dirty = union(entry.dirty, offset, offset + len);
+                DirtySpan::union(
+                    &mut entry.dirty,
+                    entry.vertex_revision,
+                    offset,
+                    offset + len,
+                );
             }
-            None => entry.patches.push((offset, bytes.to_vec())),
+            None => {
+                entry
+                    .patch_base_revision
+                    .get_or_insert(entry.vertex_revision);
+                entry.patches.push((offset, bytes.to_vec()));
+            }
         }
+        entry.vertex_revision = revision;
         Ok(true)
     }
 
@@ -230,7 +244,9 @@ impl Scene {
         entry.revision = revision;
         entry.vertex_revision = revision;
         entry.dirty = None;
+        entry.patch_base_revision = None;
         entry.patches.clear();
+        self.forget_cooked_mesh(handle);
         Ok(())
     }
 
@@ -239,6 +255,7 @@ impl Scene {
         self.meshes
             .remove(handle.index(), handle.generation())
             .ok_or(SceneError::StaleHandle)?;
+        self.forget_cooked_mesh(handle);
         self.bump_removal();
         Ok(())
     }
@@ -287,7 +304,14 @@ mod tests {
         scene.update_mesh_vertices(h, 3, &vec![9; stride]).unwrap();
         let entry = scene.meshes.get(h.index(), h.generation()).unwrap();
         assert!(entry.vertex_revision > before);
-        assert_eq!(entry.dirty, Some((stride as u64, 4 * stride as u64)));
+        assert_eq!(
+            entry.dirty,
+            Some(DirtySpan {
+                base_revision: before,
+                start: stride as u64,
+                end: 4 * stride as u64,
+            })
+        );
         let data = scene.mesh(h).unwrap();
         assert_eq!(data.vertex_data[stride], 7);
         assert_eq!(data.vertex_data[3 * stride], 9);

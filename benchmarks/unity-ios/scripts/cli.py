@@ -38,6 +38,7 @@ import build_unity_ios  # noqa: E402
 import compare  # noqa: E402
 import deploy_ios  # noqa: E402
 import doctor  # noqa: E402
+import energy  # noqa: E402
 import generate_report  # noqa: E402
 import generate_scenes  # noqa: E402
 import image_compare  # noqa: E402
@@ -706,7 +707,19 @@ def cmd_idle(args: argparse.Namespace) -> int:
     return deploy_ios.record_exit_code([rec])
 
 
-def cmd_energy(_args: argparse.Namespace) -> int:
+def cmd_energy(args: argparse.Namespace) -> int:
+    manifest = getattr(args, "import_power_profiler", None)
+    if manifest is not None:
+        try:
+            evidence = energy.import_power_profiler(manifest, allow_synthetic=args.allow_synthetic)
+        except energy.EvidenceError as error:
+            print(json.dumps({"status": "INVALID", "reason": str(error)}, indent=2))
+            return 2
+        print(json.dumps(evidence, indent=2, sort_keys=True, allow_nan=False))
+        return 0 if evidence["status"] in {"IMPORTED", "SYNTHETIC"} else 3
+    if getattr(args, "allow_synthetic", False):
+        print(json.dumps({"status": "INVALID", "reason": "--allow-synthetic requires --import-power-profiler"}, indent=2))
+        return 2
     status = {
         "status": "BLOCKED",
         "reason": "Whole-device Power Profiler requires wired USB and MagSafe disconnected (charging reports 0 system power) and a paired Unity U0 build for comparison.",
@@ -908,7 +921,12 @@ def build_parser() -> argparse.ArgumentParser:
     idl.add_argument("--metal-trace", action="store_true")
     idl.set_defaults(func=cmd_idle)
 
-    sub.add_parser("energy").set_defaults(func=cmd_energy)
+    en = sub.add_parser("energy")
+    en.add_argument("--import-power-profiler", type=Path, metavar="MANIFEST",
+                    help="validate manually exported Power Profiler evidence and print JSON offline")
+    en.add_argument("--allow-synthetic", action="store_true",
+                    help="allow explicitly marked fixture evidence for the offline import")
+    en.set_defaults(func=cmd_energy)
 
     rp = sub.add_parser("report")
     rp.add_argument("--allow-synthetic", action="store_true")

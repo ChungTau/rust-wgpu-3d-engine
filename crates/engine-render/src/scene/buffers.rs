@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::{union, Scene};
+use super::{DirtySpan, ResourceChange, Scene};
 use crate::error::SceneError;
 use crate::handle::BufferHandle;
 #[cfg(doc)]
@@ -13,14 +13,24 @@ pub(crate) struct BufferEntry {
     pub data: Arc<Vec<u8>>,
     /// GPU buffer size (≥ 16, multiple of 4).
     pub size: u64,
-    /// Scene revision of the last size-changing replacement.
+    /// Scene revision of the last wholesale replacement.
     pub revision: u64,
     /// Scene revision of the last write.
     pub write_revision: u64,
-    pub dirty: Option<(u64, u64)>,
+    pub dirty: Option<DirtySpan>,
 }
 
 impl Scene {
+    /// Returns the latest CPU write revision of this exact storage buffer.
+    ///
+    /// The revision changes on a successful partial write or wholesale replacement. Combine it
+    /// with a scoped handle to validate an asynchronously queued binding.
+    pub fn buffer_write_revision(&self, handle: BufferHandle) -> Option<u64> {
+        self.buffers
+            .get(handle.index(), handle.generation())
+            .map(|entry| entry.write_revision)
+    }
+
     fn padded_buffer(mut bytes: Vec<u8>) -> (Vec<u8>, u64) {
         let size = (bytes.len() as u64).max(16).next_multiple_of(4);
         bytes.resize(size as usize, 0);
@@ -69,13 +79,13 @@ impl Scene {
         if len == 0 || entry.data.get(start..start + bytes.len()) == Some(bytes) {
             return Ok(false);
         }
-        let revision = self.bump_resource();
+        let revision = self.bump_resource_change(ResourceChange::BufferWrite);
         let Some(entry) = self.buffers.get_mut(handle.index(), handle.generation()) else {
             return Err(SceneError::StaleHandle);
         };
         Arc::make_mut(&mut entry.data)[start..start + bytes.len()].copy_from_slice(bytes);
+        DirtySpan::union(&mut entry.dirty, entry.write_revision, offset, offset + len);
         entry.write_revision = revision;
-        entry.dirty = union(entry.dirty, offset, offset + len);
         Ok(true)
     }
 

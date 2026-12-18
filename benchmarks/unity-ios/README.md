@@ -4,6 +4,8 @@ Isolated Phase 0 benchmark infrastructure comparing `rust-wgpu-3d-engine` (throu
 
 > **Status of the existing results.** The checkpoint screenshots recorded so far fail the cross-engine image-equivalence gate, so no cross-engine number may be cited until that is understood and re-measured. See [LIMITATIONS.md](LIMITATIONS.md#0-existing-results-fail-visual-equivalence).
 
+[Import Power Profiler evidence](../../docs/energy.md) offline to check two builds of the same engine. The example uses synthetic data and needs no device.
+
 ## Goals and Scope
 
 The benchmark suite evaluates runtime end-user iOS applications across four areas:
@@ -27,6 +29,12 @@ Editor performance, physics, audio, and gameplay scripting are explicitly out of
 Python needs no third-party packages. numpy is optional: with it `image_compare.py` is vectorised; without it a pure-Python fallback computes the same quantities, very slowly on full-resolution screenshots (minutes per pair).
 
 All generated manifests, `.w3dbin` payloads, Cargo targets, Xcode DerivedData, archives, Instruments traces, screenshots, raw measurements, and reports are stored outside tracked files in `out/unity-ios-phase0/`.
+
+## Test deployment without a device
+
+Run `python3 -B -m unittest discover -s benchmarks/unity-ios/tests -p test_deploy_commands.py` at the repository root. The tests use a fake runner to check command sequences and cases that must refuse deployment. No Xcode build, device or credentials are needed.
+
+Imports and CLI calls still go through [deploy_ios.py](scripts/deploy/deploy_ios.py). Internal [deployment modules](scripts/deploy/_deployment/) handle installation, the local ledger, launch, collection and checkpoint capture. The tests check the commands the runner would receive. Use real device measurements separately when evaluating a build.
 
 ## Quick Start
 

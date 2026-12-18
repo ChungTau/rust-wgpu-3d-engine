@@ -174,6 +174,7 @@ impl Renderer {
                 gpu.pipelines.clear();
                 gpu.pipelines_epoch = pipelines.epoch;
             }
+            let prepass_eligible = gpu.prepass;
             let mut pipeline_for = |depth_only: bool| {
                 let cached = gpu
                     .pipelines
@@ -187,6 +188,7 @@ impl Renderer {
                 }
                 let key = PipelineKey {
                     shader: gpu.shader,
+                    cooked_shader: gpu.cooked_shader(),
                     mesh_layout,
                     state: gpu.state,
                     group2: gpu.group2_key.clone(),
@@ -221,7 +223,7 @@ impl Renderer {
             };
             // Without its depth-only variant the node is simply drawn by
             // the main pass alone.
-            let prepass = if prepass && gpu.prepass {
+            let prepass = if prepass && prepass_eligible {
                 pipeline_for(true)
             } else {
                 None

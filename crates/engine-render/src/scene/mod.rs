@@ -9,6 +9,7 @@
 //! [`ResourceRetention::ReleaseAfterUpload`] is used.
 
 mod buffers;
+pub(crate) mod cooked;
 mod environment;
 mod immediates;
 mod lights;
@@ -54,8 +55,8 @@ pub enum ResourceRetention {
     /// Such resources **cannot** be re-realised after device loss: they
     /// are skipped (and reported) until the application replaces them
     /// with [`Scene::replace_mesh`] / [`Scene::update_texture`]. Partial
-    /// vertex updates of released meshes are still possible; they are
-    /// staged as patches.
+    /// vertex updates of released meshes are still possible with the
+    /// renderer that holds the matching GPU copy.
     ReleaseAfterUpload,
 }
 
@@ -80,6 +81,7 @@ pub enum ResourceRetention {
 /// prefer the setters in code that runs every tick. Additions, removals
 /// and wholesale replacements always count as changes.
 pub struct Scene {
+    pub(crate) cooked: Option<Box<cooked::CookedLedger>>,
     pub(crate) meshes: Slots<MeshEntry>,
     pub(crate) textures: Slots<TextureEntry>,
     pub(crate) materials: Slots<MaterialEntry>,
@@ -99,13 +101,34 @@ pub struct Scene {
     ambient_occlusion: Option<AmbientOcclusion>,
     retention: ResourceRetention,
     revision: u64,
+    /// Changes affecting the node stream. Saturation disables reuse.
+    node_revision: u64,
     /// Revision of the last resource (non-node) mutation.
     pub(crate) resource_revision: u64,
+    pub(crate) resource_changes: ResourceChanges,
     /// Bumped whenever any resource is removed.
     pub(crate) removal_epoch: u64,
     /// Process-wide identity of this scene, so that a renderer can tell it
     /// from another scene with equal revisions and handles.
     id: u64,
+}
+
+/// Stamps use the scene's revision clock, so each renderer can compare
+/// them with its own last synced revision. Structural changes use the full
+/// path. The other stamps track edits whose effects stay within one arena.
+#[derive(Default)]
+pub(crate) struct ResourceChanges {
+    pub(crate) full: u64,
+    pub(crate) buffer_writes: u64,
+    pub(crate) mesh_vertices: u64,
+    pub(crate) material_params: u64,
+}
+
+enum ResourceChange {
+    Full,
+    BufferWrite,
+    MeshVertices,
+    MaterialParams,
 }
 
 /// The id of the next [`Scene`]; 0 is never used.
@@ -131,11 +154,31 @@ impl std::fmt::Debug for Scene {
     }
 }
 
-fn union(range: Option<(u64, u64)>, start: u64, end: u64) -> Option<(u64, u64)> {
-    Some(match range {
-        Some((a, b)) => (a.min(start), b.max(end)),
-        None => (start, end),
-    })
+/// The changed byte range and the resource revision it can be applied to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirtySpan {
+    base_revision: u64,
+    start: u64,
+    end: u64,
+}
+
+impl DirtySpan {
+    fn union(span: &mut Option<Self>, base_revision: u64, start: u64, end: u64) {
+        let span = span.get_or_insert(Self {
+            base_revision,
+            start,
+            end,
+        });
+        span.start = span.start.min(start);
+        span.end = span.end.max(end);
+    }
+
+    pub(crate) fn upload_range(span: Option<Self>, mirror_revision: u64, size: u64) -> (u64, u64) {
+        match span {
+            Some(span) if span.base_revision == mirror_revision => (span.start, span.end),
+            _ => (0, size),
+        }
+    }
 }
 
 impl Scene {
@@ -154,6 +197,7 @@ impl Scene {
             .map(|h| (h.index(), h.generation()))
         );
         Self {
+            cooked: None,
             meshes: Slots::default(),
             textures: Slots::default(),
             materials: Slots::default(),
@@ -173,7 +217,9 @@ impl Scene {
             ambient_occlusion: None,
             retention: ResourceRetention::default(),
             revision: 1,
+            node_revision: 0,
             resource_revision: 1,
+            resource_changes: ResourceChanges::default(),
             removal_epoch: 0,
             id: NEXT_SCENE_ID.fetch_add(1, Ordering::Relaxed),
         }
@@ -225,9 +271,20 @@ impl Scene {
     }
 
     fn bump_resource(&mut self) -> u64 {
-        let r = self.bump();
-        self.resource_revision = r;
-        r
+        self.bump_resource_change(ResourceChange::Full)
+    }
+
+    fn bump_resource_change(&mut self, change: ResourceChange) -> u64 {
+        let revision = self.bump();
+        self.resource_revision = revision;
+        let stamp = match change {
+            ResourceChange::Full => &mut self.resource_changes.full,
+            ResourceChange::BufferWrite => &mut self.resource_changes.buffer_writes,
+            ResourceChange::MeshVertices => &mut self.resource_changes.mesh_vertices,
+            ResourceChange::MaterialParams => &mut self.resource_changes.material_params,
+        };
+        *stamp = revision;
+        revision
     }
 
     fn bump_removal(&mut self) {

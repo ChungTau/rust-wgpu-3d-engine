@@ -462,6 +462,12 @@ impl Material {
         self.update_builtin_params(|p| p.base_color = color, |p| p.base_color = color);
     }
 
+    pub(crate) fn base_color(&self) -> Option<[f32; 4]> {
+        self.pbr_params()
+            .map(|p| p.base_color)
+            .or_else(|| self.standard_params().map(|p| p.base_color))
+    }
+
     /// The parameter block read as [`StandardParams`], if it has that size.
     pub fn standard_params(&self) -> Option<StandardParams> {
         bytemuck::try_pod_read_unaligned(&self.params).ok()
@@ -493,16 +499,18 @@ impl Material {
     /// Checks the CPU-side invariants: params size and alignment, slot
     /// counts, and that `buffers` and `raw_bind_group` are not both used.
     pub fn validate(&self) -> Result<(), String> {
-        if self.params.len() > MAX_PARAMS_SIZE as usize {
+        self.validate_with_params_len(self.params.len())
+    }
+
+    pub(crate) fn validate_with_params_len(&self, len: usize) -> Result<(), String> {
+        if len > MAX_PARAMS_SIZE as usize {
             return Err(format!(
-                "parameter block is {} bytes (max {MAX_PARAMS_SIZE})",
-                self.params.len()
+                "parameter block is {len} bytes (max {MAX_PARAMS_SIZE})"
             ));
         }
-        if !self.params.len().is_multiple_of(16) {
+        if !len.is_multiple_of(16) {
             return Err(format!(
-                "parameter block is {} bytes, not a multiple of 16",
-                self.params.len()
+                "parameter block is {len} bytes, not a multiple of 16"
             ));
         }
         if self.buffers.len() > MATERIAL_BUFFER_SLOTS {

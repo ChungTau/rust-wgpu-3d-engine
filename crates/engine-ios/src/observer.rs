@@ -356,6 +356,10 @@ impl Ledger for Observer {
         self.records(|records| records.drop_frame(frame));
     }
 
+    fn drop_refused_frame(&mut self, frame: u64) {
+        self.records(|records| records.drop_refused_frame(frame));
+    }
+
     fn nearly_full(&self) -> bool {
         self.records(|records| records.nearly_full())
     }

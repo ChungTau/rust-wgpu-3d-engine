@@ -16,7 +16,11 @@ final class DisplayLinkDriver {
     /// The frame rate range asked of the system. With `CADisableMinimumFrameDurationOnPhone` in
     /// the app's Info.plist, ProMotion displays can run up to 120 Hz.
     var preferredFrameRateRange: CAFrameRateRange = .default {
-        didSet { link?.preferredFrameRateRange = preferredFrameRateRange }
+        didSet {
+            if preferredFrameRateRange != oldValue {
+                link?.preferredFrameRateRange = preferredFrameRateRange
+            }
+        }
     }
 
     init(onStep: @escaping (CADisplayLink) -> Void) {
@@ -29,7 +33,7 @@ final class DisplayLinkDriver {
     /// Creates the link if needed and unpauses it.
     func start() {
         if let link {
-            link.isPaused = false
+            if link.isPaused { link.isPaused = false }
             return
         }
         let proxy = DisplayLinkProxy(driver: self)
@@ -51,6 +55,7 @@ final class DisplayLinkDriver {
     }
 
     fileprivate func step(_ link: CADisplayLink) {
+        guard self.link === link, !link.isPaused else { return }
         onStep(link)
     }
 }

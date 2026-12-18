@@ -19,7 +19,11 @@ final class DemoModel: ObservableObject {
     /// The engine view is in the hierarchy.
     @Published var attached = true
     /// The scene animates (from the view's frame callback).
-    @Published var animate = true
+    @Published var animate = true {
+        didSet {
+            if animate && !oldValue { engine?.requestFrame() }
+        }
+    }
     /// Shrinks the engine view (forces a drawable resize).
     @Published var shrunk = false
     @Published private(set) var renderMode = EngineHost.renderMode
@@ -34,7 +38,7 @@ final class DemoModel: ObservableObject {
     /// Surfaces retired so far (by any path), for the self-test.
     private(set) var retiredSurfaces = 0
     private var startTime: CFTimeInterval?
-    private var refresh: AnyCancellable?
+    private var refresh: Timer?
     private var periodic: AnyCancellable?
 
     init(options: LaunchOptions) {
@@ -80,12 +84,7 @@ final class DemoModel: ObservableObject {
             "documents": log?.url.lastPathComponent ?? "",
         ])
         installHooks()
-        refresh = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
-            .sink { [weak self] _ in self?.refreshFigures() }
-        if options.logDiagnostics {
-            periodic = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-                .sink { [weak self] _ in self?.logPeriodic() }
-        }
+        updatePeriodicLog(active: UIApplication.shared.applicationState == .active)
         if options.selfTest {
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -101,7 +100,18 @@ final class DemoModel: ObservableObject {
 
     private func installHooks() {
         EngineHost.onLifecycleEvent = { [weak self] event in
-            self?.log?.lifecycle(event)
+            guard let self else { return }
+            log?.lifecycle(event)
+            switch (event.kind, event.stage) {
+            case (.willResignActive, .afterClose), (.didEnterBackground, .afterClose):
+                refresh?.invalidate()
+                refresh = nil
+                updatePeriodicLog(active: false)
+            case (.didBecomeActive, .after):
+                scheduleFiguresRefresh()
+                updatePeriodicLog(active: true)
+            default: break
+            }
         }
         EngineHost.onSurfaceEvent = { [weak self] event in
             guard let self else { return }
@@ -110,12 +120,15 @@ final class DemoModel: ObservableObject {
                 retiredSurfaces += 1
             }
             log?.surface(event)
+            scheduleFiguresRefresh()
         }
     }
 
     // MARK: View callbacks
 
     func onFrame(_ frame: FrameInfo) {
+        // A trailing refresh also reads the frame that made the view idle.
+        if refresh == nil { scheduleFiguresRefresh() }
         guard animate, let scene else { return }
         let start = startTime ?? frame.timestamp
         startTime = start
@@ -128,6 +141,7 @@ final class DemoModel: ObservableObject {
     }
 
     func onStateChange(_ state: EngineUIView.State) {
+        guard state != viewState else { return }
         let changed = state.surfaceState != viewState.surfaceState || state.halt != viewState.halt
             || state.refusal != viewState.refusal
             || state.isWaitingForAnotherView != viewState.isWaitingForAnotherView
@@ -136,6 +150,7 @@ final class DemoModel: ObservableObject {
         if changed {
             log?.state(state)
         }
+        scheduleFiguresRefresh()
     }
 
     // MARK: Controls
@@ -165,19 +180,49 @@ final class DemoModel: ObservableObject {
 
     // MARK: Figures
 
+    private func scheduleFiguresRefresh() {
+        guard refresh == nil, UIApplication.shared.applicationState == .active else { return }
+        let timer = Timer(timeInterval: 0.25, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.refresh = nil
+                if UIApplication.shared.applicationState == .active { self.refreshFigures() }
+            }
+        }
+        timer.tolerance = 0.025
+        refresh = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     func refreshFigures() {
-        status = EngineHost.status
-        if let current = EngineHost.diagnostics {
+        let currentStatus = EngineHost.status
+        if currentStatus != status { status = currentStatus }
+        if let current = EngineHost.diagnostics, current != diagnostics {
             diagnostics = current
         }
         if let engine {
-            stats = engine.stats
-            renderStats = engine.renderStats
-            for message in engine.drainErrors() {
-                log?.write("render-error", ["message": message])
-                setupError = message
+            let currentStats = engine.stats
+            let hasNewErrors = currentStats.errorsQueued != stats.errorsQueued
+            if currentStats != stats { stats = currentStats }
+            let currentRenderStats = engine.renderStats
+            if currentRenderStats != renderStats { renderStats = currentRenderStats }
+            if hasNewErrors {
+                for message in engine.drainErrors() {
+                    log?.write("render-error", ["message": message])
+                    if setupError != message { setupError = message }
+                }
             }
         }
+    }
+
+    private func updatePeriodicLog(active: Bool) {
+        guard active, options.logDiagnostics else {
+            periodic = nil
+            return
+        }
+        guard periodic == nil else { return }
+        periodic = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+            .sink { [weak self] _ in self?.logPeriodic() }
     }
 
     private func logPeriodic() {

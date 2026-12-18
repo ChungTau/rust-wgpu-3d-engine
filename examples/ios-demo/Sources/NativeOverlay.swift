@@ -16,7 +16,7 @@ import WGPU3DEngine
 /// so they are behind a lock.
 final class NativeOverlay: NativeMetalHooks, @unchecked Sendable {
     /// What the main thread may read.
-    struct Snapshot: Sendable {
+    struct Snapshot: Equatable, Encodable, Sendable {
         var ready = 0
         var encoded = 0
         /// Stages that ran the tile kernel.
@@ -25,8 +25,12 @@ final class NativeOverlay: NativeMetalHooks, @unchecked Sendable {
         var appleGPUFamily = 0
         var tileShaders = false
         var error: String?
+        var width = 0
+        var height = 0
+        var sizeChanges = 0
     }
 
+    private let fixedTime: Float?
     private let lock = NSLock()
     private var snapshotValue = Snapshot()
     /// Built in `deviceReady`, used and replaced on the render thread only.
@@ -38,6 +42,10 @@ final class NativeOverlay: NativeMetalHooks, @unchecked Sendable {
     /// Tile size in pixels (each side), and the threadgroup memory of one tile: a float4 a pixel.
     private static let tile = 16
     private static let tileMemory = tile * tile * MemoryLayout<SIMD4<Float>>.size
+
+    init(fixedTime: Float? = nil) {
+        self.fixedTime = fixedTime
+    }
 
     var snapshot: Snapshot {
         lock.withLock { snapshotValue }
@@ -92,7 +100,15 @@ final class NativeOverlay: NativeMetalHooks, @unchecked Sendable {
         if frame.stage == .afterMainPass {
             return encodeMosaic(frame, pass: pass)
         }
-        lock.withLock { snapshotValue.encoded += 1 }
+        lock.withLock {
+            snapshotValue.encoded += 1
+            if fixedTime != nil,
+               frame.width != snapshotValue.width || frame.height != snapshotValue.height {
+                snapshotValue.width = frame.width
+                snapshotValue.height = frame.height
+                snapshotValue.sizeChanges += 1
+            }
+        }
         // Without a pipeline (it failed to build) the frame goes on without the overlay.
         guard let pipeline else { return true }
         let descriptor = MTLRenderPassDescriptor()
@@ -101,7 +117,7 @@ final class NativeOverlay: NativeMetalHooks, @unchecked Sendable {
         descriptor.colorAttachments[0].storeAction = .store
         guard let encoder = pass.renderEncoder(descriptor: descriptor) else { return false }
         var parameters = SIMD4<Float>(
-            frame.timeSeconds, Float(frame.width) / Float(max(frame.height, 1)), 0, 0)
+            fixedTime ?? frame.timeSeconds, Float(frame.width) / Float(max(frame.height, 1)), 0, 0)
         encoder.setRenderPipelineState(pipeline)
         encoder.setVertexBytes(&parameters, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: Self.segments * 6)
@@ -121,8 +137,9 @@ final class NativeOverlay: NativeMetalHooks, @unchecked Sendable {
         guard let encoder = pass.renderEncoder(descriptor: descriptor) else { return false }
         let width = Float(frame.width)
         let height = Float(frame.height)
+        let time = fixedTime ?? frame.timeSeconds
         var disc = SIMD4<Float>(
-            width * (0.3 + 0.08 * sin(frame.timeSeconds * 0.6)), height * 0.45,
+            width * (0.3 + 0.08 * sin(time * 0.6)), height * 0.45,
             0.2 * min(width, height), 0)
         encoder.setRenderPipelineState(mosaic)
         encoder.setTileBytes(&disc, length: MemoryLayout<SIMD4<Float>>.size, index: 0)

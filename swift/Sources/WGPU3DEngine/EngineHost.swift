@@ -202,6 +202,12 @@ public enum EngineHost {
     /// only if you drive the lifecycle without that observer (for example on macOS).
     public static func close(_ reason: CloseReason) {
         _ = w3d_host_close(reason.cValue)
+        let arbiter = SurfaceArbiter.shared
+        if reason == .background {
+            arbiter.setAppPhase(.background)
+        } else if arbiter.appPhase == .active {
+            arbiter.setAppPhase(.inactive)
+        }
     }
 
     /// Reports the application phase. On iOS the package's lifecycle observer does this; call it
@@ -209,8 +215,9 @@ public enum EngineHost {
     /// where nothing renders until the phase is ``AppPhase/active``).
     public static func setAppPhase(_ phase: AppPhase) {
         ensureConfigured()
-        _ = w3d_host_app_phase(phase.cValue)
-        SurfaceArbiter.shared.wakeAll()
+        if w3d_host_app_phase(phase.cValue) == W3D_STATUS_OK {
+            SurfaceArbiter.shared.setAppPhase(phase)
+        }
     }
 
     /// Reports a memory warning: rebuildable caches are dropped on the render thread and one
@@ -286,14 +293,27 @@ public enum EngineHost {
     /// Retires a detached surface and releases its layer. Returns ``RetireResult/refused`` until
     /// the render thread has dropped the surface: keep ticking and call again.
     public static func destroy(_ surface: SurfaceHandle) throws -> RetireResult {
-        var out = W3DDestroyResult(0)
-        try check(w3d_surface_destroy(surface.rawValue, &out))
-        let result = RetireResult(cValue: out.rawValue)
-        switch result {
-        case .retired: report(.retired, surface)
-        case .retiredWithError: report(.retiredWithError, surface)
-        case .refused: break
+        let result = try destroySurface(surface)
+        if let event = result.retirementEvent, !SurfaceArbiter.shared.finish(surface, event: event) {
+            report(event, surface)
         }
         return result
+    }
+
+    /// Attempts to destroy a surface without invoking application callbacks.
+    static func destroySurface(_ surface: SurfaceHandle) throws -> RetireResult {
+        var out = W3DDestroyResult(0)
+        try check(w3d_surface_destroy(surface.rawValue, &out))
+        return RetireResult(cValue: out.rawValue)
+    }
+}
+
+extension RetireResult {
+    var retirementEvent: SurfaceEvent.Kind? {
+        switch self {
+        case .retired: return .retired
+        case .retiredWithError: return .retiredWithError
+        case .refused: return nil
+        }
     }
 }

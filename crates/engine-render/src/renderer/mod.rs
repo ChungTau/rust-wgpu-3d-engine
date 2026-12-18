@@ -21,6 +21,7 @@ mod shadows;
 mod shared;
 mod ssao;
 mod stats;
+mod streaming;
 mod sync;
 mod timestamps;
 mod tone_map;
@@ -29,7 +30,7 @@ mod workers;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::draw_list::{DrawItem, SortScratch};
+use crate::draw_list::{self, DrawItem, SortScratch};
 use crate::error::{RenderError, ShaderError};
 use crate::ext;
 #[cfg(doc)]
@@ -50,6 +51,7 @@ pub(crate) use light_grid::LIGHT_GRID_SIZE;
 pub(crate) use mirrors::Mirrors;
 pub use settings::RenderSettings;
 pub use stats::{RenderStats, ResourceCounts};
+pub use streaming::StreamFrameReceipt;
 pub use tone_map::{ToneMapping, HDR_FORMAT, TONE_MAPPING_WGSL};
 
 use pipeline_cache::Pipelines;
@@ -86,14 +88,10 @@ struct PendingBatch {
 ///
 /// # Steady-state allocation
 ///
-/// Draw lists, the upload arena, per-material pipeline caches and every
-/// other scratch vector keep their capacity across frames, GPU objects are
-/// created only when the scene or the target changes, and pipelines are
-/// cached. Encoding an unchanged scene therefore performs no heap
-/// allocation in this crate (wgpu itself allocates while recording
-/// commands). [`Renderer::scratch_growth_events`] counts frames in which
-/// any of the renderer's scratch buffers had to grow, so tests can assert
-/// it stays constant.
+/// The draw, light selection, shadow, and upload scratch buffers retain
+/// their capacity across frames. [`Renderer::scratch_growth_events`] tracks
+/// changes to these capacities. wgpu allocates while recording commands,
+/// and [`Renderer::encode_frame`] returns a vector of command buffers.
 pub struct Renderer {
     settings: RenderSettings,
     device: Option<wgpu::Device>,
@@ -101,11 +99,14 @@ pub struct Renderer {
     /// ([`ext::next_generation`]): stamped on everything its hooks get.
     device_generation: u64,
     core: Option<Core>,
+    streaming: Option<Box<streaming::Streaming>>,
     mirrors: Mirrors,
     pipelines: Pipelines,
     samplers: HashMap<SamplerDesc, wgpu::Sampler>,
     attachments: Attachments,
     draws: Vec<DrawItem>,
+    draw_batches: Vec<draw_list::Batch>,
+    light_selection: lights::Selection,
     /// The buffers sorting [`Renderer::draws`](Self) reuses.
     sort_scratch: SortScratch<DrawItem>,
     errors: Vec<RenderError>,
@@ -172,15 +173,18 @@ pub struct Renderer {
     /// The local lights' shadow map and its draws.
     local_shadow_map: Option<shadows::ShadowMap>,
     local_shadow_draws: Vec<shadows::ShadowDraw>,
+    local_shadow_frusta: Vec<engine_core::Frustum>,
     /// Per-device image-based lighting objects and the baked environment.
     ibl: Option<ibl::IblResources>,
-    environment: Option<ibl::BakedEnvironment>,
     /// The texture (index, generation) of an equirectangular environment
     /// that could not be baked because it was released, once reported.
     unbakeable_environment: Option<(u32, u32)>,
     /// The `@group(3)` bind group and the (shadow map, environment) ids it
     /// was built from (0 = placeholder).
     group3: Option<([u64; 6], wgpu::BindGroup)>,
+    // Release groups that reference derived textures before their leases.
+    environment: Option<ibl::BakedEnvironment>,
+    cooked_environment: Option<Box<ibl::CookedEnvironmentState>>,
     /// Source of shadow map and environment ids.
     next_group3_id: u64,
     /// Shadow casters of the frame being encoded (reused allocation).
@@ -210,11 +214,14 @@ impl Renderer {
             device: Some(device.clone()),
             device_generation: ext::next_generation(),
             core: None,
+            streaming: None,
             mirrors: Mirrors::default(),
             pipelines: Pipelines::default(),
             samplers: HashMap::new(),
             attachments: Attachments::default(),
             draws: Vec::new(),
+            draw_batches: Vec::new(),
+            light_selection: lights::Selection::default(),
             sort_scratch: SortScratch::new(),
             errors: Vec::new(),
             dropped_errors: 0,
@@ -248,8 +255,10 @@ impl Renderer {
             shadow_map: None,
             local_shadow_map: None,
             local_shadow_draws: Vec::new(),
+            local_shadow_frusta: Vec::new(),
             ibl: None,
             environment: None,
+            cooked_environment: None,
             unbakeable_environment: None,
             group3: None,
             next_group3_id: 0,
@@ -409,16 +418,17 @@ impl Renderer {
     }
 
     /// Number of frames in which any of the renderer's scratch buffers
-    /// (draw list and its sort buffers, shadow casters with their draw
-    /// calls and sort buffers, upload arena, upload lists) had to grow.
+    /// (draw list, batches and sort buffers, light selection and grid
+    /// cache, shadow passes and their sort buffers, upload arena and lists)
+    /// changed capacity.
     /// Stays constant in the steady state.
     pub fn scratch_growth_events(&self) -> u64 {
         self.scratch_growth
     }
 
-    /// The capacities of the shadow passes' scratch buffers: casters, then
-    /// each map's draw calls and sort buffers.
-    fn shadow_scratch_capacities(&self) -> [usize; 14] {
+    /// Capacities for shadow casters, local-light frustums, and each
+    /// map's draw calls and sort buffers.
+    fn shadow_scratch_capacities(&self) -> [usize; 15] {
         let map = |map: &Option<shadows::ShadowMap>| {
             map.as_ref()
                 .map_or((0, [0; 5]), shadows::ShadowMap::scratch_capacities)
@@ -428,6 +438,7 @@ impl Renderer {
         [
             self.shadow_draws.capacity(),
             self.local_shadow_draws.capacity(),
+            self.local_shadow_frusta.capacity(),
             runs,
             sort[0],
             sort[1],
@@ -478,6 +489,8 @@ impl Renderer {
     /// The hooks' device generation ([`Renderer::device_generation`])
     /// changes, so [`ext`] handles made before are refused from then on.
     pub fn invalidate_device(&mut self) {
+        self.clear_cooked_environment();
+        self.invalidate_stream_device();
         self.device_generation = ext::next_generation();
         self.effective_features = None;
         self.bloomer = None;
@@ -526,13 +539,28 @@ impl Renderer {
     ///
     /// [`UploadQueue::defer_into`]: crate::UploadQueue::defer_into
     pub fn frame_dropped(&mut self) {
-        self.environment = None;
+        self.defer_stream_recording();
+        self.discard_cooked_bake();
+        if self
+            .environment
+            .as_ref()
+            .is_none_or(|environment| !environment.is_cooked())
+        {
+            self.environment = None;
+        }
+        if let Some(core) = &mut self.core {
+            core.instance_upload = None;
+        }
     }
 
     /// Drops caches that are rebuilt on demand (pipelines, samplers not in
     /// use, transient attachments, scratch capacity). Call on memory
     /// pressure.
     pub fn trim(&mut self) {
+        self.clear_cooked_environment();
+        if let Some(core) = &mut self.core {
+            core.instance_upload = None;
+        }
         if let Some(bloomer) = &mut self.bloomer {
             bloomer.trim();
         }
@@ -554,9 +582,12 @@ impl Renderer {
         self.environment = None;
         self.group3 = None;
         self.draws = Vec::new();
+        self.draw_batches = Vec::new();
+        self.light_selection = lights::Selection::default();
         self.sort_scratch = SortScratch::new();
         self.shadow_draws = Vec::new();
         self.local_shadow_draws = Vec::new();
+        self.local_shadow_frusta = Vec::new();
     }
 
     /// The colour format the main pass renders in for a target of
@@ -686,6 +717,10 @@ impl Renderer {
             || first(self),
         );
         self.pipelines.feature_pool = pool;
+        let created = match created {
+            Ok(created) => created,
+            Err(error) => return (result, Err(error.into())),
+        };
         let mut created = FeatureResults(created.into_iter().map(Some).collect());
         let plans = FeaturePlans {
             tone_map,
@@ -915,6 +950,9 @@ fn record_into(errors: &mut Vec<RenderError>, dropped: &mut u64, error: RenderEr
 }
 
 #[cfg(test)]
+mod scratch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -933,7 +971,7 @@ fn fs_main(input: FullscreenVertex) -> @location(0) vec4<f32> {
 }
 ";
 
-    fn context() -> Option<crate::GpuContext> {
+    pub(super) fn context() -> Option<crate::GpuContext> {
         match crate::GpuContext::new_headless(&crate::GpuConfig::default()) {
             Ok(context) => Some(context),
             Err(error) => {
@@ -1119,7 +1157,11 @@ fn fs_main(input: FullscreenVertex) -> @location(0) vec4<f32> {
                 move |job: &FeatureJob| job.create(&worker_device),
                 || (),
             );
-            created.iter().map(outcome).collect::<Vec<_>>()
+            created
+                .expect("completed batch")
+                .iter()
+                .map(outcome)
+                .collect::<Vec<_>>()
         };
         let one = run(1);
         let four = run(4);
@@ -1173,7 +1215,13 @@ fn fs_main(input: FullscreenVertex) -> @location(0) vec4<f32> {
             move |job: &FeatureJob| job.create(&worker_device),
             || (),
         );
-        let mut created = FeatureResults(created.into_iter().map(Some).collect());
+        let mut created = FeatureResults(
+            created
+                .expect("completed batch")
+                .into_iter()
+                .map(Some)
+                .collect(),
+        );
         finish(plan, &mut created)
     }
 

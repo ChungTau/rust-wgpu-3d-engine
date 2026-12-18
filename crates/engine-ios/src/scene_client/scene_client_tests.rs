@@ -1,5 +1,6 @@
 //! The client and the inbox together: ids, validation, ordering, the error queue and requests.
 use super::ids::KIND_SHIFT;
+use super::shared::Queued;
 use super::*;
 use engine_core::glam::{Mat4, Vec2, Vec3};
 use engine_core::{
@@ -11,6 +12,7 @@ use engine_render::{
     ResourceRetention, TextureOptions,
 };
 use std::f32::consts::FRAC_PI_2;
+use std::mem::{size_of, size_of_val};
 use std::sync::atomic::Ordering;
 
 fn pair() -> (SceneInbox, SceneClient) {
@@ -370,18 +372,27 @@ fn render_thread_errors_are_queued_bounded_and_never_wait() {
 #[test]
 fn requests_count_until_a_frame_covers_them() {
     let (mut inbox, mut client) = pair();
+    assert!(client.enable_queue_pressure());
     assert!(client.is_idle(), "nothing was asked yet");
     client.request_frame();
     client.set_clear_color(Color::BLACK).unwrap();
     assert!(!client.is_idle());
-    assert_eq!(inbox.apply(usize::MAX), 2);
-    assert!(!client.is_idle(), "applied is not drawn");
-    // What a painter does once a frame that covers them is admitted.
-    inbox
-        .shared()
-        .satisfied
-        .store(inbox.received(), Ordering::Release);
-    assert!(client.is_idle());
+    for covered in [1, 2] {
+        assert_eq!(inbox.apply(1), 1);
+        assert_eq!(
+            client.queue_pressure().unwrap().queued_envelopes,
+            2 - covered
+        );
+        assert_eq!(client.stats().satisfied, covered - 1);
+        assert!(!client.is_idle(), "applied is not drawn");
+        // What a painter publishes when the admitted frame covers this prefix.
+        inbox
+            .shared()
+            .satisfied
+            .store(inbox.received(), Ordering::Release);
+        assert_eq!(client.stats().satisfied, covered);
+        assert_eq!(client.is_idle(), covered == 2);
+    }
     assert_eq!(inbox.scene().clear_color(), Color::BLACK);
 }
 
@@ -730,6 +741,298 @@ fn queued_bytes_follow_send_and_apply() {
         stats.peak_queued_bytes,
         2 * one + mesh_payload,
         "the peak stays"
+    );
+}
+
+#[test]
+fn pressure_uses_capacity_without_changing_admission_or_the_upload_budget() {
+    let (mut inbox, mut client) = pair();
+    assert_eq!(client.queue_pressure(), None);
+    let buffer = client.create_buffer(vec![0; 4]).unwrap();
+    assert!(
+        !client.enable_queue_pressure(),
+        "a command is already waiting"
+    );
+    inbox.apply(1);
+    assert!(client.enable_queue_pressure());
+    assert_eq!(client.queue_pressure(), Some(SceneQueuePressure::default()));
+    let logical = size_of::<SceneCommand>() as u64 + 4;
+    let envelope = size_of::<Queued>() as u64;
+    client.set_queue_limit(2 * logical);
+    let mut expected = 0;
+    for value in [1u8, 2] {
+        let mut bytes = Vec::with_capacity(512 * 1024);
+        bytes.extend_from_slice(&[value; 4]);
+        expected += envelope + bytes.capacity() as u64;
+        client.update_buffer(buffer, 0, bytes).unwrap();
+    }
+    assert!(client.enable_queue_pressure(), "already enabled");
+    assert!(matches!(
+        client.update_buffer(buffer, 0, vec![3; 4]),
+        Err(ClientError::Busy { queued, limit }) if queued == 2 * logical && limit == queued
+    ));
+    assert_eq!(client.stats().queued_bytes, 2 * logical);
+    assert_eq!(
+        client.queue_pressure().unwrap(),
+        SceneQueuePressure {
+            queued_envelopes: 2,
+            peak_queued_envelopes: 2,
+            queued_owned_bytes: expected,
+            peak_queued_owned_bytes: expected,
+        }
+    );
+    assert_eq!(
+        inbox.apply_within(100, 8),
+        2,
+        "budget uses both 4-byte writes"
+    );
+    let pressure = client.queue_pressure().unwrap();
+    assert_eq!(
+        (pressure.queued_envelopes, pressure.queued_owned_bytes),
+        (0, 0)
+    );
+    assert_eq!(
+        (
+            pressure.peak_queued_envelopes,
+            pressure.peak_queued_owned_bytes
+        ),
+        (2, expected)
+    );
+}
+
+#[test]
+fn queue_pressure_can_start_as_the_consumer_empties_the_queue() {
+    for _ in 0..128 {
+        let (mut inbox, mut client) = pair();
+        client.request_frame();
+        assert!(!client.enable_queue_pressure());
+        let consumer = std::thread::spawn(move || {
+            assert_eq!(inbox.apply(1), 1);
+            inbox
+        });
+        while !client.enable_queue_pressure() {
+            std::thread::yield_now();
+        }
+        assert_eq!(client.queue_pressure(), Some(SceneQueuePressure::default()));
+        client.request_frame();
+        assert_eq!(client.queue_pressure().unwrap().queued_envelopes, 1);
+        let mut inbox = consumer.join().unwrap();
+        assert_eq!(inbox.apply(1), 1);
+        assert_eq!(
+            client.queue_pressure(),
+            Some(SceneQueuePressure {
+                queued_envelopes: 0,
+                peak_queued_envelopes: 1,
+                queued_owned_bytes: 0,
+                peak_queued_owned_bytes: size_of::<Queued>() as u64,
+            })
+        );
+    }
+}
+
+#[test]
+fn pressure_keeps_accepted_commands_in_order_after_a_paused_consumer() {
+    let (mut inbox, mut client) = pair();
+    let shader = client.create_shader("pressure", CUSTOM).unwrap();
+    let mesh = client
+        .create_mesh(primitives::cube(1.0), MeshUsage::Static)
+        .unwrap();
+    let mut spec = MaterialSpec::custom(shader);
+    spec.params.resize(32, 0);
+    let material = client.create_material(spec).unwrap();
+    let node = client.create_node(mesh, material, Mat4::IDENTITY).unwrap();
+    inbox.apply(usize::MAX);
+    let node_handle = inbox.node_handle(node).unwrap();
+    let material_handle = inbox.material_handle(material).unwrap();
+    let base = client.stats().commands_applied;
+    assert!(client.enable_queue_pressure());
+    client.set_queue_limit(1);
+
+    const ROUNDS: u32 = 256;
+    let envelope = size_of::<Queued>() as u64;
+    let mut expected = 0;
+    for i in 1..=ROUNDS {
+        let mut params = Vec::with_capacity(4096);
+        params.resize(32, i as u8);
+        expected += params.capacity() as u64;
+        client.set_material_params(material, params).unwrap();
+        let mut levels = Vec::with_capacity(64);
+        levels.push(LodLevelSpec::new(mesh, i as f32));
+        expected += (levels.capacity() * size_of::<LodLevelSpec>()) as u64;
+        client
+            .set_node_lod(node, Some(LodSpec::new(levels)))
+            .unwrap();
+        client
+            .set_node_transform(node, translation(i as f32))
+            .unwrap();
+        client.request_frame();
+        expected += 4 * envelope;
+    }
+    let count = u64::from(ROUNDS) * 4;
+    let pressure = client.queue_pressure().unwrap();
+    assert_eq!(
+        pressure,
+        SceneQueuePressure {
+            queued_envelopes: count,
+            peak_queued_envelopes: count,
+            queued_owned_bytes: expected,
+            peak_queued_owned_bytes: expected,
+        }
+    );
+    assert_eq!(client.stats().requested, base + count);
+    assert_eq!(client.stats().commands_applied, base);
+    assert!(!client.is_idle());
+
+    // Model the observed state at each prefix, including the otherwise foldable requests.
+    for i in 1..=ROUNDS {
+        assert_eq!(inbox.apply(3), 3);
+        assert!(!inbox.take_frame_request());
+        assert_eq!(
+            inbox.scene().node(node_handle).unwrap().transform,
+            translation(i as f32)
+        );
+        assert_eq!(
+            inbox.scene().material(material_handle).unwrap().params,
+            [i as u8; 32]
+        );
+        assert_eq!(inbox.apply(1), 1);
+        assert!(inbox.take_frame_request());
+        assert_eq!(client.stats().commands_applied, base + u64::from(i) * 4);
+    }
+    assert_eq!(inbox.received(), client.stats().requested);
+    assert_eq!(client.poll_error(), None);
+    let drained = client.queue_pressure().unwrap();
+    assert_eq!(
+        (drained.queued_envelopes, drained.queued_owned_bytes),
+        (0, 0)
+    );
+    assert_eq!(drained.peak_queued_owned_bytes, expected);
+
+    client.destroy_node(node).unwrap();
+    client.destroy_material(material).unwrap();
+    client.destroy_mesh(mesh).unwrap();
+    client.destroy_shader(shader).unwrap();
+    assert_eq!(
+        client.set_node_transform(node, Mat4::IDENTITY),
+        Err(ClientError::InvalidHandle("node"))
+    );
+    // Inject render-thread errors after their corresponding destroys to check the
+    // consumer's ordering independently of the client's synchronous validation.
+    client.send(SceneCommand::SetMaterialParams {
+        id: material,
+        params: vec![0; 32],
+    });
+    client.send(SceneCommand::DestroyMesh(mesh));
+    assert_eq!(inbox.apply(6), 6);
+    assert!(inbox.node_handle(node).is_none());
+    assert_eq!(client.stats().commands_applied, base + count + 6);
+    assert_eq!(
+        client.poll_error().as_deref(),
+        Some("setting material parameters: no such material")
+    );
+    assert!(client
+        .poll_error()
+        .unwrap()
+        .starts_with("destroying a mesh"));
+    assert_eq!(client.poll_error(), None);
+}
+
+#[test]
+fn pressure_unwinds_hook_ownership_in_fifo_order_and_on_disconnect() {
+    use std::sync::{Arc, Mutex};
+
+    struct Hook {
+        id: u8,
+        released: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl engine_render::FrameHooks for Hook {}
+
+    impl Drop for Hook {
+        fn drop(&mut self) {
+            self.released.lock().unwrap().push(self.id);
+        }
+    }
+
+    let (mut inbox, mut client) = pair();
+    assert!(client.enable_queue_pressure());
+    let released = Arc::new(Mutex::new(Vec::new()));
+    let hook = |id| {
+        Box::new(Hook {
+            id,
+            released: Arc::clone(&released),
+        })
+    };
+    let first = hook(1);
+    let per_hook = (size_of::<Queued>() + size_of_val(&*first)) as u64;
+    client.set_frame_hooks(Some(first));
+    client.set_frame_hooks(Some(hook(2)));
+    client.set_frame_hooks(Some(hook(3)));
+    assert_eq!(
+        client.queue_pressure().unwrap().queued_owned_bytes,
+        3 * per_hook
+    );
+    assert_eq!(inbox.apply(1), 1);
+    assert!(released.lock().unwrap().is_empty());
+    assert_eq!(inbox.apply(1), 1);
+    assert_eq!(*released.lock().unwrap(), [1]);
+    drop(inbox.take_frame_hooks());
+    assert_eq!(*released.lock().unwrap(), [1, 2]);
+    drop(inbox); // The third hook is still enqueued.
+    client.set_frame_hooks(Some(hook(4))); // The receiver has gone.
+    assert_eq!(*released.lock().unwrap(), [1, 2, 3, 4]);
+    let pressure = client.queue_pressure().unwrap();
+    assert_eq!(
+        (pressure.queued_envelopes, pressure.queued_owned_bytes),
+        (0, 0)
+    );
+    assert_eq!(
+        (
+            pressure.peak_queued_envelopes,
+            pressure.peak_queued_owned_bytes
+        ),
+        (3, 3 * per_hook)
+    );
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn pressure_stays_at_the_painters_budget_frontier_without_an_admitted_frame() {
+    use crate::painter::Painter;
+
+    let (mut painter, mut client) = crate::ScenePainter::new(ScenePainterConfig::default());
+    assert!(client.enable_queue_pressure());
+    client.set_upload_budget(Some(12));
+    let first = client.create_buffer(vec![0; 8]).unwrap();
+    let crossing = client.create_buffer(vec![0; 8]).unwrap();
+    for _ in 0..2048 {
+        client.request_frame();
+    }
+    let tail = client.create_buffer(vec![0; 8]).unwrap();
+    let initial = client.queue_pressure().unwrap();
+    assert_eq!(initial.queued_envelopes, 2052);
+    assert!(!painter.service());
+    assert!(painter.inbox().buffer_handle(first).is_some());
+    assert!(painter.inbox().buffer_handle(crossing).is_some());
+    assert!(painter.inbox().buffer_handle(tail).is_none());
+    let blocked = client.queue_pressure().unwrap();
+    assert_eq!(blocked.queued_envelopes, 2049);
+    assert_eq!(blocked.peak_queued_owned_bytes, initial.queued_owned_bytes);
+    for _ in 0..10 {
+        assert!(!painter.service());
+        assert_eq!(client.queue_pressure(), Some(blocked));
+    }
+    let stats = client.stats();
+    assert_eq!(
+        (stats.commands_applied, stats.requested, stats.satisfied),
+        (3, 2052, 0)
+    );
+    assert!(!client.is_idle());
+    drop(painter);
+    let pressure = client.queue_pressure().unwrap();
+    assert_eq!(
+        (pressure.queued_envelopes, pressure.queued_owned_bytes),
+        (0, 0)
     );
 }
 
@@ -1091,6 +1394,7 @@ fn a_command_sent_while_the_inbox_drops_is_not_left_counted() {
 fn sends_racing_the_inbox_drop_leave_nothing_counted() {
     for _ in 0..200 {
         let (inbox, mut client) = pair();
+        assert!(client.enable_queue_pressure());
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let wait = std::sync::Arc::clone(&barrier);
         let dropper = std::thread::spawn(move || {
@@ -1104,6 +1408,11 @@ fn sends_racing_the_inbox_drop_leave_nothing_counted() {
         dropper.join().unwrap();
         let stats = client.stats();
         assert_eq!((stats.queued_commands, stats.queued_bytes), (0, 0));
+        let pressure = client.queue_pressure().unwrap();
+        assert_eq!(
+            (pressure.queued_envelopes, pressure.queued_owned_bytes),
+            (0, 0)
+        );
     }
 }
 

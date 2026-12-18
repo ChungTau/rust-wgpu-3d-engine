@@ -17,7 +17,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use engine_core::{AssetError, GltfLimits, GltfLoader, MeshError, ModelData, ModelLoader};
+use engine_core::{AssetError, GltfLimits, GltfLoader, GltfResourceLimits, ModelData, ModelLoader};
 
 /// A quad with `POSITION`, `NORMAL`, `TANGENT`, `TEXCOORD_0`, `COLOR_0` and `u16` indices, two
 /// nodes and one scene. Each attribute view is 64 bytes (room for four `VEC4` floats) and the
@@ -480,10 +480,16 @@ fn hundred_instances_allocate_less_than_two_mesh_loads() {
 /// few hundred bytes. The default limit refuses it before anything is decoded.
 #[test]
 fn sparse_without_view_bomb() {
-    let document = mutate(&[(
-        r#""count": 4, "bufferView": 0, "min""#,
-        r#""count": 50000000, "sparse": {"count": 1, "indices": {"bufferView": 5, "componentType": 5123}, "values": {"bufferView": 0}}, "min""#,
-    )]);
+    let document = mutate(&[
+        (
+            r#""POSITION": 0, "NORMAL": 1, "TANGENT": 2, "TEXCOORD_0": 3, "COLOR_0": 4"#,
+            r#""POSITION": 0"#,
+        ),
+        (
+            r#""count": 4, "bufferView": 0, "min""#,
+            r#""count": 50000000, "sparse": {"count": 1, "indices": {"bufferView": 5, "componentType": 5123}, "values": {"bufferView": 0}}, "min""#,
+        ),
+    ]);
     let start = Instant::now();
     let result = load("sparse_without_view_bomb", &document, &GltfLimits::DEFAULT);
     let elapsed = start.elapsed();
@@ -498,16 +504,339 @@ fn sparse_without_view_bomb() {
     );
 }
 
-/// A count mismatch between attributes is caught by `MeshBuilder`, after the semantic checks.
 #[test]
-fn normal_count_mismatch() {
+fn glb_header_bounds() {
+    let glb = point_instances(1);
+    for length in [0, 11, 12, glb.len() as u32 - 1, glb.len() as u32 + 1] {
+        let mut bytes = glb.clone();
+        bytes[8..12].copy_from_slice(&length.to_le_bytes());
+        assert!(
+            matches!(GltfLoader.load(&bytes), Err(AssetError::Parse(_))),
+            "declared length {length}"
+        );
+    }
+    for end in 4..12 {
+        assert!(
+            matches!(GltfLoader.load(&glb[..end]), Err(AssetError::Parse(_))),
+            "header prefix {end}"
+        );
+    }
+}
+
+parse_error_cases! {
+    position_reference_out_of_bounds: [(r#""POSITION": 0"#, r#""POSITION": 6"#)]
+        => "POSITION accessor 6 is out of bounds";
+    unselected_position_reference_out_of_bounds: [
+        (
+            r#""indices": 5}]}],"#,
+            r#""indices": 5}]}, {"primitives": [{"attributes": {"POSITION": 99}}]}],"#,
+        ),
+    ] => "mesh 1 primitive 0: POSITION accessor 99 is out of bounds";
+    normal_count_mismatch: [
+        (
+            r#""NORMAL", "type": "VEC3", "componentType": 5126, "count": 4"#,
+            r#""NORMAL", "type": "VEC3", "componentType": 5126, "count": 3"#,
+        ),
+    ] => "NORMAL accessor 1: count 3 does not match POSITION count 4";
+    tangent_count_mismatch: [
+        (
+            r#""TANGENT", "type": "VEC4", "componentType": 5126, "count": 4"#,
+            r#""TANGENT", "type": "VEC4", "componentType": 5126, "count": 3"#,
+        ),
+    ] => "TANGENT accessor 2: count 3 does not match POSITION count 4";
+    texcoord_count_mismatch: [
+        (
+            r#""TEXCOORD_0", "type": "VEC2", "componentType": 5126, "count": 4"#,
+            r#""TEXCOORD_0", "type": "VEC2", "componentType": 5126, "count": 3"#,
+        ),
+    ] => "TEXCOORD_0 accessor 3: count 3 does not match POSITION count 4";
+    color_count_mismatch: [
+        (
+            r#""COLOR_0", "type": "VEC4", "componentType": 5126, "count": 4"#,
+            r#""COLOR_0", "type": "VEC4", "componentType": 5126, "count": 3"#,
+        ),
+    ] => "COLOR_0 accessor 4: count 3 does not match POSITION count 4";
+}
+
+#[test]
+fn oversized_sparse_attributes_are_rejected_before_collect_or_images() {
+    for (attribute, index, shape) in [
+        ("NORMAL", 1, "VEC3"),
+        ("TANGENT", 2, "VEC4"),
+        ("TEXCOORD_0", 3, "VEC2"),
+        ("COLOR_0", 4, "VEC4"),
+    ] {
+        let from = format!(
+            r#""name": "{attribute}", "type": "{shape}", "componentType": 5126, "count": 4, "bufferView": {index}"#
+        );
+        let to = format!(
+            r#""name": "{attribute}", "type": "{shape}", "componentType": 5126, "count": 200000, "sparse": {{"count": 1, "indices": {{"bufferView": 5, "componentType": 5123}}, "values": {{"bufferView": {index}}}}}"#
+        );
+        // Accessing this referenced image would surface ExternalReference.
+        let document = mutate(&[
+            (&from, &to),
+            (r#""indices": 5"#, r#""indices": 5, "material": 0"#),
+            (
+                r#""buffers": ["#,
+                r#""images": [{"uri": "unused.png"}], "textures": [{"source": 0}], "materials": [{"normalTexture": {"index": 0}}], "buffers": ["#,
+            ),
+        ]);
+        ALLOCATIONS.set(Some(Allocations::default()));
+        let result = GltfLoader.load(document.as_bytes());
+        let usage = ALLOCATIONS.take().unwrap();
+        assert!(
+            matches!(result, Err(AssetError::Parse(ref msg)) if msg.contains(&format!("{attribute} accessor {index}: count 200000"))),
+            "{attribute}: {result:?}"
+        );
+        assert!(
+            usage.peak < 1 << 20,
+            "{attribute}: peak {} bytes",
+            usage.peak
+        );
+    }
+}
+
+fn sparse_quad(encoded_indices: &str, component_type: u32, byte_length: usize) -> String {
+    let sparse = format!(
+        r#""bufferView": 0, "sparse": {{"count": 3, "indices": {{"bufferView": 6, "componentType": {component_type}}}, "values": {{"bufferView": 1}}}}, "min""#
+    );
+    mutate(&[
+        (r#""bufferView": 0, "min""#, &sparse),
+        (
+            r#"{"buffer": 0, "byteOffset": 320, "byteLength": 24}"#,
+            &format!(
+                r#"{{"buffer": 0, "byteOffset": 320, "byteLength": 24}}, {{"buffer": 1, "byteLength": {byte_length}}}"#
+            ),
+        ),
+        (
+            r#"AAAAAAAAAAAAAAA="}],"#,
+            &format!(
+                r#"AAAAAAAAAAAAAAA="}}, {{"byteLength": {byte_length}, "uri": "data:{encoded_indices}"}}],"#
+            ),
+        ),
+    ])
+}
+
+#[test]
+fn sparse_indices_are_checked_before_decode() {
+    for (encoding, index_type, byte_length, expected) in [
+        ("AAEB", 5121, 3, "not strictly increasing"),
+        ("AAACAAEA", 5123, 6, "not strictly increasing"),
+        ("AAAAAAEAAAAEAAAA", 5125, 12, "outside accessor count 4"),
+    ] {
+        let document = sparse_quad(encoding, index_type, byte_length);
+        assert_parse_error("sparse index", &document, expected);
+    }
+}
+
+#[test]
+fn sparse_positions_with_normalized_uv_and_color_load() {
+    let document = sparse_quad("AAED", 5121, 3)
+        .replace(
+            r#""TEXCOORD_0", "type": "VEC2", "componentType": 5126"#,
+            r#""TEXCOORD_0", "type": "VEC2", "componentType": 5121, "normalized": true"#,
+        )
+        .replace(
+            r#""COLOR_0", "type": "VEC4", "componentType": 5126"#,
+            r#""COLOR_0", "type": "VEC4", "componentType": 5123, "normalized": true"#,
+        );
+    let model = load("valid sparse", &document, &GltfLimits::DEFAULT).unwrap();
+    let mesh = &model.primitives[0].mesh;
+    let positions: Vec<[f32; 3]> = mesh
+        .read_attribute(engine_core::VertexSemantic::Position)
+        .unwrap()
+        .collect();
+    assert_eq!(
+        positions,
+        [
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0]
+        ]
+    );
+    let uv: Vec<[f32; 2]> = mesh
+        .read_attribute(engine_core::VertexSemantic::TexCoord(0))
+        .unwrap()
+        .collect();
+    let colors: Vec<[f32; 4]> = mesh
+        .read_attribute(engine_core::VertexSemantic::Color(0))
+        .unwrap()
+        .collect();
+    let expected_uv = [
+        [0.0, 0.0],
+        [0.0, 0.0],
+        [0.0, 0.0],
+        [128.0 / 255.0, 63.0 / 255.0],
+    ];
+    let expected_colors = [
+        [0.0, 16256.0 / 65535.0, 0.0, 16128.0 / 65535.0],
+        [0.0, 16000.0 / 65535.0, 0.0, 16256.0 / 65535.0],
+        [0.0, 16256.0 / 65535.0, 0.0, 16128.0 / 65535.0],
+        [0.0, 16000.0 / 65535.0, 0.0, 16256.0 / 65535.0],
+    ];
+    assert!(uv
+        .iter()
+        .flatten()
+        .zip(expected_uv.iter().flatten())
+        .all(|(actual, expected)| (actual - expected).abs() <= f32::EPSILON));
+    assert!(colors
+        .iter()
+        .flatten()
+        .zip(expected_colors.iter().flatten())
+        .all(|(actual, expected)| (actual - expected).abs() <= f32::EPSILON));
+    assert_eq!(uv.len(), expected_uv.len());
+    assert_eq!(colors.len(), expected_colors.len());
+}
+
+#[test]
+fn topology_expansion_obeys_renderer_element_capacity() {
+    for mode in [2, 6] {
+        let document = mutate(&[
+            (
+                r#""attributes": {"POSITION": 0, "NORMAL": 1, "TANGENT": 2, "TEXCOORD_0": 3, "COLOR_0": 4}, "indices": 5"#,
+                &format!(r#""attributes": {{"POSITION": 0}}, "mode": {mode}"#),
+            ),
+            (
+                r#""count": 4, "bufferView": 0, "min""#,
+                r#""count": 4294967295, "sparse": {"count": 1, "indices": {"bufferView": 5, "componentType": 5123}, "values": {"bufferView": 0}}, "min""#,
+            ),
+        ]);
+        assert_unsupported(
+            "element capacity",
+            load("element capacity", &document, &GltfLimits::UNLIMITED),
+            "renderer's element count",
+        );
+    }
+}
+
+#[test]
+fn flat_normals_do_not_bypass_source_geometry_admission() {
+    let geometry = (
+        r#""attributes": {"POSITION": 0, "NORMAL": 1, "TANGENT": 2, "TEXCOORD_0": 3, "COLOR_0": 4}, "indices": 5"#,
+        r#""attributes": {"POSITION": 0}, "indices": 5"#,
+    );
+    let document = mutate(&[
+        geometry,
+        (
+            r#""count": 4, "bufferView": 0, "min""#,
+            r#""count": 12000000, "sparse": {"count": 1, "indices": {"bufferView": 5, "componentType": 5123}, "values": {"bufferView": 0}}, "min""#,
+        ),
+    ]);
+    assert_unsupported(
+        "large source with only six drawn corners",
+        load("large source", &document, &GltfLimits::DEFAULT),
+        "GltfLimits::max_mesh_bytes",
+    );
+    let document = mutate(&[
+        geometry,
+        (
+            r#""count": 6, "bufferView": 5"#,
+            r#""count": 150000000, "sparse": {"count": 1, "indices": {"bufferView": 5, "componentType": 5123}, "values": {"bufferView": 5}}"#,
+        ),
+    ]);
+    assert_unsupported(
+        "large sparse index stream",
+        load("large indices", &document, &GltfLimits::DEFAULT),
+        "GltfLimits::max_mesh_bytes",
+    );
+}
+
+#[test]
+fn flat_normals_reject_bad_source_indices_and_partial_faces() {
+    let geometry = (
+        r#""attributes": {"POSITION": 0, "NORMAL": 1, "TANGENT": 2, "TEXCOORD_0": 3, "COLOR_0": 4}, "indices": 5"#,
+        r#""attributes": {"POSITION": 0}, "indices": 5"#,
+    );
+    let partial_face = mutate(&[
+        geometry,
+        (
+            r#""count": 6, "bufferView": 5"#,
+            r#""count": 5, "bufferView": 5"#,
+        ),
+    ]);
+    let bad_index = mutate(&[
+        geometry,
+        (
+            r#""count": 4, "bufferView": 0, "min""#,
+            r#""count": 3, "bufferView": 0, "min""#,
+        ),
+    ]);
+    for document in [partial_face, bad_index] {
+        assert!(matches!(
+            load("malformed flat mesh", &document, &GltfLimits::DEFAULT),
+            Err(AssetError::Mesh(_))
+        ));
+    }
+}
+
+#[test]
+fn input_limit_applies_before_parsing() {
+    let mut resources = GltfResourceLimits::default();
+    resources.max_input_bytes = (TEMPLATE.len() - 1) as u64;
+    assert_unsupported(
+        "input limit",
+        GltfLoader.load_with_resource_limits(TEMPLATE.as_bytes(), &GltfLimits::DEFAULT, &resources),
+        "max_input_bytes",
+    );
+    assert_unsupported(
+        "input limit before header",
+        GltfLoader.load_with_resource_limits(b"glTF", &GltfLimits::DEFAULT, &{
+            let mut limits = resources;
+            limits.max_input_bytes = 3;
+            limits
+        }),
+        "max_input_bytes",
+    );
+    resources.max_input_bytes += 1;
+    GltfLoader
+        .load_with_resource_limits(TEMPLATE.as_bytes(), &GltfLimits::DEFAULT, &resources)
+        .unwrap();
+}
+
+#[test]
+fn buffer_limit_charges_each_inline_payload() {
     let document = mutate(&[(
-        r#""NORMAL", "type": "VEC3", "componentType": 5126, "count": 4"#,
-        r#""NORMAL", "type": "VEC3", "componentType": 5126, "count": 3"#,
+        r#"AAAAAAAAAAAAAAA="}],"#,
+        r#"AAAAAAAAAAAAAAA="}, {"byteLength": 3, "uri": "data:AAAA"}],"#,
     )]);
-    match load("normal_count_mismatch", &document, &GltfLimits::DEFAULT) {
-        Err(AssetError::Mesh(MeshError::AttributeCountMismatch { .. })) => {}
-        other => panic!("expected AttributeCountMismatch, got {other:?}"),
+    let mut resources = GltfResourceLimits::UNLIMITED;
+    resources.max_buffer_bytes = 346;
+    assert_unsupported(
+        "cumulative buffers",
+        GltfLoader.load_with_resource_limits(document.as_bytes(), &GltfLimits::DEFAULT, &resources),
+        "max_buffer_bytes",
+    );
+    resources.max_buffer_bytes = 347;
+    GltfLoader
+        .load_with_resource_limits(document.as_bytes(), &GltfLimits::DEFAULT, &resources)
+        .unwrap();
+}
+
+#[test]
+fn bin_budget_rejects_before_copying() {
+    let glb = point_instances(1);
+    let mut resources = GltfResourceLimits::UNLIMITED;
+    resources.max_buffer_bytes = 1 << 20;
+    ALLOCATIONS.set(Some(Allocations::default()));
+    let result = GltfLoader.load_with_resource_limits(&glb, &GltfLimits::DEFAULT, &resources);
+    let usage = ALLOCATIONS.take().unwrap();
+    assert_unsupported("BIN budget", result, "max_buffer_bytes");
+    assert!(usage.peak < 64 << 10, "peak {} bytes", usage.peak);
+}
+
+#[test]
+fn views_respect_declared_bytes_and_short_payload_is_rejected() {
+    let view_in_padding = br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":3,"uri":"data:AAAAAA=="}],"bufferViews":[{"buffer":0,"byteOffset":2,"byteLength":2}]}"#;
+    let short_payload =
+        br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4,"uri":"data:AAAA"}]}"#;
+    for (bytes, expected) in [
+        (view_in_padding.as_slice(), "buffer view 0"),
+        (short_payload.as_slice(), "has 3 bytes but declares 4"),
+    ] {
+        assert!(
+            matches!(GltfLoader.load(bytes), Err(AssetError::Parse(ref msg)) if msg.contains(expected))
+        );
     }
 }
 

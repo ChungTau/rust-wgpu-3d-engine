@@ -64,22 +64,47 @@ impl Pair {
     }
 }
 
+fn counts_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("counts"),
+        size: 16,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    })
+}
+
+fn read_counts(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Counts {
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |result| result.expect("map"));
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll");
+    let mapped = slice.get_mapped_range().expect("mapped");
+    let mut words = mapped
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let counts = Counts {
+        tested: words.next().unwrap(),
+        first: words.next().unwrap(),
+        second: words.next().unwrap(),
+        main: words.next().unwrap(),
+    };
+    drop(mapped);
+    buffer.unmap();
+    counts
+}
+
 /// Renders a frame: its stats, pixels and (when asked) culling counters.
 fn frame(
     engine: &mut Engine,
     size: (u32, u32),
     counted: bool,
 ) -> (RenderStats, ImageData, Option<Counts>) {
-    let buffer = engine.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("counts"),
-        size: 16,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    if counted {
+    let buffer = counted.then(|| counts_buffer(engine.device()));
+    if let Some(buffer) = &buffer {
         engine
             .renderer_mut()
-            .write_occlusion_culling_counts(&buffer, 0);
+            .write_occlusion_culling_counts(buffer, 0);
     }
     let target = OffscreenTarget::new(
         engine.device(),
@@ -94,28 +119,9 @@ fn frame(
         .expect("pixels");
     let errors = engine.take_errors();
     assert!(errors.is_empty(), "{errors:?}");
-    let counts = counted.then(|| {
-        buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, |result| result.expect("map"));
-        engine
-            .device()
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("poll");
-        let words: Vec<u32> = buffer
-            .slice(..)
-            .get_mapped_range()
-            .expect("mapped")
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
-        Counts {
-            tested: words[0],
-            first: words[1],
-            second: words[2],
-            main: words[3],
-        }
-    });
+    let counts = buffer
+        .as_ref()
+        .map(|buffer| read_counts(engine.device(), buffer));
     (stats, image, counts)
 }
 
@@ -246,6 +252,117 @@ fn hidden_instances_are_not_drawn() {
             );
         }
     }
+}
+
+#[test]
+fn a_counts_request_waits_for_a_frame_with_a_cull_plan() {
+    let Some(mut pair) = Pair::new(1, SIZE) else {
+        return;
+    };
+    let buffer = counts_buffer(pair.culled.device());
+    let unchanged = Counts {
+        tested: 11,
+        first: 22,
+        second: 33,
+        main: 44,
+    };
+    let set_sentinel = |engine: &Engine| {
+        let words = [
+            unchanged.tested,
+            unchanged.first,
+            unchanged.second,
+            unchanged.main,
+        ];
+        engine
+            .queue()
+            .write_buffer(&buffer, 0, bytemuck::cast_slice(&words));
+    };
+    set_sentinel(&pair.culled);
+    pair.culled
+        .renderer_mut()
+        .write_occlusion_culling_counts(&buffer, 0);
+    let (empty, _, _) = frame(&mut pair.culled, SIZE, false);
+    assert_eq!(empty.occlusion_tested_instances, 0);
+    assert_eq!(read_counts(pair.culled.device(), &buffer), unchanged);
+
+    pair.edit(wall_scene);
+    let (_, expected, _) = frame(&mut pair.reference, SIZE, false);
+    let (counted, image, _) = frame(&mut pair.culled, SIZE, false);
+    assert_eq!(counted.occlusion_tested_instances, TESTED);
+    assert_eq!(
+        read_counts(pair.culled.device(), &buffer),
+        Counts {
+            tested: TESTED,
+            first: TESTED,
+            second: 0,
+            main: VISIBLE,
+        }
+    );
+    assert_same(&image, &expected, "pending counts");
+
+    set_sentinel(&pair.culled);
+    let (uncounted, image, _) = frame(&mut pair.culled, SIZE, false);
+    assert_eq!(uncounted.occlusion_tested_instances, TESTED);
+    assert_eq!(read_counts(pair.culled.device(), &buffer), unchanged);
+    assert_same(&image, &expected, "no counts requested");
+}
+
+#[test]
+fn trim_keeps_recorded_commands_alive_and_restarts_culling_history() {
+    let Some(mut pair) = Pair::new(1, SIZE) else {
+        return;
+    };
+    pair.edit(wall_scene);
+    pair.frame("warm cull history");
+    let (_, expected, _) = frame(&mut pair.reference, SIZE, false);
+
+    // Use the renderer entry point so trim happens after recording, before submission.
+    let device = pair.culled.device().clone();
+    let queue = pair.culled.queue().clone();
+    let mut uploads = UploadQueue::new();
+    let buffer = counts_buffer(&device);
+    let target =
+        OffscreenTarget::new(&device, SIZE.0, SIZE.1, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let mut renderer = std::mem::replace(
+        pair.culled.renderer_mut(),
+        Renderer::new(&device, settings(1, true)),
+    );
+    let mut render = |renderer: &mut Renderer, trim: bool, expected_first: u32| {
+        renderer.write_occlusion_culling_counts(&buffer, 0);
+        let encoded = renderer
+            .encode(
+                &device,
+                pair.culled.scene_mut(),
+                &target.frame_target(),
+                &mut engine_render::NoHooks,
+                &mut uploads,
+            )
+            .expect("encode");
+        assert_eq!(encoded.stats.occlusion_tested_instances, TESTED);
+        if trim {
+            renderer.trim();
+        }
+        uploads.flush(&queue);
+        queue
+            .submit([encoded.commands])
+            .expect("submit recorded culling commands");
+        let image = target.read_pixels(&device, &queue).expect("pixels");
+        assert_same(&image, &expected, "trim");
+        assert_eq!(
+            read_counts(&device, &buffer),
+            Counts {
+                tested: TESTED,
+                first: expected_first,
+                second: 0,
+                main: VISIBLE,
+            }
+        );
+        assert!(renderer.take_errors().is_empty());
+    };
+    render(&mut renderer, true, VISIBLE);
+    render(&mut renderer, false, TESTED);
+    render(&mut renderer, false, VISIBLE);
+    assert!(pair.culled.take_errors().is_empty());
 }
 
 #[test]

@@ -758,7 +758,11 @@ fn a_frame_that_fails_validation_is_not_submitted_and_its_raw_material_is_quaran
         .add_mesh(primitives::quad(Vec2::splat(1.0)))
         .expect("mesh");
     let raw = scene
-        .add_material(Material::custom(shader).with_raw_bind_group(small))
+        .add_material(
+            Material::custom(shader)
+                .with_params(vec![0; 16])
+                .with_raw_bind_group(small),
+        )
         .expect("material");
     let green = scene
         .add_material(Material::unlit(Color::GREEN))
@@ -792,12 +796,26 @@ fn a_frame_that_fails_validation_is_not_submitted_and_its_raw_material_is_quaran
         .expect("readback");
     assert_px(&image, 16, 16, [0, 255, 0], 1);
 
-    // A changed material is tried again.
+    // An equal-length parameter change tries the raw material again. Its
+    // group is still invalid and must be quarantined again.
+    let submissions = engine.submissions();
+    engine
+        .scene_mut()
+        .set_material_params(raw, vec![1; 16])
+        .expect("params");
+    let failed = engine.render_to(&target);
+    assert!(matches!(&failed, Err(RenderError::Validation(m)) if m.contains("64")));
+    assert_eq!(engine.submissions(), submissions);
+    assert!(invalid_material(&engine.take_errors()).contains("raw bind group"));
+
+    // Swap the group before a parameter edit in the same frame.
     let large = storage_bind_group(engine.device(), 64);
     let scene = engine.scene_mut();
     scene
-        .set_material(raw, Material::custom(shader).with_raw_bind_group(large))
-        .expect("set");
+        .material_mut(raw)
+        .expect("raw material")
+        .raw_bind_group = Some(large);
+    scene.set_material_params(raw, vec![2; 16]).expect("params");
     let stats = engine.render_to(&target).expect("render");
     assert_eq!((stats.nodes_drawn, stats.nodes_skipped), (2, 0));
     assert!(engine.take_errors().is_empty());

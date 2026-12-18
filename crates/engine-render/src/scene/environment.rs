@@ -392,8 +392,13 @@ impl Scene {
         if self.environment == environment {
             return false;
         }
+        let source_changed = self.environment.map(|e| e.source) != environment.map(|e| e.source);
         self.environment = environment;
-        self.bump();
+        if source_changed {
+            self.bump_resource();
+        } else {
+            self.bump();
+        }
         true
     }
 

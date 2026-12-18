@@ -136,10 +136,12 @@ impl Ray {
     /// `(b - a).cross(c - a).dot(ray.direction) > 0`.
     ///
     /// Returns the distance `t >= 0` of the hit, or `None` for a miss, a
-    /// degenerate triangle, or a ray parallel to the triangle's plane.
+    /// degenerate triangle, a ray parallel to the triangle's plane, or a
+    /// parameter outside the finite `f32` range.
     ///
-    /// Degenerate and parallel are judged relative to the triangle's size,
-    /// so tiny and huge triangles are treated alike. As for
+    /// Degenerate and parallel are judged relative to the triangle's size.
+    /// Double precision is used when the single-precision determinant or
+    /// other intermediate values risk underflow or overflow. As for
     /// [`Ray::intersect_sphere`], results can differ in the last bits between
     /// CPUs with and without fused multiply-add.
     pub fn intersect_triangle(&self, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
@@ -217,96 +219,90 @@ impl Ray {
     }
 
     /// [`Ray::intersect_triangle`], with fused multiply-add if `F`.
-    ///
-    /// Every early exit returns `None`, so the degeneracy test runs only for a
-    /// candidate hit. It compares squares, which needs no square roots; where
-    /// the squares leave the normal `f32` range [`Ray::triangle_rare`] decides.
     #[inline(always)]
     fn triangle<const F: bool>(&self, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
         let d = self.direction;
         let (edge1, edge2) = (b - a, c - a);
         let p = cross::<F>(d, edge2);
         let det = dot::<F>(edge1, p);
-        // A zero `det` gives an infinite `inv_det`: `u` is then infinite or
-        // NaN and rejected next.
-        let inv_det = 1.0 / det;
         let s = self.origin - a;
+        let e1_squared = dot::<F>(edge1, edge1);
+        let d_squared = dot::<F>(d, d);
+        let squared_lengths = e1_squared + d_squared + dot::<F>(s, s);
+        if !triangle_intermediates_in_range(det, squared_lengths) {
+            return self.triangle_rare(a, b, c);
+        }
+        let inv_det = 1.0 / det;
         let u = dot::<F>(s, p) * inv_det;
         if !(0.0..=1.0).contains(&u) {
-            return None;
+            return if reliable_triangle_miss(u) {
+                None
+            } else {
+                self.triangle_rare(a, b, c)
+            };
         }
         let q = cross::<F>(s, edge1);
         let v = dot::<F>(d, q) * inv_det;
         if !(v >= 0.0 && u + v <= 1.0) {
-            return None;
+            return if reliable_triangle_miss(v) {
+                None
+            } else {
+                self.triangle_rare(a, b, c)
+            };
         }
-        let t = dot::<F>(edge2, q) * inv_det;
-        if !(t >= 0.0 && t.is_finite()) {
-            return None;
+        let numerator = dot::<F>(edge2, q);
+        let t = numerator * inv_det;
+        if !((f32::MIN_POSITIVE..f32::MAX * 0.5).contains(&t.abs())
+            & (numerator.abs() >= triangle_numerator_floor(edge2)))
+        {
+            // A tiny product can become significant after division. Near the
+            // upper limit, rounding the subtraction can hide an overflow.
+            return self.triangle_rare(a, b, c);
         }
-        // `|det| > ε·|edge1|·|edge2|·|d|`, squared. Only reliable while the
-        // limit is a normal number; otherwise the rare path decides.
-        let limit = degeneracy_limit::<F>(edge1, edge2, d);
-        if det * det > limit && limit >= f32::MIN_POSITIVE {
-            Some(t)
+        // `|det| > ε·|edge1|·|edge2|·|d|`, squared. Each factor and intermediate
+        // product must stay normal. A large factor can otherwise conceal a
+        // subnormal product from an earlier multiplication.
+        let e2_squared = dot::<F>(edge2, edge2);
+        let edges_squared = e1_squared * e2_squared;
+        let limit = TRIANGLE_DET_EPSILON_SQUARED * (edges_squared * d_squared);
+        if (f32::MIN_POSITIVE..=f32::MAX).contains(&limit)
+            & (e1_squared >= f32::MIN_POSITIVE)
+            & (e2_squared >= f32::MIN_POSITIVE)
+            & (d_squared >= f32::MIN_POSITIVE)
+            & (edges_squared >= f32::MIN_POSITIVE)
+        {
+            (t >= 0.0 && det * det > limit).then_some(t)
         } else {
-            // A tail call with the original arguments keeps this function a
-            // leaf that saves no registers.
-            self.triangle_rare::<F>(a, b, c)
+            self.triangle_rare(a, b, c)
         }
     }
 
-    /// The degeneracy test of a candidate triangle hit that the squared test
-    /// rejected or could not judge.
-    ///
-    /// If the limit is a normal number and `det²` is finite, the squared test
-    /// was reliable and rejected the triangle. Otherwise the squares overflowed
-    /// or underflowed (edges above about 1e9 or below about 1e-11), and the
-    /// unsquared test, which needs three square roots, decides.
+    /// Recomputes from the original coordinates, before any subtraction or
+    /// product can exceed the single-precision range.
     #[cold]
     #[inline(never)]
-    fn triangle_rare<const F: bool>(&self, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
-        let d = self.direction;
-        let (edge1, edge2) = (b - a, c - a);
-        let det = dot::<F>(edge1, cross::<F>(d, edge2));
-        let limit = degeneracy_limit::<F>(edge1, edge2, d);
-        if limit.is_normal() && (det * det).is_finite() {
+    fn triangle_rare(&self, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+        let d = f64v(self.direction);
+        let a = f64v(a);
+        let (edge1, edge2) = (f64v(b) - a, f64v(c) - a);
+        let scale = edge1.length() * edge2.length() * d.length();
+        let p = d.cross(edge2);
+        let det = edge1.dot(p);
+        if !scale.is_finite()
+            || !det.is_finite()
+            || det.abs() <= f64::from(TRIANGLE_DET_EPSILON) * scale
+        {
             return None;
         }
-        self.triangle_unsquared::<F>(a, b, c)
-    }
-
-    /// Möller–Trumbore with the degeneracy test on unsquared magnitudes:
-    /// valid wherever `|edge|²` is finite.
-    #[cold]
-    #[inline(never)]
-    fn triangle_unsquared<const F: bool>(&self, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
-        let d = self.direction;
-        let (edge1, edge2) = (b - a, c - a);
-        let scale = length::<F>(edge1) * length::<F>(edge2) * length::<F>(d);
-        if scale == 0.0 {
+        let s = f64v(self.origin) - a;
+        let u = s.dot(p) / det;
+        let q = s.cross(edge1);
+        let v = d.dot(q) / det;
+        if !((0.0..=1.0).contains(&u) && v >= 0.0 && u + v <= 1.0) {
             return None;
         }
-        let p = cross::<F>(d, edge2);
-        let det = dot::<F>(edge1, p);
-        // `det / scale` is dimensionless: the product of the sines that make
-        // the triangle degenerate or the ray parallel to it.
-        if det.abs() <= TRIANGLE_DET_EPSILON * scale {
-            return None;
-        }
-        let inv_det = 1.0 / det;
-        let s = self.origin - a;
-        let u = dot::<F>(s, p) * inv_det;
-        if !(0.0..=1.0).contains(&u) {
-            return None;
-        }
-        let q = cross::<F>(s, edge1);
-        let v = dot::<F>(d, q) * inv_det;
-        if v < 0.0 || u + v > 1.0 {
-            return None;
-        }
-        let t = dot::<F>(edge2, q) * inv_det;
-        (t >= 0.0 && t.is_finite()).then_some(t)
+        let t = edge2.dot(q) / det;
+        (0.0..=f64::from(f32::MAX)).contains(&t).then_some(t as f32)
     }
 }
 
@@ -352,16 +348,86 @@ fn mul_add<const F: bool>(a: Vec3, t: f32, b: Vec3) -> Vec3 {
     }
 }
 
+/// The determinant and its reciprocal have headroom if its square would
+/// be normal. Comparing against the square roots keeps the squaring on the
+/// candidate-hit path.
 #[inline(always)]
-fn length<const F: bool>(v: Vec3) -> f32 {
-    dot::<F>(v, v).sqrt()
+fn triangle_det_in_range(det: f32) -> bool {
+    const MIN_DET: f32 = 1.0 / ((1_u64 << 63) as f32);
+    const DET_CEILING: f32 = 2.0 * ((1_u64 << 63) as f32);
+    (MIN_DET..DET_CEILING).contains(&det.abs())
+}
+
+/// Limits the amplification of subnormal cross-product roundoff before
+/// trusting either hits or misses. With every participating component below
+/// 2^41 and |det| at least 2^-63, absolute barycentric error due to underflow
+/// is below 2^-42. Ordinary cancellation keeps f32 semantics.
+#[inline(always)]
+fn triangle_intermediates_in_range(det: f32, squared_lengths: f32) -> bool {
+    const SQUARED_LENGTH_CEILING: f32 = ((1_u64 << 40) as f32) * ((1_u64 << 40) as f32);
+    triangle_det_in_range(det) & (squared_lengths <= SQUARED_LENGTH_CEILING)
+}
+
+/// A small negative coordinate can be due to underflow. A value outside
+/// this margin, or an excess of one f32 step above one, is a reliable miss
+/// once the intermediate range has been checked.
+#[inline(always)]
+fn reliable_triangle_miss(failed: f32) -> bool {
+    const COORDINATE_FLOOR: f32 = 1.0 / ((1_u64 << 32) as f32);
+    (COORDINATE_FLOOR..=f32::MAX).contains(&failed.abs())
+}
+
+/// Cross-product rounding can affect a normal numerator when it is small
+/// relative to the vector it is dotted with.
+#[inline(always)]
+fn triangle_numerator_floor(edge: Vec3) -> f32 {
+    let edge = edge.abs();
+    let magnitude = edge.x + edge.y + edge.z;
+    f32::MIN_POSITIVE.max(magnitude * (f32::MIN_POSITIVE / TRIANGLE_DET_EPSILON))
 }
 
 /// `TRIANGLE_DET_EPSILON² · |edge1|² · |edge2|² · |d|²`.
-#[inline(always)]
+#[cfg(test)]
 fn degeneracy_limit<const F: bool>(edge1: Vec3, edge2: Vec3, d: Vec3) -> f32 {
     TRIANGLE_DET_EPSILON_SQUARED
         * (dot::<F>(edge1, edge1) * dot::<F>(edge2, edge2) * dot::<F>(d, d))
+}
+
+/// A minimal `f64` vector (glam's `f64` types are not enabled in this crate).
+#[derive(Clone, Copy, Debug)]
+struct D3(f64, f64, f64);
+
+impl D3 {
+    fn dot(self, o: Self) -> f64 {
+        self.0 * o.0 + self.1 * o.1 + self.2 * o.2
+    }
+
+    fn cross(self, o: Self) -> Self {
+        Self(
+            self.1 * o.2 - self.2 * o.1,
+            self.2 * o.0 - self.0 * o.2,
+            self.0 * o.1 - self.1 * o.0,
+        )
+    }
+
+    fn length_squared(self) -> f64 {
+        self.dot(self)
+    }
+
+    fn length(self) -> f64 {
+        self.length_squared().sqrt()
+    }
+}
+
+impl std::ops::Sub for D3 {
+    type Output = Self;
+    fn sub(self, o: Self) -> Self {
+        Self(self.0 - o.0, self.1 - o.1, self.2 - o.2)
+    }
+}
+
+fn f64v(v: Vec3) -> D3 {
+    D3(f64::from(v.x), f64::from(v.y), f64::from(v.z))
 }
 
 #[cfg(test)]
@@ -789,33 +855,9 @@ mod tests {
         }
     }
 
-    /// A minimal `f64` vector (glam's `f64` types are not enabled in this crate).
-    #[derive(Clone, Copy, Debug)]
-    struct D3(f64, f64, f64);
-
     impl D3 {
         fn new(x: f64, y: f64, z: f64) -> Self {
             Self(x, y, z)
-        }
-
-        fn dot(self, o: Self) -> f64 {
-            self.0 * o.0 + self.1 * o.1 + self.2 * o.2
-        }
-
-        fn cross(self, o: Self) -> Self {
-            Self(
-                self.1 * o.2 - self.2 * o.1,
-                self.2 * o.0 - self.0 * o.2,
-                self.0 * o.1 - self.1 * o.0,
-            )
-        }
-
-        fn length_squared(self) -> f64 {
-            self.dot(self)
-        }
-
-        fn length(self) -> f64 {
-            self.dot(self).sqrt()
         }
 
         fn normalize(self) -> Self {
@@ -827,13 +869,6 @@ mod tests {
         type Output = Self;
         fn add(self, o: Self) -> Self {
             Self(self.0 + o.0, self.1 + o.1, self.2 + o.2)
-        }
-    }
-
-    impl std::ops::Sub for D3 {
-        type Output = Self;
-        fn sub(self, o: Self) -> Self {
-            Self(self.0 - o.0, self.1 - o.1, self.2 - o.2)
         }
     }
 
@@ -860,10 +895,6 @@ mod tests {
 
     fn f32v(v: D3) -> Vec3 {
         Vec3::new(v.0 as f32, v.1 as f32, v.2 as f32)
-    }
-
-    fn f64v(v: Vec3) -> D3 {
-        D3(f64::from(v.x), f64::from(v.y), f64::from(v.z))
     }
 
     /// The sphere test before this version: the quadratic solved in `f64`.
@@ -925,13 +956,20 @@ mod tests {
             && t >= 0.0
             && t.is_finite();
         let cube = f64v(edge2).length() * f64v(s).length() * f64v(edge1).length();
+        let numerator_in_range = edge2.dot(q).abs()
+            >= edge2.abs().max_element() * (f32::MIN_POSITIVE / TRIANGLE_DET_EPSILON);
         TriangleTrace {
             t: hit.then_some(t),
             u,
             v,
             sines: det / scale,
             out_of_range: !(f64::from(f32::MIN_POSITIVE) * 1e6..=f64::from(f32::MAX) / 16.0)
-                .contains(&cube),
+                .contains(&cube)
+                || !(det * det).is_normal()
+                || !degeneracy_limit::<false>(edge1, edge2, ray.direction).is_normal()
+                || t == 0.0
+                || t.is_subnormal()
+                || !numerator_in_range,
         }
     }
 
@@ -1034,7 +1072,11 @@ mod tests {
         for _ in 0..CASES {
             let (ray, a, b, c) = random_triangle_case(&mut rng);
             let got = ray.triangle::<false>(a, b, c);
-            let want = triangle_reference(&ray, a, b, c).t;
+            let trace = triangle_reference(&ray, a, b, c);
+            if trace.out_of_range {
+                continue;
+            }
+            let want = trace.t;
             assert_eq!(
                 got.map(f32::to_bits),
                 want.map(f32::to_bits),
@@ -1082,7 +1124,7 @@ mod tests {
                         trace.t, trace.u, trace.v, trace.sines
                     );
                     differences += 1;
-                    if trace.sines.abs() > 1e-4 {
+                    if trace.sines.abs() > 1e-4 && !trace.out_of_range {
                         well_conditioned += 1;
                     }
                 }
@@ -1191,6 +1233,367 @@ mod tests {
             let collinear = (a + b) / 2.0;
             assert_eq!(ray.intersect_triangle(a, b, collinear), None);
             assert_eq!(ray.triangle::<false>(a, b, collinear), None);
+        }
+    }
+
+    fn assert_triangle_paths(ray: Ray, [a, b, c]: [Vec3; 3], expected: Option<f32>) {
+        for actual in [
+            ray.intersect_triangle(a, b, c),
+            ray.triangle::<true>(a, b, c),
+            ray.triangle::<false>(a, b, c),
+        ] {
+            match (actual, expected) {
+                (Some(actual), Some(expected)) => {
+                    let epsilon = (expected * 1e-6).max(f32::from_bits(1));
+                    assert_f32(actual, expected, epsilon);
+                }
+                _ => assert_eq!(actual, expected, "{ray:?}, {a}, {b}, {c}"),
+            }
+        }
+    }
+
+    #[test]
+    fn triangles_survive_extreme_edge_lengths_from_both_sides() {
+        for scale in [
+            f32::from_bits(4),
+            f32::MIN_POSITIVE * 0.5,
+            1e-20,
+            1e20,
+            f32::MAX * 0.5,
+        ] {
+            let [a, b, c] = [Vec3::ZERO, Vec3::X * scale, Vec3::Y * scale];
+            let inner = scale * 0.25;
+            let outer = scale * 0.75;
+            for sign in [-1.0, 1.0] {
+                let ray = Ray {
+                    origin: Vec3::new(inner, inner, sign),
+                    direction: Vec3::NEG_Z * (sign * 2.0),
+                };
+                assert_triangle_paths(ray, [a, b, c], Some(0.5));
+                assert_triangle_paths(ray, [a, c, b], Some(0.5));
+                assert_triangle_paths(ray, [a, b, b * 0.5], None);
+                assert_triangle_paths(
+                    Ray {
+                        direction: Vec3::X,
+                        ..ray
+                    },
+                    [a, b, c],
+                    None,
+                );
+                let outside = Ray {
+                    origin: Vec3::new(outer, outer, sign),
+                    ..ray
+                };
+                assert_triangle_paths(outside, [a, b, c], None);
+            }
+        }
+    }
+
+    #[test]
+    fn original_coordinates_and_parameter_survive_extreme_differences() {
+        let huge = f32::MAX;
+        let vertices = [
+            Vec3::new(-huge, -huge, -huge),
+            Vec3::new(huge, -huge, -huge),
+            Vec3::new(-huge, huge, -huge),
+        ];
+        let origin = Vec3::new(-huge * 0.5, -huge * 0.5, huge);
+        let ray = Ray {
+            origin,
+            direction: Vec3::NEG_Z * huge,
+        };
+        assert_triangle_paths(ray, vertices, Some(2.0));
+        assert_triangle_paths(
+            Ray {
+                direction: Vec3::NEG_Z,
+                ..ray
+            },
+            vertices,
+            None,
+        );
+        assert_triangle_paths(
+            Ray {
+                direction: Vec3::Z * huge,
+                ..ray
+            },
+            vertices,
+            None,
+        );
+        for invalid in [f32::NAN, f32::INFINITY] {
+            let bad_vertex = [Vec3::new(invalid, 0.0, 0.0), vertices[1], vertices[2]];
+            assert_triangle_paths(ray, bad_vertex, None);
+            assert_triangle_paths(
+                Ray {
+                    direction: Vec3::new(0.0, invalid, 1.0),
+                    ..ray
+                },
+                vertices,
+                None,
+            );
+            assert_triangle_paths(
+                Ray {
+                    origin: Vec3::new(origin.x, origin.y, invalid),
+                    ..ray
+                },
+                vertices,
+                None,
+            );
+        }
+
+        let small = f32::from_bits(8);
+        let vertices = [Vec3::ZERO, Vec3::X * 0.5, Vec3::Y * 0.5];
+        let ray = Ray {
+            origin: Vec3::new(0.125, 0.125, small * 2.0),
+            direction: Vec3::NEG_Z * small,
+        };
+        assert_triangle_paths(ray, vertices, Some(2.0));
+        let smallest = f32::from_bits(1);
+        let ray = Ray {
+            origin: Vec3::new(0.125, 0.125, smallest),
+            direction: Vec3::NEG_Z,
+        };
+        assert_eq!(
+            ray.triangle::<true>(vertices[0], vertices[1], vertices[2]),
+            Some(smallest)
+        );
+        assert_eq!(
+            ray.triangle::<false>(vertices[0], vertices[1], vertices[2]),
+            Some(smallest)
+        );
+        assert_triangle_paths(
+            Ray {
+                direction: Vec3::Z,
+                ..ray
+            },
+            vertices,
+            None,
+        );
+    }
+
+    #[test]
+    fn subnormal_cross_component_does_not_round_away_hit_parameter() {
+        let vertices = [Vec3::ZERO, Vec3::X * 0.5, Vec3::Y * 1e18];
+        let origin = Vec3::new(0.125, 2.5e17, f32::from_bits(3));
+        let ray = Ray {
+            origin,
+            direction: Vec3::NEG_Z * 1e-10,
+        };
+        let expected = f64::from(origin.z) / -f64::from(ray.direction.z);
+        assert_triangle_paths(ray, vertices, Some(expected as f32));
+    }
+
+    #[test]
+    fn relative_parallel_tolerance_and_subnormal_cross_products() {
+        for scale in [1e-20, 1e20] {
+            let vertices = [Vec3::ZERO, Vec3::X * scale, Vec3::Y * scale];
+            let ray = Ray {
+                origin: Vec3::new(scale * 0.25, scale * 0.25, scale * 1e-6),
+                direction: Vec3::new(scale * 0.125, 0.0, scale * -1e-6),
+            };
+            assert_triangle_paths(ray, vertices, Some(1.0));
+            let nearly_parallel = Ray {
+                origin: Vec3::new(ray.origin.x, ray.origin.y, scale * 1e-9),
+                direction: Vec3::new(ray.direction.x, 0.0, scale * -1e-9),
+            };
+            assert_triangle_paths(nearly_parallel, vertices, None);
+        }
+        // Quantizing p.x before the determinant is formed overestimates v,
+        // which would put u + v above one even though the ray hits.
+        let [a, b, c] = [Vec3::ZERO, Vec3::X * 1e30, Vec3::Y * 1e-20];
+        let ray = Ray {
+            origin: Vec3::new(3e29, 6e-21, 2e-25),
+            direction: Vec3::NEG_Z * 2e-25,
+        };
+        for p in [
+            cross::<true>(ray.direction, c),
+            cross::<false>(ray.direction, c),
+        ] {
+            assert!(p.x.is_subnormal());
+            let det = b.dot(p);
+            assert!((det * det).is_normal());
+            assert!(ray.origin.dot(p) / det + ray.direction.dot(ray.origin.cross(b)) / det > 1.0);
+        }
+        assert_triangle_paths(ray, [a, b, c], Some(1.0));
+    }
+
+    #[test]
+    fn triangle_subnormal_numerator_preserves_normal_hit_parameter() {
+        let power = |exponent| 2.0_f32.powi(exponent);
+        let vertices = [Vec3::ZERO, Vec3::X, Vec3::Y * power(-50)];
+        let ray = Ray {
+            origin: Vec3::new(0.25, power(-52), 3.0 * power(-100)),
+            direction: Vec3::NEG_Z * power(20),
+        };
+        assert_triangle_paths(ray, vertices, Some(3.0 * power(-120)));
+    }
+
+    #[test]
+    fn triangle_subnormal_cross_component_does_not_create_a_barycentric_miss() {
+        let power = |exponent| 2.0_f32.powi(exponent);
+        let vertices = [
+            Vec3::ZERO,
+            Vec3::X * power(-74),
+            Vec3::Y * (3.0 * power(-76)),
+        ];
+        let ray = Ray {
+            origin: Vec3::new(power(-75), 9.0 * power(-79), 1.0),
+            direction: Vec3::NEG_Z * power(90),
+        };
+        assert_triangle_paths(ray, vertices, Some(power(-90)));
+    }
+
+    #[test]
+    fn triangle_underflow_does_not_turn_a_distant_outside_ray_into_a_hit() {
+        let power = |exponent| 2.0_f32.powi(exponent);
+        let a = Vec3::ZERO;
+        let c = Vec3::new(0.0, power(-75), 1.0);
+        // The intersection with x = 0 lies at (0, 2^-25, 0), outside both
+        // windings. The tiny cross component is important because the
+        // corresponding origin component is so large.
+        let mut failures = Vec::new();
+        for edge_scale in [power(-50), power(-35)] {
+            let b = Vec3::NEG_Y * edge_scale;
+            for sign in [-1.0, 1.0] {
+                let ray = Ray {
+                    origin: Vec3::new(-sign * power(125), power(-25), sign * power(50)),
+                    direction: Vec3::new(sign, 0.0, -sign * power(-75)),
+                };
+                for [a, b, c] in [[a, b, c], [a, c, b]] {
+                    assert_eq!(plane_reference(ray, [a, b, c]), None);
+                    let hits = [
+                        ray.intersect_triangle(a, b, c),
+                        ray.triangle::<true>(a, b, c),
+                        ray.triangle::<false>(a, b, c),
+                    ];
+                    if hits.iter().any(Option::is_some) {
+                        failures.push((sign, b, c, hits));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn triangle_hit_rounded_down_to_max_must_fit_the_parameter_range() {
+        let a = Vec3::NEG_Z * 2.0_f32.powi(102);
+        let ray = Ray {
+            origin: Vec3::new(0.25, 0.25, f32::MAX),
+            direction: Vec3::NEG_Z,
+        };
+        assert_triangle_paths(ray, [a, a + Vec3::X, a + Vec3::Y], None);
+        let [a, b, c] = [Vec3::ZERO, Vec3::X, Vec3::Y];
+        for z in [f32::from_bits(f32::MAX.to_bits() - 1), f32::MAX] {
+            let ray = Ray {
+                origin: Vec3::new(0.25, 0.25, z),
+                ..ray
+            };
+            assert_eq!(ray.intersect_triangle(a, b, c), Some(z));
+            assert_eq!(ray.triangle::<true>(a, b, c), Some(z));
+            assert_eq!(ray.triangle::<false>(a, b, c), Some(z));
+        }
+    }
+
+    // Intersect the plane first, then test the three inside half-spaces.
+    // This is independent of the production Möller–Trumbore computation.
+    fn plane_reference(ray: Ray, vertices: [Vec3; 3]) -> Option<f32> {
+        let [a, b, c] = vertices.map(f64v);
+        let direction = f64v(ray.direction);
+        let origin = f64v(ray.origin);
+        let normal = (b - a).cross(c - a);
+        let approach = normal.dot(direction);
+        let scale = (b - a).length() * (c - a).length() * direction.length();
+        if approach.abs() <= f64::from(TRIANGLE_DET_EPSILON) * scale {
+            return None;
+        }
+        let t = (a - origin).dot(normal) / approach;
+        if !(0.0..=f64::from(f32::MAX)).contains(&t) {
+            return None;
+        }
+        let point = origin + direction * t;
+        [(a, b), (b, c), (c, a)]
+            .into_iter()
+            .all(|(from, to)| (to - from).cross(point - from).dot(normal) >= 0.0)
+            .then_some(t as f32)
+    }
+    #[test]
+    fn extreme_triangle_cases_match_a_double_precision_plane_test() {
+        for scale in [
+            1e-42, 1e-30, 1e-20, 1e-12, 1e-5, 1e5, 1e12, 1e20, 1e30, 1e37,
+        ] {
+            let vertices = [Vec3::ZERO, Vec3::X * scale, Vec3::Y * scale];
+            for speed in [1e-42, 1e-20, 1.0, 1e20, 1e37] {
+                for x in [-0.125, 0.25, 0.875] {
+                    for sign in [-1.0, 1.0] {
+                        let ray = Ray {
+                            origin: Vec3::new(x * scale, scale * 0.25, scale * sign),
+                            direction: Vec3::NEG_Z * (speed * sign),
+                        };
+                        assert_triangle_paths(ray, vertices, plane_reference(ray, vertices));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn triangle_intersections_at_range_guard_boundaries() {
+        let adjacent = |value: f32| {
+            let bits = value.to_bits();
+            [f32::from_bits(bits - 1), value, f32::from_bits(bits + 1)]
+        };
+        let [below, at, above] = adjacent(2.0_f32.powi(80));
+        for (squared_lengths, expected) in [
+            (below, true),
+            (at, true),
+            (above, false),
+            (f32::INFINITY, false),
+            (f32::NAN, false),
+        ] {
+            assert_eq!(
+                triangle_intermediates_in_range(1.0, squared_lengths),
+                expected
+            );
+        }
+        let [a, b, c] = [Vec3::ZERO, Vec3::X, Vec3::Y];
+        for center in [2.0_f32.powi(-63), 2.0_f32.powi(64)] {
+            for det in adjacent(center) {
+                assert_eq!(triangle_det_in_range(det), (det * det).is_normal());
+                for coordinate in adjacent(2.0_f32.powi(-32)) {
+                    for (x, y) in [(0.25, 0.25), (-coordinate, 0.25), (0.25, -coordinate)] {
+                        for sign in [-1.0, 1.0] {
+                            let ray = Ray {
+                                origin: Vec3::new(x, y, sign * det),
+                                direction: Vec3::NEG_Z * (sign * det),
+                            };
+                            for vertices in [[a, b, c], [a, c, b]] {
+                                assert_triangle_paths(
+                                    ray,
+                                    vertices,
+                                    plane_reference(ray, vertices),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for component in adjacent(2.0_f32.powi(40)) {
+            let direction = Vec3::NEG_Z * 2.0;
+            let rays = [
+                Ray {
+                    origin: Vec3::new(0.25, 0.25, component),
+                    direction,
+                },
+                Ray {
+                    origin: Vec3::new(0.75, 0.75, component),
+                    direction,
+                },
+            ];
+            for ray in rays {
+                let vertices = [a, b, c];
+                assert_triangle_paths(ray, vertices, plane_reference(ray, vertices));
+            }
         }
     }
 

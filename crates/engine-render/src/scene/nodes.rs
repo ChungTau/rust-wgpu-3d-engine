@@ -158,10 +158,20 @@ impl Node {
 }
 
 impl Scene {
+    fn bump_nodes(&mut self) {
+        self.bump();
+        self.node_revision = self.node_revision.saturating_add(1);
+    }
+
+    /// The node stream's stamp, or no stamp once it can no longer advance.
+    pub(crate) fn instance_data_revision(&self) -> Option<u64> {
+        (self.node_revision < u64::MAX).then_some(self.node_revision)
+    }
+
     /// Adds a node. Its mesh and material are resolved at render time;
     /// nodes with stale references are skipped.
     pub fn add_node(&mut self, node: Node) -> NodeHandle {
-        self.bump();
+        self.bump_nodes();
         let (index, generation) = self.nodes.insert(node);
         NodeHandle::from_raw_parts(index, generation)
     }
@@ -177,7 +187,8 @@ impl Scene {
     /// every tick.
     pub fn node_mut(&mut self, handle: NodeHandle) -> Option<&mut Node> {
         self.nodes.get(handle.index(), handle.generation())?;
-        self.bump();
+        self.bump_nodes();
+        self.forget_cooked_node(handle);
         self.nodes.get_mut(handle.index(), handle.generation())
     }
 
@@ -198,7 +209,8 @@ impl Scene {
             return Ok(false);
         }
         *slot = value;
-        self.bump();
+        self.forget_cooked_node(handle);
+        self.bump_nodes();
         Ok(true)
     }
 
@@ -274,7 +286,8 @@ impl Scene {
         self.nodes
             .remove(handle.index(), handle.generation())
             .ok_or(SceneError::StaleHandle)?;
-        self.bump();
+        self.forget_cooked_node(handle);
+        self.bump_nodes();
         Ok(())
     }
 
@@ -288,5 +301,29 @@ impl Scene {
     /// Number of live nodes.
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_stream_revision_saturates_and_never_reuses_a_stamp() {
+        let mut scene = Scene::new();
+        let node = scene.add_node(Node::new(
+            MeshHandle::from_raw_parts(0, 1),
+            MaterialHandle::from_raw_parts(0, 1),
+        ));
+        scene.node_revision = u64::MAX - 1;
+        assert!(!scene.set_node_visible(node, true).unwrap());
+        assert_eq!(scene.instance_data_revision(), Some(u64::MAX - 1));
+        scene
+            .set_node_immediates(node, Some(ImmediateData::new([0; 4]).unwrap()))
+            .unwrap();
+        assert_eq!(scene.instance_data_revision(), None);
+        scene.node_mut(node).unwrap().tint = Color::RED;
+        scene.remove_node(node).unwrap();
+        assert_eq!(scene.instance_data_revision(), None);
     }
 }

@@ -1,9 +1,16 @@
 //! What a client and its inbox share: [`SceneStats`] as published, the atomics behind them, and
 //! the bounded error queue that the render thread only ever `try_lock`s.
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::Thread;
 
+use engine_render::streaming::{
+    manifest::AssetKey,
+    texture::{ResidentInfo, TextureStats},
+    SourceId,
+};
 use engine_render::EffectiveFeatures;
 
 use super::command::queued;
@@ -83,13 +90,56 @@ pub struct SceneStats {
     pub satisfied: u64,
     /// Commands sent and not yet applied by the render thread.
     pub queued_commands: u64,
-    /// Bytes those commands take up: each command's own size and the data it owns
+    /// Logical bytes: each command's size plus the length of its payload
     /// ([`SceneCommand::payload_bytes`](super::SceneCommand::payload_bytes)). Counted against
     /// the client's queue limit ([`SceneClient::set_queue_limit`](super::SceneClient::set_queue_limit)).
     pub queued_bytes: u64,
     /// The most [`queued_bytes`](Self::queued_bytes) ever reached.
     pub peak_queued_bytes: u64,
 }
+
+/// Current and peak queue use since [`SceneClient::enable_queue_pressure`] succeeded.
+///
+/// The byte counters sum the inline envelope and its directly retained payload capacity,
+/// including spare `Vec`/`String` capacity, shader source and reflection, and the boxed hook
+/// body. Shared shader `Arc<str>` contents are counted once per referencing envelope. The
+/// sum excludes channel bookkeeping, allocator overhead, and allocations reachable through a
+/// custom hook. The counters are sampled separately while the render thread can drain the queue.
+///
+/// [`SceneClient::enable_queue_pressure`]: super::SceneClient::enable_queue_pressure
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SceneQueuePressure {
+    /// Envelopes waiting, including commands without any payload.
+    pub queued_envelopes: u64,
+    /// The highest count of envelopes waiting.
+    pub peak_queued_envelopes: u64,
+    /// Sum of the bytes retained by the waiting envelopes.
+    pub queued_owned_bytes: u64,
+    /// The highest sum of [`queued_owned_bytes`](Self::queued_owned_bytes).
+    /// Shared allocations can contribute more than once.
+    pub peak_queued_owned_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+struct QueuePressureCounters {
+    peak_queued_envelopes: AtomicU64,
+    queued_owned_bytes: AtomicU64,
+    peak_queued_owned_bytes: AtomicU64,
+}
+
+impl QueuePressureCounters {
+    #[inline(never)]
+    fn dequeue(&self, command: &SceneCommand) {
+        self.queued_owned_bytes
+            .fetch_sub(Queued::retained_bytes(command), Ordering::Relaxed);
+    }
+}
+
+// Keep the activation check and optional counters on their own cache line. The client and
+// inbox both bump the Arc reference count and the logical queue counters during a transfer.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+struct QueuePressureSlot(OnceLock<QueuePressureCounters>);
 
 /// Shared between a client and its inbox (or painter): atomics, and the error queue.
 #[derive(Debug, Default)]
@@ -127,7 +177,33 @@ pub(crate) struct Shared {
     pub(super) queued_commands: AtomicU64,
     pub(super) queued_bytes: AtomicU64,
     pub(super) peak_queued_bytes: AtomicU64,
+    queue_pressure: QueuePressureSlot,
+    cooked: OnceLock<Box<CookedChannel>>,
     pub(super) errors: Mutex<VecDeque<String>>,
+}
+
+#[derive(Debug)]
+struct CookedChannel {
+    snapshot: Mutex<Option<(TextureStats, Vec<ResidentInfo>)>>,
+    waker: Arc<OnceLock<Thread>>,
+    stale: AtomicBool,
+    retry: AtomicBool,
+}
+
+impl CookedChannel {
+    fn read<T>(&self, read: impl FnOnce(&(TextureStats, Vec<ResidentInfo>)) -> T) -> Option<T> {
+        let snapshot = self.snapshot.try_lock().ok()?;
+        let value = (!self.stale.load(Ordering::Acquire))
+            .then(|| snapshot.as_ref().map(read))
+            .flatten();
+        drop(snapshot);
+        if self.retry.load(Ordering::Acquire) {
+            if let Some(thread) = self.waker.get() {
+                thread.unpark();
+            }
+        }
+        value
+    }
 }
 
 fn load(value: &AtomicU64) -> u64 {
@@ -139,6 +215,72 @@ fn load32(value: &AtomicU64) -> u32 {
 }
 
 impl Shared {
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn enable_cooked_diagnostics(&self, waker: Arc<OnceLock<Thread>>) {
+        self.cooked.get_or_init(|| {
+            Box::new(CookedChannel {
+                snapshot: Mutex::new(None),
+                waker,
+                stale: AtomicBool::new(false),
+                retry: AtomicBool::new(false),
+            })
+        });
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn invalidate_cooked_diagnostics(&self) {
+        if let Some(channel) = self.cooked.get() {
+            channel.stale.store(true, Ordering::Release);
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn publish_cooked_diagnostics(
+        &self,
+        collect: impl FnOnce() -> Option<(TextureStats, Vec<ResidentInfo>)>,
+    ) -> bool {
+        let Some(channel) = self.cooked.get() else {
+            return true;
+        };
+        // A reader that briefly held the lock will wake the host after releasing it.
+        channel.retry.store(true, Ordering::Release);
+        let Ok(mut snapshot) = channel.snapshot.try_lock() else {
+            return false;
+        };
+        *snapshot = collect();
+        channel.stale.store(false, Ordering::Release);
+        channel.retry.store(false, Ordering::Release);
+        true
+    }
+
+    pub(super) fn cooked_texture_info(
+        &self,
+        source: SourceId,
+        key: AssetKey,
+        index: u32,
+    ) -> Option<ResidentInfo> {
+        self.cooked
+            .get()?
+            .read(|(_, textures)| {
+                let i = textures
+                    .binary_search_by_key(&(source, key.asset, key.revision, index), |info| {
+                        (
+                            info.source,
+                            info.asset.asset,
+                            info.asset.revision,
+                            info.logical_index,
+                        )
+                    })
+                    .ok()?;
+                textures.get(i).cloned()
+            })
+            .flatten()
+    }
+
+    pub(super) fn texture_stats(&self) -> Option<TextureStats> {
+        self.cooked.get()?.read(|(stats, _)| stats.clone())
+    }
+
     pub(super) fn stats(&self) -> SceneStats {
         SceneStats {
             frames_encoded: load(&self.frames_encoded),
@@ -194,17 +336,54 @@ impl Shared {
         EffectiveFeatures::unpack(self.features.load(Ordering::Acquire))
     }
 
+    pub(super) fn enable_queue_pressure(&self) -> bool {
+        if self.queue_pressure.0.get().is_some() {
+            return true;
+        }
+        // Pair with dequeue's final decrement. Only the UI thread can enqueue and enable.
+        if self.queued_commands.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        self.queue_pressure
+            .0
+            .get_or_init(QueuePressureCounters::default);
+        true
+    }
+
+    pub(super) fn queue_pressure(&self) -> Option<SceneQueuePressure> {
+        let pressure = self.queue_pressure.0.get()?;
+        Some(SceneQueuePressure {
+            queued_envelopes: load(&self.queued_commands),
+            peak_queued_envelopes: load(&pressure.peak_queued_envelopes),
+            queued_owned_bytes: load(&pressure.queued_owned_bytes),
+            peak_queued_owned_bytes: load(&pressure.peak_queued_owned_bytes),
+        })
+    }
+
     /// Client: a command of `bytes` is about to be sent (see [`Queued`]).
-    fn enqueue(&self, bytes: u64) {
-        self.queued_commands.fetch_add(1, Ordering::Relaxed);
+    fn enqueue(&self, bytes: u64, command: &SceneCommand) {
+        let count = self.queued_commands.fetch_add(1, Ordering::Relaxed);
         let queued = self.queued_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
         self.peak_queued_bytes.fetch_max(queued, Ordering::Relaxed);
+        if let Some(pressure) = self.queue_pressure.0.get() {
+            let owned = Queued::retained_bytes(command);
+            let total = pressure
+                .queued_owned_bytes
+                .fetch_add(owned, Ordering::Relaxed)
+                + owned;
+            pressure
+                .peak_queued_owned_bytes
+                .fetch_max(total, Ordering::Relaxed);
+            pressure
+                .peak_queued_envelopes
+                .fetch_max(count + 1, Ordering::Relaxed);
+        }
     }
 
     /// A command of `bytes` no longer waits (see [`Queued`]).
     fn dequeue(&self, bytes: u64) {
-        self.queued_commands.fetch_sub(1, Ordering::Relaxed);
         self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        self.queued_commands.fetch_sub(1, Ordering::Release);
     }
 
     /// Render thread: hands `backlog` over if the UI thread is not reading the queue just now.
@@ -236,8 +415,8 @@ impl Shared {
 
 /// A command on its way from the client to the inbox, counted as waiting from the moment it is
 /// made until it is taken out ([`Queued::open`]) or dropped: by a send to a disconnected inbox,
-/// by the inbox as it drops, or with the channel itself. The count is undone by `Drop`, so it is
-/// exact on every path, including a send that races the inbox's drop.
+/// by the inbox as it drops, or with the channel itself. Dropping the envelope always releases
+/// its logical counts. Pressure accounting is released before opening or dropping its command.
 pub(super) struct Queued {
     command: Option<SceneCommand>,
     bytes: u64,
@@ -248,7 +427,7 @@ impl Queued {
     /// Counts `command` as waiting.
     pub(super) fn new(command: SceneCommand, shared: &Arc<Shared>) -> Self {
         let bytes = command.queued_bytes();
-        shared.enqueue(bytes);
+        shared.enqueue(bytes, &command);
         Self {
             command: Some(command),
             bytes,
@@ -256,13 +435,26 @@ impl Queued {
         }
     }
 
+    fn retained_bytes(command: &SceneCommand) -> u64 {
+        (size_of::<Self>() + command.retained_payload_bytes()) as u64
+    }
+
     /// The bytes of data carried by the command, excluding the command itself.
     pub(super) fn payload_bytes(&self) -> u64 {
         self.bytes - queued(0)
     }
 
+    fn release_pressure(&self, command: &SceneCommand) {
+        if let Some(pressure) = self.shared.queue_pressure.0.get() {
+            pressure.dequeue(command);
+        }
+    }
+
     /// The command, no longer counted as waiting.
     pub(super) fn open(mut self) -> SceneCommand {
+        if let Some(command) = self.command.as_ref() {
+            self.release_pressure(command);
+        }
         // Always `Some`: only `open`, which consumes the envelope, takes it.
         self.command.take().expect("an envelope is opened once")
     }
@@ -270,6 +462,9 @@ impl Queued {
 
 impl Drop for Queued {
     fn drop(&mut self) {
+        if let Some(command) = self.command.as_ref() {
+            self.release_pressure(command);
+        }
         self.shared.dequeue(self.bytes);
     }
 }
@@ -288,6 +483,73 @@ mod tests {
     use engine_render::{EffectiveFeatures, FeatureStatus, RenderFeatures, ResourceRetention};
 
     use super::super::scene_channel;
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn cooked_diagnostics_clear_on_loss_and_retry_an_in_use_snapshot() {
+        use engine_render::streaming::texture::TextureStats;
+        use std::sync::{Arc, OnceLock};
+
+        let (inbox, client) = scene_channel(ResourceRetention::KeepCpuCopies);
+        let shared = inbox.shared();
+        shared.enable_cooked_diagnostics(Arc::new(OnceLock::new()));
+        let snapshot = || {
+            Some((
+                TextureStats {
+                    max_page_bytes: 16,
+                    ..TextureStats::default()
+                },
+                Vec::new(),
+            ))
+        };
+        assert!(shared.publish_cooked_diagnostics(snapshot));
+        assert_eq!(client.texture_stats().unwrap().max_page_bytes, 16);
+        shared.invalidate_cooked_diagnostics();
+        assert!(client.texture_stats().is_none());
+
+        let channel = shared.cooked.get().unwrap();
+        let reader = channel.snapshot.try_lock().unwrap();
+        assert!(!shared.publish_cooked_diagnostics(snapshot));
+        assert!(channel.retry.load(std::sync::atomic::Ordering::Acquire));
+        drop(reader);
+        assert!(shared.publish_cooked_diagnostics(|| None));
+        assert!(!channel.retry.load(std::sync::atomic::Ordering::Acquire));
+        assert!(client.texture_stats().is_none());
+    }
+
+    #[test]
+    fn queue_pressure_slot_is_separate_from_logical_accounting() {
+        use super::{QueuePressureSlot, Queued, Shared};
+        use std::mem::{align_of, size_of};
+        use std::sync::Arc;
+
+        const LINE: usize = 128;
+        let channels: Vec<_> = (0..8)
+            .map(|_| scene_channel(ResourceRetention::KeepCpuCopies))
+            .collect();
+        for (_, client) in &channels {
+            let shared = &client.shared;
+            let base = Arc::as_ptr(shared) as usize;
+            let requested = &shared.requested as *const _ as usize;
+            let applied = &shared.commands_applied as *const _ as usize;
+            let count = &shared.queued_commands as *const _ as usize;
+            let bytes = &shared.queued_bytes as *const _ as usize;
+            let peak = &shared.peak_queued_bytes as *const _ as usize;
+            let pressure = &shared.queue_pressure as *const _ as usize;
+            assert_eq!(align_of::<QueuePressureSlot>(), LINE);
+            assert_eq!(pressure % LINE, 0);
+            let pressure_lines = pressure..pressure + size_of::<QueuePressureSlot>();
+            for ordinary in [requested, applied, count, bytes, peak] {
+                assert!(!pressure_lines.contains(&ordinary));
+            }
+            let offsets = [requested, applied, count, bytes, peak, pressure]
+                .map(|address| (address - base, address % LINE));
+            eprintln!(
+                "Shared {} B align {}; Queued {} B; base mod 128 {}; (offset, residue) requested/applied/count/bytes/peak/slot {offsets:?}",
+                size_of::<Shared>(), align_of::<Shared>(), size_of::<Queued>(), base % LINE,
+            );
+        }
+    }
 
     /// A report as the render thread packs it: the depth prepass on, ambient occlusion on,
     /// order-independent transparency not in the build, 4x MSAA of 8 requested.

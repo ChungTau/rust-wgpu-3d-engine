@@ -35,9 +35,13 @@ A `Scene` is `Send`, device-free and not shared: build and edit it on any one th
 
 ## CPU copies and GPU realisation
 
-The scene keeps the CPU copy of every mesh, texture and storage buffer. The renderer realises them on a device lazily, the first time a frame that needs them is encoded, and keeps a GPU mirror per resource keyed by slot and generation. After that, only changes are uploaded: each resource carries a revision, and meshes and storage buffers track a dirty byte range, so `update_buffer` or `update_mesh_vertices` writes just that range.
+The scene keeps the CPU copy of every mesh, texture and storage buffer. The renderer realises them on a device lazily, the first time a frame that needs them is encoded, and keeps a GPU mirror per resource keyed by slot and generation. Each mirror tracks the revision it has received.
+
+With `KeepCpuCopies`, multiple renderers can take turns encoding the same scene. `update_buffer` and `update_mesh_vertices` combine pending edits into one byte range per resource. A renderer can upload just that range if its mirror matches the revision immediately before the first edit. If another renderer has already consumed an earlier edit, a renderer that missed it uploads the full storage buffer or vertex data from the CPU copy. This catch-up leaves an unchanged index buffer in place.
 
 Mirrors of removed resources are dropped when the scene reports a removal. The mirror tables are bounded by the scene's slot high-water marks and do not grow under create/destroy churn (`Renderer::resource_counts().mirror_slots`).
+
+Removing a custom shader also drops cached pipelines and failed pipeline entries for that shader generation at the next encode. Surviving pipelines are reused, and command buffers recorded before removal retain the GPU objects they reference.
 
 A renderer mirrors one scene at a time. Revisions, slots and generations are per scene, so encoding a different `Scene` (for example after `*engine.scene_mut() = other`) drops every mirror and cached pipeline and re-creates them from the new scene's CPU copies; switching back does the same. A scene whose CPU copies were released (`ResourceRetention::ReleaseAfterUpload`) cannot be re-created this way: its resources are reported as `RenderError::ResourceUnavailable` and skipped.
 
@@ -52,7 +56,17 @@ Textures generate their mip chain on the CPU inside `Scene::add_texture`, on the
 | `KeepCpuCopies` (default) | CPU and GPU copies | Everything is re-uploaded automatically. |
 | `ReleaseAfterUpload` | CPU bytes of mesh and texture freed after their first upload (except the texture of an equirectangular environment, whose image each bake reads) | Released resources cannot be re-realised. They are skipped and reported (`RenderError::ResourceUnavailable`) until you replace them with `replace_mesh` or `update_texture`. |
 
-`Scene::set_retention` affects resources uploaded from then on. After a release, `mesh_info` and `texture_info` still answer; `mesh` and `texture` return `None`. Partial vertex updates of a released mesh remain possible; they are staged as patches. Storage buffers are always kept.
+`Scene::set_retention` affects resources uploaded from then on. After a release, `mesh_info` and `texture_info` still answer; `mesh` and `texture` return `None`. Storage buffers are always kept.
+
+After a mesh's CPU copy is released, use one renderer for its vertex updates. Each patch can be consumed only once. A renderer that missed a patch cannot reconstruct the vertices. It skips the mesh and reports `RenderError::ResourceUnavailable`. Use `replace_mesh` to supply the complete mesh again. For multiple renderers, keep the CPU copies from the start.
+
+## Streamed pages
+
+A [streaming hub](streaming.md) deduplicates reads for an immutable, versioned source. Each page pin keeps the shared CPU reservation alive until the last lease and cache reference are released. A GPU resource has its own lifetime on each device. Track each ledger separately when checking peaks.
+
+Streamed storage buffers use the exact scene slot, handle generation, write revision and device generation. Each lease keeps the physical allocation charged while a renderer or GPU receipt can still reference it. Flushed writes with uncertain submission stay in quarantine until verified completion or teardown. A trusted host can retain an [application-owned recovery domain](streaming.md#track-submitted-work) across detachment.
+
+The Apple host validates the stream receipt inside the admitted section before flushing either upload batch. A present buffer alone cannot identify the submitted work. The host retains submitted resources until the original Metal ledger confirms that the section has completed, including after painter removal. After a device replacement, attach a new device budget and bind the desired buffers again.
 
 ## Deferred uploads
 
@@ -60,10 +74,12 @@ Textures generate their mip chain on the CPU inside `Scene::add_texture`, on the
 
 - The queue holds reference-counted handles to the scene's CPU bytes rather than copies, so staging a large mesh costs no memcpy; small per-frame data (frame globals, instance records, hook writes) goes into one byte arena whose capacity is reused.
 - Each frame's writes are a batch that must be completed before the next encode, with the same queue or another: flushed, deferred (below) or discarded. Encoding again first returns `RenderError::PendingUploads`.
-- **Abandoned frames.** If encoding fails or the host decides not to submit, call `UploadQueue::discard` (dropping the queue does the same). The renderer reads the batch's ticket before its next frame and re-creates only the GPU resources whose writes were discarded (what they created or updated, plus its own per-device state such as material bind groups and the environment); resources uploaded by earlier, committed frames stay. A discarded batch keeps the CPU copies the scene released after that upload (`ResourceRetention::ReleaseAfterUpload`) and gives them back to the scene, which uploads them again and then releases them again, so a discard loses nothing. The one exception is a partial vertex update of a mesh whose CPU copy was released before the update: the update cannot be staged again and is reported (`RenderError::ResourceUnavailable`).
+- **Abandoned frames.** If encoding fails or the host decides not to submit, call `UploadQueue::discard` (dropping the queue does the same). The renderer reads the batch's ticket before its next frame and re-creates only the GPU resources whose writes were discarded (what they created or updated, plus its own per-device state such as material bind groups and the environment); resources uploaded by earlier, committed frames stay. A discarded batch keeps the CPU copies the scene released after that upload (`ResourceRetention::ReleaseAfterUpload`) and gives them back to the scene, which uploads them again and then releases them again, so a discard loses nothing. The one exception is a partial vertex update of a mesh whose CPU copy was released before the update: the update cannot be staged again. The renderer drops that mirror, skips the mesh and reports `RenderError::ResourceUnavailable` until the mesh is replaced.
 - **Keeping the writes instead.** `UploadQueue::defer_into(&mut later)` hands the staged writes of a dropped frame, and their batch, to a later queue, which is flushed before the next frame's own writes. Writes keep their order, so a newer write wins. Should the later queue be discarded or dropped instead, the rule above applies to every batch it carries; to give back a queue's memory without that, use `UploadQueue::shrink_to_fit` rather than replacing the queue (the scene painter's `trim` does so). The Apple scene painter uses this, with a limit of 256 MiB of deferred bytes by default (`ScenePainter::set_deferred_limit`). Beyond it, a scene that keeps its CPU copies gives the writes up and the renderer realises the scene again from them. A scene with `ResourceRetention::ReleaseAfterUpload` has nothing to realise them from, so it keeps the writes whatever their size until the next admitted frame and reports the excess once. This stays bounded: after a dropped frame the GPU objects exist, so later frames stage only changes and per-frame data; at most one encoded frame is dropped per close; and the next admitted frame writes everything kept.
 
 ## Upload budget
+
+To measure pressure in Rust, call `SceneClient::enable_queue_pressure` with an empty queue. It returns `false` if commands are waiting and tracking has not started. Once enabled, `SceneClient::queue_pressure` reports current and peak envelope counts and retained bytes for this channel. Each envelope contributes its inline size and the allocations it holds directly, including spare capacity. Shared shader strings count once per referencing envelope. Channel internals, allocator overhead and indirect allocations inside custom hooks are excluded. Counters can change between reads. This estimate is separate from the logical byte counts used for admission and upload budgets. Commands still run in FIFO order. Leave tracking disabled outside diagnostic sessions. On a concurrent producer and consumer, the extra counters can change queue throughput.
 
 The Apple host can spread a large scene load over several frames. The optional budget counts the payload bytes of queued scene commands applied in order. The painter includes the command that reaches the target, so a single large payload can exceed it. Deferred writes reduce the next frame's allowance. Once the allowance runs out, the remaining commands wait until a frame can upload again. In on-demand mode the painter requests further frames as needed while it can draw, without another client call.
 
@@ -143,6 +159,8 @@ The host's overall `Halt` level:
 | `Poisoned` | The render thread panicked. Everything it held stays as it was, on purpose: unwinding through GPU state could free what the GPU still uses. |
 
 `tick` returns a `Ticked` (the epoch it opened, a `Refusal` if none opened, the generation's handle and state, the halt level, and `wants_tick`); `status()` returns a `Status` with `live` ("keep ticking"). `diagnostics()` returns a snapshot of the render thread's counters. A refusal is one of: gate already open, halted, a generation detaching, the last epoch not closed out, the app not active long enough, no view or one that shows nothing, a surface waiting for its retry backoff.
+
+A `Failed` halt stops rendering. A detached generation may still reach `DroppedWithError` after its GPU work finishes. Keep retrying destruction until the host confirms release or permanent retention. A reentrant destruction attempt during a UI borrow or layer release can return the retry result.
 
 ### What the application must do
 

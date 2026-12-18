@@ -243,7 +243,7 @@ scene.update_buffer(table, 0, bytemuck::bytes_of(&[1.0f32, 2.0, 3.0, 4.0]))?;
 - Up to four buffers per material, bound read-only at `@group(2) @binding(i)` in the order added: `@group(2) @binding(0) var<storage, read> table: Table;`.
 - Buffers are zero-padded to a multiple of 4 bytes with a minimum of 16.
 - Before drawing, every `@group(2)` binding the shader's entry points use is checked: it must be a `var<storage, read>` buffer, the material must bind a buffer there, and the buffer must be at least as large as the declared type (`ShaderInfo::storage_bindings`, with `StorageBinding::min_size` as wgpu computes it; a runtime-sized array counts one element). A material that fails is skipped and reported as `SceneError::InvalidMaterial`, naming the shader, the binding and both sizes; the rest of the frame is drawn. Bindings declared but not used are not checked. Shrinking a buffer with `replace_buffer` below what a material's shader needs skips that material from the next frame.
-- Only the changed byte range is uploaded. `replace_buffer` changes the contents and the size.
+- `update_buffer` uploads the changed range when the renderer has the preceding revision. A renderer that missed an update uploads the whole buffer. `replace_buffer` can also change the size.
 - Several materials may share a buffer.
 - Inside hooks, `FrameContext::storage_buffer(handle)` returns the GPU buffer, created with `STORAGE | COPY_DST` usage so that compute passes can write it. Mesh vertex buffers (`vertex_buffer`) and textures (`texture_view`) are reachable the same way.
 

@@ -1,5 +1,7 @@
 //! The [`Example`] trait and the shared winit runner.
 
+mod timing;
+
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7,10 +9,10 @@ use std::time::{Duration, Instant};
 use engine_core::glam::Vec2;
 use engine_core::{OrbitController, RenderMode, Viewport};
 use engine_render::{
-    Engine, EngineConfig, FrameHooks, FrameOutcome, GpuConfig, RenderError, Scene,
+    Engine, EngineConfig, FrameHooks, FrameOutcome, GpuConfig, RenderError, Scene, SkipReason,
 };
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WinitKey, NamedKey};
@@ -20,6 +22,8 @@ use crate::args::Options;
 use crate::headless::{self, IdleCheck, IdleStep};
 use crate::input::{OrbitInput, PointerButton};
 use crate::stats::{RunStats, StatsOverlay};
+
+use self::timing::{can_tick, FrameTiming, Wake};
 
 /// Error type of example setup code.
 pub type ExampleError = Box<dyn std::error::Error>;
@@ -48,8 +52,8 @@ pub struct ExampleInfo {
     pub mode: RenderMode,
     /// Default window size (logical pixels) and screenshot size (pixels).
     pub size: (u32, u32),
-    /// If set, the runner ticks the engine at this rate even when no frame
-    /// is needed (so idle ticks show up in the scheduler statistics).
+    /// If set, the visible, unpaused runner ticks at this rate even when no
+    /// frame is needed (so idle ticks show up in the scheduler statistics).
     pub tick_hz: Option<u32>,
     /// Print the stats line once per second without `--stats`.
     pub stats_overlay: bool,
@@ -117,9 +121,9 @@ pub trait Example: Sized + 'static {
         None
     }
 
-    /// Called on every tick before `Engine::render_frame`, with the time
-    /// since start in seconds. On-demand examples must not mutate the scene
-    /// here unless something really changed.
+    /// Called on every tick before `Engine::render_frame`, with the scene
+    /// clock in seconds. The desktop clock stops while the runner sleeps.
+    /// On-demand examples must not mutate the scene unless it changed.
     fn update(&mut self, _engine: &mut Engine, _time: f32) {}
 
     /// A key press. Return `true` if it was handled.
@@ -186,8 +190,10 @@ pub fn run<E: Example>() -> ExitCode {
     }
 }
 
-/// How long `--frames` may go without presenting before giving up.
+/// How long a script may go without progress before giving up.
 const STALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Delay between retries when a visible surface cannot produce a frame.
+const FRAME_RETRY_INTERVAL: Duration = Duration::from_millis(16);
 
 struct Running<E> {
     window: Arc<Window>,
@@ -202,10 +208,10 @@ struct App<E> {
     options: Options,
     running: Option<Running<E>>,
     input: OrbitInput,
-    start: Instant,
+    resumed: bool,
     stats: RunStats,
     idle_check: Option<IdleCheck>,
-    next_tick: Option<Instant>,
+    timing: FrameTiming,
     last_progress: Instant,
     failure: Option<String>,
     done: bool,
@@ -221,10 +227,10 @@ impl<E: Example> App<E> {
             options,
             running: None,
             input: OrbitInput::new(),
-            start: Instant::now(),
+            resumed: false,
             stats: RunStats::default(),
             idle_check,
-            next_tick: None,
+            timing: FrameTiming::default(),
             last_progress: Instant::now(),
             failure: None,
             done: false,
@@ -288,7 +294,6 @@ impl<E: Example> App<E> {
         }
         let overlay =
             (self.options.stats || self.info.stats_overlay).then(|| StatsOverlay::new(&engine));
-        window.request_redraw();
         Ok(Running {
             window,
             engine,
@@ -303,12 +308,36 @@ impl<E: Example> App<E> {
         self.options.frames.is_some() || self.idle_check.is_some()
     }
 
+    fn frame_allowed(&self) -> bool {
+        !self.done
+            && self.running.as_ref().is_some_and(|run| {
+                can_tick(
+                    self.resumed,
+                    run.occluded,
+                    run.engine.size(),
+                    run.engine.scheduler().is_paused(),
+                )
+            })
+    }
+
+    fn activity_changed(&mut self, event_loop: &ActiveEventLoop, redraw: bool) {
+        if !self.frame_allowed() {
+            self.timing.stop();
+            event_loop.set_control_flow(ControlFlow::Wait);
+        } else if redraw {
+            self.timing.wake();
+        }
+    }
+
     fn tick(&mut self, event_loop: &ActiveEventLoop) {
+        let allowed = self.frame_allowed();
+        let Some(now) = self.timing.begin_tick(allowed, Instant::now()) else {
+            return;
+        };
         let scripted_frames = self.options.frames.is_some() && self.idle_check.is_none();
         let Some(run) = self.running.as_mut() else {
             return;
         };
-        let now = self.start.elapsed();
         run.example.update(&mut run.engine, now.as_secs_f32());
         if let Some(check) = self.idle_check.as_mut() {
             check.before_tick(&mut run.example, &mut run.engine);
@@ -324,8 +353,9 @@ impl<E: Example> App<E> {
                 eprintln!("[{}] device lost, recreating it", self.info.name);
                 // The installed hooks stay: they re-create their GPU
                 // resources when they see the new device generation.
-                if let Err(e) = run.engine.recover_device() {
-                    self.fail(event_loop, format!("device recovery failed: {e}"));
+                match run.engine.recover_device() {
+                    Ok(()) => self.timing.retry_at(Instant::now() + FRAME_RETRY_INTERVAL),
+                    Err(e) => self.fail(event_loop, format!("device recovery failed: {e}")),
                 }
                 return;
             }
@@ -335,29 +365,42 @@ impl<E: Example> App<E> {
                 let replaced = surface
                     .map_err(RenderError::from)
                     .and_then(|s| run.engine.replace_surface(s));
-                if let Err(e) = replaced {
-                    self.fail(event_loop, format!("surface recreation failed: {e}"));
+                match replaced {
+                    Ok(()) => self.timing.retry_at(Instant::now() + FRAME_RETRY_INTERVAL),
+                    Err(e) => self.fail(event_loop, format!("surface recreation failed: {e}")),
                 }
                 return;
             }
             Err(e) => {
                 eprintln!("[{}] frame error: {e}", self.info.name);
+                self.timing.retry_at(Instant::now() + FRAME_RETRY_INTERVAL);
                 return;
             }
         };
         for error in run.engine.take_errors() {
             eprintln!("[{}] {error}", self.info.name);
         }
-        if let FrameOutcome::Rendered(stats) = outcome {
-            self.stats.record(cpu, stats);
-            self.last_progress = Instant::now();
+        match outcome {
+            FrameOutcome::Rendered(stats) => {
+                self.stats.record(cpu, stats);
+                self.last_progress = Instant::now();
+            }
+            FrameOutcome::Skipped(SkipReason::SurfaceUnavailable) => {
+                self.timing.retry_at(Instant::now() + FRAME_RETRY_INTERVAL);
+            }
+            FrameOutcome::Skipped(SkipReason::Paced) => {
+                if let Some(interval) = run.engine.scheduler().pacing().min_interval() {
+                    self.timing.retry_at(started + interval);
+                }
+            }
+            FrameOutcome::Skipped(_) => {}
         }
         if let Some(overlay) = run.overlay.as_mut() {
             overlay.tick(self.info.name, &run.engine);
         }
         if let Some(check) = self.idle_check.as_mut() {
             match check.after_tick(&run.engine, &outcome) {
-                IdleStep::Continue => {}
+                IdleStep::Continue => self.last_progress = Instant::now(),
                 IdleStep::Passed(report) => {
                     println!("[{}] {}", self.info.name, report.line());
                     println!("{}", self.stats.summary_line(self.info.name, &run.engine));
@@ -373,25 +416,37 @@ impl<E: Example> App<E> {
                 println!("{}", self.stats.summary_line(self.info.name, &run.engine));
                 self.done = true;
                 event_loop.exit();
-            } else if self.last_progress.elapsed() > STALL_TIMEOUT {
-                let message = format!(
-                    "no frame presented for {}s ({} of {frames} frames)",
-                    STALL_TIMEOUT.as_secs(),
-                    self.stats.frames()
-                );
-                self.fail(event_loop, message);
             }
         }
     }
 
-    fn resize(&mut self) {
-        if let Some(run) = self.running.as_mut() {
-            let size = run.window.inner_size();
-            if let Err(e) = run.engine.resize(size.width, size.height) {
-                eprintln!("[{}] resize failed: {e}", self.info.name);
+    fn resize(&mut self, event_loop: &ActiveEventLoop, size: PhysicalSize<u32>) {
+        if self.resumed {
+            if let Some(run) = self.running.as_mut() {
+                if let Err(e) = run.engine.resize(size.width, size.height) {
+                    eprintln!("[{}] resize failed: {e}", self.info.name);
+                }
             }
-            run.window.request_redraw();
         }
+        self.activity_changed(event_loop, true);
+    }
+
+    fn script_deadline(&self, now: Instant) -> Result<Option<Instant>, String> {
+        if !self.scripted() {
+            return Ok(None);
+        }
+        let deadline = self.last_progress + STALL_TIMEOUT;
+        if now < deadline {
+            return Ok(Some(deadline));
+        }
+        let timeout = STALL_TIMEOUT.as_secs();
+        Err(match (self.options.frames, self.idle_check.is_some()) {
+            (Some(frames), false) => format!(
+                "no frame presented for {timeout}s ({} of {frames} frames)",
+                self.stats.frames()
+            ),
+            _ => format!("idle check made no progress for {timeout}s"),
+        })
     }
 
     fn apply_camera(
@@ -425,26 +480,38 @@ fn map_key(key: &WinitKey) -> Key {
 
 impl<E: Example> ApplicationHandler for App<E> {
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
-        if let StartCause::ResumeTimeReached { .. } = cause {
-            self.next_tick = None;
-            if let Some(run) = &self.running {
-                run.window.request_redraw();
-            }
+        if let StartCause::ResumeTimeReached {
+            requested_resume, ..
+        } = cause
+        {
+            let allowed = self.frame_allowed();
+            self.timing.deadline_reached(allowed, requested_resume);
         }
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.running.is_some() {
+        if self.resumed {
+            return;
+        }
+        self.resumed = true;
+        if let Some(run) = self.running.as_ref() {
+            self.resize(event_loop, run.window.inner_size());
             return;
         }
         match self.create(event_loop) {
             Ok(running) => {
-                self.start = Instant::now();
                 self.last_progress = Instant::now();
                 self.running = Some(running);
+                self.activity_changed(event_loop, true);
             }
             Err(e) => self.fail(event_loop, format!("start-up failed: {e}")),
         }
+    }
+
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.resumed = false;
+        self.input.reset();
+        self.activity_changed(event_loop, false);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -453,14 +520,21 @@ impl<E: Example> ApplicationHandler for App<E> {
                 self.done = true;
                 event_loop.exit();
             }
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.resize(),
+            WindowEvent::Resized(size) => self.resize(event_loop, size),
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(run) = self.running.as_ref() {
+                    self.resize(event_loop, run.window.inner_size());
+                }
+            }
             WindowEvent::Occluded(occluded) => {
                 if let Some(run) = self.running.as_mut() {
-                    run.occluded = occluded;
-                    if !occluded {
-                        // The surface may be stale after being hidden.
-                        run.engine.request_frame();
-                        run.window.request_redraw();
+                    if run.occluded != occluded {
+                        run.occluded = occluded;
+                        if !occluded {
+                            // The surface may be stale after being hidden.
+                            run.engine.request_frame();
+                        }
+                        self.activity_changed(event_loop, !occluded);
                     }
                 }
             }
@@ -474,14 +548,11 @@ impl<E: Example> ApplicationHandler for App<E> {
                     event_loop.exit();
                     return;
                 }
-                if let Some(run) = self.running.as_mut() {
-                    if run
-                        .example
+                let handled = self.running.as_mut().is_some_and(|run| {
+                    run.example
                         .key(map_key(&event.logical_key), &mut run.engine)
-                    {
-                        run.window.request_redraw();
-                    }
-                }
+                });
+                self.activity_changed(event_loop, handled);
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.input.set_shift(modifiers.state().shift_key());
@@ -529,31 +600,42 @@ impl<E: Example> ApplicationHandler for App<E> {
             event_loop.exit();
             return;
         }
-        let scripted = self.scripted();
+        let now = Instant::now();
         let Some(run) = self.running.as_ref() else {
-            return;
-        };
-        let (w, h) = run.engine.size();
-        let visible = w > 0 && h > 0 && !run.occluded;
-        if scripted || (visible && run.engine.needs_frame()) {
-            run.window.request_redraw();
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
-        }
-        let hz = self
+        };
+        let watchdog = match self.script_deadline(now) {
+            Ok(deadline) => deadline,
+            Err(message) => {
+                self.fail(event_loop, message);
+                return;
+            }
+        };
+        let needs_redraw = watchdog.is_some() || run.engine.needs_frame();
+        let tick_period = self
             .info
             .tick_hz
-            .or_else(|| run.overlay.as_ref().map(|_| 1));
-        match hz {
-            Some(hz) => {
-                let period = Duration::from_secs(1) / hz.max(1);
-                let next = *self
-                    .next_tick
-                    .get_or_insert_with(|| Instant::now() + period);
-                event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+            .or_else(|| run.overlay.as_ref().map(|_| 1))
+            .map(|hz| Duration::from_secs(1) / hz.max(1));
+        let allowed = self.frame_allowed();
+        let deadline = match self
+            .timing
+            .next_wake(allowed, needs_redraw, tick_period, now)
+        {
+            Wake::Wait => None,
+            Wake::Deadline(deadline) => Some(deadline),
+            Wake::Redraw => {
+                run.window.request_redraw();
+                None
             }
-            None => event_loop.set_control_flow(ControlFlow::Wait),
-        }
+        };
+        let control_flow = deadline
+            .into_iter()
+            .chain(watchdog)
+            .min()
+            .map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
+        event_loop.set_control_flow(control_flow);
     }
 }
 
@@ -568,6 +650,202 @@ mod tests {
         assert_eq!(map_key(&WinitKey::Named(NamedKey::Space)), Key::Space);
         assert_eq!(map_key(&WinitKey::Named(NamedKey::Tab)), Key::Other);
         assert_eq!(map_key(&WinitKey::Character("ab".into())), Key::Other);
+    }
+
+    #[test]
+    fn scripts_drive_visible_ticks_and_have_a_single_stall_deadline() {
+        struct EmptyExample;
+
+        impl Example for EmptyExample {
+            fn info() -> ExampleInfo {
+                ExampleInfo::new("empty", "Empty")
+            }
+
+            fn build(_scene: &mut Scene, _setup: &Setup<'_>) -> Result<Self, ExampleError> {
+                Ok(Self)
+            }
+        }
+
+        let mut regular = App::<EmptyExample>::new(EmptyExample::info(), Options::default());
+        let start = regular.last_progress;
+        let timeout = start + STALL_TIMEOUT;
+        assert_eq!(regular.script_deadline(timeout), Ok(None));
+        assert_eq!(
+            regular.timing.next_wake(true, false, None, timeout),
+            Wake::Wait
+        );
+
+        for (idle_check, expected_error) in [
+            (false, "no frame presented for 15s (0 of 12 frames)"),
+            (true, "idle check made no progress for 15s"),
+        ] {
+            let mut script = App::<EmptyExample>::new(
+                EmptyExample::info(),
+                Options {
+                    frames: Some(12),
+                    idle_check,
+                    ..Options::default()
+                },
+            );
+            script.last_progress = start;
+            let watchdog = script.script_deadline(start).unwrap();
+            assert_eq!(watchdog, Some(timeout));
+            assert_eq!(
+                script
+                    .timing
+                    .next_wake(true, watchdog.is_some(), None, start),
+                Wake::Redraw
+            );
+            assert_eq!(
+                script
+                    .timing
+                    .next_wake(false, watchdog.is_some(), None, start),
+                Wake::Wait
+            );
+            script.timing.deadline_reached(false, timeout);
+            assert_eq!(
+                script.script_deadline(timeout),
+                Err(expected_error.to_owned())
+            );
+
+            // A successful step resets the watchdog for the next wait.
+            let progress = timeout - Duration::from_secs(1);
+            script.last_progress = progress;
+            assert_eq!(
+                script.script_deadline(timeout),
+                Ok(Some(progress + STALL_TIMEOUT))
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_epochs_keep_pending_work_until_the_first_wake() {
+        use engine_render::GpuError;
+
+        let visible_size = (16, 16);
+        let config = EngineConfig {
+            headless_size: visible_size,
+            ..EngineConfig::default()
+        };
+        let mut engine = match Engine::new_headless(&GpuConfig::default(), config) {
+            Ok(engine) => engine,
+            Err(error @ RenderError::Gpu(GpuError::NoAdapter(_) | GpuError::RequestDevice(_)))
+                if std::env::var("W3D_REQUIRE_GPU").as_deref() != Ok("1") =>
+            {
+                eprintln!("SKIPPED (no GPU adapter): {error}");
+                return;
+            }
+            Err(error) => panic!("headless engine: {error}"),
+        };
+
+        let mut timing = FrameTiming::default();
+        let mut now = Instant::now();
+        let period = Duration::from_millis(16);
+        assert_eq!(
+            timing.next_wake(true, engine.needs_frame(), Some(period), now),
+            Wake::Redraw
+        );
+        let mut scene_time = timing.begin_tick(true, now).unwrap();
+        assert!(matches!(
+            engine.render_frame(scene_time).unwrap(),
+            FrameOutcome::Rendered(_)
+        ));
+
+        for (resumed, occluded, size, paused) in [
+            (false, false, visible_size, false),
+            (true, true, visible_size, false),
+            (true, false, (0, 16), false),
+            (true, false, (16, 0), false),
+            (true, false, visible_size, true),
+        ] {
+            // Exercise both an armed periodic timer and dirty input held during the block.
+            let expired = now + period;
+            assert_eq!(
+                timing.next_wake(true, engine.needs_frame(), Some(period), now),
+                Wake::Deadline(expired)
+            );
+            if paused {
+                engine.pause();
+            }
+            engine.scene_mut().mark_changed();
+            let allowed = can_tick(resumed, occluded, size, engine.scheduler().is_paused());
+            timing.deadline_reached(allowed, expired);
+            let submissions = engine.submissions();
+            let scheduler_stats = engine.scheduler().stats();
+            for _ in 0..120 {
+                now += period;
+                assert_eq!(
+                    timing.next_wake(allowed, true, Some(period), now),
+                    Wake::Wait
+                );
+                assert_eq!(timing.begin_tick(allowed, now), None);
+            }
+            assert_eq!(engine.submissions(), submissions);
+            assert_eq!(engine.scheduler().stats(), scheduler_stats);
+
+            if paused {
+                engine.resume();
+            }
+            let allowed = can_tick(true, false, visible_size, engine.scheduler().is_paused());
+            timing.wake();
+            assert_eq!(
+                timing.next_wake(allowed, engine.needs_frame(), Some(period), now),
+                Wake::Redraw
+            );
+            let first = timing
+                .begin_tick(allowed, now)
+                .expect("first redraw at the wake instant");
+            assert_eq!(first, scene_time);
+            assert!(matches!(
+                engine.render_frame(first).unwrap(),
+                FrameOutcome::Rendered(_)
+            ));
+            assert_eq!(engine.submissions(), submissions + 1);
+
+            // Once ticking, the clock advances again.
+            now += period;
+            assert_eq!(
+                timing.next_wake(true, false, Some(period), now),
+                Wake::Deadline(now + period)
+            );
+            now += period;
+            timing.deadline_reached(true, now);
+            assert_eq!(
+                timing.next_wake(true, false, Some(period), now),
+                Wake::Redraw
+            );
+            scene_time = timing.begin_tick(true, now).unwrap();
+            assert_eq!(scene_time, first + 2 * period);
+            assert_eq!(
+                engine.render_frame(scene_time).unwrap(),
+                FrameOutcome::Skipped(SkipReason::Idle)
+            );
+            assert_eq!(engine.submissions(), submissions + 1);
+        }
+
+        // A settled visible on-demand scene sleeps until input dirties it.
+        assert_eq!(
+            timing.next_wake(true, engine.needs_frame(), None, now),
+            Wake::Wait
+        );
+        let submissions = engine.submissions();
+        engine.scene_mut().mark_changed();
+        now += Duration::from_secs(30);
+        assert_eq!(
+            timing.next_wake(true, engine.needs_frame(), None, now),
+            Wake::Redraw
+        );
+        let input_frame = timing.begin_tick(true, now).expect("input redraw");
+        assert_eq!(input_frame, scene_time);
+        assert!(matches!(
+            engine.render_frame(input_frame).unwrap(),
+            FrameOutcome::Rendered(_)
+        ));
+        assert_eq!(engine.submissions(), submissions + 1);
+        assert_eq!(
+            timing.next_wake(true, engine.needs_frame(), None, now),
+            Wake::Wait
+        );
     }
 
     #[test]

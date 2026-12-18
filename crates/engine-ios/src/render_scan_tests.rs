@@ -14,7 +14,7 @@ use crate::scan_tests::{rust_files, tests_begin, IN_THE_QUEUE_MODULE, NOWHERE};
 /// `surface.rs` own a device and a queue of their own, and the host never calls them.) Each is
 /// either one file, `name.rs`, or a directory module, `name/`, of which every file is scanned.
 /// `ext` is the restricted extension API that frame hooks and painters call on this thread.
-const RENDER_THREAD_MODULES: [&str; 17] = [
+const RENDER_THREAD_MODULES: [&str; 18] = [
     "renderer",
     "ext",
     "pipeline",
@@ -32,6 +32,7 @@ const RENDER_THREAD_MODULES: [&str; 17] = [
     "handle",
     "scope",
     "error",
+    "streaming",
 ];
 
 /// Where the renderer's queue writes live: the body of `UploadQueue::flush`, which a painter
@@ -48,13 +49,23 @@ const POP_ERROR_SCOPE: [&str; 3] = [
     "pollster::block_on(internal.pop())",
 ];
 
+// Standalone renderer fixtures carry an inner attribute that gates the
+// whole source file. Only its exact spelling on the first line is accepted.
+fn test_only_renderer_file(text: &str) -> bool {
+    text.lines().next() == Some("#![cfg(test)]")
+}
+
 /// What is wrong with one render-thread module of `engine-render`: everything the host's own
 /// modules may not do (the queue module's calls included), any naming of the queue and any
 /// blocking, except the queue writes of `UploadQueue::flush` and the error-scope pops.
 fn render_thread_faults(name: &str, text: &str) -> Vec<String> {
     let mut faults = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
-    let end = tests_begin(&lines);
+    let end = if test_only_renderer_file(text) {
+        0
+    } else {
+        tests_begin(&lines)
+    };
     let mut in_flush = false;
     let mut flushes = 0;
     for (index, line) in lines[..end].iter().enumerate() {
@@ -215,6 +226,9 @@ fn scanned_module(segment: &str) -> bool {
 /// it): within the file's own top-level module it is scanned, as every file of that module is;
 /// at the crate root, the module it names must be one of them too; above the root it is wrong.
 fn unscanned_uses(name: &str, text: &str) -> Vec<String> {
+    if test_only_renderer_file(text) {
+        return Vec::new();
+    }
     let file_path = module_path(name);
     let mut found = Vec::new();
     let mut inline: Vec<(usize, String)> = Vec::new();
@@ -331,6 +345,36 @@ fn the_renderer_scan_finds_each_of_them() {
     assert_eq!(
         render_thread_faults("renderer.rs", "mapped_at_creation: true,").len(),
         1
+    );
+
+    // A standalone test module may make calls or use paths forbidden in the
+    // renderer. The same source must be scanned without its exact file gate.
+    let file = "renderer/pass/tests.rs";
+    let fixture = "use crate::offscreen::render;\nfn case() { queue.submit([]); }\n";
+    let gated = format!("#![cfg(test)]\n{fixture}");
+    assert!(render_thread_faults(file, &gated).is_empty());
+    assert!(unscanned_uses(file, &gated).is_empty());
+    for prefix in [
+        "",
+        "// #![cfg(test)]\n",
+        "/*\n#![cfg(test)]\n*/\n",
+        "const MARKER: &str = r#\"\n#![cfg(test)]\n\"#;\n",
+        "#![cfg(not(test))]\n",
+        "fn first() {}\n#![cfg(test)]\n",
+    ] {
+        let text = format!("{prefix}{fixture}");
+        assert!(
+            render_thread_faults(file, &text)
+                .iter()
+                .any(|fault| fault.ends_with(".submit(")),
+            "{text}"
+        );
+        assert_eq!(unscanned_uses(file, &text).len(), 1, "{text}");
+    }
+    let gated_upload = format!("#![cfg(test)]\n{upload}");
+    assert_eq!(
+        render_thread_faults("upload.rs", &gated_upload),
+        ["upload.rs: 0 flushes"]
     );
     // Writes are allowed in the flush only; a submit is not allowed even there.
     let inside = upload.replacen(

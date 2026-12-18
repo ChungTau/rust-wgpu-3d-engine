@@ -628,6 +628,8 @@ impl<R: Layer> Entry<R> {
 pub(crate) struct Ui<R> {
     mail: &'static Mailbox,
     config: Option<HostConfig>,
+    #[cfg(target_vendor = "apple")]
+    wanted_texture_features: wgpu::Features,
     configured_at: Option<Nanos>,
     first_opened: Option<Nanos>,
     owner: Option<Thread>,
@@ -653,6 +655,8 @@ impl<R: Layer> Ui<R> {
         Self {
             mail,
             config: None,
+            #[cfg(target_vendor = "apple")]
+            wanted_texture_features: wgpu::Features::empty(),
             configured_at: None,
             first_opened: None,
             owner: None,
@@ -682,8 +686,24 @@ impl<R: Layer> Ui<R> {
         true
     }
 
-    pub(crate) fn config(&self) -> Option<HostConfig> {
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn configure_with_textures(
+        &mut self,
+        config: HostConfig,
+        now: Nanos,
+        wanted: wgpu::Features,
+    ) -> bool {
+        if !self.configure(config, now) {
+            return false;
+        }
+        self.wanted_texture_features = wanted;
+        true
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn device_config(&self) -> Option<(HostConfig, wgpu::Features)> {
         self.config
+            .map(|config| (config, self.wanted_texture_features))
     }
 
     /// Wakes the render thread: sets a one-place token, which neither blocks nor queues. Asks

@@ -401,6 +401,13 @@ pub(crate) fn batches(items: &[DrawItem]) -> impl Iterator<Item = Batch> + '_ {
     })
 }
 
+/// Rebuilds a reusable list for render passes that need to visit the same
+/// batches in the same order.
+pub(crate) fn collect_batches(items: &[DrawItem], collected: &mut Vec<Batch>) {
+    collected.clear();
+    collected.extend(batches(items));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

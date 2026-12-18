@@ -1,16 +1,27 @@
 //! Realising materials on the device: the parameter buffer and the
 //! `@group(1)` / `@group(2)` bind groups of every scene material.
 
+pub(super) mod cooked;
+
 use std::sync::Arc;
 
-use super::mirrors::{lookup, slot, Group2Bind, MaterialGpu, MaterialMirror};
+use cooked::CookedMaterial;
+
+use super::mirrors::{
+    lookup, slot, BufferPin, Group2Bind, MaterialGpu, MaterialMirror, MaterialPins, ResourceArena,
+};
 use super::shared::{create_buffer, Core};
 use super::Renderer;
-use crate::error::RenderError;
-use crate::pipeline::Group2Key;
-use crate::scene::Scene;
-use crate::shader::{MATERIAL_TEXTURE_SLOTS, MAX_PARAMS_SIZE};
+use crate::error::{RenderError, ShaderError};
+use crate::handle::{MaterialHandle, ShaderHandle};
+use crate::pipeline::{self, Group2Key, MaterialLayout};
+use crate::scene::{MaterialEntry, Scene};
+use crate::shader::{MATERIAL_BUFFER_SLOTS, MATERIAL_TEXTURE_SLOTS, MAX_PARAMS_SIZE};
 use crate::upload::UploadQueue;
+
+// A failed mirror can remember an unrepresentable length, distinct from every
+// validated material length.
+const _: () = assert!(MAX_PARAMS_SIZE < u16::MAX as u32);
 
 impl Renderer {
     pub(super) fn sync_materials(
@@ -18,14 +29,39 @@ impl Renderer {
         device: &wgpu::Device,
         scene: &Scene,
         uploads: &mut UploadQueue,
+        full: bool,
     ) {
+        self.mirrors.instrumentation.scan(ResourceArena::Materials);
         let Some(core) = self.core.as_ref() else {
             return;
         };
         let mut errors = Vec::new();
         for (index, generation, entry) in scene.materials.iter() {
+            // In-place writes to other arenas preserve binding identities.
+            if !full
+                && lookup(&self.mirrors.materials, index, generation, |m| m.generation)
+                    .is_some_and(|m| m.revision == entry.revision)
+            {
+                continue;
+            }
             let material = &entry.material;
-            let mut deps = [0u64; 9];
+            let mut cooked = if self.streaming.is_some()
+                && matches!(material.shader, ShaderHandle::PBR | ShaderHandle::UNLIT)
+            {
+                self.cooked_slots(scene, MaterialHandle::from_raw_parts(index, generation))
+            } else {
+                None
+            };
+            let mut emissive_unavailable = false;
+            if let Some(slots) = &mut cooked {
+                if slots.slots[4].is_some() && !pipeline::supports_cooked_emissive(&device.limits())
+                {
+                    slots.slots[4] = None;
+                    emissive_unavailable = true;
+                }
+            }
+            let cooked_epoch = cooked.as_ref().map(|current| current.epoch);
+            let mut deps = [0u64; 8];
             for (i, t) in material.textures.iter().enumerate() {
                 deps[i] = t
                     .and_then(|h| {
@@ -34,33 +70,61 @@ impl Renderer {
                         })
                     })
                     .map_or(0, |m| m.epoch);
+                if let Some((_, _, sampled)) =
+                    cooked.as_ref().and_then(|slots| slots.slots[i].as_ref())
+                {
+                    deps[i] = sampled.epoch;
+                }
             }
             for (i, b) in material.buffers.iter().take(4).enumerate() {
-                deps[4 + i] = lookup(&self.mirrors.buffers, b.index(), b.generation(), |m| {
-                    m.generation
-                })
-                .map_or(0, |m| m.epoch);
+                deps[4 + i] = self.material_buffer(*b).map_or(0, |(m, _)| m.epoch);
             }
             // A removed shader (or a new one in its slot) rebuilds the
             // material, which then fails and is skipped by the draws.
-            deps[8] = u64::from(
-                lookup(
-                    &self.mirrors.shaders,
-                    material.shader.index(),
-                    material.shader.generation(),
-                    |m| m.generation,
-                )
-                .is_some(),
-            );
-            let previous = slot(&mut self.mirrors.materials, index)
-                .take()
-                .filter(|m| m.generation == generation);
-            if let Some(m) = &previous {
-                if m.revision == entry.revision && m.deps == deps {
-                    self.mirrors.materials[index as usize] = previous;
+            let shader_present = lookup(
+                &self.mirrors.shaders,
+                material.shader.index(),
+                material.shader.generation(),
+                |m| m.generation,
+            )
+            .is_some();
+            if let Some(m) = lookup(&self.mirrors.materials, index, generation, |m| m.generation) {
+                let previous_epoch = m.gpu.as_ref().and_then(MaterialGpu::cooked_epoch);
+                let same_selection = previous_epoch == cooked_epoch
+                    || (m.binding_revision == entry.binding_revision
+                        && m.gpu
+                            .as_ref()
+                            .is_some_and(|gpu| gpu.cooked_matches(cooked.as_ref())));
+                let params_changed = m.revision != entry.revision;
+                if same_selection
+                    && m.deps == deps
+                    && m.shader_present == shader_present
+                    && (!params_changed
+                        || ((!full || cooked_epoch.is_some()) && m.stage_params(entry, uploads)))
+                {
+                    if let Some(m) = &mut self.mirrors.materials[index as usize] {
+                        if !params_changed && previous_epoch == cooked_epoch {
+                            continue;
+                        }
+                        m.revision = entry.revision;
+                        if let Some(gpu) = &mut m.gpu {
+                            if params_changed {
+                                gpu.prepass = prepass_eligible(material);
+                            }
+                            if let Some(epoch) = cooked_epoch {
+                                gpu.refresh_cooked_epoch(epoch);
+                            }
+                        }
+                    }
                     continue;
                 }
             }
+            let cooked = cooked
+                .map(|slots| CookedMaterial::capture(device, material.shader, slots))
+                .transpose();
+            let previous = slot(&mut self.mirrors.materials, index)
+                .take()
+                .filter(|m| m.generation == generation);
             // A material whose raw bind group was in a frame that failed
             // validation stays skipped (reported then) until it changes.
             let mut quarantined = false;
@@ -77,27 +141,46 @@ impl Renderer {
                     wgpu::BufferUsages::UNIFORM,
                 )
             });
-            let built = if quarantined {
-                Err(None)
+            if emissive_unavailable && !quarantined {
+                errors.push(RenderError::Shader(ShaderError::Interface {
+                    name: "cooked PBR".to_owned(),
+                    message: format!("material {index}: device limits prevent sampling the cooked emissive map; using its emissive factor"),
+                }));
+            }
+            let gpu = if quarantined {
+                None
             } else {
-                self.build_material(device, core, scene, material, &params, uploads)
-                    .map_err(Some)
-            };
-            let gpu = match built {
-                Ok(gpu) => Some(gpu),
-                Err(None) => None,
-                Err(Some(message)) => {
-                    errors.push(RenderError::Scene(
-                        crate::error::SceneError::InvalidMaterial(format!(
-                            "material {index}: {message}"
-                        )),
-                    ));
-                    None
+                let built = cooked
+                    .and_then(|cooked| {
+                        if let Some(material) = &cooked {
+                            let cache = self.pipelines.cooked.get_or_insert_with(Default::default);
+                            material.prepare(cache, device)?;
+                        }
+                        Ok(cooked)
+                    })
+                    .map_err(RenderError::Shader)
+                    .and_then(|cooked| {
+                        self.build_material(device, core, material, &params, uploads, cooked)
+                            .map_err(|message| {
+                                RenderError::Scene(crate::error::SceneError::InvalidMaterial(
+                                    format!("material {index}: {message}"),
+                                ))
+                            })
+                    });
+                match built {
+                    Ok(gpu) => Some(gpu),
+                    Err(error) => {
+                        errors.push(error);
+                        None
+                    }
                 }
             };
             self.mirrors.materials[index as usize] = Some(MaterialMirror {
                 generation,
                 revision: entry.revision,
+                binding_revision: entry.binding_revision,
+                params_len: u16::try_from(material.params.len()).unwrap_or(u16::MAX),
+                shader_present,
                 deps,
                 params: Some(params),
                 gpu,
@@ -112,10 +195,10 @@ impl Renderer {
         &self,
         device: &wgpu::Device,
         core: &Core,
-        scene: &Scene,
         material: &crate::material::Material,
         params: &wgpu::Buffer,
         uploads: &mut UploadQueue,
+        cooked: Option<CookedMaterial>,
     ) -> Result<MaterialGpu, String> {
         material.validate()?;
         let shader = lookup(
@@ -145,8 +228,6 @@ impl Renderer {
                 .stage_buffer(params, 0, &material.params)
                 .map_err(|e| e.to_string())?;
         }
-        let _ = scene;
-
         let mut views: [&wgpu::TextureView; MATERIAL_TEXTURE_SLOTS] =
             [&core.white_view; MATERIAL_TEXTURE_SLOTS];
         let mut samplers: [&wgpu::Sampler; MATERIAL_TEXTURE_SLOTS] =
@@ -165,22 +246,62 @@ impl Renderer {
             binding: 0,
             resource: params.as_entire_binding(),
         }];
-        for i in 0..MATERIAL_TEXTURE_SLOTS {
+        let shape = cooked
+            .as_ref()
+            .map_or(MaterialLayout::Public, |c| c.shader.layout());
+        let cache = self.pipelines.cooked.as_deref();
+        let layout = match shape {
+            MaterialLayout::Public => &core.material_layout,
+            _ => cache
+                .and_then(|cache| cache.layout(shape))
+                .ok_or("missing cooked material bind group layout")?,
+        };
+        let slot_count = match shape {
+            MaterialLayout::Public => MATERIAL_TEXTURE_SLOTS,
+            MaterialLayout::Emissive => 5,
+            MaterialLayout::PreviewLoad => 1,
+        };
+        for i in 0..slot_count {
+            let selected = cooked.as_ref().and_then(|c| c.slots[i].as_ref());
+            // A private slot beyond the public layout is present only when
+            // its texture is resident. Ordinary slots retain their fallback.
+            let view = selected
+                .map(|slot| &slot.view)
+                .or_else(|| views.get(i).copied())
+                .ok_or("missing cooked material view")?;
             entries.push(wgpu::BindGroupEntry {
                 binding: 1 + 2 * i as u32,
-                resource: wgpu::BindingResource::TextureView(views[i]),
+                resource: wgpu::BindingResource::TextureView(view),
             });
-            entries.push(wgpu::BindGroupEntry {
-                binding: 2 + 2 * i as u32,
-                resource: wgpu::BindingResource::Sampler(samplers[i]),
-            });
+            if shape != MaterialLayout::PreviewLoad {
+                let sampler = selected
+                    .and_then(|slot| cache.map(|cache| cache.sampler(slot.sampler)))
+                    .or_else(|| samplers.get(i).copied())
+                    .ok_or("missing cooked material sampler")?;
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 2 + 2 * i as u32,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                });
+            }
         }
-        let group1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.mirrors.instrumentation.material_bind_group_created();
+        let descriptor = wgpu::BindGroupDescriptor {
             label: Some("material"),
-            layout: &core.material_layout,
+            layout,
             entries: &entries,
-        });
+        };
+        let group1 = if cooked.is_some() {
+            let (group, error) =
+                crate::scope::capture(device, || device.create_bind_group(&descriptor));
+            if let Some(message) = error {
+                return Err(message);
+            }
+            group
+        } else {
+            device.create_bind_group(&descriptor)
+        };
 
+        let mut pins = [const { None }; MATERIAL_BUFFER_SLOTS];
         let (group2, group2_key) = if let Some(raw) = &material.raw_bind_group {
             (
                 Group2Bind::Raw(Arc::clone(&raw.group)),
@@ -189,10 +310,15 @@ impl Renderer {
         } else if !material.buffers.is_empty() {
             let mut buffers = Vec::with_capacity(material.buffers.len());
             for (i, b) in material.buffers.iter().enumerate() {
-                let m = lookup(&self.mirrors.buffers, b.index(), b.generation(), |m| {
-                    m.generation
-                })
-                .ok_or_else(|| format!("storage buffer {i} does not exist"))?;
+                let (m, lease) = self
+                    .material_buffer(*b)
+                    .ok_or_else(|| format!("storage buffer {i} does not exist"))?;
+                if let Some(lease) = lease {
+                    pins[i] = Some(BufferPin {
+                        handle: *b,
+                        lease: lease.clone(),
+                    });
+                }
                 buffers.push(&m.buffer);
             }
             check_storage_bindings(&shader.info, &buffers)?;
@@ -208,6 +334,7 @@ impl Renderer {
                     resource: b.as_entire_binding(),
                 })
                 .collect();
+            self.mirrors.instrumentation.material_bind_group_created();
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("material storage buffers"),
                 layout,
@@ -223,16 +350,33 @@ impl Renderer {
                 shader.info.name
             ));
         }
-        Ok(MaterialGpu {
-            shader: material.shader,
-            state: material.render_state,
+        Ok(MaterialGpu::new(
+            material.shader,
+            material.render_state,
             group1,
-            group2,
-            group2_key,
-            pipelines: Vec::new(),
-            pipelines_epoch: self.pipelines.epoch,
-            prepass: prepass_eligible(material),
-        })
+            (group2, group2_key),
+            MaterialPins {
+                buffers: pins,
+                cooked: cooked.map(CookedMaterial::into_pins),
+            },
+            self.pipelines.epoch,
+            prepass_eligible(material),
+        ))
+    }
+}
+
+impl MaterialMirror {
+    fn stage_params(&self, entry: &MaterialEntry, uploads: &mut UploadQueue) -> bool {
+        let material = &entry.material;
+        let (Some(_), Some(params)) = (&self.gpu, &self.params) else {
+            return false;
+        };
+        // A successfully built mirror validated this length against the
+        // same shader. Arbitrary edits change binding_revision.
+        self.binding_revision == entry.binding_revision
+            && usize::from(self.params_len) == material.params.len()
+            && material.raw_bind_group.is_none()
+            && uploads.stage_buffer(params, 0, &material.params).is_ok()
     }
 }
 
@@ -292,3 +436,6 @@ fn prepass_eligible(material: &crate::material::Material) -> bool {
         // The shaders discard only when the cutoff is above 0.
         && cutoff.is_some_and(|c| c.is_nan() || c <= 0.0)
 }
+
+#[cfg(test)]
+mod tests;

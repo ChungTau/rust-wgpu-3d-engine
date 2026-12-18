@@ -5,17 +5,20 @@
 
 use std::sync::Arc;
 
-use super::mirrors::{lookup, slot, BufferMirror, MeshMirror, ShaderMirror, TextureMirror};
+use super::mirrors::{
+    lookup, slot, BufferMirror, MeshMirror, ResourceArena, ShaderMirror, TextureMirror,
+};
 use super::shared::create_buffer;
 use super::Mirrors;
 use super::Renderer;
 use crate::error::{RenderError, ShaderError};
 use crate::pipeline::MeshLayoutKey;
-use crate::scene::{EnvironmentSource, ResourceRetention, Scene, ShaderEntry};
+use crate::scene::{DirtySpan, EnvironmentSource, ResourceRetention, Scene, ShaderEntry};
 use crate::scope;
 use crate::shader::{device_immediate_size, MSL_FRAGMENT_ENTRY};
 use crate::texture::texture_format;
-use crate::upload::{MeshPart, Source, UploadQueue};
+use crate::upload::{MeshPart, MeshRelease, MeshUpload, OtherSource, Source, UploadQueue};
+use crate::MeshHandle;
 
 impl Renderer {
     pub(super) fn sync_resources(
@@ -43,19 +46,59 @@ impl Renderer {
             self.synced_removal_epoch = 0;
             self.synced_scene = Some(scene.id());
         }
-        if scene.removal_epoch != self.synced_removal_epoch {
+        let removed = scene.removal_epoch != self.synced_removal_epoch;
+        if removed {
+            // Every cached pipeline names a shader with a mirror. Check
+            // them before pruning so other kinds of removal leave the
+            // pipeline cache alone.
+            let shader_removed = self
+                .mirrors
+                .shaders
+                .iter()
+                .enumerate()
+                .any(|(index, mirror)| {
+                    mirror.as_ref().is_some_and(|mirror| {
+                        scene.shaders.live_generation(index as u32) != Some(mirror.generation)
+                    })
+                });
+            if shader_removed {
+                self.pipelines.retain_live_shaders(scene);
+            }
             self.mirrors.retain_live(scene);
             self.synced_removal_epoch = scene.removal_epoch;
         }
-        if scene.resource_revision == self.synced_revision {
+        let stream_epoch = self.stream_epoch();
+        let stream_changed = stream_epoch != self.mirrors.stream_epoch;
+        if scene.resource_revision == self.synced_revision && !stream_changed {
             return;
         }
+        let since = self.synced_revision;
         let release = scene.retention() == ResourceRetention::ReleaseAfterUpload;
-        self.sync_textures(device, scene, uploads, release);
-        self.sync_buffers(device, scene, uploads);
-        self.sync_shaders(device, scene);
-        self.sync_meshes(device, scene, uploads, release);
-        self.sync_materials(device, scene, uploads);
+        let changes = &scene.resource_changes;
+        let full =
+            since == 0 || removed || self.mirrors.resource_sync_incomplete || changes.full > since;
+        let buffers = full || changes.buffer_writes > since;
+        let meshes = full || changes.mesh_vertices > since;
+        let materials = full || stream_changed || changes.material_params > since;
+
+        let mut complete = true;
+        if full {
+            complete = self.sync_textures(device, scene, uploads, release);
+        }
+        if buffers {
+            self.sync_buffers(device, scene, uploads);
+        }
+        if full {
+            self.sync_shaders(device, scene);
+        }
+        if meshes {
+            complete &= self.sync_meshes(device, scene, uploads, release);
+        }
+        if materials {
+            self.sync_materials(device, scene, uploads, full || stream_changed);
+        }
+        self.mirrors.resource_sync_incomplete = !complete;
+        self.mirrors.stream_epoch = stream_epoch;
         self.synced_revision = scene.resource_revision;
     }
 
@@ -65,7 +108,9 @@ impl Renderer {
         scene: &mut Scene,
         uploads: &mut UploadQueue,
         release: bool,
-    ) {
+    ) -> bool {
+        self.mirrors.instrumentation.scan(ResourceArena::Textures);
+        let mut complete = true;
         // An equirectangular environment's irradiance is computed from the
         // CPU image at every bake: its texture keeps its CPU copy.
         let environment = match scene.environment().map(|e| e.source) {
@@ -81,6 +126,7 @@ impl Renderer {
                 continue;
             }
             let Some(levels) = entry.levels.clone() else {
+                complete = false;
                 self.record(RenderError::ResourceUnavailable(format!(
                     "texture {index} was released after upload and cannot be re-created"
                 )));
@@ -108,13 +154,13 @@ impl Renderer {
             if release && environment != Some((index, generation)) {
                 // The batch keeps the copy until it is committed.
                 if let (Some(batch), Some(levels)) = (&self.pending, entry.levels.take()) {
-                    batch.ticket.keep(Source::Texture {
+                    batch.ticket.keep(Source::Other(OtherSource::Texture {
                         scene: scene_id,
                         index,
                         generation,
                         revision: entry.revision,
                         levels,
-                    });
+                    }));
                 }
             }
             let sampler = {
@@ -134,6 +180,7 @@ impl Renderer {
                 sampler,
             });
         }
+        complete
     }
 
     fn sync_buffers(
@@ -142,13 +189,18 @@ impl Renderer {
         scene: &mut Scene,
         uploads: &mut UploadQueue,
     ) {
+        self.mirrors.instrumentation.scan(ResourceArena::Buffers);
         let serial = self.batch_serial;
         for (index, generation, entry) in scene.buffers.iter_mut() {
             let mirror = slot(&mut self.mirrors.buffers, index);
             match mirror {
                 Some(m) if m.generation == generation && m.revision == entry.revision => {
                     if m.write_revision != entry.write_revision {
-                        let (start, end) = entry.dirty.take().unwrap_or((0, entry.size));
+                        let (start, end) = DirtySpan::upload_range(
+                            entry.dirty.take(),
+                            m.write_revision,
+                            entry.size,
+                        );
                         uploads.stage_shared(
                             &m.buffer,
                             start,
@@ -185,6 +237,7 @@ impl Renderer {
     }
 
     fn sync_shaders(&mut self, device: &wgpu::Device, scene: &Scene) {
+        self.mirrors.instrumentation.scan(ResourceArena::Shaders);
         for (index, generation, entry) in scene.shaders.iter() {
             if lookup(&self.mirrors.shaders, index, generation, |m| m.generation).is_some() {
                 continue;
@@ -248,49 +301,72 @@ impl Renderer {
         scene: &mut Scene,
         uploads: &mut UploadQueue,
         release: bool,
-    ) {
+    ) -> bool {
+        self.mirrors.instrumentation.scan(ResourceArena::Meshes);
+        let mut complete = true;
         let (scene_id, serial) = (scene.id(), self.batch_serial);
+        let cooked = scene.cooked.as_deref();
         for (index, generation, entry) in scene.meshes.iter_mut() {
-            let existing = lookup(&self.mirrors.meshes, index, generation, |m| m.generation);
-            let up_to_date = existing.is_some_and(|m| m.revision == entry.revision);
-            if up_to_date {
+            let charge = || {
+                cooked.and_then(|ledger| {
+                    ledger.mesh_charge(MeshHandle::from_raw_parts(index, generation))
+                })
+            };
+            let mirror = slot(&mut self.mirrors.meshes, index);
+            if let Some(m) = mirror
+                .as_mut()
+                .filter(|m| m.generation == generation && m.revision == entry.revision)
+            {
                 // Only vertex updates can be pending.
-                let Some(Some(m)) = self.mirrors.meshes.get_mut(index as usize) else {
-                    continue;
-                };
                 if m.vertex_revision == entry.vertex_revision {
                     continue;
                 }
                 match &entry.data {
                     Some(data) => {
-                        let (start, end) =
-                            entry.dirty.take().unwrap_or((0, entry.info.vertex_bytes()));
+                        let (start, end) = DirtySpan::upload_range(
+                            entry.dirty.take(),
+                            m.vertex_revision,
+                            entry.info.vertex_bytes(),
+                        );
                         uploads.stage_mesh(
                             &m.vertex,
                             start,
-                            data,
+                            &MeshUpload::new(data, charge()),
                             MeshPart::Vertices,
                             start as usize,
                             (end - start) as usize,
                         );
                     }
-                    None => {
+                    None if entry.patch_base_revision == Some(m.vertex_revision) => {
+                        entry.patch_base_revision = None;
                         for (offset, bytes) in entry.patches.drain(..) {
                             // Patches are whole vertices: 4-byte aligned.
                             let _ = uploads.stage_buffer_owned(&m.vertex, offset, bytes);
                         }
+                    }
+                    None => {
+                        // Leave the patches for a renderer at their base revision.
+                        *mirror = None;
+                        complete = false;
+                        self.record(RenderError::ResourceUnavailable(format!(
+                            "mesh {index} missed vertex updates after its CPU copy was released"
+                        )));
+                        continue;
                     }
                 }
                 m.vertex_revision = entry.vertex_revision;
                 m.patched_batch = serial;
                 continue;
             }
-            let Some(data) = entry.data.clone() else {
+            let Some(data) = &entry.data else {
+                *mirror = None;
+                complete = false;
                 self.record(RenderError::ResourceUnavailable(format!(
                     "mesh {index} was released after upload and cannot be re-created"
                 )));
                 continue;
             };
+            let upload = MeshUpload::new(data, charge());
             let vertex_bytes = data.vertex_data.len() as u64;
             let dynamic = entry.info.usage == crate::scene::MeshUsage::Dynamic;
             let capacity = |len: u64| {
@@ -309,7 +385,7 @@ impl Renderer {
             uploads.stage_mesh(
                 &vertex,
                 0,
-                &data,
+                &upload,
                 MeshPart::Vertices,
                 0,
                 vertex_bytes as usize,
@@ -322,7 +398,7 @@ impl Renderer {
                     capacity(len as u64),
                     wgpu::BufferUsages::INDEX,
                 );
-                uploads.stage_mesh(&buffer, 0, &data, MeshPart::Indices, 0, len);
+                uploads.stage_mesh(&buffer, 0, &upload, MeshPart::Indices, 0, len);
                 (buffer, crate::convert::index_format(indices.format()))
             });
             let mesh_layout = self.pipelines.intern_layout(MeshLayoutKey {
@@ -330,22 +406,25 @@ impl Renderer {
                 topology: entry.info.topology,
                 index_format: entry.info.index_format,
             });
+            let element_count = data.element_count() as u32;
             entry.dirty = None;
+            entry.patch_base_revision = None;
             entry.patches.clear();
             if release {
                 // The batch keeps the copy until it is committed.
-                if let (Some(batch), Some(data)) = (&self.pending, entry.data.take()) {
-                    batch.ticket.keep(Source::Mesh {
+                if let Some(batch) = &self.pending {
+                    batch.ticket.keep(upload.released(MeshRelease {
                         scene: scene_id,
                         index,
                         generation,
                         revision: entry.revision,
                         vertex_revision: entry.vertex_revision,
-                        data,
-                    });
+                    }));
                 }
+                drop(upload);
+                entry.data = None;
             }
-            *slot(&mut self.mirrors.meshes, index) = Some(MeshMirror {
+            *mirror = Some(MeshMirror {
                 generation,
                 revision: entry.revision,
                 vertex_revision: entry.vertex_revision,
@@ -353,11 +432,12 @@ impl Renderer {
                 patched_batch: 0,
                 vertex,
                 index: index_buffer,
-                element_count: data.element_count() as u32,
+                element_count,
                 mesh_layout,
                 triangles: entry.info.triangle_count(),
             });
         }
+        complete
     }
 }
 
@@ -410,5 +490,231 @@ fn create_msl_fragment(device: &wgpu::Device, name: &str, msl: &str) -> wgpu::Sh
             msl: Some(msl.into()),
             ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod mesh_retention_tests {
+    use super::*;
+    use crate::streaming::texture::{test_mesh_asset, CookedInstance};
+    use crate::streaming::Budget;
+    use crate::{GpuConfig, GpuContext, RenderSettings};
+    use engine_core::primitives;
+
+    fn gpu() -> Option<GpuContext> {
+        match GpuContext::new_headless(&GpuConfig::default()) {
+            Ok(gpu) => Some(gpu),
+            Err(error) => {
+                assert_ne!(
+                    std::env::var("W3D_REQUIRE_GPU").as_deref(),
+                    Ok("1"),
+                    "W3D_REQUIRE_GPU=1 but no GPU is available: {error}"
+                );
+                eprintln!("SKIPPED (no GPU adapter): {error}");
+                None
+            }
+        }
+    }
+
+    fn installed() -> (Scene, CookedInstance, [Budget; 2]) {
+        let (asset, global, retained) = test_mesh_asset();
+        let mut scene = Scene::new();
+        let instance = scene.add_cooked(&asset).unwrap();
+        (scene, instance, [global, retained])
+    }
+
+    fn charged_bytes(budgets: &[Budget; 2]) -> u64 {
+        let [global, retained] = budgets;
+        let cpu = global.used().cpu;
+        assert_eq!(cpu, retained.used().cpu);
+        cpu
+    }
+
+    fn sync(renderer: &mut Renderer, gpu: &GpuContext, scene: &mut Scene, queue: &mut UploadQueue) {
+        renderer.open_batch(queue);
+        assert!(renderer.sync_meshes(
+            gpu.device(),
+            scene,
+            queue,
+            scene.retention() == ResourceRetention::ReleaseAfterUpload,
+        ));
+    }
+
+    #[test]
+    fn repeated_cooked_mesh_uploads_share_one_charge_through_deferral() {
+        let Some(gpu) = gpu() else { return };
+        let mut first = Renderer::new(gpu.device(), RenderSettings::default());
+        let mut second = Renderer::new(gpu.device(), RenderSettings::default());
+        let (mut scene, instance, budgets) = installed();
+        let handle = instance.meshes()[0].handle();
+        let mesh = scene.mesh(handle).unwrap();
+        let index_bytes = mesh.indices.as_ref().unwrap().as_bytes().len();
+        assert_eq!(index_bytes, 6, "fixture includes a padded U16 index tail");
+        let write_bytes = mesh.vertex_data.len() as u64 + index_bytes.next_multiple_of(4) as u64;
+        let installed_bytes = charged_bytes(&budgets);
+        let mut uploads = UploadQueue::new();
+        let mut later = UploadQueue::new();
+        let mut repeated = UploadQueue::new();
+        sync(&mut first, &gpu, &mut scene, &mut uploads);
+        uploads.defer_into(&mut later);
+        sync(&mut second, &gpu, &mut scene, &mut repeated);
+        assert_eq!(charged_bytes(&budgets), installed_bytes);
+        assert_eq!(repeated.pending_bytes(), write_bytes);
+        assert_eq!(later.pending_bytes(), write_bytes);
+
+        scene.remove_cooked(&instance).unwrap();
+        drop(instance);
+        drop(scene);
+        let geometry_bytes = charged_bytes(&budgets);
+        assert!(geometry_bytes >= write_bytes && geometry_bytes < installed_bytes);
+        let stats = later.flush(gpu.queue());
+        assert_eq!(stats.buffer_writes, 3);
+        assert_eq!(stats.bytes, write_bytes);
+        assert_eq!(charged_bytes(&budgets), geometry_bytes);
+        repeated.discard();
+        assert_eq!(charged_bytes(&budgets), 0);
+        assert!(gpu.errors().take().is_empty());
+    }
+
+    #[test]
+    fn partial_cooked_vertex_write_keeps_the_original_allocation_until_queue_drop() {
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = Renderer::new(gpu.device(), RenderSettings::default());
+        let (mut scene, instance, budgets) = installed();
+        let handle = instance.meshes()[0].handle();
+        let mut initial = UploadQueue::new();
+        sync(&mut renderer, &gpu, &mut scene, &mut initial);
+        initial.flush(gpu.queue());
+        renderer.resolve_batches(&mut scene).unwrap();
+
+        // Cooked meshes are static. Use a temporary dynamic update to mark a
+        // dirty range, then put the original immutable allocation back.
+        let mesh = scene
+            .meshes
+            .get_mut(handle.index(), handle.generation())
+            .unwrap();
+        mesh.info.usage = crate::MeshUsage::Dynamic;
+        let stride = mesh.info.layout.stride as usize;
+        let original = Arc::clone(mesh.data.as_ref().unwrap());
+        let mut vertex = original.vertex_data[stride..2 * stride].to_vec();
+        vertex[0] ^= 1;
+        assert!(scene.update_mesh_vertices(handle, 1, &vertex).unwrap());
+        let mesh = scene
+            .meshes
+            .get_mut(handle.index(), handle.generation())
+            .unwrap();
+        mesh.info.usage = crate::MeshUsage::Static;
+        mesh.data = Some(original);
+        let mut partial = UploadQueue::new();
+        let mut later = UploadQueue::new();
+        sync(&mut renderer, &gpu, &mut scene, &mut partial);
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial.pending_bytes(), stride as u64);
+        partial.defer_into(&mut later);
+        drop(instance);
+        drop(scene);
+        assert!(charged_bytes(&budgets) > stride as u64);
+        drop(later);
+        assert_eq!(charged_bytes(&budgets), 0);
+        assert!(gpu.errors().take().is_empty());
+    }
+
+    #[test]
+    fn released_cooked_copy_is_restored_after_the_deferred_queue_drops() {
+        let Some(gpu) = gpu() else { return };
+        let mut first = Renderer::new(gpu.device(), RenderSettings::default());
+        let mut second = Renderer::new(gpu.device(), RenderSettings::default());
+        let (mut scene, instance, budgets) = installed();
+        let handle = instance.meshes()[0].handle();
+        let original = Arc::downgrade(
+            scene
+                .meshes
+                .get(handle.index(), handle.generation())
+                .unwrap()
+                .data
+                .as_ref()
+                .unwrap(),
+        );
+        let installed_bytes = charged_bytes(&budgets);
+
+        let mut uploads = UploadQueue::new();
+        sync(&mut first, &gpu, &mut scene, &mut uploads);
+        uploads.flush(gpu.queue());
+        first.resolve_batches(&mut scene).unwrap();
+        scene.set_retention(ResourceRetention::ReleaseAfterUpload);
+
+        let mut later = UploadQueue::new();
+        sync(&mut second, &gpu, &mut scene, &mut uploads);
+        assert!(scene.mesh(handle).is_none());
+        uploads.defer_into(&mut later);
+        drop(later);
+        assert!(scene.mesh(handle).is_none());
+        assert_eq!(charged_bytes(&budgets), installed_bytes);
+
+        second.resolve_batches(&mut scene).unwrap();
+        let restored = scene
+            .meshes
+            .get(handle.index(), handle.generation())
+            .unwrap()
+            .data
+            .as_ref()
+            .unwrap();
+        assert_eq!(Arc::as_ptr(restored), original.as_ptr());
+        assert_eq!(charged_bytes(&budgets), installed_bytes);
+
+        sync(&mut second, &gpu, &mut scene, &mut uploads);
+        uploads.flush(gpu.queue());
+        second.resolve_batches(&mut scene).unwrap();
+        assert!(scene.mesh(handle).is_none());
+        scene.remove_cooked(&instance).unwrap();
+        drop(instance);
+        assert_eq!(charged_bytes(&budgets), 0);
+        assert!(original.upgrade().is_none());
+        assert!(first.take_errors().is_empty());
+        assert!(second.take_errors().is_empty());
+        assert!(gpu.errors().take().is_empty());
+    }
+
+    #[test]
+    fn discarded_cooked_release_cannot_restore_or_charge_user_replacements() {
+        let Some(gpu) = gpu() else { return };
+        for recycle_slot in [false, true] {
+            let mut first = Renderer::new(gpu.device(), RenderSettings::default());
+            let mut second = Renderer::new(gpu.device(), RenderSettings::default());
+            let (mut scene, instance, budgets) = installed();
+            let old = instance.meshes()[0].handle();
+            scene.set_retention(ResourceRetention::ReleaseAfterUpload);
+            let mut uploads = UploadQueue::new();
+            let mut later = UploadQueue::new();
+            sync(&mut first, &gpu, &mut scene, &mut uploads);
+            uploads.defer_into(&mut later);
+            drop(later);
+
+            let replacement = primitives::cube(1.0);
+            let new = if recycle_slot {
+                scene.remove_mesh(old).unwrap();
+                let new = scene.add_mesh(replacement).unwrap();
+                assert_eq!(old.index(), new.index());
+                assert_ne!(old.generation(), new.generation());
+                new
+            } else {
+                scene.replace_mesh(old, replacement).unwrap();
+                old
+            };
+            scene.remove_cooked(&instance).unwrap();
+            drop(instance);
+            let geometry_bytes = charged_bytes(&budgets);
+            assert!(geometry_bytes > 0, "discarded Batch still owns the copy");
+
+            sync(&mut second, &gpu, &mut scene, &mut uploads);
+            assert!(scene.mesh(new).is_none());
+            assert_eq!(charged_bytes(&budgets), geometry_bytes);
+            first.resolve_batches(&mut scene).unwrap();
+            assert!(scene.mesh(new).is_none());
+            assert_eq!(charged_bytes(&budgets), 0);
+            assert!(!uploads.is_empty(), "replacement staged its own upload");
+            uploads.flush(gpu.queue());
+        }
+        assert!(gpu.errors().take().is_empty());
     }
 }

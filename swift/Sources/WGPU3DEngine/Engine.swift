@@ -5,8 +5,10 @@ import WGPU3DEngineFFI
 /// Something that drives ticks and wants to know when the engine needs one (a hosting view).
 @MainActor
 protocol TickTarget: AnyObject {
-    /// The engine changed, or the host's lifecycle did: resume ticking.
+    /// The host changed: resume service for lifecycle or ownership.
     func setNeedsTick()
+    /// Work for the scene arrived. A view waiting for visibility or ownership need not tick.
+    func sceneNeedsTick()
 }
 
 /// A scene with its renderer.
@@ -119,13 +121,6 @@ public final class Engine {
         return result
     }
 
-    /// A tick without a layer, used while a detached surface of this engine is being retired.
-    func tickWithoutLayer() {
-        var state = ViewState.detached.cValue
-        var out = W3DTick()
-        _ = w3d_engine_tick(rawHandle, nil, &state, &out)
-    }
-
     // MARK: Wake-up
 
     func addTickTarget(_ target: TickTarget) {
@@ -139,8 +134,12 @@ public final class Engine {
     /// Every successful scene change ends here: the views showing this engine resume ticking, so
     /// that an on-demand frame follows.
     func sceneChanged() {
+        if tickTargets.count == 1, let target = tickTargets.anyObject as? TickTarget {
+            target.sceneNeedsTick()
+            return
+        }
         for case let target as TickTarget in tickTargets.allObjects {
-            target.setNeedsTick()
+            target.sceneNeedsTick()
         }
     }
 

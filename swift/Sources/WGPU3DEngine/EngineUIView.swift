@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import CoreFoundation
 import QuartzCore
 import UIKit
 
@@ -35,10 +36,9 @@ public struct FrameInfo: Equatable, Sendable {
 /// process-wide reaper, which retires it once its GPU work has finished. Putting the view back
 /// opens a new surface after that.
 ///
-/// **Pausing.** In on-demand mode the display link pauses while the scene is idle. Any scene
-/// change through the engine, ``Engine/requestFrame()``, a layout change, a change of
-/// `isHidden`, a lifecycle event or ``setNeedsTick()`` resumes it. Hiding an ancestor is not
-/// observed: call ``setNeedsTick()`` after showing it again.
+/// **Pausing.** The display link pauses while the view is hidden, has no drawable size, or the
+/// on-demand scene is idle. Changes to the view, its ancestors or the app's phase can resume it.
+/// A visible on-demand view also resumes after scene changes and ``Engine/requestFrame()``.
 @MainActor
 public final class EngineUIView: UIView {
     /// What the view's surface is doing, for display and diagnostics.
@@ -70,8 +70,8 @@ public final class EngineUIView: UIView {
     /// The engine the view shows. Fixed for the view's lifetime.
     public let engine: Engine
 
-    /// Called on the main thread once per tick, before the engine is ticked: update the scene
-    /// here. Scene changes made here are drawn in this tick's frame.
+    /// Called on the main thread before ticking the engine for a visible, sized view in an
+    /// active app. Update the scene here to draw the changes in this tick's frame.
     public var onFrame: ((FrameInfo) -> Void)?
 
     /// Called on the main thread when ``state`` changes.
@@ -83,7 +83,11 @@ public final class EngineUIView: UIView {
     /// The frame rate range asked of the display link. Add `CADisableMinimumFrameDurationOnPhone`
     /// (true) to the app's Info.plist to let ProMotion iPhones go above 60 Hz.
     public var preferredFrameRateRange: CAFrameRateRange = .default {
-        didSet { driver.preferredFrameRateRange = preferredFrameRateRange }
+        didSet {
+            if preferredFrameRateRange != oldValue {
+                driver.preferredFrameRateRange = preferredFrameRateRange
+            }
+        }
     }
 
     /// Built-in camera gestures driving the engine's orbit controller: one-finger drag orbits,
@@ -106,10 +110,14 @@ public final class EngineUIView: UIView {
     }
 
     private var surface: SurfaceHandle?
+    private var retiringSurface: SurfaceHandle?
     private var torn = false
-    /// Counts ``setNeedsTick()`` calls, so that a tick pauses the display link only if nothing
-    /// asked for a tick while it ran (a callback inside it may have).
-    private var wakes: UInt64 = 0
+    private var schedule = ViewTickSchedule()
+    private var attachment: UInt64 = 0
+    private var stepping = false
+    private var submittedView: ViewState?
+    private var visibilityObserver: CFRunLoopObserver?
+    private var retryTimer: Timer?
     private var frameIndex: UInt64 = 0
     private var lastTimestamp: CFTimeInterval?
     private lazy var driver = DisplayLinkDriver { [weak self] link in self?.step(link) }
@@ -147,8 +155,12 @@ public final class EngineUIView: UIView {
     // MARK: Window and layout
 
     public override func willMove(toWindow newWindow: UIWindow?) {
-        if newWindow == nil {
-            surrender(tearingDown: false)  // First: closes GPU submission.
+        if newWindow !== window {
+            if window != nil {
+                surrender(tearingDown: false)  // First: closes GPU submission.
+            }
+            attachment &+= 1
+            submittedView = nil
         }
         super.willMove(toWindow: newWindow)
     }
@@ -164,30 +176,81 @@ public final class EngineUIView: UIView {
                 contentScaleFactor = scale
             }
             lastTimestamp = nil
-            driver.start()
+            setNeedsTick()
         } else {
+            pauseTicking()
             driver.invalidate()
         }
     }
 
+    public override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        viewGeometryChanged()
+    }
+
     public override func layoutSubviews() {
         super.layoutSubviews()
+        viewGeometryChanged()
+    }
+
+    public override var frame: CGRect {
+        didSet {
+            if frame.size != oldValue.size { viewGeometryChanged() }
+        }
+    }
+
+    public override var bounds: CGRect {
+        didSet {
+            if bounds.size != oldValue.size { viewGeometryChanged() }
+        }
+    }
+
+    public override var contentScaleFactor: CGFloat {
+        didSet {
+            if contentScaleFactor != oldValue { viewGeometryChanged() }
+        }
+    }
+
+    /// Hiding the view keeps its surface until it leaves its window or is torn down.
+    public override var isHidden: Bool {
+        didSet {
+            if isHidden != oldValue { viewGeometryChanged() }
+        }
+    }
+
+    private var canTick: Bool {
+        window != nil && !torn && state.halt < .retained && SurfaceArbiter.shared.appPhase == .active
+            && retiringSurface == nil
+    }
+
+    private func viewGeometryChanged() {
+        guard canTick, currentViewState() != submittedView else { return }
         setNeedsTick()
     }
 
-    /// Hiding the view does not release its surface: another view keeps waiting until this one
-    /// leaves its window or is torn down.
-    public override var isHidden: Bool {
-        didSet { setNeedsTick() }
+    /// Resumes ticking when the view is installed and the host can service it.
+    public func setNeedsTick() {
+        guard canTick else {
+            pauseTicking()
+            return
+        }
+        // An already waiting view wakes when the owner or its retirement goes away.
+        if state.isWaitingForAnotherView && SurfaceArbiter.shared.isBlocked(self) { return }
+        schedule.wake()
+        if !driver.isRunning {
+            cancelDeferredTick()
+            driver.start()
+        }
     }
 
-    /// Resumes ticking (if the view is in a window). The package calls this on every scene
-    /// change, lifecycle event and layout change.
-    public func setNeedsTick() {
-        wakes &+= 1
-        guard window != nil, !torn else { return }
-        driver.start()
+    func sceneNeedsTick() {
+        guard submittedView?.showsDrawable != false, retryTimer == nil,
+              !SurfaceArbiter.shared.isBlocked(self) else { return }
+        setNeedsTick()
     }
+
+    /// Exposes the driver's state to the UIKit tests.
+    var isDisplayLinkRunning: Bool { driver.isRunning }
 
     /// Detaches the surface (first), stops the display link and drops the callbacks. The view
     /// does not tick again. `EngineView` calls this when SwiftUI dismantles the view; call it
@@ -197,6 +260,7 @@ public final class EngineUIView: UIView {
     /// ``onStateChange``), does nothing more.
     public func tearDown() {
         surrender(tearingDown: true)  // First: closes GPU submission.
+        pauseTicking()
         driver.invalidate()
         onFrame = nil
         onStateChange = nil
@@ -206,37 +270,45 @@ public final class EngineUIView: UIView {
     // MARK: Ticking
 
     private func step(_ link: CADisplayLink) {
-        guard window != nil, !torn else {
-            driver.invalidate()
+        guard !stepping else { return }
+        guard canTick else {
+            pauseTicking()
             return
         }
+        stepping = true
+        defer { stepping = false }
         if SurfaceArbiter.shared.isBlocked(self) {
-            driver.pause()
-            lastTimestamp = nil
+            pauseTicking()
             var waiting = State()
             waiting.refusal = .noView
             waiting.isWaitingForAnotherView = true
+            waiting.isRetiringSurface = retiringSurface != nil
             waiting.halt = state.halt
             publish(waiting)
             return
         }
-        let delta = lastTimestamp.map { link.timestamp - $0 } ?? (link.targetTimestamp - link.timestamp)
-        lastTimestamp = link.timestamp
-        frameIndex += 1
-        if let onFrame {
-            onFrame(FrameInfo(index: frameIndex, timestamp: link.timestamp,
-                              targetTimestamp: link.targetTimestamp, deltaTime: max(delta, 0),
-                              hostTime: EngineHost.now))
-            // The callback may have removed the view from its window.
-            guard window != nil, !torn else { return }
+        let currentAttachment = attachment
+        let wakesBefore = schedule.wakes
+        var view = currentViewState()
+        if view.showsDrawable && state.halt == .none {
+            let delta = lastTimestamp.map { link.timestamp - $0 }
+                ?? (link.targetTimestamp - link.timestamp)
+            lastTimestamp = link.timestamp
+            frameIndex += 1
+            if let onFrame {
+                onFrame(FrameInfo(index: frameIndex, timestamp: link.timestamp,
+                                  targetTimestamp: link.targetTimestamp, deltaTime: max(delta, 0),
+                                  hostTime: EngineHost.now))
+                guard canTick, attachment == currentAttachment else { return }
+                view = currentViewState()
+            }
         }
-        let wakesBefore = wakes
         do {
-            let result = try engine.tick(layer: metalLayer, view: currentViewState())
+            let result = try engine.tick(layer: metalLayer, view: view)
             // A callback inside the tick (`EngineHost.onSurfaceEvent`) may have torn the view
             // down or taken it out of its window: a surface the tick opened is not claimed for
             // it, but detached and retired at once.
-            if window == nil || torn {
+            if torn || attachment != currentAttachment {
                 if let opened = result.opened, opened != surface {
                     let closed = EngineHost.closeSurface(opened)  // First: closes GPU submission.
                     SurfaceArbiter.shared.retire(opened, engine: engine, keepAlive: self)
@@ -255,34 +327,88 @@ public final class EngineUIView: UIView {
                 surface = nil
                 SurfaceArbiter.shared.ownerLost(self)
             }
+            submittedView = view
+            if view.showsDrawable && state.halt == .quarantined && result.halt == .none {
+                // The recovery tick skipped onFrame. Give the application the next refresh.
+                schedule.wake()
+            }
             var next = State()
             next.surface = surface
             next.surfaceState = result.state
             next.halt = result.halt
             next.refusal = result.refusal
-            next.isRetiringSurface = state.isRetiringSurface
+            next.isRetiringSurface = retiringSurface != nil
             publish(next)
-            // `onStateChange` may have torn the view down or taken it out of its window.
-            guard window != nil, !torn else { return }
-            if !result.wantsTick {
-                pause(unlessWokenSince: wakesBefore)
+            // Lifecycle and window callbacks already stop or replace the current link.
+            guard attachment == currentAttachment, !torn,
+                  SurfaceArbiter.shared.appPhase == .active else { return }
+            switch schedule.next(after: result, visible: view.showsDrawable, wakesBefore: wakesBefore) {
+            case .displayLink: break
+            case .visibility:
+                pauseTicking()
+                watchVisibility()
+            case .retry(let interval):
+                pauseTicking()
+                retry(after: interval)
+            case .stopped:
+                pauseTicking()
             }
-        } catch let error as EngineError {
-            var failed = state
-            failed.lastError = error
-            publish(failed)
-            guard window != nil, !torn else { return }
-            pause(unlessWokenSince: wakesBefore)
         } catch {
-            pause(unlessWokenSince: wakesBefore)
+            if let error = error as? EngineError {
+                var failed = state
+                failed.lastError = error
+                publish(failed)
+            }
+            if attachment == currentAttachment && schedule.wakes == wakesBefore {
+                pauseTicking()
+                watchVisibility()
+            }
         }
     }
 
-    /// Pauses the display link, unless ``setNeedsTick()`` was called since `wakes` was read.
-    private func pause(unlessWokenSince before: UInt64) {
-        guard wakes == before else { return }
+    private func pauseTicking() {
         driver.pause()
         lastTimestamp = nil
+        cancelDeferredTick()
+    }
+
+    private func cancelDeferredTick() {
+        retryTimer?.invalidate()
+        retryTimer = nil
+        if let visibilityObserver {
+            CFRunLoopObserverInvalidate(visibilityObserver)
+            self.visibilityObserver = nil
+        }
+    }
+
+    private func retry(after interval: TimeInterval) {
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.setNeedsTick() }
+        }
+        timer.tolerance = interval * 0.1
+        retryTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// UIKit does not forward an ancestor's visibility or same-window reparenting to its
+    /// descendants. Recheck when the main loop is already awake, without scheduling a wake.
+    private func watchVisibility() {
+        guard canTick, let submittedView else { return }
+        let observer = CFRunLoopObserverCreateWithHandler(
+            nil, CFRunLoopActivity.beforeWaiting.rawValue, true, CFIndex.max
+        ) { [weak self] observer, _ in
+            MainActor.assumeIsolated {
+                guard let self else {
+                    CFRunLoopObserverInvalidate(observer)
+                    return
+                }
+                if self.isEffectivelyHidden != submittedView.hidden {
+                    self.setNeedsTick()
+                }
+            }
+        }
+        visibilityObserver = observer
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
     }
 
     /// The view as the host must see it: pixel size from the bounds and the content scale.
@@ -320,18 +446,24 @@ public final class EngineUIView: UIView {
         let closed = EngineHost.closeSurface(surface)
         self.surface = nil
         if tearingDown { torn = true }
-        SurfaceArbiter.shared.retire(surface, engine: engine, keepAlive: self)
+        let retiring = SurfaceArbiter.shared.retire(surface, engine: engine, keepAlive: self)
+        retiringSurface = retiring ? surface : nil
+        pauseTicking()
         driver.invalidate()
-        lastTimestamp = nil
-        // Application code from here on: the view's state has already changed.
+        let previous = state
+        var next = previous
+        next.surface = nil
+        next.surfaceState = retiring ? .detaching : .none
+        next.isRetiringSurface = retiring
+        state = next
+        // A detached callback can drive the reaper before it returns. Publish the detaching
+        // state only if the view still has it, so a nested retirement is never overwritten.
         if closed {
             EngineHost.reportDetached(surface)
         }
-        var next = state
-        next.surface = nil
-        next.surfaceState = .detaching
-        next.isRetiringSurface = true
-        publish(next)
+        if state == next, next != previous {
+            onStateChange?(next)
+        }
     }
 
     /// Publishes an error raised outside a tick (a camera gesture).
@@ -348,10 +480,16 @@ public final class EngineUIView: UIView {
     }
 }
 
+private extension ViewState {
+    var showsDrawable: Bool { inWindow && !hidden && widthPixels > 0 && heightPixels > 0 }
+}
+
 extension EngineUIView: TickTarget {}
 
 extension EngineUIView: SurfaceRetirementObserver {
     func surfaceDidRetire(_ surface: SurfaceHandle) {
+        guard retiringSurface == surface else { return }
+        retiringSurface = nil
         var next = state
         next.isRetiringSurface = false
         if next.surface == nil {
