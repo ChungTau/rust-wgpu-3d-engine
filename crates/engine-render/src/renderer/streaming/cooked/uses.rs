@@ -3,12 +3,12 @@
 use super::super::frames::{StagedUpload, UploadBinding};
 use super::super::{Recording, Streaming};
 use super::TexturePin;
+use crate::streaming::Cost;
 use crate::streaming::session::{
     Access, AspectMask, ExecutionLane, FrameId, FrameUses, PassId, PendingResource, Phase,
     ResidentLease, ResourceDescriptor, ResourceRange, ResourceShape, ResourceUse, SessionError,
     Usage,
 };
-use crate::streaming::Cost;
 use crate::upload::{Batch, UploadQueue};
 use std::sync::Arc;
 

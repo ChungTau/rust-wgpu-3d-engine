@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use engine_core::{glam::Vec2, glam::Vec3, primitives, Camera, Color, ImageData};
+use engine_core::{Camera, Color, ImageData, glam::Vec2, glam::Vec3, primitives};
 
 use super::super::mirrors::MaterialBindings;
 use super::*;
@@ -301,9 +301,11 @@ fn equal_length_params_keep_bind_groups_uniform_and_pipeline_cache() {
     assert_eq!(bind_groups(&a), 2);
 
     let green_below_cutoff = Color::new(0.0, 1.0, 0.0, 0.25);
-    assert!(scene
-        .set_material_color(material, green_below_cutoff)
-        .unwrap());
+    assert!(
+        scene
+            .set_material_color(material, green_below_cutoff)
+            .unwrap()
+    );
     let (green, _, updated_bytes) = gpu.draw_ok(&mut a, &mut scene);
     assert_ne!(red.pixels, green.pixels);
     assert_eq!(
@@ -323,12 +325,16 @@ fn equal_length_params_keep_bind_groups_uniform_and_pipeline_cache() {
     assert_eq!(updated.pipelines.capacity(), cache_capacity);
 
     let revision = scene.revision();
-    assert!(!scene
-        .set_material_color(material, green_below_cutoff)
-        .unwrap());
-    assert!(!scene
-        .set_material_params(material, scene.material(material).unwrap().params.clone())
-        .unwrap());
+    assert!(
+        !scene
+            .set_material_color(material, green_below_cutoff)
+            .unwrap()
+    );
+    assert!(
+        !scene
+            .set_material_params(material, scene.material(material).unwrap().params.clone())
+            .unwrap()
+    );
     assert_eq!(scene.revision(), revision);
     let (_, _, unchanged_bytes) = gpu.draw_ok(&mut a, &mut scene);
     assert_eq!(unchanged_bytes, bytes);
@@ -336,12 +342,14 @@ fn equal_length_params_keep_bind_groups_uniform_and_pipeline_cache() {
 
     // The other renderer missed the first edit. It can stage the complete
     // parameter block into its own valid uniform and keep its bindings.
-    assert!(scene
-        .set_material_params(
-            material,
-            bytemuck::bytes_of(&StandardParams::new(Color::new(0.0, 0.0, 1.0, 0.25))).to_vec()
-        )
-        .unwrap());
+    assert!(
+        scene
+            .set_material_params(
+                material,
+                bytemuck::bytes_of(&StandardParams::new(Color::new(0.0, 0.0, 1.0, 0.25))).to_vec()
+            )
+            .unwrap()
+    );
     let (blue_a, stats_a, _) = gpu.draw_ok(&mut a, &mut scene);
     let (blue_b, stats_b, _) = gpu.draw_ok(&mut b, &mut scene);
     let (rebuilt, _, _) = gpu.draw_ok(&mut gpu.renderer(), &mut scene);
@@ -352,12 +360,14 @@ fn equal_length_params_keep_bind_groups_uniform_and_pipeline_cache() {
     assert_eq!(stats_b.prepass_draw_calls, 1);
     assert_eq!(bind_groups(&a), 2);
     assert_eq!(bind_groups(&b), 2);
-    assert!(cached.iter().all(|p| mirror(&a, material)
-        .gpu
-        .as_ref()
-        .unwrap()
-        .pipelines
-        .contains(p)));
+    assert!(cached.iter().all(|p| {
+        mirror(&a, material)
+            .gpu
+            .as_ref()
+            .unwrap()
+            .pipelines
+            .contains(p)
+    }));
 }
 
 const TEXTURE_AND_BUFFER: &str = r#"
@@ -560,9 +570,11 @@ fn fs_main() -> @location(0) vec4<f32> {
     assert_eq!(updated.pixels, red.pixels);
     assert_eq!(bind_groups(&renderer), groups);
 
-    assert!(scene
-        .set_material_params(material, vec![0; max + 16])
-        .is_err());
+    assert!(
+        scene
+            .set_material_params(material, vec![0; max + 16])
+            .is_err()
+    );
     scene.material_mut(material).unwrap().params = vec![1; usize::from(u16::MAX) + 1];
     let (_, stats, _) = gpu.draw(&mut renderer, &mut scene);
     assert_eq!(stats.draw_calls, 0);
@@ -887,7 +899,7 @@ fn material_source() -> Arc<crate::streaming::MemorySource> {
         WrapMode,
     };
     use crate::streaming::{MemorySource, PackLimits, PackWriter};
-    use engine_core::{glam::Mat4, MaterialDesc, ModelData, ModelPrimitive};
+    use engine_core::{MaterialDesc, ModelData, ModelPrimitive, glam::Mat4};
 
     let mut packs = Vec::new();
     let limits = Limits::default();
@@ -1178,7 +1190,7 @@ fn color_at(image: &ImageData, x: usize, y: usize) -> [u8; 4] {
 
 #[test]
 fn emissive_only_base_switch_changes_pixels_and_keeps_ordinary_draws_independent() {
-    use engine_core::{glam::Mat4, AmbientLight, DirectionalLight};
+    use engine_core::{AmbientLight, DirectionalLight, glam::Mat4};
     let Some(gpu) = TestGpu::new() else { return };
     assert!(pipeline::supports_cooked_emissive(
         &gpu.gpu.device().limits()

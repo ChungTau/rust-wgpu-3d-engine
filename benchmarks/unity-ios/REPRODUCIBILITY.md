@@ -3,7 +3,7 @@
 ## Prerequisites
 
 1. Apple Silicon Mac with Xcode 27.2+ and iOS SDK 27.2+.
-2. Rust toolchain pinned in `rust-toolchain.toml` (`1.98.1` with `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`, `aarch64-apple-darwin`).
+2. Rust toolchain pinned in `rust-toolchain.toml` (`1.100.1` with `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`; the macOS slice uses the host target `aarch64-apple-darwin`).
 3. `xcodegen` (`brew install xcodegen`).
 4. Paired physical iOS device (Developer Mode enabled) and an Apple Development signing identity in the macOS Keychain. The scripts do not drive the iOS Simulator (see "Simulator smoke test").
 5. For Unity U0: Unity Hub with Unity `6000.7.0f1` (Unity 6.7 LTS) + `iOS Build Support` + `IL2CPP`.

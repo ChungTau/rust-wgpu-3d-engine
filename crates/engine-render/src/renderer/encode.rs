@@ -14,11 +14,11 @@ use super::occlusion::{self, List};
 use super::oit;
 use super::pipeline_cache::{DrawStage, PipelineEntry, Pipelines};
 use super::samples::SampleKey;
-use super::shared::{create_buffer, instance_capacity, InstanceUpload, InstanceUploadKey};
-use super::streaming::{stream_error, DrawPass, DrawReads, PassPins, ReceiptView, Streaming};
+use super::shared::{InstanceUpload, InstanceUploadKey, create_buffer, instance_capacity};
+use super::streaming::{DrawPass, DrawReads, PassPins, ReceiptView, Streaming, stream_error};
 use super::tone_map::BloomInput;
-use super::{shadows, LIGHT_GRID_SIZE};
 use super::{FeatureNeeds, RenderStats, Renderer, ToneMapping};
+use super::{LIGHT_GRID_SIZE, shadows};
 use crate::draw_list;
 use crate::error::{RenderError, SceneError};
 use crate::ext;
@@ -29,7 +29,7 @@ use crate::scene::Scene;
 use crate::scope;
 use crate::target::{AttachmentKey, FrameTarget};
 use crate::uniforms::{
-    EnvironmentGlobals, FrameGlobals, FrameGlobalsInput, InstanceRecord, INSTANCE_STRIDE,
+    EnvironmentGlobals, FrameGlobals, FrameGlobalsInput, INSTANCE_STRIDE, InstanceRecord,
     MAX_LOCAL_LIGHTS, MAX_TILED_LIGHTS,
 };
 use crate::upload::UploadQueue;
@@ -1339,13 +1339,14 @@ impl Renderer {
                 &[None]
             };
             for &stage in stages {
-                if stage == Some(DrawStage::Sorted) && stats.transparency_draw_calls > 0 {
-                    if let Some(composite) = &composite {
-                        pass.set_pipeline(composite);
-                        pass.draw(0..3, 0..1);
-                        stats.draw_calls += 1;
-                        current_pipeline = u32::MAX;
-                    }
+                if stage == Some(DrawStage::Sorted)
+                    && stats.transparency_draw_calls > 0
+                    && let Some(composite) = &composite
+                {
+                    pass.set_pipeline(composite);
+                    pass.draw(0..3, 0..1);
+                    stats.draw_calls += 1;
+                    current_pipeline = u32::MAX;
                 }
                 for (position, batch) in batches.iter().enumerate() {
                     let Some(DrawableBatch {
@@ -1460,10 +1461,10 @@ impl Renderer {
                 streaming.record_pass_pins(&streamed_pins, true, environment)?;
             }
         }
-        if let Some(plan) = &cull_plan {
-            if let Some((buffer, offset)) = self.occlusion_counts.take() {
-                plan.encode_counts(&mut encoder, &buffer, offset);
-            }
+        if let Some(plan) = &cull_plan
+            && let Some((buffer, offset)) = self.occlusion_counts.take()
+        {
+            plan.encode_counts(&mut encoder, &buffer, offset);
         }
 
         // The scene colour is a floating-point texture of the renderer's:
@@ -1540,10 +1541,8 @@ impl Renderer {
         self.frame_index += 1;
         features.sample_count = stats.sample_count;
         self.effective_features = Some(features);
-        if !reuse_instances {
-            if let (Some(key), Some(core)) = (instance_key, &mut self.core) {
-                core.instance_upload = Some(InstanceUpload::Staged(key));
-            }
+        if !reuse_instances && let (Some(key), Some(core)) = (instance_key, &mut self.core) {
+            core.instance_upload = Some(InstanceUpload::Staged(key));
         }
         stats.encode_time = started.elapsed();
         Ok((commands, stats))

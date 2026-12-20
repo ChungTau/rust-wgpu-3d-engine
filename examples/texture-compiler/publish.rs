@@ -6,10 +6,10 @@ use std::{
 };
 
 use engine_render::streaming::{
+    FileSource, Pack, PackError, PackLimits, PackWriter, PageSpec, Source, SourceId,
     codec::EncodingError,
     ktx2::{self, PackedTexture},
-    manifest::{AssetKey, AssetManifest, Geometry, Limits, TextureVariant, MANIFEST_KIND},
-    FileSource, Pack, PackError, PackLimits, PackWriter, PageSpec, Source, SourceId,
+    manifest::{AssetKey, AssetManifest, Geometry, Limits, MANIFEST_KIND, TextureVariant},
 };
 
 use crate::{

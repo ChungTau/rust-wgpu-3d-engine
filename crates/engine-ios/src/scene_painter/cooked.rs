@@ -1,4 +1,6 @@
+use engine_render::Renderer;
 use engine_render::streaming::{
+    Cost, SourceId,
     codec::TextureCapabilities,
     manifest::AssetKey,
     session::SessionError,
@@ -6,9 +8,7 @@ use engine_render::streaming::{
         AssetTicket, CookedAsset, CookedError, CookedInstance, ResidentInfo, TextureLimits,
         TextureStats,
     },
-    Cost, SourceId,
 };
-use engine_render::Renderer;
 
 use super::ScenePainter;
 use crate::scene_client::SceneInbox;
@@ -319,10 +319,10 @@ impl Entry {
                 Load::Loading(renderer.request_cooked(inbox.scene(), self.source, self.key)?);
             installed.more = true;
         }
-        if let Load::Loading(ticket) = self.state {
-            if let Some(asset) = renderer.take_cooked(ticket)? {
-                self.state = Load::Ready(asset);
-            }
+        if let Load::Loading(ticket) = self.state
+            && let Some(asset) = renderer.take_cooked(ticket)?
+        {
+            self.state = Load::Ready(asset);
         }
         let Load::Ready(asset) = &self.state else {
             return Ok(());
@@ -354,7 +354,7 @@ impl Entry {
 mod tests {
     use super::*;
     use crate::{Painter, ScenePainterConfig};
-    use engine_render::streaming::{session::SessionLimits, Budget, StreamHub, StreamLimits};
+    use engine_render::streaming::{Budget, StreamHub, StreamLimits, session::SessionLimits};
 
     #[test]
     fn pre_device_intents_are_bounded_fifo_aware_and_survive_loss() {

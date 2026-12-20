@@ -5,8 +5,8 @@ use std::ffi::c_void;
 use engine_ios::{BufferId, MaterialId, MaterialSpec, ShaderId, TextureId};
 use engine_render::{BlendMode, CullMode, RenderState};
 
-use super::{engine_handle, nonzero, rgba, MAX_PARAMS};
-use crate::guard::{fail, guard, invalid, ui_thread, Outcome};
+use super::{MAX_PARAMS, engine_handle, nonzero, rgba};
+use crate::guard::{Outcome, fail, guard, invalid, ui_thread};
 use crate::read::{bytes, flag, floats, out_ptr, value, write};
 use crate::registry::with_engine;
 use crate::types::*;
@@ -97,7 +97,7 @@ unsafe fn material_from_desc(desc: &W3DMaterialDesc) -> Outcome<MaterialSpec> {
 ///
 /// `desc` is null or a `W3DMaterialDesc` whose `params` is valid for `params_len` bytes;
 /// `out_material` is null or valid for a write.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_material_create(
     engine: W3DEngine,
     desc: *const W3DMaterialDesc,
@@ -129,7 +129,7 @@ pub unsafe extern "C" fn w3d_material_create(
 /// # Safety
 ///
 /// `rgba` is null or holds 4 floats.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_material_set_color(
     engine: W3DEngine,
     material: W3DMaterial,
@@ -156,7 +156,7 @@ pub unsafe extern "C" fn w3d_material_set_color(
 /// # Safety
 ///
 /// `params` is null or valid for `params_len` bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_material_set_params(
     engine: W3DEngine,
     material: W3DMaterial,
@@ -182,7 +182,7 @@ pub unsafe extern "C" fn w3d_material_set_params(
 }
 
 /// Removes a material.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_material_destroy(engine: W3DEngine, material: W3DMaterial) -> W3DStatus {
     guard(|| {
         engine_handle(engine)?;

@@ -9,7 +9,7 @@ mod common;
 use common::*;
 use engine_core::color::linear_to_srgb;
 use engine_render::prelude::*;
-use engine_render::{Bloom, RenderSettings, RenderStats, ToneMapping, MAX_BLOOM_LEVELS};
+use engine_render::{Bloom, MAX_BLOOM_LEVELS, RenderSettings, RenderStats, ToneMapping};
 
 const SIZE: u32 = 64;
 const MID: u32 = SIZE / 2;

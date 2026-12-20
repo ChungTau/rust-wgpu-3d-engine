@@ -6,15 +6,15 @@ use std::mem::size_of;
 
 use sweep::{Cursor, Placement, Traversal};
 
-use engine_core::glam::{Mat4, Vec2, Vec4};
 use engine_core::Aabb;
+use engine_core::glam::{Mat4, Vec2, Vec4};
 
 use super::Renderer;
 use crate::draw_list::DrawItem;
 use crate::error::RenderError;
 use crate::handle::MeshHandle;
 use crate::renderer::mirrors::MaterialMirror;
-use crate::scene::{cooked::CookedMaterialKind, MeshUsage, Scene};
+use crate::scene::{MeshUsage, Scene, cooked::CookedMaterialKind};
 use crate::streaming::session::{SessionError, StreamSession};
 use crate::streaming::texture::{CookedError, Coverage, TextureRuntime};
 use crate::streaming::{Reservation, StreamError};

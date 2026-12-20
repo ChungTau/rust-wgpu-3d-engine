@@ -1,6 +1,6 @@
 //! The activation debounce: [`Settle`], and its default interval.
 use super::Phase;
-use crate::time::{Nanos, MILLISECOND};
+use crate::time::{MILLISECOND, Nanos};
 
 /// The default activation debounce: 50 ms.
 pub const DEFAULT_SETTLE_NS: u64 = 50 * MILLISECOND;

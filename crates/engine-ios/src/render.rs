@@ -37,12 +37,12 @@
 //! expects it) is the attached painter asked, and a frame drawn if it wants one: without ticks,
 //! changes are drawn as on demand.
 use std::ffi::c_void;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::time::Duration;
 
 use crate::acquire::{Acquired, NoDrawable, NoDrawablePolicy, SurfaceState};
-use crate::barrier::{Barrier, BarrierConfig, Halt, Release, LOOK_AGAIN_NS};
+use crate::barrier::{Barrier, BarrierConfig, Halt, LOOK_AGAIN_NS, Release};
 use crate::frame_times::FrameSamples;
 use crate::gate::{Phase, Section, Word};
 use crate::host::{Mailbox, State};
@@ -647,10 +647,10 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
     }
 
     fn resized(&mut self) {
-        if let Some(generation) = &mut self.generation {
-            if std::mem::take(&mut generation.resize_pending) {
-                self.mail.set_state(State::Running);
-            }
+        if let Some(generation) = &mut self.generation
+            && std::mem::take(&mut generation.resize_pending)
+        {
+            self.mail.set_state(State::Running);
         }
     }
 
@@ -673,10 +673,11 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
             FrameOutcome::RefusedUpload => self.ledger.drop_refused_frame(self.frame),
             FrameOutcome::Admitted => {}
         }
-        if encoded && result != FrameOutcome::Admitted {
-            if let Some(slot) = self.painters.get_mut(painter) {
-                self.gpu.frame_dropped(&mut slot.painter);
-            }
+        if encoded
+            && result != FrameOutcome::Admitted
+            && let Some(slot) = self.painters.get_mut(painter)
+        {
+            self.gpu.frame_dropped(&mut slot.painter);
         }
         self.presented
     }

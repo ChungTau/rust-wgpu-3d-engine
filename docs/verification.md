@@ -2,6 +2,10 @@
 
 The original record is dated 2026-12-15. Later checks are dated separately. Results apply to the listed hardware, toolchain and revision.
 
+## Rust 2024 migration checks, 2026-12-20
+
+On macOS with Rust 1.100.1, workspace checks passed for all targets with default features and with all features. Formatting, workspace Clippy with all features, and workspace rustdoc passed with warnings denied for Clippy and rustdoc. The locked, offline `engine-core` run with the glTF feature passed 286 tests, with one ignored.
+
 ## Local streaming and renderer checks, 2026-12-18
 
 On Apple M5 Pro with Metal required, the default renderer suite passed 720 tests. With `--no-default-features --features experimental-metal` it passed 737. The all-features workspace run passed 1,501 with three ignored. The two opt-in converter tests ran separately and checked 96 combinations of format and extent. Rust 1.87.0 checked the workspace and glTF examples. Both Clippy configurations and strict rustdoc passed.
@@ -22,6 +26,8 @@ In the simulator, three paired runs with the same camera, 128 CPU samples, 13 dr
 See [the paired Metal measurements](performance.md#time-to-reach-the-close-view) for streaming and default-path controls on the Mac.
 
 ## Machines
+
+The machine table, summary and release evidence below record earlier revisions. For the current toolchain and minimum Rust version, see [Prerequisites](getting-started.md#prerequisites).
 
 | | |
 |---|---|
@@ -50,7 +56,7 @@ See [the paired Metal measurements](performance.md#time-to-reach-the-close-view)
 | System-generated memory warning | NOT RUN (only the API path was exercised) |
 | Real device loss | NOT RUN (only simulated, on macOS) |
 | iPad | NOT RUN |
-| iOS versions below 27 | NOT RUN |
+| Physical device with iOS below 27 | NOT RUN |
 | x86_64 simulator slice at run time | NOT RUN (built only) |
 | Intel Macs | NOT RUN |
 | Linux, Windows, Android, Web at run time | NOT RUN |
@@ -79,7 +85,7 @@ Header conformance: every function declared in the header has a definition and v
 
 ### MSRV (Rust 1.87.0)
 
-The workspace declares `rust-version = "1.87"`. It was checked with a Rust 1.87.0 toolchain and the committed `Cargo.lock`, in which `ordered-float` is pinned to 5.4.0 and `image` to 0.25.9 (their newer releases need Rust 1.90 and 1.88 respectively):
+The revision under test declared `rust-version = "1.87"`. It was checked with a Rust 1.87.0 toolchain and the committed `Cargo.lock`, in which `ordered-float` is pinned to 5.4.0 and `image` to 0.25.9 (their newer releases need Rust 1.90 and 1.88 respectively):
 
 - `cargo check --workspace --all-targets --locked` passed for macOS and for `x86_64-unknown-linux-gnu`;
 - `cargo check -p engine-examples --features gltf` passed;
@@ -957,7 +963,7 @@ The shader helpers use `inverseSqrt(max(dot, 1e-16))` for direction normalisatio
 
 #### Simulator frame timing smoke test
 
-Run `tools/ci/ios-sim-smoke.sh --background-cycles 2` from the repository root. The 22-step demo self-test waits for `present-128` and checks that all four CPU and GPU timing values are positive. The smoke script reads `snapshot.renderStats` from `selftest.json`, prints CPU and GPU p50/p95 in µs, and writes the values to `selfTestFrameTimes` in `ios-sim-smoke.json`. With background cycles enabled, the report also records the final timings as `backgroundCycles.final.frameTimes`. Both objects use the Swift `RenderStats` field names.
+Run `tools/ci/ios-sim-smoke.sh --background-cycles 2` from the repository root. The demo self-test waits for `present-128` and checks that all four CPU and GPU timing values are positive. The smoke script reads `snapshot.renderStats` from `selftest.json`, prints CPU and GPU p50/p95 in µs, and writes the values to `selfTestFrameTimes` in `ios-sim-smoke.json`. With background cycles enabled, the report also records the final timings as `backgroundCycles.final.frameTimes`. Both objects use the Swift `RenderStats` field names.
 
 One Swift and demo work package smoke run on an iPhone 18 Pro simulator (iOS 27.2, Xcode 27.2) passed 51 Swift tests, all 22 demo steps and both background and foreground cycles. The macOS Swift package run passed 42 tests. In the simulator, CPU p50/p95 was 1 001/2 133 µs during the self-test and 936/1 227 µs after the final cycle. GPU p50/p95 was 215/514 µs and 205/349 µs, respectively. `commitsAfterClose`, `commitsOutsideSections` and `createdAfterClose` were zero in both records. This is one functional verification run. See [Apple host frame timings](performance.md#apple-host-frame-timings) for the measurement definitions.
 
@@ -1008,7 +1014,7 @@ A Release S09 startup smoke record reported 80, 634 and 1,036 ms for the three c
 
 ## Continuous integration
 
-The workflow runs on `main`. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) pass. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.
+The workflow runs on `main`. The runs described here used Rust 1.87.0 for the MSRV job. See [the CI workflow](../.github/workflows/ci.yml) for the current checks. Format, Clippy, tests on macOS and Ubuntu, release builds on macOS and Ubuntu, rustdoc with warnings as errors, the platform-independent checks (Linux and `wasm32-unknown-unknown` for `engine-core`), the iOS device and simulator builds of the static library, `MSRV (Rust 1.87)` on both macOS and Ubuntu, and all four `cargo-deny` checks (`advisories`, `bans`, `licenses`, `sources`) passed. The separate GPU job passes on the hosted macOS runner with `W3D_REQUIRE_GPU=1`, so the GPU tests run there on Metal rather than skipping. On Ubuntu the GPU tests skip themselves when the runner has no adapter; whether one was present was not determined, so that job is not evidence of rendering on Linux.
 
 For the 0.1.1 change (`dba8954`), Format, Clippy, Rustdoc, both `cargo-deny` legs, tests and release builds on Ubuntu, `MSRV (Rust 1.87)` on Ubuntu, the macOS release build, the platform-independent checks and the Apple-target builds passed. The run was then cancelled to save GitHub Actions quota, so `Tests` on macOS, `GPU tests (Metal)` and `MSRV (Rust 1.87)` on macOS did not finish there; the same checks were run locally (see [Re-run with the vendored `wgpu-hal` fix (0.1.1)](#re-run-with-the-vendored-wgpu-hal-fix-011)). Later commits are not checked by CI until the quota allows it.
 

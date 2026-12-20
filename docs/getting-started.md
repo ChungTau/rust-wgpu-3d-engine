@@ -2,9 +2,9 @@
 
 ## Prerequisites
 
-- **Rust.** The workspace pins its toolchain in [`rust-toolchain.toml`](../rust-toolchain.toml) (together with `rustfmt`, `clippy` and the iOS targets), and rustup installs it automatically the first time you run `cargo` in the repository. The workspace manifest declares a minimum supported Rust version (`rust-version`) of 1.87. It is verified with the committed `Cargo.lock`, which pins `ordered-float` to 5.4.0 and `image` to 0.25.9 (newer releases of these two crates need Rust 1.90 and 1.88 respectively, so a build that updates the lock file may need a newer compiler). CI checks the workspace on Rust 1.87.0 with `--locked`; development and the other CI jobs use the pinned toolchain.
-- **A GPU and driver** for a wgpu backend: Metal on macOS and iOS, Vulkan on Linux and Android, DirectX 12 on Windows. Only macOS/Metal has been run (see the [platform table](../README.md#platform-support)).
-- **Linux build dependencies.** The examples use winit. If the build fails on a Linux machine, install the usual windowing headers (for example `pkg-config libxkbcommon-dev libwayland-dev libx11-dev`). Linux builds have only been type-checked, not run.
+- **Rust.** The workspace pins its toolchain in [`rust-toolchain.toml`](../rust-toolchain.toml) (together with `rustfmt`, `clippy` and the iOS targets), and rustup installs it automatically the first time you run `cargo` in the repository. The workspace manifest declares a minimum supported Rust version (`rust-version`) of 1.100.1, the same as the pinned toolchain, and uses the Rust 2024 edition. CI checks the workspace on that version with `--locked`.
+- **A GPU and driver** for a wgpu backend: Metal on macOS and iOS, Vulkan on Linux and Android, DirectX 12 on Windows. Only Metal (macOS and iOS) has been used for rendering (see the [platform table](../README.md#platform-support)).
+- **Linux build dependencies.** The examples use winit. If the build fails on a Linux machine, install the usual windowing headers (for example `pkg-config libxkbcommon-dev libwayland-dev libx11-dev`). CI builds the workspace and runs the test suite on Ubuntu, where GPU tests skip themselves without an adapter; rendering on Linux has not been checked.
 - For building the Apple host or contributing to Rust on `main`, Xcode and the Rust iOS targets; see [swift-integration.md](swift-integration.md). Swift app consumers adding a release tag by URL do not need Rust installed.
 
 ## Building
@@ -255,6 +255,7 @@ engine-ios = { git = "https://github.com/ChungTau/rust-wgpu-3d-engine", features
 | Behind `experimental-metal` | Crate |
 |---|---|
 | `ValidatedShader::with_msl_fragment`, `Scene::add_shader_with_msl_fragment` ([MSL fragment stages and programmable blending](custom-rendering.md#experimental-msl-fragment-stages-and-programmable-blending)) | `engine-render` |
+| Order-independent transparency: `RenderSettings::order_independent_transparency` exists without the feature but is ignored | `engine-render` |
 | `SceneClient::create_shader_with_msl_fragment`; `NativeMetal`, `NativeMetalHooks`, `NativePass`, `NativeDevice`, `NativeFrameInfo`, `NativeMetalCaps` ([native Metal passes](custom-rendering.md#experimental-native-metal-passes), [tile shaders and imageblocks](custom-rendering.md#tile-shaders-and-imageblocks)) | `engine-ios` |
 
 What the feature does not change:

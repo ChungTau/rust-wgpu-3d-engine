@@ -5,8 +5,8 @@ use std::thread;
 
 use super::super::{Pack, Reservation};
 use super::state::{
-    Address, Delivery, DeliveryPermit, Index, IoStats, JobPhase, OpenPhase, State, Subscription,
-    PAGE_OVERHEAD,
+    Address, Delivery, DeliveryPermit, Index, IoStats, JobPhase, OpenPhase, PAGE_OVERHEAD, State,
+    Subscription,
 };
 use super::*;
 
@@ -67,10 +67,8 @@ fn work_loop(shared: &Shared, notifications: &mut Vec<Notification>) {
         }
         for (consumer, wake) in notifications.drain(..) {
             let has_ready = lock(&shared.state).has_ready(consumer);
-            if has_ready {
-                if let Some(wake) = wake.upgrade() {
-                    wake.invoke();
-                }
+            if has_ready && let Some(wake) = wake.upgrade() {
+                wake.invoke();
             }
         }
     }
@@ -526,16 +524,16 @@ fn finish_open(shared: &Shared, work: OpenWork, notifications: &mut Vec<Notifica
     let Some(record) = state.sources.iter_mut().find(|source| source.id == id) else {
         return;
     };
-    if let Err(error) = &retained {
-        if let Some(at) = retry_at(attempts, error) {
-            record.phase = OpenPhase::Pending {
-                limits,
-                memory,
-                retry: Some(at),
-                attempts: attempts + 1,
-            };
-            return;
-        }
+    if let Err(error) = &retained
+        && let Some(at) = retry_at(attempts, error)
+    {
+        record.phase = OpenPhase::Pending {
+            limits,
+            memory,
+            retry: Some(at),
+            attempts: attempts + 1,
+        };
+        return;
     }
     let published = retained.as_ref().map(|_| ()).map_err(Clone::clone);
     record.phase = match retained {
@@ -646,12 +644,11 @@ fn finish_read(
         }
         let permanent = matches!(error, StreamError::SourcePanicked)
             || matches!(error, StreamError::Pack(error) if !matches!(&**error, PackError::Io(_) | PackError::Allocation));
-        if permanent {
-            if let Some(index) = pack.entry_index(key) {
-                if let Some(failure) = lock(&pack.failures).get_mut(index) {
-                    *failure = Some(error.clone());
-                }
-            }
+        if permanent
+            && let Some(index) = pack.entry_index(key)
+            && let Some(failure) = lock(&pack.failures).get_mut(index)
+        {
+            *failure = Some(error.clone());
         }
     }
     // The registered source still owns the index while this job is active.
@@ -661,10 +658,8 @@ fn finish_read(
             .subscriptions
             .iter()
             .any(|item| item.key == key && item.pending);
-    if still_requested {
-        if let Ok(page) = &result {
-            state.cache_page(shared.limits, page);
-        }
+    if still_requested && let Ok(page) = &result {
+        state.cache_page(shared.limits, page);
     }
     let for_job = result.clone();
     if let Some(at_sub) = existing {

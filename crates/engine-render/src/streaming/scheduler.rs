@@ -1,7 +1,7 @@
 //! Bounded, asynchronous source opening, page reads, and consumer delivery.
 
 use std::fmt;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -342,10 +342,10 @@ struct Unpin {
 
 impl Drop for Unpin {
     fn drop(&mut self) {
-        if self.page.strong_count() == 1 {
-            if let Some(signal) = self.signal.upgrade() {
-                signal.notify();
-            }
+        if self.page.strong_count() == 1
+            && let Some(signal) = self.signal.upgrade()
+        {
+            signal.notify();
         }
     }
 }

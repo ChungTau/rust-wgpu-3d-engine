@@ -141,16 +141,20 @@ fn sharing_storage_buffers_recovers_a_range_consumed_by_another_renderer() {
     let (_, warm_a) = gpu.draw_ok(&mut a, &mut scene);
     let (_, warm_b) = gpu.draw_ok(&mut b, &mut scene);
 
-    assert!(scene
-        .update_buffer(buffer, 0, &1.0_f32.to_ne_bytes())
-        .unwrap());
+    assert!(
+        scene
+            .update_buffer(buffer, 0, &1.0_f32.to_ne_bytes())
+            .unwrap()
+    );
     let (image_a, bytes_a) = gpu.draw_ok(&mut a, &mut scene);
     assert_eq!(center(&image_a), MAGENTA);
     assert_eq!(bytes_a, warm_a + 4);
 
-    assert!(scene
-        .update_buffer(buffer, 4, &1.0_f32.to_ne_bytes())
-        .unwrap());
+    assert!(
+        scene
+            .update_buffer(buffer, 4, &1.0_f32.to_ne_bytes())
+            .unwrap()
+    );
     let (b_first, bytes_b) = gpu.draw_ok(&mut b, &mut scene);
     let (b_next, next_bytes) = gpu.draw_ok(&mut b, &mut scene);
     let (rebuilt, _) = gpu.draw_ok(&mut gpu.renderer(), &mut scene);
@@ -162,14 +166,18 @@ fn sharing_storage_buffers_recovers_a_range_consumed_by_another_renderer() {
     assert_eq!(next_bytes, warm_b);
 
     // Two writes before the draw retain the base from before the first write.
-    assert!(scene
-        .update_buffer(buffer, 4, &0.0_f32.to_ne_bytes())
-        .unwrap());
+    assert!(
+        scene
+            .update_buffer(buffer, 4, &0.0_f32.to_ne_bytes())
+            .unwrap()
+    );
     // An unrelated scene change can advance the global revision in between.
     scene.set_exposure(2.0);
-    assert!(scene
-        .update_buffer(buffer, 0, &0.0_f32.to_ne_bytes())
-        .unwrap());
+    assert!(
+        scene
+            .update_buffer(buffer, 0, &0.0_f32.to_ne_bytes())
+            .unwrap()
+    );
     let (union, bytes) = gpu.draw_ok(&mut b, &mut scene);
     assert_eq!(center(&union), BLUE);
     assert_eq!(bytes, warm_b + 8);
@@ -178,9 +186,11 @@ fn sharing_storage_buffers_recovers_a_range_consumed_by_another_renderer() {
     scene
         .replace_buffer(buffer, color_bytes([1.0, 0.0, 0.0, 1.0]))
         .unwrap();
-    assert!(scene
-        .update_buffer(buffer, 4, &1.0_f32.to_ne_bytes())
-        .unwrap());
+    assert!(
+        scene
+            .update_buffer(buffer, 4, &1.0_f32.to_ne_bytes())
+            .unwrap()
+    );
     assert_eq!(
         center(&gpu.draw_ok(&mut b, &mut scene).0),
         [255, 255, 0, 255]
@@ -190,9 +200,11 @@ fn sharing_storage_buffers_recovers_a_range_consumed_by_another_renderer() {
     assert_eq!(reused.index(), buffer.index());
     assert_ne!(reused.generation(), buffer.generation());
     scene.material_mut(material).unwrap().buffers[0] = reused;
-    assert!(scene
-        .update_buffer(reused, 8, &1.0_f32.to_ne_bytes())
-        .unwrap());
+    assert!(
+        scene
+            .update_buffer(reused, 8, &1.0_f32.to_ne_bytes())
+            .unwrap()
+    );
     assert_eq!(
         center(&gpu.draw_ok(&mut b, &mut scene).0),
         [0, 255, 255, 255]
@@ -235,9 +247,11 @@ fn vertex_scene() -> (Scene, MeshHandle, NodeHandle) {
 }
 
 fn change_triangle(scene: &mut Scene, mesh: MeshHandle, first: u32, x: f32, red: f32) {
-    assert!(scene
-        .update_mesh_vertices(mesh, first, bytemuck::cast_slice(&triangle(x, red)))
-        .unwrap());
+    assert!(
+        scene
+            .update_mesh_vertices(mesh, first, bytemuck::cast_slice(&triangle(x, red)))
+            .unwrap()
+    );
 }
 
 fn triangle_colors(image: &ImageData) -> ([u8; 4], [u8; 4]) {
@@ -286,13 +300,17 @@ fn sharing_dynamic_vertices_recovers_a_range_consumed_by_another_renderer() {
     assert_eq!(gpu.draw_ok(&mut b, &mut scene).0.pixels, rebuilt.pixels);
 
     let left = triangle(-0.5, 0.0);
-    assert!(scene
-        .update_mesh_vertices(mesh, 2, bytemuck::cast_slice(&left[2..]))
-        .unwrap());
+    assert!(
+        scene
+            .update_mesh_vertices(mesh, 2, bytemuck::cast_slice(&left[2..]))
+            .unwrap()
+    );
     scene.set_exposure(2.0);
-    assert!(scene
-        .update_mesh_vertices(mesh, 0, bytemuck::cast_slice(&left[..2]))
-        .unwrap());
+    assert!(
+        scene
+            .update_mesh_vertices(mesh, 0, bytemuck::cast_slice(&left[..2]))
+            .unwrap()
+    );
     let (union, bytes) = gpu.draw_ok(&mut b, &mut scene);
     assert_eq!(triangle_colors(&union), (BLUE, MAGENTA));
     assert_eq!(bytes, warm_b + 3 * stride);
@@ -319,7 +337,9 @@ fn a_behind_renderer_cannot_consume_another_renderers_released_mesh_patch() {
     // Draw A before asserting so the readback also proves who got the patch.
     let (owner, _) = gpu.draw_ok(&mut a, &mut scene);
     assert!(
-        errors.iter().any(|error| matches!(error, RenderError::ResourceUnavailable(_))),
+        errors
+            .iter()
+            .any(|error| matches!(error, RenderError::ResourceUnavailable(_))),
         "lagging renderer reported {errors:?}, drew {draws}, and produced {:?}. Owner produced {:?}",
         triangle_colors(&behind),
         triangle_colors(&owner),

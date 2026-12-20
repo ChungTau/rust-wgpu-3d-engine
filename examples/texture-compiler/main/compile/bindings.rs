@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
 use engine_core::{
+    AlphaMode, MaterialDesc,
     gltf_loader::{
         GltfDiscoveredMaterial, GltfMagFilter, GltfMinFilter, GltfSampler, GltfTextureRole,
         GltfTextureUse, GltfWrapMode,
     },
-    AlphaMode, MaterialDesc,
 };
 use engine_render::streaming::manifest::{
     AssetKey, Limits, MagFilter, Material, MaterialBindings, MinFilter, Sampler, TextureBinding,

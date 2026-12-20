@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 
 use engine_render::prelude::*;
 use engine_render::streaming::{
-    session::{SessionLimits, StreamSession},
     Budget, FileSource, MemorySource, Source, SourceId, StreamHub,
+    session::{SessionLimits, StreamSession},
 };
 use engine_render::{FrameOutcome, SkipReason};
-use scene::{center, page, DETAIL, FALLBACK, PAGE_SIZE, ROOT, SOURCE};
+use scene::{DETAIL, FALLBACK, PAGE_SIZE, ROOT, SOURCE, center, page};
 
 type DemoResult<T> = Result<T, Box<dyn Error>>;
 
@@ -102,7 +102,7 @@ fn source(kind: &str, path: &Path) -> DemoResult<Arc<TracedSource>> {
         "file" => Box::new(FileSource::open(SOURCE, path)?),
         "custom" => Box::new(SlowSource(std::fs::read(path)?.into())),
         _ => {
-            return Err(format!("unknown source {kind:?}; use memory, file, custom or all").into())
+            return Err(format!("unknown source {kind:?}; use memory, file, custom or all").into());
         }
     };
     Ok(Arc::new(TracedSource {
@@ -215,7 +215,9 @@ fn play(kind: &str, path: &Path) -> DemoResult<()> {
 
     let gpu = engine.context().adapter_info();
     println!("{kind} on {} ({:?})", gpu.name, gpu.backend);
-    println!("  center RGBA fallback={fallback:?} root={root:?} detail={detail:?} trim={trimmed:?} reload={reloaded:?}");
+    println!(
+        "  center RGBA fallback={fallback:?} root={root:?} detail={detail:?} trim={trimmed:?} reload={reloaded:?}"
+    );
     println!(
         "  read (offset, bytes)={reads:?}, successful_bytes={}",
         stats.read_bytes

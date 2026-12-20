@@ -293,7 +293,12 @@ fn frame(engine: &mut Engine) -> (RenderStats, ImageData) {
 fn differing_halves(a: &ImageData, b: &ImageData) -> (usize, usize) {
     assert_eq!((a.width, a.height), (b.width, b.height));
     let mut halves = (0, 0);
-    let pixels = a.pixels.chunks_exact(4).zip(b.pixels.chunks_exact(4));
+    let pixels = a
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.pixels.as_chunks::<4>().0.iter());
     for (p, (pa, pb)) in pixels.enumerate() {
         if pa != pb {
             if (p as u32 % a.width) < a.width / 2 {
@@ -309,8 +314,10 @@ fn differing_halves(a: &ImageData, b: &ImageData) -> (usize, usize) {
 fn differing(a: &ImageData, b: &ImageData) -> usize {
     assert_eq!((a.width, a.height), (b.width, b.height));
     a.pixels
-        .chunks_exact(4)
-        .zip(b.pixels.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.pixels.as_chunks::<4>().0.iter())
         .filter(|(a, b)| a != b)
         .count()
 }

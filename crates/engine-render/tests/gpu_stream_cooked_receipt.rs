@@ -11,8 +11,8 @@ mod placements;
 #[path = "../examples/cooked_streaming/trace.rs"]
 mod trace;
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use engine_core::glam::{Mat4, Vec3};
@@ -207,11 +207,13 @@ impl Fixture {
         // The second warm frame captures the recurring uniform writes.
         for _ in 0..2 {
             let frame = fixture.encode();
-            assert!(fixture
-                .renderer
-                .take_stream_receipt(&fixture.scene)
-                .unwrap()
-                .is_none());
+            assert!(
+                fixture
+                    .renderer
+                    .take_stream_receipt(&fixture.scene)
+                    .unwrap()
+                    .is_none()
+            );
             fixture.ordinary = fixture.uploads.flush(fixture.context.queue());
             let index = fixture.context.queue().submit([frame.commands]).unwrap();
             fixture.wait(index);
@@ -271,11 +273,12 @@ impl Fixture {
 
     fn draw_without_stream_receipt(&mut self) {
         let frame = self.encode();
-        assert!(self
-            .renderer
-            .take_stream_receipt(&self.scene)
-            .unwrap()
-            .is_none());
+        assert!(
+            self.renderer
+                .take_stream_receipt(&self.scene)
+                .unwrap()
+                .is_none()
+        );
         self.uploads.flush(self.context.queue());
         self.wait(self.context.queue().submit([frame.commands]).unwrap());
     }
@@ -530,19 +533,23 @@ fn a_fresh_renderer_generation_rebinds_valid_scene_installs_on_the_supplied_devi
     let first = fixture.info(0).image.unwrap();
 
     fixture.renderer.invalidate_device();
-    assert!(fixture
-        .renderer
-        .resident_info(&fixture.scene, fixture.instance.textures()[0])
-        .is_none());
+    assert!(
+        fixture
+            .renderer
+            .resident_info(&fixture.scene, fixture.instance.textures()[0])
+            .is_none()
+    );
     let caps = fixture.context.texture_capabilities();
-    assert!(fixture
-        .renderer
-        .enable_cooked_for_device(
-            fixture.context.device(),
-            caps.clone(),
-            TextureLimits::default(),
-        )
-        .is_err());
+    assert!(
+        fixture
+            .renderer
+            .enable_cooked_for_device(
+                fixture.context.device(),
+                caps.clone(),
+                TextureLimits::default(),
+            )
+            .is_err()
+    );
     fixture
         .renderer
         .replace_streaming_device(budgets())
@@ -702,9 +709,11 @@ fn tiny_view_budget_reaches_later_draws_and_keeps_demand_through_incomplete_swee
         fixture.renderer.texture_stats().unwrap().staged_bytes,
         staged
     );
-    assert!(fixture
-        .renderer
-        .unbind_cooked(&fixture.scene, &fixture.instance));
+    assert!(
+        fixture
+            .renderer
+            .unbind_cooked(&fixture.scene, &fixture.instance)
+    );
     assert!(matches!(
         receipt.mark_flushed(),
         Err(engine_render::streaming::session::SessionError::StaleTarget)

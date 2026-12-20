@@ -6,9 +6,9 @@
 //! all a painter of this kind needs.
 use engine_render::ext;
 
+use crate::UploadSink;
 use crate::painter::{PaintError, PaintFrame, Painter};
 use crate::time::Nanos;
-use crate::UploadSink;
 
 /// Clears the drawable to one colour. In on-demand mode it wants a frame only when its colour
 /// changed or a device became ready.
@@ -224,7 +224,7 @@ impl Painter for TrianglePainter {
     fn upload(&mut self, sink: &UploadSink<'_>) {
         if let Some(pipeline) = &self.pipeline {
             let mut bytes = [0u8; PARAMS_SIZE as usize];
-            for (chunk, value) in bytes.chunks_exact_mut(4).zip(self.staged) {
+            for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(self.staged) {
                 chunk.copy_from_slice(&value.to_ne_bytes());
             }
             // Refused only for a buffer of an earlier device, which `device_lost` forgets first.

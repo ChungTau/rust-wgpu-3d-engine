@@ -1,6 +1,6 @@
 use super::dfd;
 use super::layout::{level_geometry, mip_count, position_levels, u32_at, u64_at};
-use super::{Error, Limits, Metadata, TextureFormat, HEADER_BYTES, LEVEL_INDEX_BYTES, MAGIC};
+use super::{Error, HEADER_BYTES, LEVEL_INDEX_BYTES, Limits, MAGIC, Metadata, TextureFormat};
 
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
@@ -123,7 +123,7 @@ pub(super) fn parse_index(
     if end != blob_len {
         return Err(Error::Invalid("blob length"));
     }
-    for (record, level) in table.chunks_exact(LEVEL_INDEX_BYTES).zip(&levels) {
+    for (record, level) in table.as_chunks::<LEVEL_INDEX_BYTES>().0.iter().zip(&levels) {
         if u64_at(record, 0)? != level.offset {
             return Err(Error::Invalid("level order, offset or alignment"));
         }

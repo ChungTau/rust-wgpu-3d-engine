@@ -4,8 +4,8 @@ mod view;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::ops::Bound::{Excluded, Unbounded};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::streaming::ktx2::{self, PackedTexture, TextureVariantKey};
 use crate::streaming::manifest::{CookedTexture, TextureVariant};
@@ -20,7 +20,7 @@ use crate::streaming::{
 use crate::upload::MipBytes;
 use crate::{Scene, Scoped, TextureHandle};
 
-use super::asset::{cpu, AssetCharge};
+use super::asset::{AssetCharge, cpu};
 use super::selection::{self, DeviceFormats};
 use super::{
     CookedAsset, CookedError, CookedInstance, Rejection, ResidentImage, ResidentInfo,
@@ -780,7 +780,7 @@ impl Demand {
                 .chain(
                     self.bindings
                         .range(..)
-                        .take_while(|(&handle, _)| cursor.is_some_and(|cursor| handle <= cursor)),
+                        .take_while(|&(&handle, _)| cursor.is_some_and(|cursor| handle <= cursor)),
                 )
         };
         [false, true].into_iter().find_map(|detail| {
@@ -1014,7 +1014,7 @@ impl Demand {
             Err(StreamError::TooLarge) => {
                 return Err(BuildError::Fault(Rejection::TooLarge(
                     "worker page admission",
-                )))
+                )));
             }
             Err(error) => return Err(error.into()),
         };
@@ -1263,14 +1263,12 @@ impl Demand {
             if previous
                 .zip(start)
                 .is_none_or(|(previous, start)| previous > start)
-            {
-                if let Some((_, logical)) = self
+                && let Some((_, logical)) = self
                     .bindings
                     .range((previous.or(start).map_or(Unbounded, Excluded), Unbounded))
                     .find(|(_, logical)| matches(logical))
-                {
-                    return logical.ready.as_ref();
-                }
+            {
+                return logical.ready.as_ref();
             }
             if let Some(start) = start {
                 let from = previous.filter(|previous| *previous <= start);
@@ -1349,11 +1347,11 @@ impl Demand {
             .checked
             .as_ref()
             .map(|choice| choice.variant.tail_base);
-        if let Some(old) = logical.resident.take() {
-            if tail_base == Some(old.intent.key().key.part) {
-                old.draw_gate.store(false, Ordering::Release);
-                logical.tail = Some(old);
-            }
+        if let Some(old) = logical.resident.take()
+            && tail_base == Some(old.intent.key().key.part)
+        {
+            old.draw_gate.store(false, Ordering::Release);
+            logical.tail = Some(old);
         }
         if tail_base == Some(intent.key().key.part) {
             logical.tail = None;

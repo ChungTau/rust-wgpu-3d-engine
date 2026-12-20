@@ -1,8 +1,8 @@
 use std::cell::Cell;
 
 use engine_core::gltf_loader::{
-    decode_gltf_image, probe_gltf_image, GltfDecodedImage, GltfDecodedImageFormat, GltfImageInfo,
-    GltfResourceLimits,
+    GltfDecodedImage, GltfDecodedImageFormat, GltfImageInfo, GltfResourceLimits, decode_gltf_image,
+    probe_gltf_image,
 };
 use engine_render::streaming::{
     codec::{Decode, Sampling, TextureFormat as F},
@@ -102,7 +102,9 @@ impl Encoder for Fake {
         let mut blocks = vec![level.format.vk_format() as u8; layout.bytes as usize];
         let mut reference = match level.pixels {
             Pixels::Rgba8(bytes) => bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|sample| std::array::from_fn(|i| f32::from(sample[i]) / 255.0))
                 .collect(),
             Pixels::Float(pixels) => pixels.to_vec(),
@@ -266,14 +268,16 @@ fn verify(product: &Product) {
             (0..=variant.tail_base as usize).all(|mip| metadata.metadata().can_be_gpu_base(mip))
         );
     }
-    assert!(!variants
-        .last()
-        .unwrap()
-        .encoding
-        .validate_native()
-        .unwrap()
-        .format
-        .is_compressed());
+    assert!(
+        !variants
+            .last()
+            .unwrap()
+            .encoding
+            .validate_native()
+            .unwrap()
+            .format
+            .is_compressed()
+    );
 }
 
 #[test]
@@ -314,7 +318,7 @@ fn raw_area_mips_are_linear_and_complete() {
 #[test]
 fn odd_area_filter_weights_last_column_and_tiny_mips() {
     let mut pixels = vec![0; 5 * 3];
-    for row in pixels.chunks_exact_mut(5) {
+    for row in pixels.as_chunks_mut::<5>().0.iter_mut() {
         row[4] = 255;
     }
     let image = Ldr::new(png(
@@ -1256,7 +1260,12 @@ fn bad_reference_or_payload_never_publishes_preferred_bytes() {
 #[test]
 fn decoded_alpha_can_reject_an_otherwise_compatible_mask_encoding() {
     let mut values = [190, 210, 230, 255].repeat(16 * 8);
-    values.chunks_exact_mut(4).take(64).for_each(|p| p[3] = 0);
+    values
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .take(64)
+        .for_each(|p| p[3] = 0);
     let image = Ldr::new(png(
         [16, 8],
         png::ColorType::Rgba,
@@ -1277,10 +1286,12 @@ fn decoded_alpha_can_reject_an_otherwise_compatible_mask_encoding() {
     let mut audit = Rows::default();
     let product = cook(req, &opt, &mut encoder, &mut audit).unwrap();
     assert!(product.texture.preferred.is_empty());
-    assert!(encoder
-        .calls
-        .iter()
-        .all(|&(f, _, _)| f == F::Etc2Rgba8UnormSrgb));
+    assert!(
+        encoder
+            .calls
+            .iter()
+            .all(|&(f, _, _)| f == F::Etc2Rgba8UnormSrgb)
+    );
     assert!(audit.has(
         "metric",
         &[("name", "alpha_coverage_error"), ("pass", "false")]
@@ -1447,16 +1458,18 @@ fn jpeg_icc_segment_lengths_and_unknown_png_icc_are_admitted_explicitly() {
         Fault::Profile
     );
     let opt = options();
-    assert!(cook(
-        Request {
-            color: ColorSpace::Srgb,
-            ..req
-        },
-        &opt,
-        &mut Never,
-        &mut Rows::default()
-    )
-    .is_ok());
+    assert!(
+        cook(
+            Request {
+                color: ColorSpace::Srgb,
+                ..req
+            },
+            &opt,
+            &mut Never,
+            &mut Rows::default()
+        )
+        .is_ok()
+    );
     let broken = with_icc(2);
     let req = request(
         Input::Ldr {
@@ -1499,16 +1512,18 @@ fn jpeg_icc_segment_lengths_and_unknown_png_icc_are_admitted_explicitly() {
             .kind,
         Fault::Profile
     );
-    assert!(cook(
-        Request {
-            color: ColorSpace::DisplayP3,
-            ..req
-        },
-        &opt,
-        &mut Never,
-        &mut Rows::default()
-    )
-    .is_ok());
+    assert!(
+        cook(
+            Request {
+                color: ColorSpace::DisplayP3,
+                ..req
+            },
+            &opt,
+            &mut Never,
+            &mut Rows::default()
+        )
+        .is_ok()
+    );
     let truncated = &tagged[..tagged.len() - 8];
     let req = request(
         Input::Ldr {
@@ -1707,7 +1722,7 @@ fn retained_raw_and_preferred_capacities_reduce_every_encoder_allowance() {
     assert_eq!(product.blobs[0].capacity(), 87_760);
     assert_eq!(encoder.calls[0].2, 2_795_860);
     assert_eq!(encoder.calls[9].2, 2_708_100);
-    for (index, chain) in encoder.calls.chunks_exact(9).enumerate() {
+    for (index, chain) in encoder.calls.as_chunks::<9>().0.iter().enumerate() {
         let raw = product.blobs[2].capacity() as u64;
         let previous = if index == 0 {
             0
@@ -1889,18 +1904,22 @@ fn converter_admission_accepts_exact_fit_and_checks_retained_underflow() {
     let error = trial.preflight_encoder(&over).unwrap_err();
     assert_eq!(error.kind, Fault::Limit);
     assert!(error.detail.starts_with("level 4"));
-    assert!(session
-        .trial(shape, encoding, 6_001)
-        .err()
-        .unwrap()
-        .detail
-        .contains("output allowance"));
-    assert!(session
-        .trial(shape, encoding, 32_769)
-        .err()
-        .unwrap()
-        .detail
-        .contains("work allowance"));
+    assert!(
+        session
+            .trial(shape, encoding, 6_001)
+            .err()
+            .unwrap()
+            .detail
+            .contains("output allowance")
+    );
+    assert!(
+        session
+            .trial(shape, encoding, 32_769)
+            .err()
+            .unwrap()
+            .detail
+            .contains("work allowance")
+    );
 }
 
 struct FailedApple {
@@ -2103,9 +2122,11 @@ fn first_decode_pressure_preserves_accepted_family_and_bounds_later_families_and
     ));
     let calls = encoder.calls.len();
     let again = super::cook(req, &opt, &mut encoder, &mut Rows::default(), &mut pressure).unwrap();
-    assert!(encoder.calls[calls..]
-        .iter()
-        .all(|(_, size, _, _)| layout::edge(*size) <= 32));
+    assert!(
+        encoder.calls[calls..]
+            .iter()
+            .all(|(_, size, _, _)| layout::edge(*size) <= 32)
+    );
     assert_eq!(again.texture.fallback.base_dimensions, [64, 64]);
     assert_eq!(again.blobs.last(), baseline.blobs.last());
 }
@@ -2263,11 +2284,13 @@ fn pressure_retry_obeys_alignment_whitelist_and_quality() {
     let req = image.req(TextureRole::AlphaMask);
     let mut rows = Rows::default();
     let mut encoder = PressureEncoder::new([(1, Injection::Pressure(ChildEncode))]);
-    assert!(cook(req, &opt, &mut encoder, &mut rows)
-        .unwrap()
-        .texture
-        .preferred
-        .is_empty());
+    assert!(
+        cook(req, &opt, &mut encoder, &mut rows)
+            .unwrap()
+            .texture
+            .preferred
+            .is_empty()
+    );
     assert_eq!(encoder.calls.len(), 1);
     assert!(rows.has(
         "pressure",
@@ -2285,11 +2308,13 @@ fn pressure_retry_obeys_alignment_whitelist_and_quality() {
         (2, Injection::BadStorage),
     ]);
     let mut rows = Rows::default();
-    assert!(cook(req, &opt, &mut encoder, &mut rows)
-        .unwrap()
-        .texture
-        .preferred
-        .is_empty());
+    assert!(
+        cook(req, &opt, &mut encoder, &mut rows)
+            .unwrap()
+            .texture
+            .preferred
+            .is_empty()
+    );
     assert_eq!(encoder.calls.len(), 2);
     assert!(rows.has("reject", &[("fault", "Quality")]));
     assert!(rows.has("pressure", &[("decision", "retry_rejected")]));
@@ -2421,10 +2446,12 @@ fn anisotropic_pressure_retry_bounds_both_failed_axes() {
     let cap = retry_edge(source, failed, edge);
     assert_eq!(cap, 984);
     let retry = layout::aligned(layout::scale(source, cap), format, quality).unwrap();
-    assert!(retry
-        .base
-        .into_iter()
-        .zip(failed)
-        .all(|(next, prior)| next <= prior / 2));
+    assert!(
+        retry
+            .base
+            .into_iter()
+            .zip(failed)
+            .all(|(next, prior)| next <= prior / 2)
+    );
     assert_eq!(retry_edge([4096; 2], [4096; 2], 2048), 2048);
 }

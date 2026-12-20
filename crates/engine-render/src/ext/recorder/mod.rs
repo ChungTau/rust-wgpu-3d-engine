@@ -1,7 +1,7 @@
 use crate::error::RenderError;
 
 use super::validation::{buffer_clear_refusal, buffer_copy_refusal};
-use super::{check, BufferRef, Refusals};
+use super::{BufferRef, Refusals, check};
 
 mod pass;
 

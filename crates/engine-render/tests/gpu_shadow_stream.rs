@@ -12,8 +12,8 @@ use common::*;
 use engine_core::{AmbientLight, Camera, DirectionalLight, LocalLight};
 use engine_render::prelude::*;
 use engine_render::{
-    FeatureStatus, OffscreenTarget, RenderMode, RenderSettings, RenderStats, Renderer,
-    ShadowSettings, INSTANCE_STRIDE,
+    FeatureStatus, INSTANCE_STRIDE, OffscreenTarget, RenderMode, RenderSettings, RenderStats,
+    Renderer, ShadowSettings,
 };
 
 const WIDTH: u32 = 96;
@@ -345,8 +345,7 @@ fn frames_match_the_reference_order_with_every_pass() {
             .effective_features()
             .expect("encoded frame reports effective features");
         assert_eq!(
-            features.order_independent_transparency,
-            expected_transparency,
+            features.order_independent_transparency, expected_transparency,
             "depth prepass={prepass}, culling={culling}, transparency={transparency}, samples={samples}"
         );
         assert_eq!(

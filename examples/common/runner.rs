@@ -23,7 +23,7 @@ use crate::headless::{self, IdleCheck, IdleStep};
 use crate::input::{OrbitInput, PointerButton};
 use crate::stats::{RunStats, StatsOverlay};
 
-use self::timing::{can_tick, FrameTiming, Wake};
+use self::timing::{FrameTiming, Wake, can_tick};
 
 /// Error type of example setup code.
 pub type ExampleError = Box<dyn std::error::Error>;
@@ -411,22 +411,21 @@ impl<E: Example> App<E> {
             }
             return;
         }
-        if let Some(frames) = self.options.frames {
-            if self.stats.frames() >= frames {
-                println!("{}", self.stats.summary_line(self.info.name, &run.engine));
-                self.done = true;
-                event_loop.exit();
-            }
+        if let Some(frames) = self.options.frames
+            && self.stats.frames() >= frames
+        {
+            println!("{}", self.stats.summary_line(self.info.name, &run.engine));
+            self.done = true;
+            event_loop.exit();
         }
     }
 
     fn resize(&mut self, event_loop: &ActiveEventLoop, size: PhysicalSize<u32>) {
-        if self.resumed {
-            if let Some(run) = self.running.as_mut() {
-                if let Err(e) = run.engine.resize(size.width, size.height) {
-                    eprintln!("[{}] resize failed: {e}", self.info.name);
-                }
-            }
+        if self.resumed
+            && let Some(run) = self.running.as_mut()
+            && let Err(e) = run.engine.resize(size.width, size.height)
+        {
+            eprintln!("[{}] resize failed: {e}", self.info.name);
         }
         self.activity_changed(event_loop, true);
     }
@@ -527,15 +526,15 @@ impl<E: Example> ApplicationHandler for App<E> {
                 }
             }
             WindowEvent::Occluded(occluded) => {
-                if let Some(run) = self.running.as_mut() {
-                    if run.occluded != occluded {
-                        run.occluded = occluded;
-                        if !occluded {
-                            // The surface may be stale after being hidden.
-                            run.engine.request_frame();
-                        }
-                        self.activity_changed(event_loop, !occluded);
+                if let Some(run) = self.running.as_mut()
+                    && run.occluded != occluded
+                {
+                    run.occluded = occluded;
+                    if !occluded {
+                        // The surface may be stale after being hidden.
+                        run.engine.request_frame();
                     }
+                    self.activity_changed(event_loop, !occluded);
                 }
             }
             WindowEvent::RedrawRequested => self.tick(event_loop),

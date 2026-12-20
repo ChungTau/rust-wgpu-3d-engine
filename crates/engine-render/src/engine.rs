@@ -20,7 +20,7 @@ use crate::timing::GpuTimer;
 use crate::upload::UploadQueue;
 
 mod streaming;
-use streaming::{native_submission_evidence, stream_render_error, StreamHost};
+use streaming::{StreamHost, native_submission_evidence, stream_render_error};
 
 /// Engine configuration. Read it back with [`Engine::config`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -433,10 +433,11 @@ impl Engine {
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
         if let Some(surface) = &mut self.surface {
             surface.resize(self.context.device(), width, height);
-        } else if let Some(target) = &mut self.headless {
-            if width > 0 && height > 0 {
-                target.resize(self.context.device(), width, height)?;
-            }
+        } else if let Some(target) = &mut self.headless
+            && width > 0
+            && height > 0
+        {
+            target.resize(self.context.device(), width, height)?;
         }
         self.scheduler.request_frame();
         Ok(())
@@ -1033,9 +1034,9 @@ mod streaming_tests {
 
     use super::*;
     use crate::streaming::{
-        session::{SessionLimits, StreamSession},
         Budget, Cost, Key, MemorySource, PackLimits, PackWriter, PageSpec, ResourceKey, SourceId,
         StreamHub, StreamLimits,
+        session::{SessionLimits, StreamSession},
     };
 
     #[test]
@@ -1183,16 +1184,18 @@ mod streaming_tests {
         // No poll yet: wgpu will reject submit because destroy stopped admission,
         // but there is not yet a Destroyed callback proving teardown.
         device.destroy();
-        assert!(Engine::submit_encoded_frame(
-            &engine.context,
-            &mut engine.renderer,
-            &engine.scene,
-            &mut engine.uploads,
-            commands,
-            None,
-            engine.stream_host.as_deref_mut(),
-        )
-        .is_err());
+        assert!(
+            Engine::submit_encoded_frame(
+                &engine.context,
+                &mut engine.renderer,
+                &engine.scene,
+                &mut engine.uploads,
+                commands,
+                None,
+                engine.stream_host.as_deref_mut(),
+            )
+            .is_err()
+        );
         let quarantined = engine.streaming_stats().unwrap();
         assert_eq!(quarantined.resident_buffers, 0);
         assert_eq!(quarantined.quarantined_frames, 1);

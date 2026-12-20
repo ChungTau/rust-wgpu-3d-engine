@@ -217,13 +217,17 @@ fn frame_stats_time_encode_and_submit() {
     engine.queue().submit([encoded.commands]);
 
     let context = engine.context();
-    assert!(context
-        .wait_idle_timeout(Duration::from_secs(10))
-        .expect("timed wait"));
+    assert!(
+        context
+            .wait_idle_timeout(Duration::from_secs(10))
+            .expect("timed wait")
+    );
     // Nothing in flight once the device is idle.
-    assert!(context
-        .wait_idle_timeout(Duration::ZERO)
-        .expect("zero-time wait"));
+    assert!(
+        context
+            .wait_idle_timeout(Duration::ZERO)
+            .expect("zero-time wait")
+    );
     context.wait_idle().expect("wait");
     assert!(engine.maintain().expect("poll"));
 }

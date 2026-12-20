@@ -16,7 +16,7 @@ use engine_ffi::*;
 use objc2::rc::Retained;
 #[cfg(feature = "experimental-metal")]
 use objc2::runtime::ProtocolObject;
-use objc2::{msg_send, Encode, Encoding};
+use objc2::{Encode, Encoding, msg_send};
 #[cfg(feature = "experimental-metal")]
 use objc2_metal::{MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction, MTLTexture};
 use objc2_quartz_core::CAMetalLayer;

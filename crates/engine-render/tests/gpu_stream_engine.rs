@@ -7,17 +7,17 @@ mod scene;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use engine_render::prelude::*;
 use engine_render::streaming::{
-    session::{SessionError, SessionLimits, StreamSession},
     Budget, Cost, MemorySource, Source, SourceId, StreamHub,
+    session::{SessionError, SessionLimits, StreamSession},
 };
 use engine_render::{FrameOutcome, OffscreenTarget, SkipReason};
 
-use scene::{center, page, DETAIL, FALLBACK, PAGE_SIZE, ROOT, SOURCE};
+use scene::{DETAIL, FALLBACK, PAGE_SIZE, ROOT, SOURCE, center, page};
 
 const WAIT: Duration = Duration::from_secs(5);
 const WIDTH: u32 = 65;

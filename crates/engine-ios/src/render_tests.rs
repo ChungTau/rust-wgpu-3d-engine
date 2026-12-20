@@ -1,18 +1,18 @@
 //! The render loop against a simulated wgpu and a simulated observer, with the UI thread's host
 //! on the same thread and the time given to every step.
 use super::*;
-use crate::barrier::{Refusal, View, SURFACE_BACKOFF_NS};
+use crate::barrier::{Refusal, SURFACE_BACKOFF_NS, View};
 use crate::gate::CloseReason;
-use crate::host::tests::{mailbox, FakeLayer, VIEW};
+use crate::host::tests::{FakeLayer, VIEW, mailbox};
 use crate::host::{self, Destroyed, HostConfig, StartupMarks, Ticked, Ui};
-use crate::ledger::fake::Fake;
 use crate::ledger::MissingReason;
+use crate::ledger::fake::Fake;
 use crate::painter::PainterMail;
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel};
 use std::thread;
 
 const MS: u64 = 1_000_000;
@@ -217,11 +217,12 @@ impl Gpu for FakeGpu {
         let mut world = self.world.borrow_mut();
         world.commands = true;
         world.pools_at_encode.push(POOLS.with(Cell::get));
-        if let Some(stream) = &mut world.one_frame_stream {
-            if stream.upgrade_ready && stream.in_flight.is_none() {
-                stream.upgrade_ready = false;
-                stream.upgrades_drawn += 1;
-            }
+        if let Some(stream) = &mut world.one_frame_stream
+            && stream.upgrade_ready
+            && stream.in_flight.is_none()
+        {
+            stream.upgrade_ready = false;
+            stream.upgrades_drawn += 1;
         }
         true
     }
@@ -261,20 +262,19 @@ impl Gpu for FakeGpu {
     ) {
         let mut world = self.world.borrow_mut();
         world.stream_sweeps.push((swept, submitted, present));
-        if submitted {
-            if let Some(stream) = &mut world.one_frame_stream {
-                assert!(stream.in_flight.replace(swept.section).is_none());
-            }
+        if submitted && let Some(stream) = &mut world.one_frame_stream {
+            assert!(stream.in_flight.replace(swept.section).is_none());
         }
     }
 
     fn section_finished(&mut self, id: SectionId, ledger: &impl Ledger) {
         let mut world = self.world.borrow_mut();
         world.stream_completions.push(id);
-        if let Some(stream) = &mut world.one_frame_stream {
-            if stream.in_flight == Some(id) && ledger.missing().is_none() {
-                stream.in_flight = None;
-            }
+        if let Some(stream) = &mut world.one_frame_stream
+            && stream.in_flight == Some(id)
+            && ledger.missing().is_none()
+        {
+            stream.in_flight = None;
         }
     }
 

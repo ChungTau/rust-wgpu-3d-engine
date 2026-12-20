@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use engine_render::streaming::{
-    write_pack_atomic, FileSource, Key, MemorySource, Pack, PackError, PackLimits, PackPayload,
-    PackWriter, PageSpec, PayloadMeta, Source, SourceId,
+    FileSource, Key, MemorySource, Pack, PackError, PackLimits, PackPayload, PackWriter, PageSpec,
+    PayloadMeta, Source, SourceId, write_pack_atomic,
 };
 
 // Independent wire fixture generated with Python struct.pack_into and zlib.crc32.
@@ -236,12 +236,14 @@ fn checks_limits_before_reading_or_delivering_payload_data() {
             Pack::open(source.clone(), limits),
             Err(PackError::Limit(_))
         ));
-        assert!(source
-            .reads
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(offset, _)| *offset < 144));
+        assert!(
+            source
+                .reads
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(offset, _)| *offset < 144)
+        );
     }
 }
 

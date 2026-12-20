@@ -96,11 +96,11 @@ struct Release(usize);
 impl Drop for Release {
     fn drop(&mut self) {
         CURRENT.with(|current| {
-            if let Some(mut lease) = current.get() {
-                if lease.cookie == self.0 {
-                    lease.busy = false;
-                    current.set(Some(lease));
-                }
+            if let Some(mut lease) = current.get()
+                && lease.cookie == self.0
+            {
+                lease.busy = false;
+                current.set(Some(lease));
             }
         });
     }
@@ -146,7 +146,7 @@ pub(crate) unsafe fn with<T: Lendable, R>(
 
 #[cfg(test)]
 mod tests {
-    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::*;
 

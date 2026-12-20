@@ -2,7 +2,7 @@
 //! instanced cubes on a ground plane.
 
 use engine_core::glam::{Mat4, Quat, Vec3};
-use engine_core::{primitives, Camera, Color};
+use engine_core::{Camera, Color, primitives};
 use engine_render::{InstanceTransform, Material, Node, Scene, SceneError};
 use examples_common::style;
 

@@ -4,9 +4,9 @@
 
 use engine_core::asset::{AlphaMode, AssetError, ModelLoader};
 use engine_core::gltf_loader::{
-    decode_gltf_image, probe_gltf_image, GltfDecodedImageFormat, GltfDiscoveryLimits,
-    GltfExternalKind, GltfExternalRequest, GltfImageMime, GltfImageSource, GltfMagFilter,
-    GltfMinFilter, GltfTextureRole, GltfWrapMode,
+    GltfDecodedImageFormat, GltfDiscoveryLimits, GltfExternalKind, GltfExternalRequest,
+    GltfImageMime, GltfImageSource, GltfMagFilter, GltfMinFilter, GltfTextureRole, GltfWrapMode,
+    decode_gltf_image, probe_gltf_image,
 };
 use engine_core::{GltfLimits, GltfLoader, GltfResourceLimits, VertexSemantic};
 
@@ -284,10 +284,12 @@ fn discovers_all_roles_factors_sampler_and_explicit_geometry_ids() {
             .collect::<Vec<_>>(),
         vec![[0., 0., 1.]; 3]
     );
-    assert!(geometry.primitives[0]
-        .mesh
-        .read_attribute::<[f32; 4]>(VertexSemantic::Tangent)
-        .is_ok());
+    assert!(
+        geometry.primitives[0]
+            .mesh
+            .read_attribute::<[f32; 4]>(VertexSemantic::Tangent)
+            .is_ok()
+    );
     assert!(geometry.images.is_empty());
     assert_eq!(geometry.materials[0].base_color_texture, None);
     assert!(geometry.validate().is_ok());
@@ -403,24 +405,30 @@ fn geometry_only_skips_image_uris_and_unused_buffers_even_when_images_fail() {
         2
     );
     let embedded = triangle_glb(b"corrupt PNG");
-    assert!(loader
-        .load_geometry_only(
-            &embedded,
-            &GltfLimits::DEFAULT,
-            &GltfResourceLimits::UNLIMITED,
-            |_| panic!("no external data")
-        )
-        .is_ok());
-    assert!(loader
-        .discover(&embedded, &GltfDiscoveryLimits::default(), |_| panic!(
-            "no external data"
-        ))
-        .is_err());
+    assert!(
+        loader
+            .load_geometry_only(
+                &embedded,
+                &GltfLimits::DEFAULT,
+                &GltfResourceLimits::UNLIMITED,
+                |_| panic!("no external data")
+            )
+            .is_ok()
+    );
+    assert!(
+        loader
+            .discover(&embedded, &GltfDiscoveryLimits::default(), |_| panic!(
+                "no external data"
+            ))
+            .is_err()
+    );
 
     let external = external_document(r#"[{"uri":"unavailable.png"}]"#, SOURCE_PBR);
-    assert!(loader
-        .load_geometry_only(&external, &GltfLimits::DEFAULT, &resources, load_local)
-        .is_ok());
+    assert!(
+        loader
+            .load_geometry_only(&external, &GltfLimits::DEFAULT, &resources, load_local)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -656,9 +664,11 @@ fn enforces_bounds_before_resolution_decode_or_geometry_expansion() {
         Err(AssetError::Unsupported(msg)) if msg.contains("max_image_bytes")
     ));
     limits.resources.max_image_bytes += 1;
-    assert!(loader
-        .discover(two_sources.as_bytes(), &limits, load_local)
-        .is_ok());
+    assert!(
+        loader
+            .discover(two_sources.as_bytes(), &limits, load_local)
+            .is_ok()
+    );
 }
 
 #[test]

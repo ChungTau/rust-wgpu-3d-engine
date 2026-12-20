@@ -248,9 +248,10 @@ fn real_invalidations_reject_a_claimed_old_mip_ticket() {
                 .runtime
                 .request_texture_base(&host.session, &scene, texture, Some(2))
                 .unwrap(),
-            "environment" => assert!(host
-                .runtime
-                .set_environment(&host.session, Some((handle, 2)))),
+            "environment" => assert!(
+                host.runtime
+                    .set_environment(&host.session, Some((handle, 2)))
+            ),
             "ceiling" => host.runtime.set_service_ceiling(&host.session, 32).unwrap(),
             "rebind" => {
                 assert!(host.runtime.unbind_cooked(&host.session, &scene, &instance));

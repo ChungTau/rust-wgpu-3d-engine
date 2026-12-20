@@ -2,8 +2,8 @@ use std::ops::{Range, RangeBounds};
 
 use super::super::validation::byte_range;
 use super::super::{
-    check, BindGroupRef, BufferRef, ComputePipeline, Refusals, RenderPassDesc, RenderPipeline,
-    MAX_COLOR_ATTACHMENTS,
+    BindGroupRef, BufferRef, ComputePipeline, MAX_COLOR_ATTACHMENTS, Refusals, RenderPassDesc,
+    RenderPipeline, check,
 };
 use super::Recorder;
 

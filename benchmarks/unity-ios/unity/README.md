@@ -5,7 +5,7 @@ This Unity project is configured for fair, production-representative Release ben
 - **Unity Version**: 6000.7.0f1 (Unity 6.7 LTS)
 - **Render Pipeline**: Universal Render Pipeline (URP)
   - Primary Mobile Profile: Forward rendering, SRP Batcher enabled, MSAA 4x, Render Scale 1.0, Dynamic Resolution disabled, Linear Color Space, SDR output (`Allow HDR = false`) matching the Rust SDR baseline.
-  - High-Light / GRD Variant: Forward+ rendering path + GPU Resident Drawer (`InstancedDrawing`) for S07 (16/64 lights) and S03/S09 tuning evaluation.
+  - High-Light Variant: Forward+ rendering path for S07 (16/64 lights) and S03/S09 tuning evaluation. The build switches only the rendering path. `URP-Reference-Profile.json` also lists the GPU Resident Drawer (`InstancedDrawing`) for this variant, but the pipeline asset has it disabled.
 - **Graphics API**: Metal only (`GraphicsDeviceType.Metal`), automatic APIs disabled.
 - **Scripting Backend**: IL2CPP (`ScriptingImplementation.IL2CPP`), ARM64 only (`Android/iOS ARM64`), `Il2CppCodeGeneration.OptimizeSize` / `OptimizeSpeed` benchmarked during tuning before freeze.
 - **Stripping & Release Flags**:

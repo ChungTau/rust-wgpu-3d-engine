@@ -367,7 +367,7 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
                     return Err(interface(
                         name,
                         format!("{at}: material bindings are 0..=8"),
-                    ))
+                    ));
                 }
             },
             2 => {
@@ -462,7 +462,7 @@ pub fn reflect_material_shader(name: &str, source: &str) -> Result<ShaderInfo, S
                 return Err(interface(
                     name,
                     format!("{at}: only bind groups 0 to 3 are available"),
-                ))
+                ));
             }
         }
     }
@@ -831,14 +831,14 @@ mod tests {
     /// Returns `(span, [(member name, offset)])` of the named WGSL struct.
     fn wgsl_struct(module: &naga::Module, name: &str) -> (u32, Vec<(String, u32)>) {
         for (_, ty) in module.types.iter() {
-            if ty.name.as_deref() == Some(name) {
-                if let naga::TypeInner::Struct { members, span } = &ty.inner {
-                    let m = members
-                        .iter()
-                        .map(|m| (m.name.clone().unwrap_or_default(), m.offset))
-                        .collect();
-                    return (*span, m);
-                }
+            if ty.name.as_deref() == Some(name)
+                && let naga::TypeInner::Struct { members, span } = &ty.inner
+            {
+                let m = members
+                    .iter()
+                    .map(|m| (m.name.clone().unwrap_or_default(), m.offset))
+                    .collect();
+                return (*span, m);
             }
         }
         panic!("struct {name} not found");

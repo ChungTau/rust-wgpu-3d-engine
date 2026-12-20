@@ -9,7 +9,7 @@ use common::{context, count, ortho_camera};
 use engine_core::{DirectionalLight, LocalLight};
 use engine_render::prelude::*;
 use engine_render::{
-    EncodedFrame, FrameStage, FrameStages, NoHooks, RawBindGroup, FRAME_GLOBALS_SIZE,
+    EncodedFrame, FRAME_GLOBALS_SIZE, FrameStage, FrameStages, NoHooks, RawBindGroup,
 };
 
 const LARGE: usize = 10_000;
@@ -187,9 +187,11 @@ fn node_edits_growth_and_slot_reuse_write_the_current_records() {
 
     assert!(!scene.set_node_tint(node, Color::WHITE).unwrap());
     gpu.expect_bytes(&mut renderer, &mut scene, &mut uploads, FRAME_GLOBALS_SIZE);
-    assert!(scene
-        .set_node_tint(node, Color::rgb(0.5, 1.0, 1.0))
-        .unwrap());
+    assert!(
+        scene
+            .set_node_tint(node, Color::rgb(0.5, 1.0, 1.0))
+            .unwrap()
+    );
     let tinted = gpu.expect_bytes(&mut renderer, &mut scene, &mut uploads, full);
     assert!(tinted.pixels != old.pixels);
     gpu.expect_fresh_image(&mut scene, &tinted);
@@ -438,9 +440,11 @@ fn staged_commands_reuse_flat_uploads_and_hook_failures_rewrite_on_retry() {
             .set_node_instances(node, Some(instances(MINIMUM, Color::BLUE)))
             .unwrap();
     }
-    assert!(!scene
-        .set_node_instances(node, Some(instances(MINIMUM, Color::BLUE)))
-        .unwrap());
+    assert!(
+        !scene
+            .set_node_instances(node, Some(instances(MINIMUM, Color::BLUE)))
+            .unwrap()
+    );
     let blue = gpu.expect_bytes(&mut renderer, &mut scene, &mut uploads, FRAME_GLOBALS_SIZE);
     assert!(blue.pixels != red.pixels);
     gpu.expect_fresh_image(&mut scene, &blue);
@@ -549,10 +553,12 @@ fn quarantining_a_material_forces_a_new_upload_when_the_single_draw_returns() {
         .unwrap();
     let failed = gpu.encode(&mut renderer, &mut scene, &mut uploads);
     assert!(matches!(failed, Err(RenderError::Validation(m)) if m.contains("64")));
-    assert!(renderer
-        .take_errors()
-        .iter()
-        .any(|e| e.to_string().contains("raw bind group")));
+    assert!(
+        renderer
+            .take_errors()
+            .iter()
+            .any(|e| e.to_string().contains("raw bind group"))
+    );
     uploads.discard();
     let (quarantined, _) = gpu.render(&mut renderer, &mut scene, &mut uploads);
     assert_eq!((quarantined.nodes_drawn, quarantined.nodes_skipped), (0, 1));

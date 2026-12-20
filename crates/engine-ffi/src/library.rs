@@ -4,7 +4,7 @@
 //! instead, and those that do more than return a constant run inside [`or_fallback`], so a panic
 //! never crosses the boundary from them either.
 use std::ffi::c_char;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::guard::{copy_string, last_error};
 use crate::types::*;
@@ -17,7 +17,7 @@ pub(crate) fn or_fallback<R>(fallback: R, body: impl FnOnce() -> R) -> R {
 }
 
 /// The ABI revision of this library: [`W3D_ABI_VERSION`]. Any thread.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_abi_version() -> u32 {
     W3D_ABI_VERSION
 }
@@ -47,7 +47,7 @@ pub(crate) const fn capabilities() -> u32 {
 ///   (also the simulator, whose devices report `simulator` to the hooks);
 /// * [`W3D_CAPABILITY_MSL_FRAGMENT`] and [`W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY`]:
 ///   the same, except in the iOS simulator, whose GPU cannot run them.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_library_capabilities() -> u32 {
     capabilities()
 }
@@ -58,7 +58,7 @@ pub extern "C" fn w3d_library_capabilities() -> u32 {
 /// # Safety
 ///
 /// `buf` is null or valid for writes of `cap` bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_version_string(buf: *mut c_char, cap: usize) -> usize {
     // SAFETY: forwarded.
     or_fallback(0, || unsafe {
@@ -73,7 +73,7 @@ pub unsafe extern "C" fn w3d_version_string(buf: *mut c_char, cap: usize) -> usi
 /// # Safety
 ///
 /// `buf` is null or valid for writes of `cap` bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_shader_prelude(buf: *mut c_char, cap: usize) -> usize {
     // SAFETY: forwarded.
     or_fallback(0, || unsafe {
@@ -87,7 +87,7 @@ pub unsafe extern "C" fn w3d_shader_prelude(buf: *mut c_char, cap: usize) -> usi
 /// # Safety
 ///
 /// `buf` is null or valid for writes of `cap` bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_last_error_message(buf: *mut c_char, cap: usize) -> usize {
     or_fallback(0, || match last_error() {
         // SAFETY: forwarded.

@@ -288,7 +288,7 @@ constants! {
     W3D_RENDER_FEATURE_DEPTH_PREPASS: u32 = 1;
     /// `W3DRenderFeature`: two-phase GPU occlusion culling.
     W3D_RENDER_FEATURE_OCCLUSION_CULLING: u32 = 2;
-    /// `W3DRenderFeature`: tiled light culling.
+    /// `W3DRenderFeature`: tiled lighting (up to 256 local lights).
     W3D_RENDER_FEATURE_TILED_LIGHTING: u32 = 4;
     /// `W3DRenderFeature`: order-independent transparency (experimental, Apple GPUs).
     W3D_RENDER_FEATURE_ORDER_INDEPENDENT_TRANSPARENCY: u32 = 8;

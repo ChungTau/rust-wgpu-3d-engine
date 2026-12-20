@@ -40,6 +40,7 @@ Options (`tools/build/build-xcframework.sh --help` prints them):
 | `--strip` | Strip debug symbols from the archives of an optimised build (`strip -S`). Opt-in: with Xcode 27.2 a stripped archive of the non-LTO `release` profile did not link into apps (duplicate symbols); stripped LTO archives have passed. The link matrix still decides; it cannot be skipped with `--strip`. |
 | `--no-strip` | Keep debug symbols (the default; kept for compatibility). |
 | `--skip-link-check` | Do not run `tools/build/link-matrix.sh` on the result. For quick local iterations only; not with `--strip` or `--zip`. |
+| `--check-lto ARCHIVE` | Only run the LTO check of a `dist-*` archive on `ARCHIVE`, and build nothing. |
 | `--zip` | Also write `build/WGPU3DEngineFFI.xcframework.zip` and print its SwiftPM checksum. |
 
 Environment: `CARGO_TARGET_DIR` (default `<repo>/target`) and `MACOSX_DEPLOYMENT_TARGET` (default 12.0).
@@ -62,7 +63,7 @@ The `x86_64` simulator slice is built; it has not been run (see [verification.md
 
 **Using a release tag by URL (recommended for apps):**
 
-In Xcode: *File > Add Package Dependencies...*, enter `https://github.com/ChungTau/rust-wgpu-3d-engine`, and choose a version rule (while pre-1.0, prefer *Up to Next Minor Version* from `0.1.0`). In a `Package.swift`:
+In Xcode: *File > Add Package Dependencies...*, enter `https://github.com/ChungTau/rust-wgpu-3d-engine`, and choose a version rule (while pre-1.0, prefer *Up to Next Minor Version* from `0.1.1`). In a `Package.swift`:
 
 ```swift
 dependencies: [
@@ -513,13 +514,13 @@ xcodebuild -project WGPU3DDemo.xcodeproj -scheme WGPU3DDemo \
     PRODUCT_BUNDLE_IDENTIFIER=<your.bundle.id> build
 ```
 
-Launch arguments: `--self-test` runs the 22-step automated self-test and prints `W3D-SELFTEST PASS {...}` or `W3D-SELFTEST FAIL {...}`; `--log-diagnostics` appends one JSON record per line to `Documents/w3d-diagnostics.jsonl` in the app's container and prints it to stdout with the prefix `W3D-DIAG ` (on by default in Debug builds); `--no-log-diagnostics` turns it off. The app enables file sharing, so the log is visible in the Files app and in Finder, or can be copied with `xcrun devicectl device copy from --domain-type appDataContainer ...`.
+Launch arguments: `--self-test` runs the 23-step automated self-test and prints `W3D-SELFTEST PASS {...}` or `W3D-SELFTEST FAIL {...}`; `--log-diagnostics` appends one JSON record per line to `Documents/w3d-diagnostics.jsonl` in the app's container and prints it to stdout with the prefix `W3D-DIAG ` (on by default in Debug builds); `--no-log-diagnostics` turns it off. The app enables file sharing, so the log is visible in the Files app and in Finder, or can be copied with `xcrun devicectl device copy from --domain-type appDataContainer ...`.
 
 ## Troubleshooting
 
 **`no such module 'WGPU3DEngineFFI'`** (or a missing binary target path). The XCFramework has not been built: run `tools/build/build-xcframework.sh` from the repository root. `swift build` and `swift test` on the Mac additionally need the macOS slice, so do not pass `--ios-only`.
 
-**The build script reports missing Rust targets.** Install what it prints, for example `rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin`. It also needs `cargo`, `rustup`, `xcodebuild`, `xcrun`, `lipo` and `strip` on the path.
+**The build script reports missing Rust targets.** Install what it prints, for example `rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin`. It also needs `cargo`, `rustup`, `xcodebuild`, `xcrun`, `lipo`, `strip`, `python3`, `grep` and `sort` on the path.
 
 **Signing errors when building the demo for a device.** The project ships with no development team and a placeholder bundle identifier. Pass `DEVELOPMENT_TEAM=<team id>` and `PRODUCT_BUNDLE_IDENTIFIER=<your.bundle.id>` (with `-allowProvisioningUpdates`), or set them in Xcode under *Signing & Capabilities*.
 

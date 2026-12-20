@@ -4,8 +4,8 @@
 use engine_core::Color;
 use engine_render::shader::MATERIAL_TEXTURE_SLOTS;
 use engine_render::{
-    Material, RenderSettings, RenderState, ResourceRetention, ShaderHandle, StandardParams,
-    DEFAULT_LOD_HYSTERESIS,
+    DEFAULT_LOD_HYSTERESIS, Material, RenderSettings, RenderState, ResourceRetention, ShaderHandle,
+    StandardParams,
 };
 
 #[cfg(doc)]

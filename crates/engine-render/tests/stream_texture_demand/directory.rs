@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use engine_render::streaming::{Key, MemorySource};
 
-use super::{observed_pack, success, FixtureFile, ASSET, SOURCE};
+use super::{ASSET, FixtureFile, SOURCE, observed_pack, success};
 
 pub(crate) struct Page {
     pub(crate) range: Range<usize>,
@@ -38,7 +38,9 @@ pub(crate) fn directory(bytes: &[u8]) -> BTreeMap<Key, Page> {
     let entries = read_u32(bytes, 16) as usize;
     assert_eq!(read_u64(bytes, 40), bytes.len() as u64);
     bytes[64..64 + entries * 80]
-        .chunks_exact(80)
+        .as_chunks::<80>()
+        .0
+        .iter()
         .map(|row| {
             let key = Key {
                 asset: read_u64(row, 0),

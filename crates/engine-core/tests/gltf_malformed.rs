@@ -13,7 +13,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -675,16 +675,19 @@ fn sparse_positions_with_normalized_uv_and_color_load() {
         [0.0, 16256.0 / 65535.0, 0.0, 16128.0 / 65535.0],
         [0.0, 16000.0 / 65535.0, 0.0, 16256.0 / 65535.0],
     ];
-    assert!(uv
-        .iter()
-        .flatten()
-        .zip(expected_uv.iter().flatten())
-        .all(|(actual, expected)| (actual - expected).abs() <= f32::EPSILON));
-    assert!(colors
-        .iter()
-        .flatten()
-        .zip(expected_colors.iter().flatten())
-        .all(|(actual, expected)| (actual - expected).abs() <= f32::EPSILON));
+    assert!(
+        uv.iter()
+            .flatten()
+            .zip(expected_uv.iter().flatten())
+            .all(|(actual, expected)| (actual - expected).abs() <= f32::EPSILON)
+    );
+    assert!(
+        colors
+            .iter()
+            .flatten()
+            .zip(expected_colors.iter().flatten())
+            .all(|(actual, expected)| (actual - expected).abs() <= f32::EPSILON)
+    );
     assert_eq!(uv.len(), expected_uv.len());
     assert_eq!(colors.len(), expected_colors.len());
 }

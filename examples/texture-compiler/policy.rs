@@ -420,20 +420,20 @@ impl Session<'_> {
         let formats = layout::formats(family, self.req, self.source, self.opt);
         let mut search = Search::default();
         let mut cap = layout::edge(target);
-        if let Some(ceiling) = pressure.ceiling.filter(|_| self.opt.force.is_none()) {
-            if ceiling.edge < cap {
-                search.pressure_affected = true;
-                cap = ceiling.edge;
-                let proposed = (cap > 0).then(|| layout::scale(self.source.size, cap));
-                let decision = if cap == 0 {
-                    "skip_closed"
-                } else {
-                    "search_below_ceiling"
-                };
-                ceiling.record(audit, family_label, proposed, decision)?;
-                if cap == 0 {
-                    return Ok(search);
-                }
+        if let Some(ceiling) = pressure.ceiling.filter(|_| self.opt.force.is_none())
+            && ceiling.edge < cap
+        {
+            search.pressure_affected = true;
+            cap = ceiling.edge;
+            let proposed = (cap > 0).then(|| layout::scale(self.source.size, cap));
+            let decision = if cap == 0 {
+                "skip_closed"
+            } else {
+                "search_below_ceiling"
+            };
+            ceiling.record(audit, family_label, proposed, decision)?;
+            if cap == 0 {
+                return Ok(search);
             }
         }
         let mut preferred = PreferredSearch {

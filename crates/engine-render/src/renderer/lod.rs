@@ -4,9 +4,9 @@
 use engine_core::glam::Vec3;
 
 use super::Renderer;
+use crate::Node;
 use crate::handle::MeshHandle;
 use crate::scene::{MeshUsage, Scene};
-use crate::Node;
 
 /// The level chosen for each node slot this frame: `(generation, stamp of
 /// the node's [`Lod`](crate::Lod), level)`, `None` for slots whose node has

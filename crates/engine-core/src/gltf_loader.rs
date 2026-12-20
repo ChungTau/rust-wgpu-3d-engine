@@ -60,8 +60,8 @@
 //! * [`GltfResourceLimits`] sets opt-in bounds for encoded input, JSON
 //!   document storage, resolved buffers, and images via [`GltfLoader::load_with_resource_limits`].
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use crate::asset::{AssetError, ModelData, ModelLoader, ModelPrimitive};
@@ -80,13 +80,13 @@ pub use discovery::{
     GltfMinFilter, GltfSampler, GltfSourceImage, GltfTextureRole, GltfTextureUse, GltfWrapMode,
 };
 pub use offline_image::{
-    decode_gltf_image, probe_gltf_image, GltfDecodedImage, GltfDecodedImageFormat, GltfImageInfo,
-    GltfImageMime,
+    GltfDecodedImage, GltfDecodedImageFormat, GltfImageInfo, GltfImageMime, decode_gltf_image,
+    probe_gltf_image,
 };
 pub use offline_source::{GltfExternalKind, GltfExternalRequest};
 
-use admission::{parse_document, scene_instances, Instance, ParsedDocument};
-use buffers::{load_buffers, validate_ranges, BufferBytes};
+use admission::{Instance, ParsedDocument, parse_document, scene_instances};
+use buffers::{BufferBytes, load_buffers, validate_ranges};
 use geometry::convert_primitive;
 use images::{convert_material, load_images};
 

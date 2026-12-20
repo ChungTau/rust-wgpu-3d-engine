@@ -34,5 +34,5 @@ mod word;
 pub use admission::{Gate, Section};
 pub use closing::{CloseReason, Closing};
 pub use phase::{AppPhase, Phase, PhaseReading};
-pub use settle::{Settle, DEFAULT_SETTLE_NS};
+pub use settle::{DEFAULT_SETTLE_NS, Settle};
 pub use word::Word;

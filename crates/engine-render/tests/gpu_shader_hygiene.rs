@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use engine_render::prelude::*;
 use engine_render::shader::SHADER_PRELUDE;
-use engine_render::{padded_bytes_per_row, OffscreenTarget, RenderSettings};
+use engine_render::{OffscreenTarget, RenderSettings, padded_bytes_per_row};
 
 const SIZE: u32 = 48;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -104,9 +104,14 @@ fn read_rgba16f(engine: &Engine, target: &OffscreenTarget) -> Vec<[f32; 4]> {
         .take(SIZE as usize)
         .enumerate()
     {
-        for (x, texel) in row[..SIZE as usize * 8].chunks_exact(8).enumerate() {
+        for (x, texel) in row[..SIZE as usize * 8]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .enumerate()
+        {
             let mut rgba = [0.0; 4];
-            for (c, bytes) in texel.chunks_exact(2).enumerate() {
+            for (c, bytes) in texel.as_chunks::<2>().0.iter().enumerate() {
                 let bits = u16::from_le_bytes([bytes[0], bytes[1]]);
                 rgba[c] = finite_f16(bits)
                     .unwrap_or_else(|| panic!("pixel ({x}, {y}) channel {c} = {bits:#06x}"));

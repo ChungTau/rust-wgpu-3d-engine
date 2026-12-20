@@ -4,13 +4,13 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use engine_core::math::{Mat4, Vec3};
 use engine_core::{
-    primitives, AlphaMode, Color, ImageData, Indices, MaterialDesc, MeshData, ModelData,
-    ModelPrimitive, VertexAttribute, VertexFormat, VertexSemantic,
+    AlphaMode, Color, ImageData, Indices, MaterialDesc, MeshData, ModelData, ModelPrimitive,
+    VertexAttribute, VertexFormat, VertexSemantic, primitives,
 };
 use engine_render::streaming::codec::{
     Decode, EncodingError, Sampling, TextureEncoding, TextureFormat,
@@ -510,30 +510,34 @@ fn geometry_and_material_tables_round_trip_through_independent_pack_pages() {
     assert_eq!(model.primitives, source.primitives);
     assert_eq!(model.materials, source.materials);
     assert!(model.validate().is_ok());
-    assert!(reference
-        .read(
-            &pack,
-            AssetKey {
-                revision: ASSET.revision + 1,
-                ..ASSET
-            },
-            limits
-        )
-        .is_err());
-    assert!(unpacked
-        .to_model(
-            &AssetManifest {
-                key: AssetKey {
+    assert!(
+        reference
+            .read(
+                &pack,
+                AssetKey {
                     revision: ASSET.revision + 1,
                     ..ASSET
                 },
-                textures: Vec::new(),
-                materials: Vec::new(),
-                ..decoded.clone()
-            },
-            limits
-        )
-        .is_err());
+                limits
+            )
+            .is_err()
+    );
+    assert!(
+        unpacked
+            .to_model(
+                &AssetManifest {
+                    key: AssetKey {
+                        revision: ASSET.revision + 1,
+                        ..ASSET
+                    },
+                    textures: Vec::new(),
+                    materials: Vec::new(),
+                    ..decoded.clone()
+                },
+                limits
+            )
+            .is_err()
+    );
 }
 
 #[test]
@@ -553,16 +557,18 @@ fn corrupted_geometry_dimensions_indices_placements_and_references_are_bounded()
     bad[43..47].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(Geometry::decode(&bad, ASSET, 0, limits).is_err());
     assert!(Geometry::decode(fixture, ASSET, 1, limits).is_err());
-    assert!(Geometry::decode(
-        fixture,
-        ASSET,
-        0,
-        Limits {
-            max_geometry_bytes: reference.bytes - 1,
-            ..limits
-        }
-    )
-    .is_err());
+    assert!(
+        Geometry::decode(
+            fixture,
+            ASSET,
+            0,
+            Limits {
+                max_geometry_bytes: reference.bytes - 1,
+                ..limits
+            }
+        )
+        .is_err()
+    );
     let vertex_end = 51 + source.primitives[0].mesh.vertex_data.len();
     let primitive_offset = vertex_end
         + source.primitives[0]
@@ -655,22 +661,26 @@ fn preflight_checks_variant_directory_without_payload_and_t2_binds_exact_identit
         pack.entry(key).copied()
     });
     assert!(failed.is_err());
-    assert!(TextureVariant {
-        blob_len: astc.blob_len + 1,
-        ..astc
-    }
-    .preflight(limits.ktx2, |key| pack.entry(key).copied())
-    .is_err());
+    assert!(
+        TextureVariant {
+            blob_len: astc.blob_len + 1,
+            ..astc
+        }
+        .preflight(limits.ktx2, |key| pack.entry(key).copied())
+        .is_err()
+    );
     let packed =
         PackedTexture::open(&pack, astc.key, astc.encoding, astc.blob_len, limits.ktx2).unwrap();
     astc.check_packed(&packed).unwrap();
     assert_eq!(source.reads.lock().unwrap().len(), 3);
-    assert!(TextureVariant {
-        key: ASSET.variant(90),
-        ..astc
-    }
-    .check_packed(&packed)
-    .is_err());
+    assert!(
+        TextureVariant {
+            key: ASSET.variant(90),
+            ..astc
+        }
+        .check_packed(&packed)
+        .is_err()
+    );
 }
 
 #[test]
@@ -759,31 +769,39 @@ fn typed_leases_authenticate_source_page_identity_and_declared_length() {
         AssetManifest::from_lease(SOURCE, ASSET, limits, &manifest_lease, lookup).unwrap(),
         manifest
     );
-    assert!(AssetManifest::from_lease(
-        SourceId {
-            version: SOURCE.version + 1,
-            ..SOURCE
-        },
-        ASSET,
-        limits,
-        &manifest_lease,
-        lookup
-    )
-    .is_err());
-    assert!(geometry
-        .from_lease(SOURCE, ASSET, limits, &manifest_lease, lookup)
-        .is_err());
+    assert!(
+        AssetManifest::from_lease(
+            SourceId {
+                version: SOURCE.version + 1,
+                ..SOURCE
+            },
+            ASSET,
+            limits,
+            &manifest_lease,
+            lookup
+        )
+        .is_err()
+    );
+    assert!(
+        geometry
+            .from_lease(SOURCE, ASSET, limits, &manifest_lease, lookup)
+            .is_err()
+    );
     let geometry_lease = request(&consumer, &wake, geometry.page_key(ASSET));
-    assert!(geometry
-        .from_lease(SOURCE, ASSET, limits, &geometry_lease, lookup)
-        .is_ok());
+    assert!(
+        geometry
+            .from_lease(SOURCE, ASSET, limits, &geometry_lease, lookup)
+            .is_ok()
+    );
     let geometry_length_lie = GeometryRef {
         bytes: geometry.bytes + 1,
         ..geometry
     };
-    assert!(geometry_length_lie
-        .from_lease(SOURCE, ASSET, limits, &geometry_lease, lookup)
-        .is_err());
+    assert!(
+        geometry_length_lie
+            .from_lease(SOURCE, ASSET, limits, &geometry_lease, lookup)
+            .is_err()
+    );
     let foreign_lease = request(&consumer, &wake, foreign.manifest_key());
     assert!(
         matches!(AssetManifest::from_lease(SOURCE, foreign, limits, &foreign_lease, lookup), Err(Error::Directory(key)) if key == foreign.manifest_key())
@@ -802,7 +820,7 @@ fn scene_model() -> ModelData {
     });
     layout.stride += 16;
     let mut vertices = Vec::new();
-    for vertex in primitive.vertex_data.chunks_exact(48) {
+    for vertex in primitive.vertex_data.as_chunks::<48>().0 {
         vertices.extend_from_slice(vertex);
         for value in [1.0f32, 0.0, 0.0, -1.0] {
             vertices.extend_from_slice(&value.to_ne_bytes());

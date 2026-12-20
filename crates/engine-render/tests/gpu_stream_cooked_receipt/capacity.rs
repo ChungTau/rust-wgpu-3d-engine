@@ -243,7 +243,7 @@ fn carried_upload_only_keeps_its_placeholder_until_publication() {
 #[test]
 fn both_depth_phases_charge_shared_ranges_and_shadows_still_draw() {
     use engine_core::glam::Vec2;
-    use engine_core::{primitives, Color, LocalLight};
+    use engine_core::{Color, LocalLight, primitives};
     use engine_render::Node;
 
     let Some(mut f) = prepared(6) else {

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use engine_render::{Engine, EngineConfig, GpuConfig};
-use examples_common::{write_png, Args, ExampleError, Size};
+use examples_common::{Args, ExampleError, Size, write_png};
 
 const USAGE: &str = "\
 Usage: offscreen-rendering [--out PATH] [--size WxH]

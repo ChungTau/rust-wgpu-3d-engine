@@ -9,7 +9,7 @@ use common::*;
 use engine_core::color::linear_to_srgb;
 use engine_core::{AmbientLight, DirectionalLight, LocalLight};
 use engine_render::prelude::*;
-use engine_render::{OffscreenTarget, RenderSettings, RenderStats, MAX_LOCAL_LIGHTS};
+use engine_render::{MAX_LOCAL_LIGHTS, OffscreenTarget, RenderSettings, RenderStats};
 
 /// Odd, so the centre pixel's centre is on the view axis.
 const SIZE: u32 = 21;

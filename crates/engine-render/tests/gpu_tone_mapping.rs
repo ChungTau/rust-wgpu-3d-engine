@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use engine_core::color::linear_to_srgb;
 use engine_render::prelude::*;
-use engine_render::{FrameHooks, RenderSettings, ToneMapping, HDR_FORMAT};
+use engine_render::{FrameHooks, HDR_FORMAT, RenderSettings, ToneMapping};
 
 const SIZE: u32 = 16;
 

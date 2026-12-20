@@ -307,12 +307,14 @@ mod tests {
         assert_f32(p.near(), 0.1, EPS);
         assert_f32(p.far(), 1000.0, EPS);
         assert!(!p.is_orthographic());
-        assert!(Projection::Orthographic {
-            height: 1.0,
-            near: 0.0,
-            far: 1.0
-        }
-        .is_orthographic());
+        assert!(
+            Projection::Orthographic {
+                height: 1.0,
+                near: 0.0,
+                far: 1.0
+            }
+            .is_orthographic()
+        );
     }
 
     #[test]

@@ -9,8 +9,8 @@ use engine_core::{
 use engine_ios::MeshId;
 use engine_render::MeshUsage;
 
-use super::{engine_handle, nonzero, MAX_ATTRIBUTES, MAX_MESH_BYTES};
-use crate::guard::{fail, guard, invalid, ui_thread, Outcome};
+use super::{MAX_ATTRIBUTES, MAX_MESH_BYTES, engine_handle, nonzero};
+use crate::guard::{Outcome, fail, guard, invalid, ui_thread};
 use crate::read::{bytes, integers, non_null, out_ptr, value, values, write};
 use crate::registry::with_engine;
 use crate::types::*;
@@ -229,7 +229,7 @@ pub(super) unsafe fn create_mesh(
 ///
 /// `desc` is null or a `W3DMeshDesc` whose pointers are valid for the sizes it states;
 /// `out_mesh` is null or valid for a write.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_mesh_create(
     engine: W3DEngine,
     desc: *const W3DMeshDesc,
@@ -259,7 +259,7 @@ pub unsafe extern "C" fn w3d_mesh_create(
 ///
 /// `vertices` is null or holds `vertex_count` vertices; `indices` is null or holds
 /// `index_count` indices; `out_mesh` is null or valid for a write.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_mesh_create_standard(
     engine: W3DEngine,
     vertices: *const W3DStandardVertex,
@@ -318,7 +318,7 @@ pub unsafe extern "C" fn w3d_mesh_create_standard(
 /// # Safety
 ///
 /// `bytes` is null or valid for `len` bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_mesh_update_vertices(
     engine: W3DEngine,
     mesh: W3DMesh,
@@ -353,7 +353,7 @@ pub unsafe extern "C" fn w3d_mesh_update_vertices(
 }
 
 /// Removes a mesh.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_mesh_destroy(engine: W3DEngine, mesh: W3DMesh) -> W3DStatus {
     guard(|| {
         engine_handle(engine)?;
@@ -374,7 +374,7 @@ pub(super) mod tests {
     //! payload a call makes.
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
-    use std::ptr::{null, NonNull};
+    use std::ptr::{NonNull, null};
 
     use super::*;
 

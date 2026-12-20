@@ -1,8 +1,8 @@
 //! Nodes: [`Node`] and [`InstanceTransform`], and the [`Scene`] methods
 //! that add, edit and remove them.
 
-use engine_core::glam::Mat4;
 use engine_core::Color;
+use engine_core::glam::Mat4;
 
 use super::{ImmediateData, Lod, Scene};
 use crate::error::SceneError;

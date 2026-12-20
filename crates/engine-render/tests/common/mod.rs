@@ -129,7 +129,9 @@ pub fn brightness(p: [u8; 4]) -> f32 {
 pub fn count(image: &ImageData, pred: impl Fn([u8; 4]) -> bool) -> usize {
     image
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| pred([p[0], p[1], p[2], p[3]]))
         .count()
 }
@@ -139,7 +141,9 @@ pub fn components(image: &ImageData, pred: impl Fn([u8; 4]) -> bool) -> usize {
     let (w, h) = (image.width as usize, image.height as usize);
     let mask: Vec<bool> = image
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| pred([p[0], p[1], p[2], p[3]]))
         .collect();
     let mut seen = vec![false; w * h];

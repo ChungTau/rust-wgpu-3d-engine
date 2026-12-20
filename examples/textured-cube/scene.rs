@@ -2,9 +2,9 @@
 //! mipmapped checkerboard texture.
 
 use engine_core::glam::{Mat4, Vec3};
-use engine_core::{primitives, Camera, Color, ImageData, OrbitController};
+use engine_core::{Camera, Color, ImageData, OrbitController, primitives};
 use engine_render::{Engine, Material, Node, NodeHandle, RenderMode, Scene, TextureOptions};
-use examples_common::{style, Example, ExampleError, ExampleInfo, Setup};
+use examples_common::{Example, ExampleError, ExampleInfo, Setup, style};
 
 /// Rotation speeds about Y and X in radians per second.
 const SPIN: (f32, f32) = (0.7, 0.31);

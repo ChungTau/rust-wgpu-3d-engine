@@ -1,7 +1,6 @@
 use super::{
-    reserve,
-    samples::{quantize, Pixel},
-    AlphaMode, Audit, Outcome, Request, TextureRole,
+    AlphaMode, Audit, Outcome, Request, TextureRole, reserve,
+    samples::{Pixel, quantize},
 };
 
 pub(super) struct Coverage {

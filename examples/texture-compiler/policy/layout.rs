@@ -5,7 +5,7 @@ use engine_render::streaming::{
 };
 
 use super::{
-    fail, samples::Extent, AlphaMode, Fault, Options, Outcome, Quality, Request, Source, Target,
+    AlphaMode, Fault, Options, Outcome, Quality, Request, Source, Target, fail, samples::Extent,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

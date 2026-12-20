@@ -351,30 +351,40 @@ mod tests {
         let rgba = facts(wgpu::TextureFormat::Rgba8Unorm, 4, 4, 1);
         let ok = |t: TextureFacts| texture_write_check(t, region(0, 0, 0, 4, 4), 16, 64);
         assert_eq!(ok(rgba), Ok(()));
-        assert!(ok(TextureFacts {
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            ..rgba
-        })
-        .is_err());
-        assert!(ok(TextureFacts {
-            sample_count: 4,
-            ..rgba
-        })
-        .is_err());
-        assert!(ok(TextureFacts {
-            dimension: wgpu::TextureDimension::D3,
-            ..rgba
-        })
-        .is_err());
-        assert!(ok(TextureFacts {
-            format: wgpu::TextureFormat::Depth32Float,
-            ..rgba
-        })
-        .is_err());
-        assert!(ok(TextureFacts {
-            format: wgpu::TextureFormat::NV12,
-            ..rgba
-        })
-        .is_err());
+        assert!(
+            ok(TextureFacts {
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                ..rgba
+            })
+            .is_err()
+        );
+        assert!(
+            ok(TextureFacts {
+                sample_count: 4,
+                ..rgba
+            })
+            .is_err()
+        );
+        assert!(
+            ok(TextureFacts {
+                dimension: wgpu::TextureDimension::D3,
+                ..rgba
+            })
+            .is_err()
+        );
+        assert!(
+            ok(TextureFacts {
+                format: wgpu::TextureFormat::Depth32Float,
+                ..rgba
+            })
+            .is_err()
+        );
+        assert!(
+            ok(TextureFacts {
+                format: wgpu::TextureFormat::NV12,
+                ..rgba
+            })
+            .is_err()
+        );
     }
 }

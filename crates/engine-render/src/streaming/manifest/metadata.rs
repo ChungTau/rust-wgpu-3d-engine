@@ -5,11 +5,11 @@ use engine_core::{AlphaMode, Color, MaterialDesc};
 use super::super::codec::{EncodingError, Sampling, TextureEncoding};
 use super::super::{Entry, Key, Pack, PageLease, ResourceKey, SourceId};
 use super::variants::extent_fits;
-use super::wire::{check_label, count, reserve, Reader, Writer};
+use super::wire::{Reader, Writer, check_label, count, reserve};
 use super::{
-    check_lease, read_page, AssetKey, AssetManifest, CookedTexture, EncodedPage, Error,
-    GeometryRef, Limits, MagFilter, Material, MaterialBindings, MinFilter, Sampler,
-    SourcePrecision, TextureBinding, TextureRole, TextureVariant, Transfer, VariantError, WrapMode,
+    AssetKey, AssetManifest, CookedTexture, EncodedPage, Error, GeometryRef, Limits, MagFilter,
+    Material, MaterialBindings, MinFilter, Sampler, SourcePrecision, TextureBinding, TextureRole,
+    TextureVariant, Transfer, VariantError, WrapMode, check_lease, read_page,
 };
 
 const MAGIC: &[u8; 8] = b"W3DMAN01";
@@ -58,10 +58,10 @@ impl AssetManifest {
                     .check_shape(limits.ktx2)
                     .map_err(|error| Error::Variant(variant.key, error))?;
                 let fallback = variant.key == texture.fallback.key;
-                if let Err(error) = variant.check_native_contract(texture, fallback) {
-                    if fallback || !is_opaque(&error) {
-                        return Err(Error::Variant(variant.key, error));
-                    }
+                if let Err(error) = variant.check_native_contract(texture, fallback)
+                    && (fallback || !is_opaque(&error))
+                {
+                    return Err(Error::Variant(variant.key, error));
                 }
             }
         }

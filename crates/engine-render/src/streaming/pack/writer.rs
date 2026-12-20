@@ -1,15 +1,15 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::streaming::{FileSource, Key, SourceId};
 
 use super::format::{
-    crc32, crc32_extend, directory_bytes, write_u32, Header, ENTRY_BYTES, NO_PARENT,
+    ENTRY_BYTES, Header, NO_PARENT, crc32, crc32_extend, directory_bytes, write_u32,
 };
-use super::{allocate, reserve, validate, Entry, Pack, PackError, PackLimits, PayloadMeta};
+use super::{Entry, Pack, PackError, PackLimits, PayloadMeta, allocate, reserve, validate};
 
 const ALIGNMENT: u64 = 16;
 
@@ -250,7 +250,7 @@ fn write(
     for ((mut entry, page), dst) in entries
         .into_iter()
         .zip(pages)
-        .zip(raw_entries.chunks_exact_mut(ENTRY_BYTES))
+        .zip(raw_entries.as_chunks_mut::<ENTRY_BYTES>().0.iter_mut())
     {
         entry.crc = crc32(page.bytes);
         entry.encode(dst);
@@ -337,7 +337,7 @@ impl Temporary {
                             installed: false,
                         },
                         file,
-                    ))
+                    ));
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err),

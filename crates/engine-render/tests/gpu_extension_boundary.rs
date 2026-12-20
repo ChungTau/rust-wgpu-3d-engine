@@ -72,8 +72,8 @@ mod restricted {
         self, BindEntry, ColorAttachment, ComputePipelineDesc, RenderPassDesc, RenderPipelineDesc,
     };
     use engine_render::{
-        wgpu, ComputeTask, FrameContext, FrameHooks, FullscreenPass, FullscreenPassDesc,
-        RenderError,
+        ComputeTask, FrameContext, FrameHooks, FullscreenPass, FullscreenPassDesc, RenderError,
+        wgpu,
     };
 
     /// Copies a staged colour into a second buffer.

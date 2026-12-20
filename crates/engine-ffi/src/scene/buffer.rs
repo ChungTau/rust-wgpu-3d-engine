@@ -14,7 +14,7 @@ use crate::types::*;
 /// # Safety
 ///
 /// `bytes` is null or valid for `len` bytes; `out_buffer` is null or valid for a write.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_buffer_create(
     engine: W3DEngine,
     bytes: *const c_void,
@@ -50,7 +50,7 @@ pub unsafe extern "C" fn w3d_buffer_create(
 /// # Safety
 ///
 /// `bytes` is null or valid for `len` bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_buffer_update(
     engine: W3DEngine,
     buffer: W3DBuffer,
@@ -83,7 +83,7 @@ pub unsafe extern "C" fn w3d_buffer_update(
 }
 
 /// Removes a buffer.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_buffer_destroy(engine: W3DEngine, buffer: W3DBuffer) -> W3DStatus {
     guard(|| {
         engine_handle(engine)?;

@@ -6,7 +6,7 @@
 
 mod capabilities;
 mod format;
-pub use capabilities::{optional_texture_features, TextureCapabilities};
+pub use capabilities::{TextureCapabilities, optional_texture_features};
 pub use format::{BlockLayout, GpuUnsupported, TextureFormat};
 
 /// Shader interpretation of the channels returned by the GPU.

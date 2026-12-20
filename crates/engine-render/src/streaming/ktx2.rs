@@ -16,7 +16,7 @@ mod pack_pages;
 mod reader;
 mod writer;
 
-pub use pack_pages::{PackedTexture, TextureVariantKey, KTX2_MIP_KIND, KTX2_PREFIX_KIND};
+pub use pack_pages::{KTX2_MIP_KIND, KTX2_PREFIX_KIND, PackedTexture, TextureVariantKey};
 pub use writer::write;
 
 const MAGIC: &[u8; 12] = b"\xABKTX 20\xBB\r\n\x1A\n";

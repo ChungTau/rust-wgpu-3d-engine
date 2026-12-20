@@ -11,27 +11,26 @@
 //! frames ran ([`SceneClient::effective_features`]).
 #![cfg(target_vendor = "apple")]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use engine_core::glam::{Mat4, Vec3};
 use engine_core::{
-    primitives, AmbientLight, Camera, Color, DirectionalLight, ImageData, LocalLight,
+    AmbientLight, Camera, Color, DirectionalLight, ImageData, LocalLight, primitives,
 };
 use engine_ios::painters::TrianglePainter;
 use engine_ios::{
-    app_phase, close, configure, destroy, detach, diagnostics, memory_warning, now,
-    register_painter, request_frame, set_render_mode, simulate_device_loss, status, tick,
-    unregister_painter, CloseReason, Destroyed, Diagnostics, HostConfig, LodLevelSpec, LodSpec,
-    MaterialSpec, Nanos, PaintError, PaintFrame, Painter, PainterId, Phase, RenderMode,
-    SceneClient, ScenePainter, ScenePainterConfig, SceneStats, State, Status, Ticked, UploadSink,
-    View,
+    CloseReason, Destroyed, Diagnostics, HostConfig, LodLevelSpec, LodSpec, MaterialSpec, Nanos,
+    PaintError, PaintFrame, Painter, PainterId, Phase, RenderMode, SceneClient, ScenePainter,
+    ScenePainterConfig, SceneStats, State, Status, Ticked, UploadSink, View, app_phase, close,
+    configure, destroy, detach, diagnostics, memory_warning, now, register_painter, request_frame,
+    set_render_mode, simulate_device_loss, status, tick, unregister_painter,
 };
 use engine_render::{
-    ext, AmbientOcclusion, BlendMode, FeatureStatus, FrameHooks, MeshUsage, RenderFeatures,
-    RenderSettings, RenderState, ResourceRetention, TextureOptions,
+    AmbientOcclusion, BlendMode, FeatureStatus, FrameHooks, MeshUsage, RenderFeatures,
+    RenderSettings, RenderState, ResourceRetention, TextureOptions, ext,
 };
 use objc2::msg_send;
 use objc2::rc::Retained;

@@ -4,17 +4,17 @@ use std::ops::Range;
 
 use crate::asset::{AssetError, MaterialDesc, ModelData};
 
-use super::admission::{parse_offline_document, scene_instances, ParsedDocument};
+use super::admission::{ParsedDocument, parse_offline_document, scene_instances};
 use super::buffers::validate_ranges;
 use super::images::material_factors;
 use super::offline_image::{
-    decode_gltf_image, inspect_gltf_image, GltfDecodedImage, GltfImageInfo,
+    GltfDecodedImage, GltfImageInfo, decode_gltf_image, inspect_gltf_image,
 };
 use super::offline_source::{
-    decode_embedded, embedded_payload, external_path, geometry_buffers, load_offline_buffers,
-    resolve_external, GltfExternalKind, GltfExternalRequest,
+    GltfExternalKind, GltfExternalRequest, decode_embedded, embedded_payload, external_path,
+    geometry_buffers, load_offline_buffers, resolve_external,
 };
-use super::{convert_instances, GltfLimits, GltfLoader, GltfResourceLimits};
+use super::{GltfLimits, GltfLoader, GltfResourceLimits, convert_instances};
 
 pub use gltf::texture::{
     MagFilter as GltfMagFilter, MinFilter as GltfMinFilter, WrappingMode as GltfWrapMode,

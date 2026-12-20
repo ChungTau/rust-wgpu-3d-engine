@@ -7,8 +7,8 @@ use std::ffi::c_void;
 use engine_render::shader::MAX_IMMEDIATE_SIZE;
 use engine_render::{ImmediateData, InstanceTransform};
 
-use super::{engine_handle, nonzero, rgba, MAX_INSTANCES, MAX_LOD_LEVELS};
-use crate::guard::{guard, invalid, ui_thread, Outcome};
+use super::{MAX_INSTANCES, MAX_LOD_LEVELS, engine_handle, nonzero, rgba};
+use crate::guard::{Outcome, guard, invalid, ui_thread};
 use crate::read::{bytes, flag, floats, non_null, out_ptr, values, write};
 use crate::registry::with_engine;
 use crate::types::*;
@@ -28,7 +28,7 @@ unsafe fn matrix(ptr: *const f32, what: &str) -> Outcome<Mat4> {
 /// # Safety
 ///
 /// `transform` is null or holds 16 floats; `out_node` is null or valid for a write.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_node_create(
     engine: W3DEngine,
     mesh: W3DMesh,
@@ -82,7 +82,7 @@ fn node_change(
 /// # Safety
 ///
 /// `transform` is null or holds 16 floats.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_node_set_transform(
     engine: W3DEngine,
     node: W3DNode,
@@ -104,7 +104,7 @@ pub unsafe extern "C" fn w3d_node_set_transform(
 /// # Safety
 ///
 /// `rgba` is null or holds 4 floats.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_node_set_tint(
     engine: W3DEngine,
     node: W3DNode,
@@ -122,7 +122,7 @@ pub unsafe extern "C" fn w3d_node_set_tint(
 }
 
 /// Shows or hides a node. `visible` is a C `bool` (any non-zero byte is true).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_node_set_visible(engine: W3DEngine, node: W3DNode, visible: u8) -> W3DStatus {
     guard(|| {
         engine_handle(engine)?;
@@ -134,7 +134,7 @@ pub extern "C" fn w3d_node_set_visible(engine: W3DEngine, node: W3DNode, visible
 }
 
 /// Changes a node's material.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_node_set_material(
     engine: W3DEngine,
     node: W3DNode,
@@ -155,7 +155,7 @@ pub extern "C" fn w3d_node_set_material(
 /// # Safety
 ///
 /// `instances` is null or holds `count` instances.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_node_set_instances(
     engine: W3DEngine,
     node: W3DNode,
@@ -206,7 +206,7 @@ pub unsafe extern "C" fn w3d_node_set_instances(
 /// # Safety
 ///
 /// `levels` is null or holds `level_count` levels.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_node_set_lod(
     engine: W3DEngine,
     node: W3DNode,
@@ -259,7 +259,7 @@ pub unsafe extern "C" fn w3d_node_set_lod(
 /// # Safety
 ///
 /// `bytes` is null or holds `len` bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_node_set_immediates(
     engine: W3DEngine,
     node: W3DNode,
@@ -296,7 +296,7 @@ pub unsafe extern "C" fn w3d_node_set_immediates(
 }
 
 /// Removes a node.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_node_destroy(engine: W3DEngine, node: W3DNode) -> W3DStatus {
     guard(|| {
         engine_handle(engine)?;

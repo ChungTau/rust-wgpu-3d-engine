@@ -3,9 +3,9 @@ use crate::scope;
 use crate::shader::validate_wgsl;
 
 use super::{
-    check, BindEntry, BindGroup, BindGroupLayout, BindGroupLayoutRef, BindResource, Buffer,
+    BindEntry, BindGroup, BindGroupLayout, BindGroupLayoutRef, BindResource, Buffer,
     ComputePipeline, ComputePipelineDesc, RenderPipeline, RenderPipelineDesc, Sampler,
-    ShaderModule, Texture, TextureView,
+    ShaderModule, Texture, TextureView, check,
 };
 
 /// Creates GPU resources on the engine's device.

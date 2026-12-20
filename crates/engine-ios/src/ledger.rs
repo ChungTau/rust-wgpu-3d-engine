@@ -315,8 +315,8 @@ pub mod fake {
     use super::*;
     use crate::gate::Gate;
     use crate::records::{
-        status, Buffer as NativeBuffer, Counters, Outcome, Records, PENDING_WRITES_LABEL,
-        PRESENT_LABEL,
+        Buffer as NativeBuffer, Counters, Outcome, PENDING_WRITES_LABEL, PRESENT_LABEL, Records,
+        status,
     };
     use crate::time::ManualClock;
     use std::cell::{Cell, RefCell, RefMut};

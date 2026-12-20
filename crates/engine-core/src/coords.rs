@@ -305,9 +305,11 @@ mod tests {
     fn engine_is_y_up_right_handed_identity() {
         assert_eq!(CoordinateSystem::default(), CoordinateSystem::ENGINE);
         assert_mat4(CoordinateSystem::ENGINE.to_engine(), Mat4::IDENTITY, EPS);
-        assert!(CoordinateSystem::ENGINE
-            .basis()
-            .abs_diff_eq(Mat3::IDENTITY, EPS));
+        assert!(
+            CoordinateSystem::ENGINE
+                .basis()
+                .abs_diff_eq(Mat3::IDENTITY, EPS)
+        );
     }
 
     #[test]

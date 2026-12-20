@@ -10,7 +10,7 @@ mod common;
 use common::*;
 use engine_render::prelude::*;
 use engine_render::{
-    FrameStage, FrameStages, NoHooks, RenderStats, ResourceRetention, FRAME_GLOBALS_SIZE,
+    FRAME_GLOBALS_SIZE, FrameStage, FrameStages, NoHooks, RenderStats, ResourceRetention,
 };
 
 fn scene() -> Scene {

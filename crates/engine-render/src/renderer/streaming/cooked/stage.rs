@@ -1,7 +1,7 @@
 //! Native payloads are sampled only after their complete physical allocation is initialized.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{SampledView, TexturePin};
 use crate::handle::TextureHandle;

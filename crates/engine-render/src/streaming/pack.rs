@@ -10,8 +10,8 @@ mod format;
 mod validate;
 mod writer;
 
-use format::{crc32, Header, ENTRY_BYTES, HEADER_BYTES};
-pub use writer::{write_pack_atomic, PackPayload, PackWriter, PageSpec};
+use format::{ENTRY_BYTES, HEADER_BYTES, Header, crc32};
+pub use writer::{PackPayload, PackWriter, PageSpec, write_pack_atomic};
 
 /// Limits on the directory, individual pages, and dependency traversal.
 ///
@@ -252,11 +252,11 @@ impl Pack {
         let (raw_entries, raw_dependencies) =
             directory.split_at(header.entries as usize * ENTRY_BYTES);
         let mut entries = reserve(header.entries as usize)?;
-        for bytes in raw_entries.chunks_exact(ENTRY_BYTES) {
+        for bytes in raw_entries.as_chunks::<ENTRY_BYTES>().0.iter() {
             entries.push(Entry::parse(bytes)?);
         }
         let mut dependencies = reserve(header.dependencies as usize)?;
-        for bytes in raw_dependencies.chunks_exact(4) {
+        for bytes in raw_dependencies.as_chunks::<4>().0.iter() {
             dependencies.push(format::read_u32(bytes, 0));
         }
         drop(directory);

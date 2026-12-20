@@ -5,7 +5,7 @@ mod fixture;
 #[path = "stream_texture_demand/vectors.rs"]
 mod vectors;
 
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use engine_render::streaming::codec::{BlockLayout, GpuUnsupported, Sampling, TextureFormat as F};

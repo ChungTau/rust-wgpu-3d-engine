@@ -379,8 +379,10 @@ mod tests {
         for i in 0..4 {
             let v = &mesh.vertex_data[i * 36..(i + 1) * 36];
             let floats: Vec<f32> = v
-                .chunks_exact(4)
-                .map(|b| f32::from_ne_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_ne_bytes(*b))
                 .collect();
             assert_eq!(&floats[0..3], &positions[i]);
             assert_eq!(&floats[3..5], &uvs[i]);

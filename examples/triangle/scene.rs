@@ -1,7 +1,7 @@
 //! The triangle scene: one vertex-coloured triangle, unlit.
 
 use engine_core::glam::Vec3;
-use engine_core::{primitives, Camera, Color};
+use engine_core::{Camera, Color, primitives};
 use engine_render::{Material, Node, Scene};
 use examples_common::{Example, ExampleError, ExampleInfo, Setup};
 

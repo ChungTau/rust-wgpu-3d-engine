@@ -74,7 +74,10 @@ xcrun devicectl device process launch --console --device <device id> <your.bundl
 | `--no-log-diagnostics` | Turn the log off. |
 | `--self-test` | Run the automated self-test (below) after launch. |
 | `--bench` | Run every benchmark phase (the scene rendered continuously with one optional pass configuration at a time, each marked with an `os_signpost` interval named `bench-phase`) and print `W3D-BENCH DONE {...}`. Ignored with `--self-test`. |
-| `--bench-phase NAME` | Run one benchmark phase: `baseline`, `depth-prepass`, `ambient-occlusion`, `lod-coarse`, `occlusion-culling`, `tiled-lighting`, `glass-sorted`, `glass-oit`, `all`. For a Metal System Trace per phase; see [GPU time of the optional passes](../../docs/performance.md#gpu-time-of-the-optional-passes-iphone-18-pro). |
+| `--bench-phase NAME` | Run one benchmark phase: `baseline`, `depth-prepass`, `ambient-occlusion`, `lod-coarse`, `occlusion-culling`, `tiled-lighting`, `local-lights`, `tiled-local-lights`, `glass-sorted`, `glass-oit`, `all`, `baseline-again`. For a Metal System Trace per phase; see [GPU time of the optional passes](../../docs/performance.md#gpu-time-of-the-optional-passes-iphone-18-pro). |
+| `--fixed-scene` | Run the steady-state timing benchmark with the camera and animation fixed. `tools/ci/ios-fixed-scene.py` launches the app with it. |
+| `--release-cpu-copies` | Let the engine drop its CPU copies once they are uploaded. |
+| `--stress-textures N`, `--stress-reupload`, `--stress-no-mipmaps`, `--upload-budget-mib N` | Upload load and budget; see [Upload stress](#upload-stress). `--stress-reupload` replaces one large texture every second. |
 
 The log records every lifecycle notification (with diagnostics and host status before and after
 the handler's host calls), every state or halt change, every surface opened, detached and
@@ -93,18 +96,20 @@ nothing may run before the close, so their `before` snapshot is the latest one t
 
 `--self-test` runs, on the main thread, each step with a timeout:
 
-1. wait until the surface is running, then until 120 frames are presented;
+1. wait until the surface is running, then until 128 frames are presented;
 2. switch to on-demand rendering with the animation off and check that for 2 s nothing is
    presented and no command buffer is committed;
 3. change the scene once and check that exactly one frame follows. Start animation from idle,
    wait for 30 presentations, stop animation and check that presentations and commits settle again.
 4. back to continuous rendering;
-5. five times: remove the engine view, wait until its surface is retired, put a new view back,
+5. wait until the native Metal overlay has encoded 60 more frames and 60 more frames are
+   presented, with no render error queued and, on GPUs with tile shaders, the tile kernel run;
+6. five times: remove the engine view, wait until its surface is retired, put a new view back,
    wait until it runs and presents;
-6. shrink and restore the view (drawable resizes) and check that frames continue on the same
+7. shrink and restore the view (drawable resizes) and check that frames continue on the same
    surface;
-7. send a memory warning through `EngineHost.memoryWarning()` and check that frames continue;
-8. one at a time, turn on a render feature, wait until its counter in `engine.renderStats` is
+8. send a memory warning through `EngineHost.memoryWarning()` and check that frames continue;
+9. one at a time, turn on a render feature, wait until its counter in `engine.renderStats` is
    non-zero and 30 more frames are presented, turn it off and wait until the counter is 0 again,
    with no render error queued meanwhile: the depth prepass (`prepassDrawCalls`), ambient
    occlusion (`ambientOcclusionPasses` = 2), a coarser level of detail for the blue sphere
@@ -116,7 +121,7 @@ nothing may run before the close, so their `before` snapshot is the latest one t
    order-independent transparency with the translucent pane shown (`transparencyDrawCalls`).
    The last needs an Apple GPU's framebuffer fetch and is skipped on the simulator
    (`"skipped": "simulator"`);
-9. check the invariants: `commitsAfterClose`, `commitsOutsideSections`, `unseen`, `forwarded`
+10. check the invariants: `commitsAfterClose`, `commitsOutsideSections`, `unseen`, `forwarded`
    and `surfacesRetained` are 0 and the host is not halted.
 
 Each step is logged as a `selftest-step` record. The run ends with a single line,

@@ -16,11 +16,11 @@ use engine_core::{Aabb, Camera, Frustum, Projection};
 
 use super::mirrors::Mirrors;
 use super::shared::create_buffer;
-use crate::draw_list::{self, sort_stable_by_key, SortScratch};
+use crate::draw_list::{self, SortScratch, sort_stable_by_key};
 use crate::material::{CullMode, FrontFace, RenderState};
 use crate::pipeline::{self, MeshLayoutKey};
 use crate::scene::{MeshUsage, Scene, ShadowSettings};
-use crate::uniforms::{ShadowGlobals, INSTANCE_ATTRIBUTES, MAX_SHADOW_CASCADES};
+use crate::uniforms::{INSTANCE_ATTRIBUTES, MAX_SHADOW_CASCADES, ShadowGlobals};
 use crate::upload::UploadQueue;
 
 /// Format of the shadow map.
@@ -298,7 +298,7 @@ pub(super) fn plan_runs(
             let mut rest = caster.mask & caster.mask.wrapping_sub(1);
             casters[i].mask = caster.mask & !rest;
             while rest != 0 {
-                let bit = rest & rest.wrapping_neg();
+                let bit = rest.isolate_lowest_one();
                 rest &= !bit;
                 casters.push(ShadowDraw {
                     mask: bit,

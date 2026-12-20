@@ -12,7 +12,7 @@ use crate::gate::{CloseReason, Closing, Gate, Phase, Section, Word};
 use crate::ledger::{
     Finished, Ledger, LedgerDiagnostics, MissingReason, SectionId, SectionKind, Snapshot, Swept,
 };
-use crate::time::{Nanos, MILLISECOND};
+use crate::time::{MILLISECOND, Nanos};
 
 /// At most this many frames are submitted and not known to be finished.
 pub const MAX_FRAMES_IN_FLIGHT: usize = 2;

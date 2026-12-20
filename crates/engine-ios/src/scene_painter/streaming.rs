@@ -12,7 +12,7 @@ use engine_render::{BufferHandle, Renderer, Scene};
 use crate::scene_client::{BufferId, SceneInbox};
 use crate::streaming::{self, StreamPublication, StreamUpload};
 
-use super::cooked::{Cooked, COOKED_BYTES};
+use super::cooked::{COOKED_BYTES, Cooked};
 
 const EVENTS_PER_SERVICE: u32 = 8;
 
@@ -70,10 +70,10 @@ impl Streaming {
         let waker: Arc<OnceLock<Thread>> = Arc::new(OnceLock::new());
         let worker_waker = Arc::downgrade(&waker);
         let consumer = hub.subscribe(Arc::new(move || {
-            if let Some(waker) = worker_waker.upgrade() {
-                if let Some(render_thread) = waker.get() {
-                    render_thread.unpark();
-                }
+            if let Some(waker) = worker_waker.upgrade()
+                && let Some(render_thread) = waker.get()
+            {
+                render_thread.unpark();
             }
         }))?;
         let session = StreamSession::new(consumer, budget.clone(), limits)?;
@@ -170,12 +170,11 @@ impl Streaming {
         let Some(renderer) = renderer else {
             return false;
         };
-        if let Some(mut frame) = self.publication.take() {
-            if self.active {
-                if let Err(error) = renderer.publish_stream_frame(inbox.scene(), &mut frame) {
-                    inbox.report(format!("publishing a streamed frame: {error}"));
-                }
-            }
+        if let Some(mut frame) = self.publication.take()
+            && self.active
+            && let Err(error) = renderer.publish_stream_frame(inbox.scene(), &mut frame)
+        {
+            inbox.report(format!("publishing a streamed frame: {error}"));
         }
         if !self.active {
             if let Some(cooked) = &mut self.cooked {

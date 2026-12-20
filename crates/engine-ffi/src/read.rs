@@ -8,7 +8,7 @@
 //! check says nothing about these.
 use std::ffi::c_void;
 
-use crate::guard::{fail, invalid, Failure, Outcome};
+use crate::guard::{Failure, Outcome, fail, invalid};
 use crate::types::W3D_STATUS_REFUSED;
 
 /// A copy of `len` bytes that could not be allocated: refused, not aborted.

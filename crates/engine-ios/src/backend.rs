@@ -562,12 +562,14 @@ mod texture_capability_tests {
         gate.close(CloseReason::Detach, || Nanos::from_millis(1));
         backend.lose();
         assert_eq!(backend.reported(), Some(Reported::Lost));
-        assert!(backend
-            .device
-            .as_ref()
-            .unwrap()
-            .texture_capabilities()
-            .is_none());
+        assert!(
+            backend
+                .device
+                .as_ref()
+                .unwrap()
+                .texture_capabilities()
+                .is_none()
+        );
         backend.park_device();
         assert!(!backend.has_device());
 

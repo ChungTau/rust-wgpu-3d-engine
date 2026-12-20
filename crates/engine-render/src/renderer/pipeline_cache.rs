@@ -9,15 +9,15 @@
 //! statistics do not depend on the number of threads. The threads that
 //! help are a pool the renderer keeps ([`WorkerPool`]).
 
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{HashMap, hash_map::Entry};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::thread;
 
 use super::materials::cooked::CookedCache;
-use super::mirrors::{lookup, ShaderMirror};
+use super::mirrors::{ShaderMirror, lookup};
 use super::shared::Core;
-use super::workers::{run_jobs, WorkerError, WorkerPool};
+use super::workers::{WorkerError, WorkerPool, run_jobs};
 use super::{RenderStats, Renderer};
 use crate::error::{RenderError, ShaderError};
 use crate::material::BlendMode;

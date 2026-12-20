@@ -1,7 +1,7 @@
 use super::*;
-use crate::gate::{Settle, DEFAULT_SETTLE_NS};
-use crate::ledger::fake::Fake;
+use crate::gate::{DEFAULT_SETTLE_NS, Settle};
 use crate::ledger::Present;
+use crate::ledger::fake::Fake;
 use crate::time::MILLISECOND;
 use std::sync::Arc;
 
@@ -253,10 +253,11 @@ fn a_stale_frame_is_never_admitted_after_a_reopening() {
     rig.open();
     let gate = Arc::clone(&rig.gate);
     assert!(rig.barrier.admit(&gate, stale, false, &rig.fake).is_none());
-    assert!(rig
-        .barrier
-        .admit(&gate, rig.epoch, false, &rig.fake)
-        .is_some());
+    assert!(
+        rig.barrier
+            .admit(&gate, rig.epoch, false, &rig.fake)
+            .is_some()
+    );
 }
 
 // Release.
@@ -573,10 +574,11 @@ fn a_late_handler_failure_refuses_admission() {
     // The gate is still open: nothing was closed or acknowledged.
     rig.fake.missing = Some(MissingReason::Handler);
     let gate = Arc::clone(&rig.gate);
-    assert!(rig
-        .barrier
-        .admit(&gate, rig.epoch, false, &rig.fake)
-        .is_none());
+    assert!(
+        rig.barrier
+            .admit(&gate, rig.epoch, false, &rig.fake)
+            .is_none()
+    );
     let diagnostics = rig.diagnostics();
     assert_eq!(diagnostics.admissions_refused, refused + 1);
     assert_eq!(diagnostics.halt, Halt::Retained);

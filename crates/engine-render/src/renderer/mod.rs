@@ -45,14 +45,14 @@ use crate::upload::Batch;
 use crate::upload::UploadQueue;
 
 pub use bloom::MAX_BLOOM_LEVELS;
-pub use encode::{needs_manual_srgb, EncodedFrame, EncodedFrames};
+pub use encode::{EncodedFrame, EncodedFrames, needs_manual_srgb};
 pub use features::{EffectiveFeatures, FeatureStatus, RenderFeatures};
 pub(crate) use light_grid::LIGHT_GRID_SIZE;
 pub(crate) use mirrors::Mirrors;
 pub use settings::RenderSettings;
 pub use stats::{RenderStats, ResourceCounts};
 pub use streaming::StreamFrameReceipt;
-pub use tone_map::{ToneMapping, HDR_FORMAT, TONE_MAPPING_WGSL};
+pub use tone_map::{HDR_FORMAT, TONE_MAPPING_WGSL, ToneMapping};
 
 use pipeline_cache::Pipelines;
 use samples::SampleKey;

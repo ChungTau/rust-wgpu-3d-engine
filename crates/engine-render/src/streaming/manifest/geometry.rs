@@ -9,10 +9,10 @@ use engine_core::{
 };
 
 use super::super::{Entry, Key, Pack, PageLease, ResourceKey, SourceId};
-use super::wire::{check_label, count, reserve, Reader, Writer};
+use super::wire::{Reader, Writer, check_label, count, reserve};
 use super::{
-    check_entry, check_lease, read_page, AssetKey, AssetManifest, EncodedPage, Error, Limits,
-    GEOMETRY_KIND,
+    AssetKey, AssetManifest, EncodedPage, Error, GEOMETRY_KIND, Limits, check_entry, check_lease,
+    read_page,
 };
 
 const MAGIC: &[u8; 8] = b"W3DGEOM1";
@@ -375,7 +375,9 @@ fn validate_mesh(mesh: &MeshData) -> Result<(), Error> {
     mesh.validate()?;
     if mesh
         .vertex_data
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .any(|word| !f32::from_ne_bytes([word[0], word[1], word[2], word[3]]).is_finite())
     {
         return Err(Error::Invalid("nonfinite vertex attribute"));
@@ -459,7 +461,7 @@ fn read_mesh(reader: &mut Reader<'_>) -> Result<MeshData, Error> {
     let mut vertex_data = reserve(raw_vertices.len())?;
     vertex_data.extend_from_slice(raw_vertices);
     if cfg!(target_endian = "big") {
-        for word in vertex_data.chunks_exact_mut(4) {
+        for word in vertex_data.as_chunks_mut::<4>().0.iter_mut() {
             word.reverse();
         }
     }
@@ -484,9 +486,8 @@ fn read_indices<T, const N: usize>(
     convert: impl Fn([u8; N]) -> T,
 ) -> Result<Vec<T>, Error> {
     let mut indices = reserve(bytes.len() / N)?;
-    for word in bytes.chunks_exact(N) {
-        let word = word.try_into().map_err(|_| Error::Invalid("index bytes"))?;
-        indices.push(convert(word));
+    for word in bytes.as_chunks::<N>().0 {
+        indices.push(convert(*word));
     }
     Ok(indices)
 }

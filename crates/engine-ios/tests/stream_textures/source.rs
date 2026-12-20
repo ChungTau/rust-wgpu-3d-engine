@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use engine_render::streaming::manifest::{AssetManifest, Limits};
 use engine_render::streaming::{FileSource, Pack, PackLimits, Source, SourceId};
 
-use super::{fixture, ASSET, BOUND, SOURCE};
+use super::{ASSET, BOUND, SOURCE, fixture};
 
 pub(super) struct FixtureFile(PathBuf);
 
@@ -129,15 +129,14 @@ impl Source for ObservedSource {
             .gate
             .as_ref()
             .filter(|gate| gate.offsets.contains(&offset))
+            && !gate.entered_once.swap(true, Ordering::Relaxed)
         {
-            if !gate.entered_once.swap(true, Ordering::Relaxed) {
-                let _ = gate.entered.send((offset, bytes));
-                gate.release
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(BOUND)
-                    .map_err(io::Error::other)?;
-            }
+            let _ = gate.entered.send((offset, bytes));
+            gate.release
+                .lock()
+                .unwrap()
+                .recv_timeout(BOUND)
+                .map_err(io::Error::other)?;
         }
         let mut supplied = bytes;
         let result = if Some(offset) == self.short_at {

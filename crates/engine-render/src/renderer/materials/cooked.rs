@@ -502,12 +502,14 @@ mod tests {
             .unwrap(),
             PreviewDirectLoad
         );
-        assert!(preview_key(native(
-            TextureFormat::Rgba32Float,
-            Decode::Direct,
-            Sampling::NonFiltering
-        ))
-        .is_err());
+        assert!(
+            preview_key(native(
+                TextureFormat::Rgba32Float,
+                Decode::Direct,
+                Sampling::NonFiltering
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -601,7 +603,7 @@ mod tests {
     #[test]
     fn native_pipeline_cache_compiles_private_and_public_variants_for_all_passes() {
         use crate::pipeline::{Group2Key, PipelineKey, TargetKey};
-        use crate::renderer::pipeline_cache::{prepare_pipelines, resolve_pipeline, DrawStage};
+        use crate::renderer::pipeline_cache::{DrawStage, prepare_pipelines, resolve_pipeline};
         use crate::{
             BlendMode, GpuConfig, GpuContext, RenderSettings, RenderState, Renderer, Scene,
             UploadQueue,

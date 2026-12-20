@@ -41,11 +41,11 @@ impl Selection {
             if !light.is_finite() {
                 continue;
             }
-            if let (Some(frustum), true) = (frustum, light.range > 0.0) {
-                if !frustum.intersects_sphere(&BoundingSphere::new(light.position, light.range)) {
-                    self.culled += 1;
-                    continue;
-                }
+            if let (Some(frustum), true) = (frustum, light.range > 0.0)
+                && !frustum.intersects_sphere(&BoundingSphere::new(light.position, light.range))
+            {
+                self.culled += 1;
+                continue;
             }
             let distance = (light.position.distance(camera) - light.range).max(0.0);
             self.candidates.push((distance, slot));
@@ -146,16 +146,13 @@ mod tests {
                 let mut expected = Vec::new();
                 let mut culled = 0;
                 for (_, _, light) in lights.iter().filter(|(_, _, light)| light.is_finite()) {
-                    if let Some(frustum) = frustum {
-                        if light.range > 0.0
-                            && !frustum.intersects_sphere(&BoundingSphere::new(
-                                light.position,
-                                light.range,
-                            ))
-                        {
-                            culled += 1;
-                            continue;
-                        }
+                    if let Some(frustum) = frustum
+                        && light.range > 0.0
+                        && !frustum
+                            .intersects_sphere(&BoundingSphere::new(light.position, light.range))
+                    {
+                        culled += 1;
+                        continue;
                     }
                     expected.push(*light);
                 }
@@ -172,11 +169,13 @@ mod tests {
                         expected[..keep],
                         "{count} candidates, cap {max}, camera {camera}"
                     );
-                    assert!(selection
-                        .records
-                        .iter()
-                        .copied()
-                        .eq(expected[..keep].iter().map(LocalLightRecord::new)));
+                    assert!(
+                        selection
+                            .records
+                            .iter()
+                            .copied()
+                            .eq(expected[..keep].iter().map(LocalLightRecord::new))
+                    );
                 }
             }
         }

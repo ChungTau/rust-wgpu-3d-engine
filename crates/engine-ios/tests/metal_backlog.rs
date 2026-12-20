@@ -16,12 +16,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use engine_core::glam::{Mat4, Vec3};
-use engine_core::{primitives, Camera, Color};
+use engine_core::{Camera, Color, primitives};
 use engine_ios::{
-    app_phase, configure, destroy, detach, now, register_painter, status, tick, wake, ClientError,
-    Destroyed, Halt, HostConfig, MaterialSpec, PaintError, PaintFrame, Painter, PainterId, Phase,
-    RenderMode, SceneCommand, ScenePainter, ScenePainterConfig, State, Status, Ticked, UploadSink,
-    View,
+    ClientError, Destroyed, Halt, HostConfig, MaterialSpec, PaintError, PaintFrame, Painter,
+    PainterId, Phase, RenderMode, SceneCommand, ScenePainter, ScenePainterConfig, State, Status,
+    Ticked, UploadSink, View, app_phase, configure, destroy, detach, now, register_painter, status,
+    tick, wake,
 };
 use engine_render::{InstanceTransform, MeshUsage};
 use objc2::rc::Retained;

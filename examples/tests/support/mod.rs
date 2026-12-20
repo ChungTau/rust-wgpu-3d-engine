@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use engine_core::ImageData;
 use engine_render::{GpuError, RenderError};
-use examples_common::{style, write_png, Example, ExampleError, HeadlessExample, Options};
+use examples_common::{Example, ExampleError, HeadlessExample, Options, style, write_png};
 
 fn gpu_required() -> bool {
     std::env::var("W3D_REQUIRE_GPU").is_ok_and(|v| v == "1")
@@ -59,7 +59,9 @@ pub fn render<E: Example>(h: &mut HeadlessExample<E>) -> ImageData {
 pub fn pixels(image: &ImageData) -> impl Iterator<Item = [u8; 4]> + '_ {
     image
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| [p[0], p[1], p[2], p[3]])
 }
 

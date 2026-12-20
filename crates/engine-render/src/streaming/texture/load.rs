@@ -21,7 +21,7 @@ use crate::streaming::{
 use crate::uniforms::PbrParams;
 use crate::{Scene, Scoped, TextureHandle};
 
-use super::asset::{cpu, placeholder_format, AssetCharge, AssetData};
+use super::asset::{AssetCharge, AssetData, cpu, placeholder_format};
 use super::demand::{Coverage, Demand, ReadyChain, ResidentChain};
 use super::selection::DeviceFormats;
 use super::{
@@ -818,7 +818,7 @@ impl AssetLoads {
                 Ok(charge) => charge,
                 Err(StreamError::Backpressure) => return load.wait_for_capture(retry_cost),
                 Err(StreamError::TooLarge) => {
-                    return Err(CookedError::TooLarge("asset decode peak"))
+                    return Err(CookedError::TooLarge("asset decode peak"));
                 }
                 Err(error) => return Err(error.into()),
             };

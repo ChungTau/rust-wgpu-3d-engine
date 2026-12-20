@@ -1,13 +1,13 @@
 //! Procedural benchmark scenes.
 
 use engine_core::glam::{Mat4, Quat, Vec3};
-use engine_core::{primitives, Camera, Color, ImageData, LocalLight, MeshData, SkyGradient};
+use engine_core::{Camera, Color, ImageData, LocalLight, MeshData, SkyGradient, primitives};
 use engine_render::{
     AmbientOcclusion, BlendMode, Bloom, Environment, EnvironmentSource, InstanceTransform, Lod,
     LodLevel, Material, MaterialHandle, MeshHandle, Node, NodeHandle, PbrMaterial, Scene,
     TextureHandle,
 };
-use examples_common::{style, ExampleError};
+use examples_common::{ExampleError, style};
 
 /// Nodes per side of the 10×10×10 node grid.
 const SIDE: usize = 10;

@@ -254,9 +254,11 @@ fn order_independent_transparency_reports_why_it_is_off() {
         FeatureStatus::UnsupportedBuild
     };
     assert_eq!(features.order_independent_transparency, expected);
-    assert!(features
-        .requested()
-        .contains(RenderFeatures::ORDER_INDEPENDENT_TRANSPARENCY));
+    assert!(
+        features
+            .requested()
+            .contains(RenderFeatures::ORDER_INDEPENDENT_TRANSPARENCY)
+    );
     assert_eq!(features.effective(), RenderFeatures::NONE);
     assert_eq!(stats.transparency_draw_calls, 0);
 

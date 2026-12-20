@@ -593,9 +593,11 @@ fn disabled_feature_and_malformed_prefix_use_independent_raw_fallback() {
                 .any(|key| *key == TEST_ASSET.variant(0).prefix_key()),
             expect_prefix
         );
-        assert!(!reads
-            .iter()
-            .any(|key| key.kind == ktx2::KTX2_MIP_KIND && key.variant == 0));
+        assert!(
+            !reads
+                .iter()
+                .any(|key| key.kind == ktx2::KTX2_MIP_KIND && key.variant == 0)
+        );
     }
 }
 
@@ -824,10 +826,12 @@ fn permanent_staging_peak_refuses_before_mip_reads_and_goes_idle() {
             == super::super::TextureState::Failed)
             .then_some(())
     });
-    assert!(!host
-        .content_reads()
-        .iter()
-        .any(|key| key.kind == ktx2::KTX2_MIP_KIND));
+    assert!(
+        !host
+            .content_reads()
+            .iter()
+            .any(|key| key.kind == ktx2::KTX2_MIP_KIND)
+    );
     assert!(
         !host
             .session
@@ -858,9 +862,10 @@ fn review_feasible_tail_behind_two_ready_budget_waiters() {
             ..Cost::default()
         })
         .unwrap();
-    assert!(big
-        .iter()
-        .all(|intent| !host.session.texture_may_prepare(intent)));
+    assert!(
+        big.iter()
+            .all(|intent| !host.session.texture_may_prepare(intent))
+    );
     let third = first_instance.textures()[1];
     host.runtime
         .request_texture_base(&host.session, &scene, third, Some(2))
@@ -870,9 +875,10 @@ fn review_feasible_tail_behind_two_ready_budget_waiters() {
     let third_ready = host.ready_for(third.handle());
     assert_eq!(third_ready.bytes(), 4);
     assert_eq!(host.runtime.ready().count(), 3);
-    assert!(big
-        .iter()
-        .all(|intent| host.runtime.proposal_current(intent)));
+    assert!(
+        big.iter()
+            .all(|intent| host.runtime.proposal_current(intent))
+    );
     assert_eq!(host.content_reads().len() - before, 2);
     assert!(host.session.texture_may_prepare(&third_ready));
     host.accept_frame(Some(third_ready), &[third.handle()]);
@@ -887,9 +893,10 @@ fn review_feasible_tail_behind_two_ready_budget_waiters() {
 
     host.settle();
     assert_eq!(host.content_reads().len() - before, 2);
-    assert!(big
-        .iter()
-        .all(|intent| !host.session.texture_may_prepare(intent)));
+    assert!(
+        big.iter()
+            .all(|intent| !host.session.texture_may_prepare(intent))
+    );
     while host.wake.try_recv().is_ok() {}
     drop(pressure);
     host.wake.recv_timeout(TIMEOUT).unwrap();
@@ -901,7 +908,9 @@ fn review_feasible_tail_behind_two_ready_budget_waiters() {
     assert_eq!(host.content_reads().len() - before, 2);
     assert_eq!(device.used().gpu, 100);
     assert_eq!(host.runtime.stats().published_bytes, 100);
-    eprintln!("small tail published at cap, then both blocked proposals recovered: published=100 new_reads=2");
+    eprintln!(
+        "small tail published at cap, then both blocked proposals recovered: published=100 new_reads=2"
+    );
 }
 
 fn two_ready(host: &mut Harness) -> (Scene, [CookedInstance; 2], [Arc<TextureIntent>; 2]) {
@@ -972,9 +981,11 @@ fn overflow_discovers_parked_prefixes_and_resumes_at_real_grant() {
     });
     host.settle();
     let reads = host.content_reads();
-    assert!(reads[before..]
-        .iter()
-        .all(|key| key.kind == ktx2::KTX2_PREFIX_KIND));
+    assert!(
+        reads[before..]
+            .iter()
+            .all(|key| key.kind == ktx2::KTX2_PREFIX_KIND)
+    );
     assert!(reads[before..].contains(&TEST_ASSET.variant(2).prefix_key()));
     assert_eq!(host.runtime.ready().count(), 2);
 
@@ -1002,9 +1013,11 @@ fn overflow_discovers_parked_prefixes_and_resumes_at_real_grant() {
     assert_eq!(global.used().gpu, GLOBAL_CAP.gpu);
     assert_eq!(host.content_reads().len(), reads.len() + 1);
     host.settle();
-    assert!(ready
-        .iter()
-        .all(|intent| host.runtime.proposal_current(intent)));
+    assert!(
+        ready
+            .iter()
+            .all(|intent| host.runtime.proposal_current(intent))
+    );
 }
 
 #[test]
@@ -1047,14 +1060,17 @@ fn retention_pressure_uses_one_oldest_blocked_payload_and_keeps_checked_prefix()
     let recovered = host.ready_for(first.textures()[0].handle());
     assert_ne!(recovered.epoch(), older.epoch());
     assert_eq!(recovered.bytes(), older.bytes());
-    assert!(host.content_reads()[before + 1..]
-        .iter()
-        .all(|key| key.kind == ktx2::KTX2_MIP_KIND));
+    assert!(
+        host.content_reads()[before + 1..]
+            .iter()
+            .all(|key| key.kind == ktx2::KTX2_MIP_KIND)
+    );
     host.accept_frame(Some(recovered), &[first.textures()[0].handle()]);
-    assert!(host
-        .runtime
-        .resident(first.textures()[0].handle())
-        .is_some());
+    assert!(
+        host.runtime
+            .resident(first.textures()[0].handle())
+            .is_some()
+    );
 }
 
 #[test]
@@ -1112,10 +1128,11 @@ fn prefix_reclamation_keeps_publication_pending_proposal_pinned_after_retirement
         assert!(host.runtime.publish(candidate, epoch, 1));
     }
     assert!(!pinned.pinned());
-    assert!(host
-        .runtime
-        .resident(first.textures()[0].handle())
-        .is_some());
+    assert!(
+        host.runtime
+            .resident(first.textures()[0].handle())
+            .is_some()
+    );
 
     drop(pressure);
     host.runtime.set_upload_allowance(u64::MAX);
@@ -1189,10 +1206,11 @@ fn overflow_waits_until_a_deferred_frame_releases_its_slot() {
     assert!(host.runtime.proposal_current(&second_intent));
     assert_eq!(host.content_reads().len() - before, 2);
     host.accept_frame(Some(ready), &[small.handle()]);
-    assert!(host
-        .runtime
-        .resident(first.textures()[0].handle())
-        .is_none());
+    assert!(
+        host.runtime
+            .resident(first.textures()[0].handle())
+            .is_none()
+    );
 }
 
 #[test]
@@ -1229,9 +1247,10 @@ fn cpu_reclamation_combines_two_blocked_chains_without_demoting_published_detail
             ..Cost::default()
         })
         .unwrap();
-    assert!(tall
-        .iter()
-        .all(|intent| !host.session.texture_may_prepare(intent)));
+    assert!(
+        tall.iter()
+            .all(|intent| !host.session.texture_may_prepare(intent))
+    );
     let retained = host.runtime.loads.retained.clone();
     let pressure = retained
         .reserve(cpu(retained.cap().cpu - retained.used().cpu - 2048))
@@ -1242,9 +1261,10 @@ fn cpu_reclamation_combines_two_blocked_chains_without_demoting_published_detail
         .request_texture_base(&host.session, &scene, wide, Some(0))
         .unwrap();
     let detail = host.ready_for(handle);
-    assert!(tall
-        .iter()
-        .all(|intent| !host.runtime.proposal_current(intent)));
+    assert!(
+        tall.iter()
+            .all(|intent| !host.runtime.proposal_current(intent))
+    );
     assert_eq!(detail.key().key.part, 0);
     assert_eq!(detail.staging_bytes(), 33 * 256);
     assert_eq!(host.runtime.resident(handle).unwrap().lease.id(), active);

@@ -504,7 +504,7 @@ mod tests {
 mod mip_parity {
     //! Raw-byte regression tests against the previous fractional box filter.
 
-    use super::{mip_level_count, ImageData, PixelFormat, TextureLevels, TextureOptions};
+    use super::{ImageData, PixelFormat, TextureLevels, TextureOptions, mip_level_count};
     use crate::Scene;
     use engine_core::color::{linear_to_srgb, srgb_to_linear};
 
@@ -674,11 +674,7 @@ mod mip_parity {
             let v =
                 f32::from(image.pixels[(y as usize * w as usize + x as usize) * bpp + c]) / 255.0;
             // Colour channels of sRGB images are averaged in linear space.
-            if srgb && c < 3 {
-                srgb_to_linear(v)
-            } else {
-                v
-            }
+            if srgb && c < 3 { srgb_to_linear(v) } else { v }
         };
         for row in &rows {
             for column in &columns {

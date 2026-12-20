@@ -420,9 +420,9 @@ typedef enum W3DRenderFeature {
      */
     W3D_RENDER_FEATURE_OCCLUSION_CULLING = 2,
     /**
-     * Tiled light culling: the built-in lit shaders loop over the local lights that reach each
-     * 16 x 16 pixel tile, up to 256 lights. Turns the depth prepass on. Needs the depth buffer
-     * and compute shaders.
+     * Tiled lighting: the built-in lit shaders shade with up to 256 local lights instead of 16,
+     * culled per fragment by a light grid built on the CPU. Needs no depth buffer, depth prepass
+     * or compute shaders.
      */
     W3D_RENDER_FEATURE_TILED_LIGHTING = 4,
     /**
@@ -472,7 +472,7 @@ typedef enum W3DFeatureStatus {
     /** Requested and in effect. */
     W3D_FEATURE_STATUS_ON = 1,
     /** Not requested, but in effect because another feature in effect needs it (ambient
-     *  occlusion, occlusion culling and tiled lighting run the depth prepass). */
+     *  occlusion and occlusion culling run the depth prepass). */
     W3D_FEATURE_STATUS_IMPLIED = 2,
     /** Requested; this build does not include it (order-independent transparency without
      *  W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY). */

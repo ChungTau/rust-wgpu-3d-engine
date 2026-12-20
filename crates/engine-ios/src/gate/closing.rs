@@ -1,6 +1,6 @@
 //! Why and when an epoch was closed: [`CloseReason`], [`Closing`], and the one closing record
 //! that the UI thread writes after each close and the render thread reads to acknowledge it.
-use std::sync::atomic::{fence, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 use crate::time::{AtomicNanos, Nanos};
 

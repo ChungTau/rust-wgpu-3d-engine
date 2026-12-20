@@ -148,7 +148,7 @@ pub fn uv_sphere(radius: f32, segments: u32, rings: u32) -> MeshData {
             let b = a + row; // lower-left
             let c = b + 1; // lower-right
             let d = a + 1; // upper-right
-                           // Skip the degenerate halves of the quads touching the poles.
+            // Skip the degenerate halves of the quads touching the poles.
             if i != 0 {
                 indices.extend_from_slice(&[a, b, d]);
             }

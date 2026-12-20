@@ -1,11 +1,11 @@
 use std::path::Path;
 
 use engine_core::{
-    gltf_loader::{
-        decode_gltf_image, probe_gltf_image, GltfDiscoveryLimits, GltfExternalKind, GltfImageInfo,
-        GltfLimits, GltfLoader, GltfResourceLimits,
-    },
     AlphaMode, AssetError,
+    gltf_loader::{
+        GltfDiscoveryLimits, GltfExternalKind, GltfImageInfo, GltfLimits, GltfLoader,
+        GltfResourceLimits, decode_gltf_image, probe_gltf_image,
+    },
 };
 use engine_render::streaming::{
     codec::TextureFormat,
@@ -20,7 +20,7 @@ use crate::{
     local_source::LocalSource,
     policy,
     publish::{self, Blobs, Pending},
-    report::{Digest, Report, DECODER_VERSION, DIGEST_ALGORITHM, POLICY_VERSION},
+    report::{DECODER_VERSION, DIGEST_ALGORITHM, Digest, POLICY_VERSION, Report},
     reserve,
 };
 
@@ -635,9 +635,11 @@ mod tests {
 
         let error = run_with_document_limit(scene_command(&input, &out), 64 << 10).unwrap_err();
         assert_eq!(error.kind, Fault::Limit);
-        assert!(error
-            .detail
-            .contains("GltfResourceLimits::max_document_bytes"));
+        assert!(
+            error
+                .detail
+                .contains("GltfResourceLimits::max_document_bytes")
+        );
         assert!(!out.exists());
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
 

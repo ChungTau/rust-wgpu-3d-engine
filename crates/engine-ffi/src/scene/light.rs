@@ -4,7 +4,7 @@ use engine_core::{Color, LocalLight, SpotCone};
 use engine_ios::LightId;
 
 use super::{engine_handle, nonzero};
-use crate::guard::{guard, invalid, ui_thread, Outcome};
+use crate::guard::{Outcome, guard, invalid, ui_thread};
 use crate::read::{out_ptr, value, write};
 use crate::registry::with_engine;
 use crate::types::*;
@@ -37,7 +37,7 @@ fn local_light(desc: &W3DLightDesc) -> Outcome<LocalLight> {
 ///
 /// `desc` is null or valid for a read of a `W3DLightDesc`; `out_light` is null or valid for a
 /// write of a `W3DLight`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_light_create(
     engine: W3DEngine,
     desc: *const W3DLightDesc,
@@ -65,7 +65,7 @@ pub unsafe extern "C" fn w3d_light_create(
 /// # Safety
 ///
 /// `desc` is null or valid for a read of a `W3DLightDesc`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_light_update(
     engine: W3DEngine,
     light: W3DLight,
@@ -86,7 +86,7 @@ pub unsafe extern "C" fn w3d_light_update(
 }
 
 /// Removes a local light.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_light_destroy(engine: W3DEngine, light: W3DLight) -> W3DStatus {
     guard(|| {
         engine_handle(engine)?;

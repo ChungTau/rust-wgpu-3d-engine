@@ -177,11 +177,11 @@ impl DrawReads {
     }
 
     pub(super) fn accept(&mut self, binding: BindingRead, selection: Selection) {
-        if selection.draws() {
-            if let Some(reads) = self.bindings.get_mut(&binding) {
-                self.footprint = self.footprint.with_reads(reads.potential & !reads.selected);
-                reads.selected = reads.potential;
-            }
+        if selection.draws()
+            && let Some(reads) = self.bindings.get_mut(&binding)
+        {
+            self.footprint = self.footprint.with_reads(reads.potential & !reads.selected);
+            reads.selected = reads.potential;
         }
     }
 }

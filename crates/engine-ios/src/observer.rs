@@ -52,16 +52,16 @@
 //! atomics of their own buffer's [`Outcome`] and nothing else, never wait, and catch any panic.
 use std::cell::RefCell;
 use std::marker::PhantomData;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, ProtocolObject, Sel};
-use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
-use wgpu::hal::{self, api::Metal, Adapter as _, Queue as _};
+use wgpu::hal::{self, Adapter as _, Queue as _, api::Metal};
 
 use crate::ledger::{
     DeviceId, Finished, Ledger, LedgerDiagnostics, MissingReason, Present, SectionId, SectionKind,

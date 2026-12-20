@@ -4,12 +4,13 @@
 use engine_core::glam::Vec3;
 
 use super::{
-    create_buffer, BakeInput, BakeLevel, BakePlan, BakedEnvironment, Environment,
-    EnvironmentSource, IblResources, ShIrradiance, SourceKey, BAKE_WGSL, CUBE_FORMAT, SLOT,
+    BAKE_WGSL, BakeInput, BakeLevel, BakePlan, BakedEnvironment, CUBE_FORMAT, Environment,
+    EnvironmentSource, IblResources, SLOT, ShIrradiance, SourceKey, create_buffer,
 };
+use crate::RenderError;
 use crate::handle::TextureHandle;
 use crate::renderer::streaming::{
-    bake_staging_cost, BakeCubes, BakeFrameReads, BakeUniforms, SampledView, TexturePin,
+    BakeCubes, BakeFrameReads, BakeUniforms, SampledView, TexturePin, bake_staging_cost,
 };
 use crate::renderer::{RenderStats, Renderer};
 use crate::scene::Scene;
@@ -18,7 +19,6 @@ use crate::streaming::manifest::TextureRole;
 use crate::streaming::session::{AllocationId, FrameId, PassId, SessionError};
 use crate::streaming::{Cost, ResourceKey};
 use crate::upload::UploadQueue;
-use crate::RenderError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CookedSourceKey {
@@ -260,7 +260,7 @@ impl IblResources {
             _ => {
                 return Err(unavailable(
                     "unsupported native sampling contract for cooked HDR environment",
-                ))
+                ));
             }
         };
         let state = self.cooked_convert.get_or_insert_with(|| {
@@ -338,14 +338,13 @@ impl Renderer {
             .cooked_environment
             .as_mut()
             .and_then(|state| state.pending.take());
-        if let Some(pending) = pending {
-            if self
+        if let Some(pending) = pending
+            && self
                 .group3
                 .as_ref()
                 .is_some_and(|(ids, _)| ids[3] == pending.baked.id)
-            {
-                self.group3 = None;
-            }
+        {
+            self.group3 = None;
         }
     }
 
@@ -395,21 +394,21 @@ impl Renderer {
             self.discard_cooked_bake();
             return;
         }
-        if let Some(state) = &mut self.cooked_environment {
-            if let Some(pending) = state.pending.take() {
-                // A group cached for the retiring environment cannot own a
-                // physical view after its derived lease is released.
-                if self
-                    .group3
-                    .as_ref()
-                    .is_some_and(|(ids, _)| ids[3] != pending.baked.id)
-                {
-                    self.group3 = None;
-                }
-                self.environment = Some(pending.baked);
-                state.failure = None;
-                state.waiting_budget = None;
+        if let Some(state) = &mut self.cooked_environment
+            && let Some(pending) = state.pending.take()
+        {
+            // A group cached for the retiring environment cannot own a
+            // physical view after its derived lease is released.
+            if self
+                .group3
+                .as_ref()
+                .is_some_and(|(ids, _)| ids[3] != pending.baked.id)
+            {
+                self.group3 = None;
             }
+            self.environment = Some(pending.baked);
+            state.failure = None;
+            state.waiting_budget = None;
         }
     }
 

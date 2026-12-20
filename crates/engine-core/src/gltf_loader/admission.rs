@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{HashMap, hash_map::Entry};
 
 use glam::Mat4;
 use gltf::mesh::Mode;
@@ -7,7 +7,7 @@ use gltf::mesh::Mode;
 use crate::asset::AssetError;
 use crate::mesh::VertexLayout;
 
-use super::buffers::{validate_sparse_indices, BufferBytes};
+use super::buffers::{BufferBytes, validate_sparse_indices};
 use super::geometry::GeometryOptions;
 use super::{GltfLimits, GltfResourceLimits};
 
@@ -368,8 +368,8 @@ fn validate_primitive(
     mesh: usize,
     buffers: &[impl BufferBytes],
 ) -> Result<(), AssetError> {
-    use gltf::accessor::{DataType as T, Dimensions as D};
     use gltf::Semantic;
+    use gltf::accessor::{DataType as T, Dimensions as D};
 
     let vertex_count = primitive
         .get(&Semantic::Positions)
@@ -402,26 +402,26 @@ fn validate_primitive(
         if accessor.count() == 0 {
             return fail("count is 0 (at least 1 is required)".into());
         }
-        if let Some(expected) = expected_count {
-            if accessor.count() != expected {
-                return fail(format!(
-                    "count {} does not match POSITION count {expected}",
-                    accessor.count()
-                ));
-            }
+        if let Some(expected) = expected_count
+            && accessor.count() != expected
+        {
+            return fail(format!(
+                "count {} does not match POSITION count {expected}",
+                accessor.count()
+            ));
         }
         let size = accessor.size();
         let stride_ok = |view: &gltf::buffer::View<'_>, size: usize| {
             view.stride().is_none_or(|stride| stride >= size)
         };
-        if let Some(view) = accessor.view() {
-            if !stride_ok(&view, size) {
-                return fail(format!(
-                    "byte stride {} of buffer view {} is smaller than one element ({size} bytes)",
-                    view.stride().unwrap_or(0),
-                    view.index()
-                ));
-            }
+        if let Some(view) = accessor.view()
+            && !stride_ok(&view, size)
+        {
+            return fail(format!(
+                "byte stride {} of buffer view {} is smaller than one element ({size} bytes)",
+                view.stride().unwrap_or(0),
+                view.index()
+            ));
         }
         if let Some(sparse) = accessor.sparse() {
             if sparse.count() == 0 || sparse.count() > accessor.count() {

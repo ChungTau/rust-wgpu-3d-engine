@@ -145,11 +145,13 @@ fn warm_light_selection_allocates_nothing_and_matches_stable_order() {
         assert_eq!(selection.dropped, (reference.len() - max) as u32);
         assert_eq!(selection.culled, 0);
         assert_eq!(selection.lights, reference[..max]);
-        assert!(selection
-            .records
-            .iter()
-            .copied()
-            .eq(reference[..max].iter().map(LocalLightRecord::new)));
+        assert!(
+            selection
+                .records
+                .iter()
+                .copied()
+                .eq(reference[..max].iter().map(LocalLightRecord::new))
+        );
     }
 
     let capacities = selection.capacities();

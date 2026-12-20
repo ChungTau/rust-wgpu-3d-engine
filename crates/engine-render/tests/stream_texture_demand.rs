@@ -9,8 +9,8 @@ mod trace;
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use engine_core::{AlphaMode, StandardVertex};
 use engine_render::streaming::codec::TextureFormat;
@@ -138,8 +138,10 @@ fn fixture_has_all_pbr_bindings_and_reuses_one_mesh_across_three_placements() {
     let vertices: Vec<StandardVertex> = model.primitives[0]
         .mesh
         .vertex_data
-        .chunks_exact(std::mem::size_of::<StandardVertex>())
-        .map(bytemuck::pod_read_unaligned)
+        .as_chunks::<{ std::mem::size_of::<StandardVertex>() }>()
+        .0
+        .iter()
+        .map(|bytes| bytemuck::pod_read_unaligned(bytes))
         .collect();
     assert_eq!(vertices.len(), 4);
     assert_eq!(vertices[0].uv, [-0.25, 1.25]);

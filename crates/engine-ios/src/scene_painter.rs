@@ -11,11 +11,11 @@ use engine_render::{
     UploadQueue,
 };
 
-use crate::painter::{PaintError, PaintFrame, Painter, TrustedPaint};
-use crate::scene_client::{scene_channel, SceneClient, SceneHooks, SceneInbox, ScenePainterConfig};
-use crate::time::Nanos;
 use crate::BufferId;
 use crate::UploadSink;
+use crate::painter::{PaintError, PaintFrame, Painter, TrustedPaint};
+use crate::scene_client::{SceneClient, SceneHooks, SceneInbox, ScenePainterConfig, scene_channel};
+use crate::time::Nanos;
 use cooked::COOKED_BYTES;
 use streaming::{ServiceBudget, Streaming};
 
@@ -200,10 +200,10 @@ impl ScenePainter {
             return Err(SessionError::InvalidResource);
         }
         let mut streaming = Streaming::new(hub, device_budget, limits)?;
-        if self.device_ready {
-            if let Some(renderer) = &mut self.renderer {
-                streaming.attach(renderer, &mut self.inbox, self.upload_budget)?;
-            }
+        if self.device_ready
+            && let Some(renderer) = &mut self.renderer
+        {
+            streaming.attach(renderer, &mut self.inbox, self.upload_budget)?;
         }
         self.streaming = Some(streaming);
         Ok(())
@@ -610,44 +610,43 @@ impl Painter for ScenePainter {
             renderer.set_compile_thread_setup(Some(compile_thread_setup));
             renderer
         });
-        if let Some(streaming) = &mut self.streaming {
-            if let Err(error) = streaming.attach(renderer, &mut self.inbox, self.upload_budget) {
-                self.inbox
-                    .report(format!("enabling streamed storage buffers: {error}"));
-            }
+        if let Some(streaming) = &mut self.streaming
+            && let Err(error) = streaming.attach(renderer, &mut self.inbox, self.upload_budget)
+        {
+            self.inbox
+                .report(format!("enabling streamed storage buffers: {error}"));
         }
-        if let Some(streaming) = &mut self.streaming {
-            if let Some(cooked) = &mut streaming.cooked {
-                if !streaming.active
-                    && self
-                        .cooked_physical_device
-                        .is_some_and(|old| old != physical_generation)
-                {
-                    if let Some(cap) = self.cooked_rebuild_budget {
-                        self.cooked_physical_device = Some(physical_generation);
-                        let budget = Budget::new(cap);
-                        match renderer.replace_streaming_device(budget.clone()) {
-                            Ok(()) => {
-                                streaming.budget = budget;
-                                streaming.active = true;
-                            }
-                            Err(error) => self
-                                .inbox
-                                .report(format!("rebuilding the cooked stream ledger: {error}")),
-                        }
+        if let Some(streaming) = &mut self.streaming
+            && let Some(cooked) = &mut streaming.cooked
+        {
+            if !streaming.active
+                && self
+                    .cooked_physical_device
+                    .is_some_and(|old| old != physical_generation)
+                && let Some(cap) = self.cooked_rebuild_budget
+            {
+                self.cooked_physical_device = Some(physical_generation);
+                let budget = Budget::new(cap);
+                match renderer.replace_streaming_device(budget.clone()) {
+                    Ok(()) => {
+                        streaming.budget = budget;
+                        streaming.active = true;
                     }
+                    Err(error) => self
+                        .inbox
+                        .report(format!("rebuilding the cooked stream ledger: {error}")),
                 }
-                if streaming.active {
-                    cooked.activate(
-                        renderer,
-                        &mut self.inbox,
-                        device,
-                        physical_generation,
-                        caps,
-                        self.upload_budget.unwrap_or(COOKED_BYTES),
-                    );
-                    self.cooked_physical_device = Some(physical_generation);
-                }
+            }
+            if streaming.active {
+                cooked.activate(
+                    renderer,
+                    &mut self.inbox,
+                    device,
+                    physical_generation,
+                    caps,
+                    self.upload_budget.unwrap_or(COOKED_BYTES),
+                );
+                self.cooked_physical_device = Some(physical_generation);
             }
         }
         self.service_streaming();
@@ -827,7 +826,7 @@ fn over_cap(retention: ResourceRetention, pending: u64, limit: u64) -> Deferred 
 mod tests {
     use super::*;
     use engine_core::glam::Mat4;
-    use engine_core::{primitives, Color};
+    use engine_core::{Color, primitives};
     use engine_render::MeshUsage;
 
     use crate::MaterialSpec;
@@ -1413,9 +1412,11 @@ mod tests {
         painter.frame_dropped();
         assert!(painter.deferred.is_empty(), "discarded");
         assert_eq!(client.effective_features(), None);
-        assert!(client
-            .poll_error()
-            .is_some_and(|e| e.contains("uploaded again")));
+        assert!(
+            client
+                .poll_error()
+                .is_some_and(|e| e.contains("uploaded again"))
+        );
     }
 
     #[test]

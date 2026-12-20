@@ -206,14 +206,14 @@ impl ModelData {
             {
                 validate_mesh(mesh)?;
             }
-            if let Some(material) = primitive.material {
-                if material >= self.materials.len() {
-                    return Err(AssetError::InvalidMaterialIndex {
-                        primitive: index,
-                        material,
-                        material_count: self.materials.len(),
-                    });
-                }
+            if let Some(material) = primitive.material
+                && material >= self.materials.len()
+            {
+                return Err(AssetError::InvalidMaterialIndex {
+                    primitive: index,
+                    material,
+                    material_count: self.materials.len(),
+                });
             }
         }
         for (index, material) in self.materials.iter().enumerate() {
@@ -561,8 +561,10 @@ mod tests {
         }
         .into();
         assert!(e.to_string().contains("invalid image"));
-        assert!(AssetError::ExternalReference("a.bin".into())
-            .to_string()
-            .contains("a.bin"));
+        assert!(
+            AssetError::ExternalReference("a.bin".into())
+                .to_string()
+                .contains("a.bin")
+        );
     }
 }

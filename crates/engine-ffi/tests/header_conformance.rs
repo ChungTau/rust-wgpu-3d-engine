@@ -145,8 +145,8 @@ fn rust_files(folder: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The `#[no_mangle] extern "C"` functions of the crate's sources, in every folder. Panics on an
-/// exported-looking function without `#[no_mangle]`.
+/// The `#[unsafe(no_mangle)] extern "C"` functions of the crate's sources, in every folder. Panics on an
+/// exported-looking function without `#[unsafe(no_mangle)]`.
 fn rust_functions() -> BTreeSet<String> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut names = BTreeSet::new();
@@ -167,8 +167,8 @@ fn rust_functions() -> BTreeSet<String> {
                 .take_while(|c| is_ident(*c))
                 .collect();
             assert!(
-                index > 0 && lines[index - 1].trim() == "#[no_mangle]",
-                "{}:{}: {name} without #[no_mangle]",
+                index > 0 && lines[index - 1].trim() == "#[unsafe(no_mangle)]",
+                "{}:{}: {name} without #[unsafe(no_mangle)]",
                 path.display(),
                 index + 1
             );
@@ -943,7 +943,7 @@ pub struct W3DThing { pub a: u32 }
 pub type W3DSameFn = Option<unsafe extern "C" fn(context: *mut c_void, thing: *const W3DThing)>;
 pub type W3DMutFn =
     Option<unsafe extern "C" fn(context: *mut c_void, thing: *mut W3DThing) -> bool>;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_same(
     engine: W3DEngine,
     rgba: *const f32,
@@ -952,19 +952,19 @@ pub unsafe extern "C" fn w3d_same(
     cap: usize,
 ) -> W3DStatus {
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_swapped(engine: W3DEngine, count: u32, x: f32) -> W3DStatus {}
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_width(engine: W3DEngine, value: u64) -> W3DStatus {}
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_constness(engine: W3DEngine, thing: *const W3DThing) -> W3DStatus {}
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_returns() -> u32 {}
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_count(engine: W3DEngine, extra: u32) -> W3DStatus {}
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_unknown(engine: W3DEngine, value: f32) -> W3DStatus {}
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_rust_only() {}
 "#;
     let (header_functions, header_callbacks) = header_signatures(&c);
@@ -991,7 +991,11 @@ pub extern "C" fn w3d_rust_only() {}
         "function w3d_rust_only: defined in Rust, not in the header",
         "callback W3DMutFn: parameter 2 is `*const W3DThing` in C, `*mut W3DThing` in Rust",
     ] {
-        assert!(reported(needle), "not reported: {needle}\n{}", differences.join("\n"));
+        assert!(
+            reported(needle),
+            "not reported: {needle}\n{}",
+            differences.join("\n")
+        );
     }
     assert_eq!(differences.len(), 9, "{}", differences.join("\n"));
     assert!(!reported("w3d_same") && !reported("W3DSameFn"));

@@ -412,7 +412,7 @@ impl PendingReadback {
             self.layout.padded_row as usize,
         );
         if self.layout.swizzle {
-            for texel in pixels.chunks_exact_mut(4) {
+            for texel in pixels.as_chunks_mut::<4>().0.iter_mut() {
                 texel.swap(0, 2);
             }
         }

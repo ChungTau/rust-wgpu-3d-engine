@@ -161,10 +161,10 @@ fn test_ranges(syntax: &str) -> Vec<Range<usize>> {
         let Some(attribute_end) = group_end(&syntax[start + 1..]).map(|end| start + 1 + end) else {
             continue;
         };
-        if is_test_cfg(&syntax[start + 2..attribute_end - 1]) {
-            if let Some(end) = item_end(&syntax[attribute_end..]) {
-                ranges.push(start..attribute_end + end);
-            }
+        if is_test_cfg(&syntax[start + 2..attribute_end - 1])
+            && let Some(end) = item_end(&syntax[attribute_end..])
+        {
+            ranges.push(start..attribute_end + end);
         }
     }
     ranges

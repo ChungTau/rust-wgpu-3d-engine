@@ -5,20 +5,20 @@
 
 use std::sync::Arc;
 
-use super::mirrors::{
-    lookup, slot, BufferMirror, MeshMirror, ResourceArena, ShaderMirror, TextureMirror,
-};
-use super::shared::create_buffer;
 use super::Mirrors;
 use super::Renderer;
+use super::mirrors::{
+    BufferMirror, MeshMirror, ResourceArena, ShaderMirror, TextureMirror, lookup, slot,
+};
+use super::shared::create_buffer;
+use crate::MeshHandle;
 use crate::error::{RenderError, ShaderError};
 use crate::pipeline::MeshLayoutKey;
 use crate::scene::{DirtySpan, EnvironmentSource, ResourceRetention, Scene, ShaderEntry};
 use crate::scope;
-use crate::shader::{device_immediate_size, MSL_FRAGMENT_ENTRY};
+use crate::shader::{MSL_FRAGMENT_ENTRY, device_immediate_size};
 use crate::texture::texture_format;
 use crate::upload::{MeshPart, MeshRelease, MeshUpload, OtherSource, Source, UploadQueue};
-use crate::MeshHandle;
 
 impl Renderer {
     pub(super) fn sync_resources(
@@ -496,8 +496,8 @@ fn create_msl_fragment(device: &wgpu::Device, name: &str, msl: &str) -> wgpu::Sh
 #[cfg(test)]
 mod mesh_retention_tests {
     use super::*;
-    use crate::streaming::texture::{test_mesh_asset, CookedInstance};
     use crate::streaming::Budget;
+    use crate::streaming::texture::{CookedInstance, test_mesh_asset};
     use crate::{GpuConfig, GpuContext, RenderSettings};
     use engine_core::primitives;
 

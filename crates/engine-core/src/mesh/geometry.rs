@@ -299,8 +299,8 @@ impl MeshData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::test_support::{quad_positions, triangle_builder};
     use crate::mesh::MeshBuilder;
+    use crate::mesh::test_support::{quad_positions, triangle_builder};
     use crate::test_util::*;
 
     #[test]
@@ -445,10 +445,11 @@ mod tests {
                 .unwrap();
             assert_eq!(read4(&mesh, semantic), a, "{semantic}");
         }
-        assert!(mesh
-            .read_attribute::<[f32; 4]>(VertexSemantic::Tangent)
-            .unwrap()
-            .all(|t| t == [0.0; 4]));
+        assert!(
+            mesh.read_attribute::<[f32; 4]>(VertexSemantic::Tangent)
+                .unwrap()
+                .all(|t| t == [0.0; 4])
+        );
         mesh.compute_tangents().unwrap();
         // u grows along +X on this quad.
         for [x, y, z, w] in mesh

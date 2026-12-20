@@ -18,8 +18,8 @@ Not implemented today:
 ## Platform status
 
 - **macOS (Apple silicon):** verified by the automated tests, including the GPU tests, and by running every example. Intel Macs have not been tried.
-- **iOS simulator and device:** the demo app and the Swift package were run on an iPhone 18 Pro simulator (iOS 27.0 on `wgpu` 30.0.2; iOS 27.2 on `wgpu` 31.0.1) and on a physical iPhone 18 Pro (iOS 27.2.1), including background/foreground cycles, lock/unlock and rotation. See [verification.md](verification.md) for exactly what ran. On `wgpu` 31.0.1 the simulator runs only with the vendored `wgpu-hal` fix described below. Also not run: iOS versions below 27 (the binaries target iOS 15.0), iPad, the x86_64 simulator slice at run time, a system-generated memory warning (only the API path) and a real device loss (only simulated, on macOS, never observed on hardware).
-- **Linux, Windows, Android, Web:** other platforms are not runtime-tested. Linux compiles (`cargo check` of the library crates); nothing has been run there, and the build uses wgpu, which supports those backends, but this project has not exercised them. `engine-core` also checks for `wasm32-unknown-unknown`.
+- **iOS simulator and device:** the demo app and the Swift package were run on an iPhone 18 Pro simulator (iOS 27.0 on `wgpu` 30.0.2; iOS 27.2 on `wgpu` 31.0.1) and on a physical iPhone 18 Pro (iOS 27.2.1), including background/foreground cycles, lock/unlock and rotation. See [verification.md](verification.md) for exactly what ran. On `wgpu` 31.0.1 the simulator runs only with the vendored `wgpu-hal` fix described below. The Swift package tests also passed on an iPhone 17 Pro simulator with iOS 26.5. Also not run: iOS versions below 26.5 (the binaries target iOS 15.0), and on a device any version below 27, iPad, the x86_64 simulator slice at run time, a system-generated memory warning (only the API path) and a real device loss (only simulated, on macOS, never observed on hardware).
+- **Linux, Windows, Android, Web:** rendering is not tested on these platforms. CI builds the workspace and runs the test suite on Ubuntu, where GPU tests skip themselves without an adapter; rendering there has not been checked. The build uses wgpu, which supports those backends, but this project has not exercised them. `engine-core` also checks for `wasm32-unknown-unknown`.
 - **Not on crates.io.** Use a git dependency ([getting-started.md](getting-started.md#using-the-crates-as-dependencies)).
 
 ## Apple host
@@ -33,7 +33,7 @@ Not implemented today:
 ## Swift package and C ABI
 
 - **Prebuilt XCFramework releases are tag-only.** Starting at `v0.1.0`, version tags ship a checksummed prebuilt `WGPU3DEngineFFI` XCFramework attached to the GitHub release for URL-based SwiftPM dependencies; `main` keeps the local build path (`tools/build/build-xcframework.sh`) for contributors.
-- **iOS 15 to 26 untested.** The deployment target is 15.0 (verified by building); the lowest OS version run is iOS 27.
+- **iOS 15 to 26.4 untested.** The deployment target is 15.0 (verified by building). The lowest OS version run is iOS 26.5, with the Swift package tests on a simulator only; the demo app and device runs used iOS 27.
 - **x86_64 simulator slice built, not run.** iPad not run.
 - **Device loss on hardware never observed.** Recovery has been exercised by simulation only.
 - **No AppKit view.** On macOS the package builds and its tests run, but `EngineView` and `EngineUIView` are UIKit-only; a macOS app must drive `Engine.tick(layer:view:)` itself.

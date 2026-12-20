@@ -84,7 +84,7 @@ pub use frustum::Frustum;
 #[cfg(feature = "gltf")]
 pub use gltf_loader::{GltfLimits, GltfLoader, GltfResourceLimits};
 pub use image::{GradientDirection, ImageData, ImageError, PixelFormat};
-pub use light::{AmbientLight, DirectionalLight, LocalLight, SpotCone, LOCAL_LIGHT_MIN_DISTANCE};
+pub use light::{AmbientLight, DirectionalLight, LOCAL_LIGHT_MIN_DISTANCE, LocalLight, SpotCone};
 pub use mesh::{
     IndexFormat, Indices, MeshBuilder, MeshData, MeshError, PrimitiveTopology, StandardVertex,
     VertexAttribute, VertexFormat, VertexLayout, VertexLayoutBuilder, VertexSemantic,

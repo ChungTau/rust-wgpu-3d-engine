@@ -7,7 +7,7 @@ use engine_render::shader::MAX_IMMEDIATE_SIZE;
 
 #[cfg(target_vendor = "apple")]
 use crate::guard::fail;
-use crate::guard::{guard, invalid, ui_thread, Outcome};
+use crate::guard::{Outcome, guard, invalid, ui_thread};
 #[cfg(target_vendor = "apple")]
 use crate::read::write;
 use crate::read::{out_ptr, value};
@@ -147,7 +147,7 @@ fn no_host() -> Outcome {
 /// # Safety
 ///
 /// `config` is null or points to a `W3DHostConfig`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_host_configure(config: *const W3DHostConfig) -> W3DStatus {
     guard(|| {
         let config = if config.is_null() {
@@ -200,7 +200,7 @@ pub unsafe extern "C" fn w3d_host_configure(config: *const W3DHostConfig) -> W3D
 /// Closes GPU submission: the first statement of the will-resign-active and
 /// did-enter-background handlers. On the UI thread it closes even for an out-of-range reason
 /// (as a resign), and then reports `W3D_STATUS_INVALID_ARGUMENT`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_host_close(reason: u32) -> W3DStatus {
     guard(|| {
         ui_thread()?;
@@ -224,7 +224,7 @@ pub extern "C" fn w3d_host_close(reason: u32) -> W3DStatus {
 }
 
 /// Reports the application phase.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_host_app_phase(phase: u32) -> W3DStatus {
     guard(|| {
         let phase = match phase {
@@ -248,7 +248,7 @@ pub extern "C" fn w3d_host_app_phase(phase: u32) -> W3DStatus {
 }
 
 /// Reports a memory warning: rebuildable caches are dropped on the render thread.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_host_memory_warning() -> W3DStatus {
     guard(|| {
         ui_thread()?;
@@ -263,7 +263,7 @@ pub extern "C" fn w3d_host_memory_warning() -> W3DStatus {
 }
 
 /// Chooses continuous or on-demand rendering.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_host_set_render_mode(mode: u32) -> W3DStatus {
     guard(|| {
         let mode = render_mode(mode)?;
@@ -312,7 +312,7 @@ pub(crate) fn host_status_to_c(status: engine_ios::Status) -> W3DHostStatus {
 /// # Safety
 ///
 /// `out` is null or valid for a write of a `W3DHostStatus`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_host_status(out: *mut W3DHostStatus) -> W3DStatus {
     guard(|| {
         out_ptr(out, "out")?;
@@ -334,7 +334,7 @@ pub unsafe extern "C" fn w3d_host_status(out: *mut W3DHostStatus) -> W3DStatus {
 /// # Safety
 ///
 /// `out` is null or valid for a write of a `W3DDiagnostics`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_host_diagnostics(out: *mut W3DDiagnostics) -> W3DStatus {
     guard(|| {
         out_ptr(out, "out")?;
@@ -354,7 +354,7 @@ pub unsafe extern "C" fn w3d_host_diagnostics(out: *mut W3DDiagnostics) -> W3DSt
 
 /// The host clock in nanoseconds: monotonic, the time base of every `*_ns` field. Any thread.
 /// It has no status: it runs inside a fallback guard and would answer 0 rather than unwind.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_host_now_ns() -> u64 {
     crate::library::or_fallback(0, || {
         #[cfg(target_vendor = "apple")]

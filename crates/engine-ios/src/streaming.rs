@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 
+use engine_render::StreamFrameReceipt;
 use engine_render::streaming::session::{
     CompletionSource, CompletionToken, OwnerId, Retirement, SessionError, SubmittedFrame,
 };
-use engine_render::StreamFrameReceipt;
 
 use crate::ledger::{Ledger, Present, SectionId, Swept};
 use crate::render::PaintService;
@@ -83,10 +83,10 @@ impl StreamPublication {
 
     pub(crate) fn take(&self) -> Option<SubmittedFrame> {
         let mut state = self.lock();
-        if matches!(*state, Publication::Submitted(_)) {
-            if let Publication::Submitted(frame) = std::mem::take(&mut *state) {
-                return Some(frame);
-            }
+        if matches!(*state, Publication::Submitted(_))
+            && let Publication::Submitted(frame) = std::mem::take(&mut *state)
+        {
+            return Some(frame);
         }
         None
     }
@@ -168,16 +168,14 @@ impl StreamRetirements {
                 .receipt
                 .id()
                 .completion(CompletionSource::WGPU, swept.section.0);
-            if observed {
-                if let Ok(frame) = stream.receipt.mark_submitted(&[token]) {
-                    self.running.push((token, stream.retirement));
-                    if present == Present::Ok {
-                        // The painter publishes on its next bounded CPU pass. Retirement
-                        // proceeds independently if it is removed before that pass.
-                        stream.publish.send(frame);
-                    }
-                    continue;
+            if observed && let Ok(frame) = stream.receipt.mark_submitted(&[token]) {
+                self.running.push((token, stream.retirement));
+                if present == Present::Ok {
+                    // The painter publishes on its next bounded CPU pass. Retirement
+                    // proceeds independently if it is removed before that pass.
+                    stream.publish.send(frame);
                 }
+                continue;
             }
             stream.receipt.quarantine();
             self.quarantine(stream.retirement);
@@ -222,7 +220,7 @@ mod tests {
 
     #[test]
     fn missing_ledger_evidence_keeps_a_detached_sessions_charge() {
-        use crate::ledger::{fake::Fake, MissingReason};
+        use crate::ledger::{MissingReason, fake::Fake};
         use engine_render::streaming::session::{SessionLimits, StreamSession};
         use engine_render::streaming::{Budget, Cost, StreamHub, StreamLimits};
 

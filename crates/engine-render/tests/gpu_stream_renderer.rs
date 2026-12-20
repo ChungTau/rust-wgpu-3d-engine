@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 use common::{context, ortho_camera, px};
 use engine_render::prelude::*;
 use engine_render::streaming::{
+    Budget, Cost, Key, PackLimits, PackWriter, PageSpec, ResourceKey, Source, SourceId, StreamHub,
+    StreamLimits,
     session::{
         CompletionSource, CompletionToken, Retirement, SessionError, SessionLimits, StreamSession,
     },
-    Budget, Cost, Key, PackLimits, PackWriter, PageSpec, ResourceKey, Source, SourceId, StreamHub,
-    StreamLimits,
 };
 use engine_render::{EncodedFrame, NoHooks, RenderError, UploadStats};
 
@@ -449,9 +449,10 @@ fn repeated_pins_count_once_per_pass_and_capacity_failure_can_retry() {
         assert!(submitted.token.is_some());
         f.pixel(RED);
 
-        assert!(f
-            .renderer
-            .unbind_stream_buffer(&f.scene, f.scene.scoped(f.buffers[0])));
+        assert!(
+            f.renderer
+                .unbind_stream_buffer(&f.scene, f.scene.scoped(f.buffers[0]))
+        );
         let stats = f.renderer.streaming_stats().unwrap();
         assert_eq!(
             (
@@ -956,12 +957,13 @@ fn destroyed_device_keeps_owned_staging(state: UploadState) {
         .context
         .device()
         .poll(wgpu::PollType::wait_indefinitely());
-    assert!(old
-        .context
-        .errors()
-        .device_lost_reason()
-        .unwrap()
-        .starts_with("Destroyed"));
+    assert!(
+        old.context
+            .errors()
+            .device_lost_reason()
+            .unwrap()
+            .starts_with("Destroyed")
+    );
     let retired = old
         .retirement
         .retire_device(old.renderer.device_generation());

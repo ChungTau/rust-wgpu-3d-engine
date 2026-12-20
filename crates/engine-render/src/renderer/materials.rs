@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use cooked::CookedMaterial;
 
-use super::mirrors::{
-    lookup, slot, BufferPin, Group2Bind, MaterialGpu, MaterialMirror, MaterialPins, ResourceArena,
-};
-use super::shared::{create_buffer, Core};
 use super::Renderer;
+use super::mirrors::{
+    BufferPin, Group2Bind, MaterialGpu, MaterialMirror, MaterialPins, ResourceArena, lookup, slot,
+};
+use super::shared::{Core, create_buffer};
 use crate::error::{RenderError, ShaderError};
 use crate::handle::{MaterialHandle, ShaderHandle};
 use crate::pipeline::{self, Group2Key, MaterialLayout};
@@ -53,12 +53,12 @@ impl Renderer {
                 None
             };
             let mut emissive_unavailable = false;
-            if let Some(slots) = &mut cooked {
-                if slots.slots[4].is_some() && !pipeline::supports_cooked_emissive(&device.limits())
-                {
-                    slots.slots[4] = None;
-                    emissive_unavailable = true;
-                }
+            if let Some(slots) = &mut cooked
+                && slots.slots[4].is_some()
+                && !pipeline::supports_cooked_emissive(&device.limits())
+            {
+                slots.slots[4] = None;
+                emissive_unavailable = true;
             }
             let cooked_epoch = cooked.as_ref().map(|current| current.epoch);
             let mut deps = [0u64; 8];
@@ -214,14 +214,14 @@ impl Renderer {
                 shader.info.name
             ));
         }
-        if let Some(size) = shader.info.params_size {
-            if (material.params.len() as u32) < size {
-                return Err(format!(
-                    "shader `{}` reads {size} parameter bytes but the material has {}",
-                    shader.info.name,
-                    material.params.len()
-                ));
-            }
+        if let Some(size) = shader.info.params_size
+            && (material.params.len() as u32) < size
+        {
+            return Err(format!(
+                "shader `{}` reads {size} parameter bytes but the material has {}",
+                shader.info.name,
+                material.params.len()
+            ));
         }
         if !material.params.is_empty() {
             uploads

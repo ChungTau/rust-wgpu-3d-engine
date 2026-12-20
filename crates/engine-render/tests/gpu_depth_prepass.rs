@@ -245,18 +245,22 @@ fn materials_change_whether_they_take_part() {
 
     // Blended: it leaves too.
     let blended = Material::lit(Color::WHITE).with_blend(BlendMode::Additive);
-    assert!(engine
-        .scene_mut()
-        .set_material(material, blended)
-        .expect("set"));
+    assert!(
+        engine
+            .scene_mut()
+            .set_material(material, blended)
+            .expect("set")
+    );
     let (_, stats) = render_stats(&mut engine);
     assert_eq!(stats.prepass_draw_calls, 0);
 
     // Back to plain opaque.
-    assert!(engine
-        .scene_mut()
-        .set_material(material, Material::lit(Color::WHITE))
-        .expect("set"));
+    assert!(
+        engine
+            .scene_mut()
+            .set_material(material, Material::lit(Color::WHITE))
+            .expect("set")
+    );
     let (_, stats) = render_stats(&mut engine);
     assert_eq!(stats.prepass_draw_calls, 1);
 }
@@ -343,9 +347,11 @@ fn a_depth_mask_occludes_the_same_with_and_without_the_prepass() {
                 };
                 masked_scene(&mut engine, mask_first);
                 if matches!(prepass, Prepass::ForAmbientOcclusion) {
-                    assert!(engine
-                        .scene_mut()
-                        .set_ambient_occlusion(Some(AmbientOcclusion::default())));
+                    assert!(
+                        engine
+                            .scene_mut()
+                            .set_ambient_occlusion(Some(AmbientOcclusion::default()))
+                    );
                 }
                 let (image, stats) = render_stats(&mut engine);
                 let what = format!("{samples}x-{prepass:?}-mask-first-{mask_first}");

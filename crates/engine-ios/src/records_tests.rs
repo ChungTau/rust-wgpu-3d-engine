@@ -1,5 +1,5 @@
 use super::*;
-use crate::time::{ManualClock, MILLISECOND};
+use crate::time::{MILLISECOND, ManualClock};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 

@@ -6,19 +6,19 @@ mod load;
 mod selection;
 mod stats;
 
-pub(crate) use asset::{placeholder_format, AssetCharge, CookedInstall};
+pub(crate) use asset::{AssetCharge, CookedInstall, placeholder_format};
 pub use asset::{CookedAsset, CookedInstance};
 pub(crate) use demand::{Coverage, ReadyChain};
+pub(crate) use load::TextureRuntime;
 #[cfg(test)]
 pub(crate) use load::tests::test_mesh_asset;
-pub(crate) use load::TextureRuntime;
 pub use stats::{
     Rejection, ResidentImage, ResidentInfo, TextureFailure, TextureState, TextureStats,
 };
 
 use std::fmt;
 
-use super::{manifest, session::OwnerId, session::SessionError, SourceId, StreamError};
+use super::{SourceId, StreamError, manifest, session::OwnerId, session::SessionError};
 use crate::SceneError;
 
 /// Identity of one load on one renderer and scene.

@@ -31,7 +31,7 @@ use shaders::builtin_entry;
 pub(crate) use buffers::BufferEntry;
 pub use environment::{AmbientOcclusion, Bloom, Environment, EnvironmentSource, ShadowSettings};
 pub use immediates::ImmediateData;
-pub use lod::{Lod, LodLevel, DEFAULT_LOD_HYSTERESIS};
+pub use lod::{DEFAULT_LOD_HYSTERESIS, Lod, LodLevel};
 pub(crate) use materials::MaterialEntry;
 pub(crate) use meshes::MeshEntry;
 pub use meshes::{MeshInfo, MeshUsage};
@@ -318,7 +318,7 @@ mod tests {
     use crate::material::Material;
     use crate::texture::TextureOptions;
     use engine_core::glam::Mat4;
-    use engine_core::{primitives, ImageData, PixelFormat};
+    use engine_core::{ImageData, PixelFormat, primitives};
 
     fn assert_send<T: Send>() {}
 
@@ -393,9 +393,11 @@ mod tests {
             Err(SceneError::StaleHandle)
         );
         assert!(scene.node_mut(NodeHandle::from_raw_parts(5, 1)).is_none());
-        assert!(scene
-            .material_mut(MaterialHandle::from_raw_parts(0, 9))
-            .is_none());
+        assert!(
+            scene
+                .material_mut(MaterialHandle::from_raw_parts(0, 9))
+                .is_none()
+        );
     }
 
     #[test]

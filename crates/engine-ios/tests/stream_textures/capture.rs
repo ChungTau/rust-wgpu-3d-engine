@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use engine_ios::{diagnostics, now, status, time::Nanos};
-use engine_render::{ext, FrameContext, FrameHooks, FullscreenPass, FullscreenPassDesc};
+use engine_render::{FrameContext, FrameHooks, FullscreenPass, FullscreenPassDesc, ext};
 use objc2_metal::MTLBuffer;
 
 use super::SIDE;

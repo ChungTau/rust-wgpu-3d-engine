@@ -1,7 +1,7 @@
 //! What every entry point does around its body: contains panics, checks the thread, and keeps
 //! the calling thread's last error message.
 use std::cell::RefCell;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use engine_ios::ClientError;
 

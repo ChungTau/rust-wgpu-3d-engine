@@ -1,8 +1,8 @@
 //! Khronos basic DFD for the admitted profiles. These templates follow the
 //! checked native encoder files and the VkFormat data format requirements.
 
-use super::layout::put_u32;
 use super::TextureFormat;
+use super::layout::put_u32;
 
 const BASIC_BYTES: usize = 28;
 const SAMPLE_BYTES: usize = 16;
@@ -74,10 +74,12 @@ impl Descriptor {
         bytes[16] = (width - 1) as u8;
         bytes[17] = (height - 1) as u8;
         bytes[20] = format.block_bytes() as u8;
-        for (sample, destination) in samples
-            .iter()
-            .zip(bytes[BASIC_BYTES..].chunks_exact_mut(SAMPLE_BYTES))
-        {
+        for (sample, destination) in samples.iter().zip(
+            bytes[BASIC_BYTES..]
+                .as_chunks_mut::<SAMPLE_BYTES>()
+                .0
+                .iter_mut(),
+        ) {
             sample.put(destination);
         }
         Self { bytes, len }

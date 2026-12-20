@@ -2,18 +2,18 @@
 
 use engine_render::streaming::codec::{Decode, Sampling, TextureEncoding, TextureFormat};
 use engine_render::streaming::ktx2::{
-    write, Error, File, Limits, Metadata, PackedTexture, TextureVariantKey,
+    Error, File, Limits, Metadata, PackedTexture, TextureVariantKey, write,
 };
 use engine_render::streaming::{
-    write_pack_atomic, Budget, Consumer, Cost, Event, Pack, PackError, PackLimits, PackPayload,
-    PageLease, PageSpec, PayloadMeta, Priority, ResourceKey, Source, SourceId, StreamHub,
-    StreamLimits, TargetStamp,
+    Budget, Consumer, Cost, Event, Pack, PackError, PackLimits, PackPayload, PageLease, PageSpec,
+    PayloadMeta, Priority, ResourceKey, Source, SourceId, StreamHub, StreamLimits, TargetStamp,
+    write_pack_atomic,
 };
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 const ASTC6_DFD: [u8; 44] = [
@@ -165,13 +165,15 @@ fn rg8_exact_height_mips_preserve_low_and_high_bytes_and_check_padding() {
     let limits = Limits::default();
     let mut bytes = fixture(16, (3, 3), &RG8_DFD, &[], &[(192, 18), (188, 2)]);
     let values: [u16; 9] = [0, 1, 42, 255, 256, 257, 32768, 65534, 65535];
-    for (target, value) in bytes[192..].chunks_exact_mut(2).zip(values) {
+    for (target, value) in bytes[192..].as_chunks_mut::<2>().0.iter_mut().zip(values) {
         target.copy_from_slice(&value.to_le_bytes());
     }
     let file = File::parse(&bytes, limits).unwrap();
     let base = file.level_bytes(0).unwrap();
     let reconstructed: Vec<_> = base
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|rg| u16::from(rg[0]) + (u16::from(rg[1]) << 8))
         .collect();
     assert_eq!(reconstructed, values);
@@ -502,16 +504,18 @@ fn budgeted_async_prefix_and_mip_leases_do_not_read_other_payloads() {
         version: SOURCE.version + 1,
         ..SOURCE
     };
-    assert!(PackedTexture::from_prefix_lease(
-        wrong_source,
-        VARIANT,
-        ENCODING,
-        blob.len() as u64,
-        Limits::default(),
-        &prefix,
-        |key| consumer.entry(key),
-    )
-    .is_err());
+    assert!(
+        PackedTexture::from_prefix_lease(
+            wrong_source,
+            VARIANT,
+            ENCODING,
+            blob.len() as u64,
+            Limits::default(),
+            &prefix,
+            |key| consumer.entry(key),
+        )
+        .is_err()
+    );
 }
 
 #[test]

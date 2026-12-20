@@ -1,13 +1,13 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["crates/engine-core", "crates/engine-render", "crates/engine-ios", "crates/engine-ffi", "examples"]
 # Vendored third-party crates are dependencies, not members; see vendor/README.md.
 exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.1"
-edition = "2021"
-rust-version = "1.87"
+edition = "2024"
+rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ChungTau/rust-wgpu-3d-engine"
 

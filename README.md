@@ -57,7 +57,7 @@ The crates are not published on crates.io; use them as git or path dependencies 
 | Crate | Feature | Default | Enables |
 |---|---|---|---|
 | `engine-core` | `gltf` | off | `GltfLoader` for static glTF 2.0 geometry. |
-| `engine-render` | `experimental-metal` | off | Shaders with a Metal Shading Language fragment stage (programmable blending). |
+| `engine-render` | `experimental-metal` | off | Shaders with a Metal Shading Language fragment stage (programmable blending), and order-independent transparency. |
 | `engine-ios` | `experimental-metal` | off | The above, plus native Metal frame stages (`NativeMetal`), including tile shaders and imageblocks. |
 | `engine-ffi` | `experimental-metal` | **on** | Both of the above behind the C ABI. The header never changes: what a build has compiled in is `w3d_library_capabilities()` (Swift `EngineHost.capabilities`), and an entry point whose capability is missing answers as the [capability table](docs/getting-started.md#capabilities-of-a-build) says (for MSL fragment stages, also in the iOS simulator). Whether a requested render feature ran in a frame, and why not, is `w3d_engine_effective_render_features` (Swift `Engine.effectiveRenderFeatures`). |
 
@@ -71,7 +71,7 @@ cd rust-wgpu-3d-engine
 cargo run -p engine-examples --bin triangle
 ```
 
-The toolchain is pinned by [`rust-toolchain.toml`](rust-toolchain.toml); rustup installs it on first use. The minimum supported Rust version is 1.87 (`rust-version` in the manifest), verified with the committed `Cargo.lock`: it pins `ordered-float` and `image`, whose newer releases need a newer compiler. A GPU with Metal, Vulkan or DirectX 12 support is required to run the examples.
+The toolchain is pinned by [`rust-toolchain.toml`](rust-toolchain.toml); rustup installs it on first use. The workspace uses the Rust 2024 edition, and the minimum supported Rust version is 1.100.1 (`rust-version` in the manifest), the same as the pinned toolchain. A GPU with Metal, Vulkan or DirectX 12 support is required to run the examples.
 
 A headless program that renders a cube and reads the pixels back, using `engine-render` as a dependency:
 
@@ -156,7 +156,7 @@ The application examples live in [`examples/`](examples). Run them with `cargo r
 |---|---|---|
 | [`triangle`](examples/triangle) | `cargo run -p engine-examples --bin triangle` | Smallest scene: a vertex-coloured triangle, unlit material. |
 | [`textured-cube`](examples/textured-cube) | `cargo run -p engine-examples --bin textured-cube` | Procedural mipmapped texture, lit material, lights, per-frame transform updates. |
-| [`mesh-viewer`](examples/mesh-viewer) | `cargo run -p engine-examples --bin mesh-viewer` | Orbit/pan/zoom camera, perspective and orthographic projection, on-demand rendering. `--features gltf --model FILE.glb` loads a glTF file. |
+| [`mesh-viewer`](examples/mesh-viewer) | `cargo run -p engine-examples --bin mesh-viewer` | Orbit/pan/zoom camera, perspective and orthographic projection, on-demand rendering. `cargo run -p engine-examples --features gltf --bin mesh-viewer -- --model FILE.glb` loads a glTF file. |
 | [`custom-shader`](examples/custom-shader) | `cargo run -p engine-examples --bin custom-shader` | Custom WGSL material, custom vertex attributes, application storage buffers, a compute pass and a post-processing pass. |
 | [`offscreen-rendering`](examples/offscreen-rendering) | `cargo run -p engine-examples --bin offscreen-rendering` | No window: headless engine, instanced draw, PNG output (`out/offscreen.png`). |
 | [`on-demand-rendering`](examples/on-demand-rendering) | `cargo run -p engine-examples --bin on-demand-rendering -- --frames 120 --idle-check` | An idle scene submits no GPU work; one change submits exactly one frame. |
@@ -170,8 +170,8 @@ The application examples live in [`examples/`](examples). Run them with `cargo r
 | Platform | Backend | Status |
 |---|---|---|
 | macOS | Metal | Verified by the automated tests (including the GPU tests) and by running every example. Run on Apple silicon; Intel Macs have not been tried. |
-| iOS simulator | Metal | Demo app and Swift package tests run on an iPhone 18 Pro simulator (iOS 27.0, arm64). The x86_64 simulator slice is built but not run. See [docs/verification.md](docs/verification.md). |
-| iOS device | Metal | Demo app self-test, background/foreground cycles, lock/unlock and rotation run on an iPhone 18 Pro (iOS 27.2.1); the binaries target iOS 15.0, but iOS versions below 27 and iPad have not been run. See [docs/verification.md](docs/verification.md). |
+| iOS simulator | Metal | Demo app and Swift package tests run on an iPhone 18 Pro simulator (iOS 27.0 and 27.2, arm64); the Swift package tests also ran on an iPhone 17 Pro simulator (iOS 26.5). The x86_64 simulator slice is built but not run. See [docs/verification.md](docs/verification.md). |
+| iOS device | Metal | Demo app self-test, background/foreground cycles, lock/unlock and rotation run on an iPhone 18 Pro (iOS 27.2.1); the binaries target iOS 15.0. Physical devices with iOS below 27 and iPad have yet to be tested. See [docs/verification.md](docs/verification.md). |
 | Linux | Vulkan | Builds and passes the test suite in CI on Ubuntu, where GPU tests skip themselves if the runner has no adapter. Rendering on Linux has not been checked |
 | Windows | DirectX 12 | Not tested |
 | Android | Vulkan | Not tested |
@@ -206,9 +206,10 @@ cargo test --workspace
 
 This runs, across the workspace:
 
-- unit and documentation tests of `engine-core`, `engine-render` and `engine-ios` (the platform-independent logic of the Apple host uses injected time and runs on every platform), including the compile-fail doctests that show restricted extension code cannot reach the device or the queue;
+- unit and documentation tests of `engine-core`, `engine-render`, `engine-ios` and `engine-ffi` (the platform-independent logic of the Apple host uses injected time and runs on every platform), including the compile-fail doctests that show restricted extension code cannot reach the device or the queue;
 - GPU integration tests of `engine-render` (`crates/engine-render/tests/gpu_*.rs`), which render headlessly and check pixels, scheduling, resource lifetime, deferred uploads and device-loss recovery;
-- `crates/engine-ios/tests/metal_lifecycle.rs` on Apple platforms: the whole host on the local GPU with a window-less `CAMetalLayer`. This is not evidence of how iOS behaves when an app resigns or enters the background;
+- `crates/engine-ffi/tests/header_conformance.rs`, which checks the C header against the Rust exports;
+- `crates/engine-ios/tests/metal_*.rs` and `crates/engine-ffi/tests/metal_*.rs` on Apple platforms: the whole host on the local GPU with a window-less `CAMetalLayer`. This is not evidence of how iOS behaves when an app resigns or enters the background;
 - `examples/tests/example_scenes.rs`, which builds every example scene with the same code the windowed binaries use, renders it headlessly and checks semantic properties (coverage, dominant colours, reactions to state changes).
 
 GPU tests need an adapter. Without one, they print `SKIPPED (no GPU adapter)` and return, so the test run still passes. Set `W3D_REQUIRE_GPU=1` to turn a missing adapter into a failure:

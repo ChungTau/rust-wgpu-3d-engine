@@ -1,7 +1,7 @@
 use std::mem::size_of;
 
 use super::format::Header;
-use super::{reserve, Entry, PackError, PackLimits};
+use super::{Entry, PackError, PackLimits, reserve};
 
 pub(super) fn index(
     entries: &[Entry],

@@ -1,13 +1,13 @@
 use engine_core::{
+    AlphaMode, ShIrradiance,
     gltf_loader::{GltfDecodedImage, GltfDecodedImageFormat as ImageFormat},
     half::{f16_bits_to_f32, f32_to_f16_bits},
     math::Vec3,
-    AlphaMode, ShIrradiance,
 };
 use engine_render::streaming::manifest::{SourcePrecision, TextureRole as R};
 
 use super::{
-    count, fail, profile, reserve, Audit, ColorSpace, Fault, Input, Options, Outcome, Request,
+    Audit, ColorSpace, Fault, Input, Options, Outcome, Request, count, fail, profile, reserve,
 };
 
 pub(super) type Pixel = [f32; 4];

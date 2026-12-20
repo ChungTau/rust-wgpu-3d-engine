@@ -24,25 +24,25 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{msg_send, ClassType};
+use objc2::{ClassType, msg_send};
 use objc2_quartz_core::CAMetalLayer;
 
+use crate::Painter;
 use crate::backend::Wgpu;
 use crate::barrier::{BarrierConfig, Diagnostics, Halt, View};
 use crate::gate::{CloseReason, Phase};
-use crate::host::{self, contain, Destroyed, HostConfig, Layer, Mailbox, Status, Ticked, Ui};
+use crate::host::{self, Destroyed, HostConfig, Layer, Mailbox, Status, Ticked, Ui, contain};
 use crate::observer::Observer;
-use crate::painter::{settle, PainterId, PainterMail, Painters, RenderMode};
+use crate::painter::{PainterId, PainterMail, Painters, RenderMode, settle};
 use crate::render::{Owner, Pause};
 use crate::sys;
 use crate::time::Nanos;
-use crate::Painter;
 
 impl Layer for Retained<CAMetalLayer> {
     fn address(&self) -> *const c_void {
@@ -518,7 +518,7 @@ mod tests {
 
     #[test]
     fn delayed_start_gets_the_first_configuration_and_texture_request() {
-        use crate::host::tests::{mailbox, FakeLayer, VIEW};
+        use crate::host::tests::{FakeLayer, VIEW, mailbox};
 
         let config = HostConfig::default();
         let other = HostConfig {
@@ -600,10 +600,12 @@ mod tests {
                     dropped.send((id, thread::current().id())).unwrap();
                 })),
             };
-            assert!(channel
-                .sender
-                .send(PainterMail::Register(id, Box::new(painter)))
-                .is_ok());
+            assert!(
+                channel
+                    .sender
+                    .send(PainterMail::Register(id, Box::new(painter)))
+                    .is_ok()
+            );
         }
         let first_thread = {
             let host = Arc::clone(&channel);

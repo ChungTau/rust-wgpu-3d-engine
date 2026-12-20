@@ -23,8 +23,8 @@ public struct RenderFeatures: OptionSet, Hashable, Sendable {
     /// other opaque geometry.
     public static let occlusionCulling = RenderFeatures(
         rawValue: W3D_RENDER_FEATURE_OCCLUSION_CULLING.rawValue)
-    /// Tiled light culling: the built-in lit shaders loop over the local lights that reach each
-    /// 16 × 16 pixel tile, up to 256 lights. Turns the depth prepass on.
+    /// Tiled lighting: the built-in lit shaders shade with up to 256 local lights instead of 16,
+    /// culled per fragment by a light grid built on the CPU. Needs no depth prepass.
     public static let tiledLighting = RenderFeatures(
         rawValue: W3D_RENDER_FEATURE_TILED_LIGHTING.rawValue)
     /// Experimental. Order-independent transparency: built-in materials with
@@ -181,7 +181,7 @@ public enum RenderFeatureStatus: RawRepresentable, Sendable, Hashable {
     /// Requested and in effect.
     case on
     /// Not requested, but in effect because another feature in effect needs it (ambient
-    /// occlusion, occlusion culling and tiled lighting run the depth prepass).
+    /// occlusion and occlusion culling run the depth prepass).
     case implied
     /// Requested; this build does not include it (order-independent transparency without
     /// ``LibraryCapabilities/orderIndependentTransparency``).

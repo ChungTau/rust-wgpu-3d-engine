@@ -308,9 +308,10 @@ mod tests {
         assert_eq!(e.center(), Vec3::ZERO);
         assert_eq!(e.union(&unit_box()), unit_box());
         assert!(!e.intersects_aabb(&unit_box()));
-        assert!(e
-            .transformed(&Mat4::from_scale(Vec3::splat(2.0)))
-            .is_empty());
+        assert!(
+            e.transformed(&Mat4::from_scale(Vec3::splat(2.0)))
+                .is_empty()
+        );
         assert!(Aabb::from_points(std::iter::empty()).is_empty());
     }
 

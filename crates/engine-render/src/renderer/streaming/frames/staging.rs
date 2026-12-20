@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::Arc;
 
-use super::super::cooked::{texture_handle, PhysicalTexture, TextureSelection};
 use super::super::Binding;
+use super::super::cooked::{PhysicalTexture, TextureSelection, texture_handle};
 use super::admission::{BindingRead, DrawReads, Selection};
 use super::{
     Bindings, EncodedStream, Recording, Reselection, StagedUpload, Streaming, UploadBinding,
@@ -61,25 +61,25 @@ impl Streaming {
         }
 
         let mut textures = BTreeMap::new();
-        if let Some(cooked) = &self.cooked {
-            if let Some(runtime) = &cooked.runtime {
-                for texture in cooked
-                    .installs
-                    .iter()
-                    .flat_map(|instance| instance.textures())
-                {
-                    let handle = texture.handle();
-                    if let Some(resident) = runtime.resident(handle) {
-                        textures.insert(
-                            handle,
-                            TextureSelection::new(
-                                resident.intent.clone(),
-                                resident.lease.clone(),
-                                resident.epoch,
-                                Some(resident.draw_gate.clone()),
-                            ),
-                        );
-                    }
+        if let Some(cooked) = &self.cooked
+            && let Some(runtime) = &cooked.runtime
+        {
+            for texture in cooked
+                .installs
+                .iter()
+                .flat_map(|instance| instance.textures())
+            {
+                let handle = texture.handle();
+                if let Some(resident) = runtime.resident(handle) {
+                    textures.insert(
+                        handle,
+                        TextureSelection::new(
+                            resident.intent.clone(),
+                            resident.lease.clone(),
+                            resident.epoch,
+                            Some(resident.draw_gate.clone()),
+                        ),
+                    );
                 }
             }
         }
@@ -123,30 +123,30 @@ impl Streaming {
             track_buffer_uses: self.texture_runtime().is_some(),
         };
         recording.restore_carried()?;
-        if let Some(cooked) = &self.cooked {
-            if let Some(runtime) = &cooked.runtime {
-                // Three possible material passes, one upload pass, two baked
-                // environment reads in the main pass, plus optional readback.
-                let buffers = self.bindings.len();
-                let textures = cooked.installs.iter().fold(0usize, |n, install| {
-                    n.saturating_add(install.textures().len())
-                });
-                let writes = buffers.saturating_add(runtime.max_candidates_per_frame() as usize);
-                let reads = buffers
-                    .saturating_add(textures)
-                    .saturating_mul(3)
-                    .saturating_add(2 + usize::from(readback));
-                match recording.frame.check_capacity(
-                    3 + usize::from(readback) + usize::from(recording.upload_pass.is_none()),
-                    reads.saturating_add(writes),
-                ) {
-                    Ok(()) => {}
-                    Err(SessionError::Capacity) => {
-                        recording.capacity_pending = true;
-                        return Ok(Some(recording));
-                    }
-                    Err(error) => return Err(error),
+        if let Some(cooked) = &self.cooked
+            && let Some(runtime) = &cooked.runtime
+        {
+            // Three possible material passes, one upload pass, two baked
+            // environment reads in the main pass, plus optional readback.
+            let buffers = self.bindings.len();
+            let textures = cooked.installs.iter().fold(0usize, |n, install| {
+                n.saturating_add(install.textures().len())
+            });
+            let writes = buffers.saturating_add(runtime.max_candidates_per_frame() as usize);
+            let reads = buffers
+                .saturating_add(textures)
+                .saturating_mul(3)
+                .saturating_add(2 + usize::from(readback));
+            match recording.frame.check_capacity(
+                3 + usize::from(readback) + usize::from(recording.upload_pass.is_none()),
+                reads.saturating_add(writes),
+            ) {
+                Ok(()) => {}
+                Err(SessionError::Capacity) => {
+                    recording.capacity_pending = true;
+                    return Ok(Some(recording));
                 }
+                Err(error) => return Err(error),
             }
         }
         self.stage_uploads(device, uploads, batch, &mut recording, None)?;
@@ -208,7 +208,7 @@ fn stage_mixed(
         .chain(
             bindings
                 .range(..)
-                .take_while(|(&handle, _)| previous.is_some_and(|last| handle <= last)),
+                .take_while(|&(&handle, _)| previous.is_some_and(|last| handle <= last)),
         );
     let start_texture = cursor.texture;
     let mut previous_texture = None;

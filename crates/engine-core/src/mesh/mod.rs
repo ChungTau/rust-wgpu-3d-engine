@@ -40,8 +40,8 @@ pub use error::MeshError;
 pub use format::VertexFormat;
 pub use indices::{IndexFormat, Indices, PrimitiveTopology};
 pub use layout::{
-    VertexAttribute, VertexLayout, VertexLayoutBuilder, VertexSemantic, LOCATION_COLOR0,
-    LOCATION_NORMAL, LOCATION_POSITION, LOCATION_TANGENT, LOCATION_TEXCOORD0, VERTEX_ALIGNMENT,
+    LOCATION_COLOR0, LOCATION_NORMAL, LOCATION_POSITION, LOCATION_TANGENT, LOCATION_TEXCOORD0,
+    VERTEX_ALIGNMENT, VertexAttribute, VertexLayout, VertexLayoutBuilder, VertexSemantic,
 };
 pub use standard::StandardVertex;
 

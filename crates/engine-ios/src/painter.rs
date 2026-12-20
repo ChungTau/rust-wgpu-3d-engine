@@ -176,12 +176,12 @@ pub use apple::{PaintFrame, PaintTarget, Painter, TrustedPaint};
 #[cfg(target_vendor = "apple")]
 mod apple {
     use engine_render::streaming::codec::TextureCapabilities;
-    use engine_render::{ext, RenderError};
+    use engine_render::{RenderError, ext};
 
     use super::PaintError;
+    use crate::UploadSink;
     use crate::queue::Device;
     use crate::time::Nanos;
-    use crate::UploadSink;
 
     /// The drawable of one frame, as a painter sees it.
     #[derive(Clone, Copy, Debug)]
@@ -553,10 +553,10 @@ mod tests {
     /// `W3D_REQUIRE_GPU` is set.
     #[cfg(target_vendor = "apple")]
     mod gpu {
-        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        use engine_render::{ext, RenderError};
+        use engine_render::{RenderError, ext};
 
         use super::super::{PaintFrame, Painter};
         use crate::painters::{ClearPainter, TrianglePainter};

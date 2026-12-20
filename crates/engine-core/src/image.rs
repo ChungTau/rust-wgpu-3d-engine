@@ -316,7 +316,7 @@ impl ImageData {
             }
             PixelFormat::Rgba16Float => {
                 let mut out = [0.0; 4];
-                for (c, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+                for (c, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0.iter()) {
                     *c = crate::half::f16_bits_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
                 }
                 out
@@ -538,9 +538,11 @@ mod tests {
                 format: PixelFormat::R8Unorm
             })
         );
-        assert!(!ImageError::OutOfBounds { x: 1, y: 2 }
-            .to_string()
-            .is_empty());
+        assert!(
+            !ImageError::OutOfBounds { x: 1, y: 2 }
+                .to_string()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! examples ship no asset files.
 
 use engine_core::glam::{Mat4, Vec2, Vec3};
-use engine_core::{primitives, AmbientLight, Color, DirectionalLight, ImageData};
+use engine_core::{AmbientLight, Color, DirectionalLight, ImageData, primitives};
 use engine_render::{Material, Node, NodeHandle, Scene, SceneError, TextureOptions};
 
 /// The background (clear) colour: a dark slate blue.

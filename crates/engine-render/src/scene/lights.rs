@@ -66,8 +66,8 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_core::glam::Vec3;
     use engine_core::Color;
+    use engine_core::glam::Vec3;
 
     #[test]
     fn lights_are_added_changed_and_removed() {

@@ -214,8 +214,8 @@ mod sys;
 
 pub use acquire::{Acquired, NoDrawable, NoDrawablePolicy, SurfaceState};
 pub use barrier::{
-    may_open, Barrier, BarrierConfig, Diagnostics, EpochDiagnostics, Halt, OpenConditions, Refusal,
-    Release, SurfaceRetries, View,
+    Barrier, BarrierConfig, Diagnostics, EpochDiagnostics, Halt, OpenConditions, Refusal, Release,
+    SurfaceRetries, View, may_open,
 };
 pub use frame_times::FrameTimes;
 pub use gate::{AppPhase, CloseReason, Closing, Gate, Phase, PhaseReading, Section, Settle, Word};
@@ -228,10 +228,10 @@ pub use painter::{PaintError, PainterId, RenderMode};
 pub use records::{Buffer, Counters, Outcome, Records};
 pub use scene_client::SceneQueuePressure;
 pub use scene_client::{
-    scene_channel, BufferId, ClientError, LightId, LodLevelSpec, LodSpec, MaterialId, MaterialSpec,
-    MeshId, NodeId, SceneClient, SceneCommand, SceneHooks, SceneInbox, ScenePainterConfig,
-    SceneStats, ShaderId, TextureId, DEFAULT_QUEUE_LIMIT, MAX_BUFFER_SIZE, MAX_QUEUED_ERRORS,
-    MAX_TEXTURE_SIZE,
+    BufferId, ClientError, DEFAULT_QUEUE_LIMIT, LightId, LodLevelSpec, LodSpec, MAX_BUFFER_SIZE,
+    MAX_QUEUED_ERRORS, MAX_TEXTURE_SIZE, MaterialId, MaterialSpec, MeshId, NodeId, SceneClient,
+    SceneCommand, SceneHooks, SceneInbox, ScenePainterConfig, SceneStats, ShaderId, TextureId,
+    scene_channel,
 };
 pub use time::{AtomicNanos, Clock, ManualClock, MonotonicClock, Nanos};
 
@@ -250,7 +250,7 @@ pub use painter::{PaintFrame, PaintTarget, Painter, TrustedPaint};
 #[cfg(target_vendor = "apple")]
 pub use queue::UploadSink;
 #[cfg(target_vendor = "apple")]
-pub use scene_painter::{ScenePainter, COMMANDS_PER_CALL, MAX_DEFERRED_BYTES};
+pub use scene_painter::{COMMANDS_PER_CALL, MAX_DEFERRED_BYTES, ScenePainter};
 
 #[cfg(test)]
 #[path = "scan_tests.rs"]

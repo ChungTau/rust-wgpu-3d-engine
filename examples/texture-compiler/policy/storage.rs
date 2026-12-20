@@ -2,14 +2,14 @@ use engine_core::half::{f16_bits_to_f32, f32_to_f16_bits};
 use engine_render::streaming::codec::{Decode, TextureFormat as F};
 
 use super::{
+    Audit, Encoder, Fault, Input, Level, Options, Outcome, PixelKind, Pixels, Quality, Request,
+    TextureRole as R,
     coverage::Coverage,
     fail,
     layout::{self, Encoding, Footprint, Shape},
     metrics::{Check, Comparison, Stage},
     reserve,
     samples::{self, Extent, Pixel, Source},
-    Audit, Encoder, Fault, Input, Level, Options, Outcome, PixelKind, Pixels, Quality, Request,
-    TextureRole as R,
 };
 use std::borrow::Cow;
 
@@ -104,7 +104,9 @@ impl Trial<'_> {
             if required > available {
                 return Err(fail(
                     Fault::Limit,
-                    format!("level {level}: encoder requires {required} work bytes, {available} available"),
+                    format!(
+                        "level {level}: encoder requires {required} work bytes, {available} available"
+                    ),
                 ));
             }
             blocks = format

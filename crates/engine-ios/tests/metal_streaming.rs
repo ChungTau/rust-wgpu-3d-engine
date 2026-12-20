@@ -9,21 +9,20 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use engine_core::glam::{Mat4, Vec2};
-use engine_core::{primitives, Color};
+use engine_core::{Color, primitives};
 use engine_ios::time::Nanos;
 use engine_ios::{
-    app_phase, close, configure, destroy, detach, diagnostics, now, register_painter,
-    request_frame, set_render_mode, simulate_device_loss, status, tick, unregister_painter, wake,
     BufferId, CloseReason, Destroyed, Halt, HostConfig, MaterialSpec, PaintError, PaintFrame,
     Painter, PainterId, Phase, RenderMode, ScenePainter, ScenePainterConfig, State, UploadSink,
-    View,
+    View, app_phase, close, configure, destroy, detach, diagnostics, now, register_painter,
+    request_frame, set_render_mode, simulate_device_loss, status, tick, unregister_painter, wake,
 };
 use engine_render::streaming::session::{SessionLimits, SessionStats};
 use engine_render::streaming::{
     Budget, Cost, Key, PackLimits, PackWriter, PageSpec, ResourceKey, Source, SourceId, StreamHub,
     StreamLimits,
 };
-use engine_render::{ext, FrameContext, FrameHooks, FullscreenPass, FullscreenPassDesc, MeshUsage};
+use engine_render::{FrameContext, FrameHooks, FullscreenPass, FullscreenPassDesc, MeshUsage, ext};
 use objc2::rc::Retained;
 use objc2_metal::MTLBuffer;
 use objc2_quartz_core::CAMetalLayer;
@@ -677,5 +676,8 @@ fn streamed_storage_updates_the_real_host_at_idle_and_retires_only_with_ledger_p
     assert_eq!(counters.ledger.errored, 0);
     assert_eq!(counters.ledger.missing, None);
     assert!(client.poll_error().is_none(), "{:?}", client.poll_error());
-    println!("Metal stream: 9 presentations, 16-byte Continuous upgrade read and upload, {} committed buffers, three exact pages and a canceled read", counters.ledger.committed);
+    println!(
+        "Metal stream: 9 presentations, 16-byte Continuous upgrade read and upload, {} committed buffers, three exact pages and a canceled read",
+        counters.ledger.committed
+    );
 }

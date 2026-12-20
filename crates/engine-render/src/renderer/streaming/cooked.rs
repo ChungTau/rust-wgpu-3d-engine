@@ -7,12 +7,13 @@ mod views;
 use views::CookedViews;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::Renderer;
 use crate::handle::{MaterialHandle, Scoped, TextureHandle};
-use crate::scene::{cooked::CookedMaterialKind, Scene};
+use crate::scene::{Scene, cooked::CookedMaterialKind};
+use crate::streaming::SourceId;
 use crate::streaming::codec::{NativeEncoding, TextureCapabilities};
 use crate::streaming::manifest::{AssetKey, Sampler};
 use crate::streaming::session::{AllocationId, ResidentLease, SessionError, TextureIntent};
@@ -20,7 +21,6 @@ use crate::streaming::texture::{
     AssetTicket, CookedAsset, CookedError, CookedInstance, ResidentInfo, TextureLimits,
     TextureRuntime, TextureStats,
 };
-use crate::streaming::SourceId;
 
 pub(in crate::renderer) use stage::{PhysicalTexture, TextureIdentity, TextureSelection};
 
@@ -90,7 +90,7 @@ pub(super) struct UploadTotals {
 
 impl UploadTotals {
     pub(super) fn add(counter: &AtomicU64, bytes: u64) {
-        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             Some(value.saturating_add(bytes))
         });
     }
@@ -160,14 +160,14 @@ impl Renderer {
             return Err(SessionError::WrongDevice.into());
         }
 
-        if let Some(cooked) = &streaming.cooked {
-            if cooked.runtime.is_some() {
-                return if cooked.matches(device, self.device_generation) {
-                    Ok(())
-                } else {
-                    Err(SessionError::WrongDevice.into())
-                };
-            }
+        if let Some(cooked) = &streaming.cooked
+            && cooked.runtime.is_some()
+        {
+            return if cooked.matches(device, self.device_generation) {
+                Ok(())
+            } else {
+                Err(SessionError::WrongDevice.into())
+            };
         }
         let ceiling = streaming
             .cooked

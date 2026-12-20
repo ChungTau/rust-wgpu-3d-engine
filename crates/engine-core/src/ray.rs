@@ -454,13 +454,16 @@ mod tests {
             EPS,
         );
         // Parallel.
-        assert!(Ray::new(Vec3::Y, Vec3::X)
-            .intersect_plane(Vec3::ZERO, Vec3::Y)
-            .is_none());
+        assert!(
+            Ray::new(Vec3::Y, Vec3::X)
+                .intersect_plane(Vec3::ZERO, Vec3::Y)
+                .is_none()
+        );
         // Behind.
-        assert!(r
-            .intersect_plane(Vec3::new(0.0, 10.0, 0.0), Vec3::Y)
-            .is_none());
+        assert!(
+            r.intersect_plane(Vec3::new(0.0, 10.0, 0.0), Vec3::Y)
+                .is_none()
+        );
     }
 
     #[test]
@@ -471,13 +474,17 @@ mod tests {
         // Inside.
         assert_eq!(Ray::new(Vec3::ZERO, Vec3::X).intersect_aabb(&b), Some(0.0));
         // Miss.
-        assert!(Ray::new(Vec3::new(2.0, 0.0, 5.0), Vec3::NEG_Z)
-            .intersect_aabb(&b)
-            .is_none());
+        assert!(
+            Ray::new(Vec3::new(2.0, 0.0, 5.0), Vec3::NEG_Z)
+                .intersect_aabb(&b)
+                .is_none()
+        );
         // Behind.
-        assert!(Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::Z)
-            .intersect_aabb(&b)
-            .is_none());
+        assert!(
+            Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::Z)
+                .intersect_aabb(&b)
+                .is_none()
+        );
         // Diagonal.
         let d = Ray::new(Vec3::splat(-3.0), Vec3::ONE);
         assert_f32(d.intersect_aabb(&b).unwrap(), 2.0 * 3f32.sqrt(), 1e-5);
@@ -493,9 +500,11 @@ mod tests {
         let r = Ray::new(Vec3::ZERO, Vec3::NEG_Z);
         assert_f32(r.intersect_sphere(&s).unwrap(), 8.0, EPS);
         assert!(Ray::new(Vec3::ZERO, Vec3::Z).intersect_sphere(&s).is_none());
-        assert!(Ray::new(Vec3::new(3.0, 0.0, 0.0), Vec3::NEG_Z)
-            .intersect_sphere(&s)
-            .is_none());
+        assert!(
+            Ray::new(Vec3::new(3.0, 0.0, 0.0), Vec3::NEG_Z)
+                .intersect_sphere(&s)
+                .is_none()
+        );
         assert_eq!(
             Ray::new(Vec3::new(0.0, 0.0, -9.0), Vec3::Z).intersect_sphere(&s),
             Some(0.0)
@@ -618,19 +627,27 @@ mod tests {
             Vec3::new(1.0, -1.0, 0.0),
             Vec3::new(0.0, 1.0, 0.0),
         );
-        assert!(Ray::new(Vec3::new(2.0, 0.0, 3.0), Vec3::NEG_Z)
-            .intersect_triangle(a, b, c)
-            .is_none());
-        assert!(Ray::new(Vec3::new(0.0, 0.0, 3.0), Vec3::Z)
-            .intersect_triangle(a, b, c)
-            .is_none());
-        assert!(Ray::new(Vec3::new(0.0, 0.0, 3.0), Vec3::X)
-            .intersect_triangle(a, b, c)
-            .is_none());
+        assert!(
+            Ray::new(Vec3::new(2.0, 0.0, 3.0), Vec3::NEG_Z)
+                .intersect_triangle(a, b, c)
+                .is_none()
+        );
+        assert!(
+            Ray::new(Vec3::new(0.0, 0.0, 3.0), Vec3::Z)
+                .intersect_triangle(a, b, c)
+                .is_none()
+        );
+        assert!(
+            Ray::new(Vec3::new(0.0, 0.0, 3.0), Vec3::X)
+                .intersect_triangle(a, b, c)
+                .is_none()
+        );
         // Degenerate triangle.
-        assert!(Ray::new(Vec3::new(0.0, 0.0, 3.0), Vec3::NEG_Z)
-            .intersect_triangle(a, a, c)
-            .is_none());
+        assert!(
+            Ray::new(Vec3::new(0.0, 0.0, 3.0), Vec3::NEG_Z)
+                .intersect_triangle(a, a, c)
+                .is_none()
+        );
     }
 
     /// Reference for a ray along +X from the origin and a sphere centred at

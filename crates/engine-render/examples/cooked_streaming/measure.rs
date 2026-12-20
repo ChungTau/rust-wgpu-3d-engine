@@ -3,10 +3,10 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use engine_render::{wgpu, Engine, FrameOutcome, RenderStats};
+use engine_render::{Engine, FrameOutcome, RenderStats, wgpu};
 
-use crate::playback::{wait_until, Player};
 use crate::Result;
+use crate::playback::{Player, wait_until};
 
 const DEADLINE: Duration = Duration::from_secs(12);
 const WARMUP: u32 = 192;
@@ -49,7 +49,11 @@ pub(crate) fn run(player: &mut Player, frames: u32) -> Result<()> {
     wait_gpu(player.engine.device())?;
     println!(
         "timing_batch\tsamples={frames}\twarmup={WARMUP}\tgpu_method={}\tfence_wait_ns={}\tresolve=diagnostic",
-        if queries.is_some() { "native-timestamps" } else { "unavailable-cpu-wall-only" },
+        if queries.is_some() {
+            "native-timestamps"
+        } else {
+            "unavailable-cpu-wall-only"
+        },
         complete.elapsed().as_nanos()
     );
     let gpu = queries
@@ -61,7 +65,10 @@ pub(crate) fn run(player: &mut Player, frames: u32) -> Result<()> {
             .map_or_else(|| String::from("NA"), |values| values[index].to_string());
         println!(
             "timing\tindex={index}\tcpu_ns={}\tencode_ns={}\tsubmit_ns={}\tgpu_main_ns={gpu}\tstaged_all={}",
-            cpu.as_nanos(), stats.encode_time.as_nanos(), stats.submit_time.as_nanos(), stats.upload_bytes
+            cpu.as_nanos(),
+            stats.encode_time.as_nanos(),
+            stats.submit_time.as_nanos(),
+            stats.upload_bytes
         );
     }
     if player
@@ -84,13 +91,12 @@ fn next_frame(
     let deadline = Instant::now() + DEADLINE;
     engine.request_frame();
     loop {
-        if let Some((queries, index)) = query {
-            if !engine
+        if let Some((queries, index)) = query
+            && !engine
                 .renderer_mut()
                 .write_main_pass_timestamps(queries, index * 2)
-            {
-                return Err("the renderer refused supported timestamp instrumentation".into());
-            }
+        {
+            return Err("the renderer refused supported timestamp instrumentation".into());
         }
         let sample = Instant::now();
         if let FrameOutcome::Rendered(stats) = engine.render_frame(start.elapsed())? {
@@ -141,7 +147,9 @@ fn read_gpu(engine: &Engine, queries: wgpu::QuerySet, frames: u32) -> Result<Vec
     let period = f64::from(queue.get_timestamp_period());
     let mut previous_end = 0;
     mapped
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .enumerate()
         .map(|(index, pair)| {
             let start = u64::from_le_bytes(pair[..8].try_into()?);

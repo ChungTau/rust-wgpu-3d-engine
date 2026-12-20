@@ -295,14 +295,14 @@ impl LightGrid {
                 }
             };
             let count = records.len().min(MAX_TILED_LIGHTS);
-            if self.staged.as_slice() != &records[..count] {
-                if let Some((buffer, _)) = &self.lights {
-                    let mut lights = TiledLights::zeroed();
-                    lights.lights[..count].copy_from_slice(&records[..count]);
-                    uploads.stage_buffer(buffer, 0, bytemuck::bytes_of(&lights))?;
-                    self.staged.clear();
-                    self.staged.extend_from_slice(&records[..count]);
-                }
+            if self.staged.as_slice() != &records[..count]
+                && let Some((buffer, _)) = &self.lights
+            {
+                let mut lights = TiledLights::zeroed();
+                lights.lights[..count].copy_from_slice(&records[..count]);
+                uploads.stage_buffer(buffer, 0, bytemuck::bytes_of(&lights))?;
+                self.staged.clear();
+                self.staged.extend_from_slice(&records[..count]);
             }
             frame.lights = id;
         }

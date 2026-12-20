@@ -3,7 +3,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use engine_render::streaming::{
@@ -183,16 +183,16 @@ impl Source for Probe {
 
     fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
         let _ = self.attempts.send((offset, dst.len()));
-        if let Some((at, release)) = &self.gate {
-            if offset == *at {
-                release.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
-            }
+        if let Some((at, release)) = &self.gate
+            && offset == *at
+        {
+            release.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
         }
         assert_ne!(self.panic_offset, Some(offset), "intentional source panic");
         if self.fail_offset == Some(offset)
             && self
                 .failures
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                     remaining.checked_sub(1)
                 })
                 .is_ok()

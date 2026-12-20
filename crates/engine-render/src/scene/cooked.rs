@@ -2,15 +2,15 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use engine_core::glam::Vec2;
-use engine_core::{primitives, Color, ImageData, MaterialDesc, PixelFormat};
+use engine_core::{Color, ImageData, MaterialDesc, PixelFormat, primitives};
 
 use crate::streaming::manifest::{
     self, MagFilter, MinFilter, Sampler, TextureBinding, TextureRole, WrapMode,
 };
 use crate::streaming::texture::{
-    placeholder_format, AssetCharge, CookedAsset, CookedError, CookedInstall, CookedInstance,
+    AssetCharge, CookedAsset, CookedError, CookedInstall, CookedInstance, placeholder_format,
 };
-use crate::streaming::{session::SessionError, StreamError};
+use crate::streaming::{StreamError, session::SessionError};
 use crate::texture::{TextureLevels, TextureOptions};
 use crate::uniforms::{PbrParams, StandardParams};
 use crate::{Material, MaterialHandle, MeshHandle, NodeHandle, SceneError, Scoped, TextureHandle};
@@ -744,10 +744,9 @@ impl Scene {
                     install.forget(removed)?;
                     Some((index, install))
                 })
+            && install.live == 0
         {
-            if install.live == 0 {
-                ledger.installs.swap_remove(index);
-            }
+            ledger.installs.swap_remove(index);
         }
         if ledger.installs.is_empty() {
             self.cooked = None;

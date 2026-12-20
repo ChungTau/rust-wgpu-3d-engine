@@ -30,10 +30,10 @@ use engine_core::{Camera, Color, MeshBuilder, MeshData, OrbitController, VertexF
 use engine_render::ext::{self, BindEntry};
 use engine_render::shader::SHADER_PRELUDE;
 use engine_render::{
-    wgpu, BufferHandle, ComputeTask, Engine, FrameContext, FrameHooks, FullscreenPass,
-    FullscreenPassDesc, Material, Node, RenderMode, Scene,
+    BufferHandle, ComputeTask, Engine, FrameContext, FrameHooks, FullscreenPass,
+    FullscreenPassDesc, Material, Node, RenderMode, Scene, wgpu,
 };
-use examples_common::{style, Example, ExampleError, ExampleInfo, Key, Setup};
+use examples_common::{Example, ExampleError, ExampleInfo, Key, Setup, style};
 
 /// The material shader (the engine prelude is prepended at registration).
 pub const FIELD_WGSL: &str = include_str!("field.wgsl");
@@ -424,9 +424,5 @@ impl Example for CustomShader {
 }
 
 fn on_off(on: bool) -> &'static str {
-    if on {
-        "on"
-    } else {
-        "off"
-    }
+    if on { "on" } else { "off" }
 }

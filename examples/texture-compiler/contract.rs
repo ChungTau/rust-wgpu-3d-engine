@@ -1,6 +1,6 @@
 use engine_core::{
-    gltf_loader::{GltfDecodedImage, GltfImageInfo},
     AlphaMode,
+    gltf_loader::{GltfDecodedImage, GltfImageInfo},
 };
 use engine_render::streaming::{
     codec::TextureFormat,

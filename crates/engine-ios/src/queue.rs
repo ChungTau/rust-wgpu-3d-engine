@@ -13,7 +13,7 @@ use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use engine_render::streaming::codec::{optional_texture_features, TextureCapabilities};
+use engine_render::streaming::codec::{TextureCapabilities, optional_texture_features};
 
 use crate::gate::Section;
 use crate::render::Reported;
@@ -430,7 +430,7 @@ mod tests {
     /// adapter, unless `W3D_REQUIRE_GPU` is set.
     #[test]
     fn the_sink_refuses_what_the_queue_would_not_take() {
-        use engine_render::{ext, RenderError, TextureRegion};
+        use engine_render::{RenderError, TextureRegion, ext};
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::METAL,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -496,9 +496,10 @@ mod tests {
             )
         };
         assert_eq!(sink.generation(), current);
-        assert!(sink
-            .write_buffer(&buffer(current, writable), 0, &[7; 16])
-            .is_ok());
+        assert!(
+            sink.write_buffer(&buffer(current, writable), 0, &[7; 16])
+                .is_ok()
+        );
         assert!(refused(sink.write_buffer(
             &buffer(earlier, writable),
             0,
@@ -538,9 +539,10 @@ mod tests {
             width,
             height: 4,
         };
-        assert!(sink
-            .write_texture(&texture, region(4), 16, &[1; 64])
-            .is_ok());
+        assert!(
+            sink.write_texture(&texture, region(4), 16, &[1; 64])
+                .is_ok()
+        );
         assert!(refused(sink.write_texture(
             &texture,
             region(8),
@@ -576,9 +578,10 @@ mod tests {
                 ..region(8)
             };
             assert!(refused(sink.write_texture(&texture, six, 16, &[0; 32])));
-            assert!(sink
-                .write_texture(&texture, region(8), 16, &[0; 32])
-                .is_ok());
+            assert!(
+                sink.write_texture(&texture, region(8), 16, &[0; 32])
+                    .is_ok()
+            );
         }
         // One reused queue for every write, empty between them.
         let scratch = scratch.lock().expect("not poisoned");

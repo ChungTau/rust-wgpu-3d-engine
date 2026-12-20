@@ -12,7 +12,7 @@ use engine_core::glam::camera::rh::view::look_to_mat4;
 use engine_core::glam::{Mat4, Vec3};
 use engine_core::{Frustum, LocalLight};
 
-use super::shadows::{collect_casters, ShadowMap, SHADOW_SIZE_RANGE};
+use super::shadows::{SHADOW_SIZE_RANGE, ShadowMap, collect_casters};
 use crate::scene::Scene;
 use crate::uniforms::{LocalShadowGlobals, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_LAYERS};
 
@@ -278,9 +278,11 @@ mod tests {
             assert_eq!(plan.lights, 2);
             assert_eq!(plan.view_proj().len(), 2);
             assert_eq!(plan.globals.lights[0][0], 0.0);
-            assert!(plan.globals.lights[1..15]
-                .iter()
-                .all(|light| light[0] == -1.0));
+            assert!(
+                plan.globals.lights[1..15]
+                    .iter()
+                    .all(|light| light[0] == -1.0)
+            );
             assert_eq!(plan.globals.lights[15][0], 1.0);
         }
     }
@@ -326,17 +328,9 @@ mod tests {
             ] {
                 let a = d.abs();
                 let face = if a.x >= a.y && a.x >= a.z {
-                    if d.x > 0.0 {
-                        0
-                    } else {
-                        1
-                    }
+                    if d.x > 0.0 { 0 } else { 1 }
                 } else if a.y >= a.z {
-                    if d.y > 0.0 {
-                        2
-                    } else {
-                        3
-                    }
+                    if d.y > 0.0 { 2 } else { 3 }
                 } else if d.z > 0.0 {
                     4
                 } else {

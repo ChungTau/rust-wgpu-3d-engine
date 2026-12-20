@@ -98,8 +98,8 @@ mod uniforms;
 mod upload;
 
 pub use context::{
-    require_immediates, require_passthrough_shaders, GpuCapabilities, GpuConfig, GpuContext,
-    GpuErrors, LimitsPolicy,
+    GpuCapabilities, GpuConfig, GpuContext, GpuErrors, LimitsPolicy, require_immediates,
+    require_passthrough_shaders,
 };
 pub use convert::{index_format, topology, vertex_attributes, vertex_format};
 pub use engine::{Engine, EngineConfig, FrameOutcome, SkipReason};
@@ -113,32 +113,32 @@ pub use hooks::{FrameContext, FrameHooks, FrameStage, FrameStages, NoHooks, Trus
 pub use material::{
     BlendMode, CullMode, DepthCompare, FrontFace, Material, PbrMaterial, RawBindGroup, RenderState,
 };
-pub use offscreen::{padded_bytes_per_row, OffscreenTarget, PixelReadback};
+pub use offscreen::{OffscreenTarget, PixelReadback, padded_bytes_per_row};
 pub use pipeline::TargetKey;
 pub use postfx::restricted::{ComputeTask, FullscreenPass, FullscreenPassDesc};
 pub use postfx::{FULLSCREEN_OUTPUT_WGSL, FULLSCREEN_VERTEX_WGSL};
 pub use renderer::{
-    needs_manual_srgb, EffectiveFeatures, EncodedFrame, EncodedFrames, FeatureStatus,
+    EffectiveFeatures, EncodedFrame, EncodedFrames, FeatureStatus, HDR_FORMAT, MAX_BLOOM_LEVELS,
     RenderFeatures, RenderSettings, RenderStats, Renderer, ResourceCounts, StreamFrameReceipt,
-    ToneMapping, HDR_FORMAT, MAX_BLOOM_LEVELS, TONE_MAPPING_WGSL,
+    TONE_MAPPING_WGSL, ToneMapping, needs_manual_srgb,
 };
 pub use scene::{
-    AmbientOcclusion, Bloom, Environment, EnvironmentSource, ImmediateData, InstanceTransform, Lod,
-    LodLevel, MeshInfo, MeshUsage, Node, ResourceRetention, Scene, ShadowSettings, TextureInfo,
-    DEFAULT_LOD_HYSTERESIS,
+    AmbientOcclusion, Bloom, DEFAULT_LOD_HYSTERESIS, Environment, EnvironmentSource, ImmediateData,
+    InstanceTransform, Lod, LodLevel, MeshInfo, MeshUsage, Node, ResourceRetention, Scene,
+    ShadowSettings, TextureInfo,
 };
 pub use surface::{
-    acquire_action, AcquireAction, AcquireOutcome, AcquireStatus, RenderSurface, SurfaceConfig,
-    SurfaceFrame, MAX_CONSECUTIVE_LOST,
+    AcquireAction, AcquireOutcome, AcquireStatus, MAX_CONSECUTIVE_LOST, RenderSurface,
+    SurfaceConfig, SurfaceFrame, acquire_action,
 };
-pub use target::{normalize_sample_count, FrameTarget};
+pub use target::{FrameTarget, normalize_sample_count};
 pub use texture::{
-    mip_level_count, texture_format, AddressMode, FilterMode, SamplerDesc, TextureOptions,
+    AddressMode, FilterMode, SamplerDesc, TextureOptions, mip_level_count, texture_format,
 };
 pub use uniforms::{
-    FrameGlobals, InstanceRecord, LocalLightRecord, PbrParams, StandardParams, FRAME_GLOBALS_SIZE,
-    INSTANCE_STRIDE, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_LAYERS, MAX_SHADOW_CASCADES,
-    MAX_TILED_LIGHTS, PBR_FLAG_NORMAL_MAP,
+    FRAME_GLOBALS_SIZE, FrameGlobals, INSTANCE_STRIDE, InstanceRecord, LocalLightRecord,
+    MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_LAYERS, MAX_SHADOW_CASCADES, MAX_TILED_LIGHTS,
+    PBR_FLAG_NORMAL_MAP, PbrParams, StandardParams,
 };
 pub use upload::{TextureRegion, UploadQueue, UploadStats};
 
@@ -346,9 +346,11 @@ pub fn still_available() -> wgpu::Texture { todo!() }
         let violations = surface_violations("ext/nested/example.rs", text);
         assert_eq!(violations.len(), 2, "{violations:?}");
         assert!(violations.iter().any(|item| item.contains("fn available")));
-        assert!(violations
-            .iter()
-            .any(|item| item.contains("fn still_available")));
+        assert!(
+            violations
+                .iter()
+                .any(|item| item.contains("fn still_available"))
+        );
     }
 
     #[test]

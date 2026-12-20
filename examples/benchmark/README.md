@@ -28,8 +28,14 @@ frame (including pipeline creation), steady-state encode time
 i.e. `flush` + `submit`, plus the blocking wait for the GPU) for 1 000 static
 nodes, 1 000 moving nodes, 10 000 instances, 4 096 nodes with 512
 materials and an 8 192-node field mostly outside the view (with frustum
-culling on, then off), the main pass's GPU time in those four (`RenderStats::gpu_main_pass_time`,
-from timestamp queries, where the device has `TIMESTAMP_QUERY`), resource uploads (100k-vertex
+culling on, then off). The same figures are taken for 1 000 nodes with HDR
+tone mapping, bloom, PBR, 16 and 256 point lights, tiled lighting, the depth
+prepass, sorted and order-independent transparency (the latter needs
+`--features experimental-metal` and an Apple GPU), ambient occlusion, levels of
+detail, occlusion culling, directional and local shadows, and image-based
+lighting with a skybox. Every steady-state scene also reports the main pass's
+GPU time (`RenderStats::gpu_main_pass_time`, from timestamp queries, where the
+device has `TIMESTAMP_QUERY`). Also measured: resource uploads (100k-vertex
 mesh, 1024² texture: CPU mip chain and first frame using it), offscreen
 target resize, continuous-rendering throughput, on-demand idle ticks per
 second (asserting zero submissions), and process resident set size plus the

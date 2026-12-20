@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use engine_render::prelude::*;
-use engine_render::{wgpu, NoHooks, RenderFeatures, ResourceCounts, UploadStats};
+use engine_render::{NoHooks, RenderFeatures, ResourceCounts, UploadStats, wgpu};
 
 use allocations::{Requests, Scope};
 use gpu::{MainPassQueries, OcclusionCounts};
@@ -336,14 +336,11 @@ impl Config {
         if !allowed.contains(&config.count) {
             return Err(format!("count for {} must be {allowed:?}", config.scene.name()).into());
         }
-        if let Some(visible) = config.visible {
-            if !matches!(config.scene, SceneKind::Nodes | SceneKind::Materials)
-                || visible > config.count
-            {
-                return Err(
-                    "--visible requires nodes or materials and must be at most --count".into(),
-                );
-            }
+        if let Some(visible) = config.visible
+            && (!matches!(config.scene, SceneKind::Nodes | SceneKind::Materials)
+                || visible > config.count)
+        {
+            return Err("--visible requires nodes or materials and must be at most --count".into());
         }
         if !matches!(config.dirty, 0 | 1 | 10 | 100) {
             return Err("--dirty must be 0, 1, 10 or 100".into());
@@ -935,9 +932,12 @@ impl Report<'_> {
                 .collect(),
         );
         let gpu = nullable(timestamps.map(|values| span(values.to_vec()).json()));
-        writeln!(out,
+        writeln!(
+            out,
             "\"summary\":{{\"setter_encode_ns\":{},\"encode_ns\":{},\"flush_submit_wait_ns\":{},\"gpu_main_pass_ns\":{gpu}}},",
-            setter.json(), encode.json(), submit.json(),
+            setter.json(),
+            encode.json(),
+            submit.json(),
         )?;
         writeln!(out, "\"frames\":[")?;
         for (index, frame) in frames.iter().enumerate() {
@@ -968,20 +968,40 @@ impl Frame {
         let stats = self.stats;
         let allocation = allocation_json(self.allocations);
         let setter_allocation = allocation_json(self.setter_allocations);
-        write!(out, concat!(
-            "{{\"ordinal\":{},\"setter_encode_ns\":{},\"encode_ns\":{},\"flush_submit_wait_ns\":{},",
-            "\"gpu_main_pass_ns\":{},\"allocations\":{},\"upload_bytes\":{},\"draw_calls\":{},",
-            "\"instances\":{},\"nodes_culled\":{},\"local_lights\":{},\"local_lights_dropped\":{},",
-            "\"light_tiles\":{},\"shadow_draw_calls\":{},\"local_shadow_draw_calls\":{},",
-            "\"occlusion_tested_instances\":{},\"pipelines_created\":{},\"parity\":{},",
-            "\"setter_allocations\":{},\"nodes_drawn\":{},\"flushed_upload_bytes\":{},",
-            "\"flushed_buffer_writes\":{},\"flushed_texture_writes\":{}"
-        ), ordinal, self.setter_encode_ns, self.encode_ns, self.flush_submit_wait_ns,
-            gpu, allocation, stats.upload_bytes, stats.draw_calls, stats.instances,
-            stats.nodes_culled, stats.local_lights, stats.local_lights_dropped, stats.light_tiles,
-            stats.shadow_draw_calls, stats.local_shadow_draw_calls, stats.occlusion_tested_instances,
-            stats.pipelines_created, ordinal % 2, setter_allocation, stats.nodes_drawn,
-            self.uploads.bytes, self.uploads.buffer_writes, self.uploads.texture_writes,
+        write!(
+            out,
+            concat!(
+                "{{\"ordinal\":{},\"setter_encode_ns\":{},\"encode_ns\":{},\"flush_submit_wait_ns\":{},",
+                "\"gpu_main_pass_ns\":{},\"allocations\":{},\"upload_bytes\":{},\"draw_calls\":{},",
+                "\"instances\":{},\"nodes_culled\":{},\"local_lights\":{},\"local_lights_dropped\":{},",
+                "\"light_tiles\":{},\"shadow_draw_calls\":{},\"local_shadow_draw_calls\":{},",
+                "\"occlusion_tested_instances\":{},\"pipelines_created\":{},\"parity\":{},",
+                "\"setter_allocations\":{},\"nodes_drawn\":{},\"flushed_upload_bytes\":{},",
+                "\"flushed_buffer_writes\":{},\"flushed_texture_writes\":{}"
+            ),
+            ordinal,
+            self.setter_encode_ns,
+            self.encode_ns,
+            self.flush_submit_wait_ns,
+            gpu,
+            allocation,
+            stats.upload_bytes,
+            stats.draw_calls,
+            stats.instances,
+            stats.nodes_culled,
+            stats.local_lights,
+            stats.local_lights_dropped,
+            stats.light_tiles,
+            stats.shadow_draw_calls,
+            stats.local_shadow_draw_calls,
+            stats.occlusion_tested_instances,
+            stats.pipelines_created,
+            ordinal % 2,
+            setter_allocation,
+            stats.nodes_drawn,
+            self.uploads.bytes,
+            self.uploads.buffer_writes,
+            self.uploads.texture_writes,
         )?;
         if config.occlusion_layout().is_some() || config.occlusion_counts {
             write!(
@@ -1243,10 +1263,12 @@ mod tests {
         assert_eq!(changed, [0, 50]);
         workload.edit(1).unwrap();
         assert_eq!(*workload.scene.camera(), start);
-        assert!(workload
-            .scene
-            .nodes()
-            .zip(before)
-            .all(|((_, n), before)| n.transform == before));
+        assert!(
+            workload
+                .scene
+                .nodes()
+                .zip(before)
+                .all(|((_, n), before)| n.transform == before)
+        );
     }
 }

@@ -1,17 +1,17 @@
 //! The UI thread's end of a scene: [`SceneClient`], which allocates ids, validates and sends,
 //! and [`scene_channel`], which makes a client and its inbox.
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Sender, channel};
 
 use engine_core::glam::Mat4;
 use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, LocalLight, MeshData};
-use engine_render::shader::{ValidatedShader, MATERIAL_BUFFER_SLOTS, MAX_IMMEDIATE_SIZE};
+use engine_render::shader::{MATERIAL_BUFFER_SLOTS, MAX_IMMEDIATE_SIZE, ValidatedShader};
 use engine_render::streaming::{
+    SourceId,
     manifest::AssetKey,
     texture::{ResidentInfo, TextureStats},
-    SourceId,
 };
 use engine_render::{
     AmbientOcclusion, EffectiveFeatures, FrameHooks, ImmediateData, InstanceTransform, Material,
@@ -19,13 +19,13 @@ use engine_render::{
 };
 
 use super::command::{instance_bytes, mesh_bytes, queued, shader_bytes};
-use super::ids::{allocate, Kind};
+use super::ids::{Kind, allocate};
 use super::shared::{Queued, Shared};
 use super::validate::{argument, check_camera, check_light, data, finite_color, finite_matrix};
 use super::{
-    BufferId, ClientError, LightId, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId,
-    SceneCommand, SceneHooks, SceneInbox, SceneQueuePressure, SceneStats, ShaderId, TextureId,
-    DEFAULT_QUEUE_LIMIT, MAX_BUFFER_SIZE, MAX_TEXTURE_SIZE,
+    BufferId, ClientError, DEFAULT_QUEUE_LIMIT, LightId, LodSpec, MAX_BUFFER_SIZE,
+    MAX_TEXTURE_SIZE, MaterialId, MaterialSpec, MeshId, NodeId, SceneCommand, SceneHooks,
+    SceneInbox, SceneQueuePressure, SceneStats, ShaderId, TextureId,
 };
 
 /// What the client knows of a mesh.
@@ -536,13 +536,13 @@ impl SceneClient {
         let mut probe = Material::custom(ShaderHandle::UNLIT);
         probe.params = params.to_vec();
         probe.validate().map_err(data)?;
-        if let Some(size) = shader.params_size {
-            if (params.len() as u32) < size {
-                return Err(data(format!(
-                    "the shader reads {size} parameter bytes but the material has {}",
-                    params.len()
-                )));
-            }
+        if let Some(size) = shader.params_size
+            && (params.len() as u32) < size
+        {
+            return Err(data(format!(
+                "the shader reads {size} parameter bytes but the material has {}",
+                params.len()
+            )));
         }
         Ok(())
     }

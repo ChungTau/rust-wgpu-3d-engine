@@ -12,10 +12,10 @@ use engine_core::MeshData;
 
 use super::shared::InstanceUpload;
 use super::{PendingBatch, Renderer};
-use crate::error::RenderError;
-use crate::scene::{cooked::CookedCharge, Scene};
-use crate::upload::{Batch, BatchState, MeshRelease, OtherSource, Source, UploadQueue};
 use crate::MeshHandle;
+use crate::error::RenderError;
+use crate::scene::{Scene, cooked::CookedCharge};
+use crate::upload::{Batch, BatchState, MeshRelease, OtherSource, Source, UploadQueue};
 
 impl Renderer {
     /// Reads the tickets of earlier batches and rolls back the discarded
@@ -36,11 +36,11 @@ impl Renderer {
         let mut sources: Vec<Source> = Vec::new();
         if let Some(batch) = self.pending.take() {
             let state = batch.ticket.state();
-            if let Some(core) = &mut self.core {
-                if let Some(InstanceUpload::Staged(key)) = core.instance_upload {
-                    core.instance_upload =
-                        (state == BatchState::Committed).then_some(InstanceUpload::Resident(key));
-                }
+            if let Some(core) = &mut self.core
+                && let Some(InstanceUpload::Staged(key)) = core.instance_upload
+            {
+                core.instance_upload =
+                    (state == BatchState::Committed).then_some(InstanceUpload::Resident(key));
             }
             match state {
                 BatchState::Committed => self.recycled = Some(batch.ticket),
@@ -108,10 +108,11 @@ impl Renderer {
                     revision,
                     levels,
                 }) if of == id => {
-                    if let Some(entry) = scene.textures.get_mut(index, generation) {
-                        if entry.revision == revision && entry.levels.is_none() {
-                            entry.levels = Some(levels);
-                        }
+                    if let Some(entry) = scene.textures.get_mut(index, generation)
+                        && entry.revision == revision
+                        && entry.levels.is_none()
+                    {
+                        entry.levels = Some(levels);
                     }
                 }
                 // Another scene's: it cannot be given back from here.

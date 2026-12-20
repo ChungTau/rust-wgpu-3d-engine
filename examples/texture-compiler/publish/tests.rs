@@ -1,8 +1,8 @@
 use super::*;
 use crate::{cli::FixtureSize, run, test_dir};
 use engine_render::streaming::{
-    codec::{Decode, Sampling, TextureEncoding, TextureFormat},
     MemorySource,
+    codec::{Decode, Sampling, TextureEncoding, TextureFormat},
 };
 use std::{
     fs::OpenOptions,
@@ -474,10 +474,12 @@ fn verify_rejects_height_mip_padding_while_ordinary_inspection_skips_it() {
     fs::rename(&path, old_path).unwrap();
     bytes[gaps[0].0 as usize] = 1;
     fs::write(&path, bytes).unwrap();
-    assert!(CheckedPack::open(&path, Limits::default())
-        .unwrap()
-        .verify()
-        .is_err());
+    assert!(
+        CheckedPack::open(&path, Limits::default())
+            .unwrap()
+            .verify()
+            .is_err()
+    );
     checked.verify().unwrap();
 }
 

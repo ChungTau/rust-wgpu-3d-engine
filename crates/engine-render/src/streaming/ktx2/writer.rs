@@ -1,6 +1,6 @@
 use super::dfd;
 use super::layout::{allocate, level_geometry, mip_count, position_levels, put_u32, put_u64};
-use super::{Error, Limits, TextureFormat, HEADER_BYTES, LEVEL_INDEX_BYTES, MAGIC};
+use super::{Error, HEADER_BYTES, LEVEL_INDEX_BYTES, Limits, MAGIC, TextureFormat};
 
 /// Write a canonical native KTX2 blob from precompiled, tightly packed levels.
 ///

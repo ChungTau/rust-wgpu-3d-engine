@@ -63,13 +63,15 @@ pub(super) fn read(bytes: &[u8], limits: ktx2::Limits, work_bytes: u64) -> Outco
     }
     let mut offset = bytes.len() - remaining.len();
     for (y, (entry, row)) in table
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .zip(remaining.chunks_exact(row_stride))
         .enumerate()
     {
         // The admitted profile stores exactly one contiguous record per row, in row order.
         // Checking all table and record offsets first prevents gaps, overlaps and duplicate rows.
-        if u64::from_le_bytes(entry.try_into().expect("fixed offset width")) != offset as u64
+        if u64::from_le_bytes(*entry) != offset as u64
             || read_u32(&row[..4]) as usize != y
             || read_u32(&row[4..8]) as usize != row_bytes
         {
@@ -154,9 +156,11 @@ impl Header {
             (b"chromaticities", b"chromaticities")
                 if payload.len() == 32
                     && payload
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .zip(BT709)
-                        .all(|(raw, value)| raw == value.to_le_bytes()) =>
+                        .all(|(raw, value)| *raw == value.to_le_bytes()) =>
             {
                 8
             }
@@ -251,7 +255,9 @@ fn window(bytes: &[u8]) -> [i32; 4] {
 
 fn finite_floats(bytes: &[u8]) -> bool {
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .all(|lane| f32::from_bits(read_u32(lane)).is_finite())
 }
 

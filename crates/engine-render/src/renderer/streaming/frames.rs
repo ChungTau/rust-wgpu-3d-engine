@@ -143,17 +143,17 @@ struct ReceiptUploads {
 
 impl ReceiptUploads {
     fn note_flushed(&mut self) {
-        if let Some(totals) = &self.totals {
-            if !self.counted_flush {
-                let bytes = self
-                    .writes
-                    .iter()
-                    .filter(|write| write.guard.consumed())
-                    .map(|write| write.texture_bytes)
-                    .fold(0_u64, u64::saturating_add);
-                UploadTotals::add(&totals.flushed, bytes);
-                self.counted_flush = true;
-            }
+        if let Some(totals) = &self.totals
+            && !self.counted_flush
+        {
+            let bytes = self
+                .writes
+                .iter()
+                .filter(|write| write.guard.consumed())
+                .map(|write| write.texture_bytes)
+                .fold(0_u64, u64::saturating_add);
+            UploadTotals::add(&totals.flushed, bytes);
+            self.counted_flush = true;
         }
     }
 
@@ -662,10 +662,12 @@ mod tests {
                 let recording = stream.recording.as_ref().unwrap();
                 assert_eq!(recording.draw_passes.len(), pass_count);
                 assert_eq!(recording.drawn.len(), count as usize);
-                assert!(recording
-                    .selected
-                    .values()
-                    .all(|selection| !selection.queued));
+                assert!(
+                    recording
+                        .selected
+                        .values()
+                        .all(|selection| !selection.queued)
+                );
             }
 
             stream.queue_draw_pins(&mut used, pins.iter()).unwrap();

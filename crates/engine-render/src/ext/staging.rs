@@ -2,7 +2,7 @@ use crate::error::RenderError;
 use crate::upload::{TextureRegion, UploadQueue};
 
 use super::validation::texture_write_fits;
-use super::{check, BufferRef, Refusals, Texture};
+use super::{BufferRef, Refusals, Texture, check};
 
 /// Stages buffer and texture writes through the engine's upload path: the
 /// host performs them before the frame's command buffers run.

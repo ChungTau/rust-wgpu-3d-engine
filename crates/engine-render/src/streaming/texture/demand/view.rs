@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::mem::size_of;
 
-use super::{selection, Build, CookedError, Demand, Logical, Phase};
+use super::{Build, CookedError, Demand, Logical, Phase, selection};
+use crate::TextureHandle;
 use crate::streaming::session::{SessionError, TextureIntent};
 use crate::streaming::{Consumer, ResourceKey, TargetStamp};
-use crate::TextureHandle;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Coverage {

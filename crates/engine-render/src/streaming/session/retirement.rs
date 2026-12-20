@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use crate::streaming::{budget::lock, Budget};
+use crate::streaming::{Budget, budget::lock};
 
 use super::receipts::Timeline;
 use super::{CompletionToken, OwnerId, SessionError};
@@ -165,7 +165,7 @@ impl Retirement {
     pub(crate) fn device_teardown_observer(
         &self,
         generation: u64,
-    ) -> impl FnOnce() + Send + 'static {
+    ) -> impl FnOnce() + Send + 'static + use<> {
         let timeline = Arc::downgrade(&self.0.timeline);
         let recovery = Arc::downgrade(&self.0.recovery.0);
         move || {

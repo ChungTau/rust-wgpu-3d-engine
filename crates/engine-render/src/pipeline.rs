@@ -9,7 +9,7 @@ use engine_core::{IndexFormat, PrimitiveTopology, VertexLayout};
 use crate::convert;
 use crate::handle::ShaderHandle;
 use crate::material::{BlendMode, CullMode, DepthCompare, FrontFace, RenderState};
-use crate::shader::{InputKind, ShaderInfo, MATERIAL_TEXTURE_SLOTS};
+use crate::shader::{InputKind, MATERIAL_TEXTURE_SLOTS, ShaderInfo};
 use crate::uniforms::{
     FRAME_GLOBALS_SIZE, INSTANCE_ATTRIBUTES, INSTANCE_FIRST_LOCATION, INSTANCE_STRIDE,
 };
@@ -512,7 +512,7 @@ pub(crate) fn buffers_layout(device: &wgpu::Device, count: u8) -> wgpu::BindGrou
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shader::{builtin_info, ShaderVertexInput};
+    use crate::shader::{ShaderVertexInput, builtin_info};
     use engine_core::{VertexFormat, VertexSemantic};
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};

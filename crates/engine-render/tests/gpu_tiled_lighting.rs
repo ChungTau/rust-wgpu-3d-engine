@@ -81,8 +81,10 @@ fn assert_same(actual: &ImageData, expected: &ImageData, what: &str) {
     );
     let differing = actual
         .pixels
-        .chunks_exact(4)
-        .zip(expected.pixels.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.pixels.as_chunks::<4>().0.iter())
         .filter(|(a, b)| a != b)
         .count();
     if differing > 0 {
@@ -367,7 +369,13 @@ fn more_than_sixteen_lights_are_shaded_where_they_reach() {
         }
         let mut expected = references[0].clone();
         let mut lit = [0; 3];
-        for (p, pixel) in expected.pixels.chunks_exact_mut(4).enumerate() {
+        for (p, pixel) in expected
+            .pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             let dark = &references[0].pixels[p * 4..p * 4 + 4];
             let strips: Vec<usize> = (0..3)
                 .filter(|&k| &references[k + 1].pixels[p * 4..p * 4 + 4] != dark)
@@ -537,7 +545,7 @@ fn the_light_grid_lists_every_light_that_reaches_a_point() {
         assert_eq!(stats.light_tiles, 64 * 64, "{what}");
         let mut listed = 0u64;
         let mut reaching = 0u64;
-        for p in image.pixels.chunks_exact(4) {
+        for p in image.pixels.as_chunks::<4>().0 {
             assert_eq!(p[3], 64, "{what}: the grid is in use");
             assert_eq!(
                 p[2], 0,

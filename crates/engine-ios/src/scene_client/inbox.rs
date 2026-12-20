@@ -2,9 +2,9 @@
 //! commands in the order they were sent and maps the client's ids to the scene's handles.
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
 
 use engine_render::{
     BufferHandle, LightHandle, Lod, LodLevel, Material, MaterialHandle, MeshHandle, Node,
@@ -13,8 +13,8 @@ use engine_render::{
 
 use super::shared::{Queued, Shared};
 use super::{
-    BufferId, LightId, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId, SceneCommand, SceneHooks,
-    ShaderId, TextureId, MAX_QUEUED_ERRORS,
+    BufferId, LightId, LodSpec, MAX_QUEUED_ERRORS, MaterialId, MaterialSpec, MeshId, NodeId,
+    SceneCommand, SceneHooks, ShaderId, TextureId,
 };
 
 /// A placeholder handle that no scene ever issues (generation 0): every lookup misses.

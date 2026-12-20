@@ -5,17 +5,17 @@
 use std::sync::Arc;
 
 use engine_core::ImageData;
+use engine_render::PBR_FLAG_NORMAL_MAP;
 use engine_render::shader::PBR_WGSL;
+use engine_render::streaming::Pack;
 use engine_render::streaming::codec::Decode;
 use engine_render::streaming::ktx2::{self, PackedTexture};
 use engine_render::streaming::manifest::{
     AssetManifest, Limits, Sampler, TextureVariant, WrapMode,
 };
-use engine_render::streaming::Pack;
-use engine_render::PBR_FLAG_NORMAL_MAP;
 use engine_render::{
-    wgpu, Engine, Material, NoHooks, Node, OffscreenTarget, RawBindGroup, Renderer, Scene,
-    UploadQueue,
+    Engine, Material, NoHooks, Node, OffscreenTarget, RawBindGroup, Renderer, Scene, UploadQueue,
+    wgpu,
 };
 
 pub(crate) fn draw(

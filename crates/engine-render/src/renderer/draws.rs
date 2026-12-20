@@ -2,7 +2,7 @@
 //! resolved through the per-material and global pipeline caches.
 
 use super::mirrors::lookup;
-use super::pipeline_cache::{prepare_pipelines, resolve_pipeline, DrawStage};
+use super::pipeline_cache::{DrawStage, prepare_pipelines, resolve_pipeline};
 use super::{RenderStats, Renderer};
 use engine_core::{Aabb, Frustum};
 
@@ -164,11 +164,10 @@ impl Renderer {
             // node's transform and the camera.
             if let (Some(frustum), Some(bounds), true) =
                 (&frustum, &bounds, node.cull && gpu.shader.is_builtin())
+                && !frustum.intersects_aabb(bounds)
             {
-                if !frustum.intersects_aabb(bounds) {
-                    stats.nodes_culled += 1;
-                    continue;
-                }
+                stats.nodes_culled += 1;
+                continue;
             }
             if gpu.pipelines_epoch != pipelines.epoch {
                 gpu.pipelines.clear();

@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn two_cooked_owners_share_read_and_wait_for_final_draw() {
     use engine_render::streaming::{Pack, Source, StreamError};
-    use std::sync::{mpsc, Mutex};
+    use std::sync::{Mutex, mpsc};
 
     struct GatedManifest {
         file: Arc<FileSource>,
@@ -277,10 +277,20 @@ fn two_cooked_owners_share_read_and_wait_for_final_draw() {
     assert_eq!(stats.device_peak.gpu, cap.gpu);
     assert_eq!(stats.global_peak.gpu, cap.gpu);
     assert_eq!(stats.discarded_late_bytes, 0);
-    eprintln!("adapter={:?} manifest_reads={} hub_successful_reads={} A_mip_read={a_reads} B_mip_read={} B_mip_delivered={} B_staged={} B_flushed={} B_submitted={} gpu_peak={:?} global_peak={:?} B_retained={}",
-        context.adapter_info(), source.manifest_reads.load(Ordering::Relaxed), hub.stats().successful_reads,
-        stats.fresh_mip_bytes, stats.delivered_mip_bytes, stats.staged_bytes, stats.flushed_bytes,
-        stats.submitted_bytes, stats.device_peak, stats.global_peak, stats.retained_cpu_bytes);
+    eprintln!(
+        "adapter={:?} manifest_reads={} hub_successful_reads={} A_mip_read={a_reads} B_mip_read={} B_mip_delivered={} B_staged={} B_flushed={} B_submitted={} gpu_peak={:?} global_peak={:?} B_retained={}",
+        context.adapter_info(),
+        source.manifest_reads.load(Ordering::Relaxed),
+        hub.stats().successful_reads,
+        stats.fresh_mip_bytes,
+        stats.delivered_mip_bytes,
+        stats.staged_bytes,
+        stats.flushed_bytes,
+        stats.submitted_bytes,
+        stats.device_peak,
+        stats.global_peak,
+        stats.retained_cpu_bytes
+    );
     assert!(b.unbind_cooked(&scene, &instance));
     scene.remove_cooked(&instance).unwrap();
     drop(instance);

@@ -1,12 +1,12 @@
 //! Procedural meshes: the parameters of each `W3DPrimitive`, checked, and
 //! `w3d_mesh_create_primitive`.
 use engine_core::glam::{Vec2, Vec3};
-use engine_core::{primitives, MeshData};
+use engine_core::{MeshData, primitives};
 use engine_render::MeshUsage;
 
 use super::engine_handle;
 use super::mesh::create_mesh;
-use crate::guard::{guard, invalid, ui_thread, Outcome};
+use crate::guard::{Outcome, guard, invalid, ui_thread};
 use crate::read::{out_ptr, values};
 use crate::registry::with_engine;
 use crate::types::*;
@@ -106,7 +106,7 @@ fn primitive(kind: u32, params: &[f32]) -> Outcome<MeshData> {
 /// # Safety
 ///
 /// `params` is null or holds `param_count` floats; `out_mesh` is null or valid for a write.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_mesh_create_primitive(
     engine: W3DEngine,
     kind: u32,

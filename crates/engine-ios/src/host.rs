@@ -18,19 +18,19 @@
 //! last one happens on the UI thread. A retained generation keeps its layer to the end of the
 //! process.
 use std::ffi::c_void;
-use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::ptr::{null_mut, NonNull};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::{NonNull, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::Thread;
 
 use crate::barrier::{
-    may_open, Diagnostics, Halt, OpenConditions, Refusal, SurfaceRetries, View, SURFACE_RETRIES,
+    Diagnostics, Halt, OpenConditions, Refusal, SURFACE_RETRIES, SurfaceRetries, View, may_open,
 };
-use crate::frame_times::{pack, unpack, FrameTimes};
-use crate::gate::{AppPhase, CloseReason, Gate, Phase, Settle, DEFAULT_SETTLE_NS};
+use crate::frame_times::{FrameTimes, pack, unpack};
+use crate::gate::{AppPhase, CloseReason, DEFAULT_SETTLE_NS, Gate, Phase, Settle};
 use crate::painter::{PainterId, RenderMode};
-use crate::time::{AtomicNanos, Nanos, MILLISECOND};
+use crate::time::{AtomicNanos, MILLISECOND, Nanos};
 
 /// In [`RenderMode::Continuous`], how long after a tick a change of a painter waits for the next
 /// tick to draw it, when ticks come at least this often. A change drawn by a tick costs no frame
@@ -790,10 +790,10 @@ impl<R: Layer> Ui<R> {
             self.self_detached = true;
             self.detach_current(now);
         }
-        if self.self_detached {
-            if let (_, Some(entry)) = self.destroy(self.handle()) {
-                self.retired.push(entry);
-            }
+        if self.self_detached
+            && let (_, Some(entry)) = self.destroy(self.handle())
+        {
+            self.retired.push(entry);
         }
         let conditions = OpenConditions {
             now,

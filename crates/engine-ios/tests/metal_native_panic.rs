@@ -10,14 +10,14 @@
 #![cfg(all(target_vendor = "apple", feature = "experimental-metal"))]
 
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use engine_ios::{
-    app_phase, configure, now, register_painter, status, tick, Halt, HostConfig, NativeDevice,
-    NativeMetal, NativeMetalHooks, NativePass, Phase, RenderMode, ScenePainter, ScenePainterConfig,
-    View,
+    Halt, HostConfig, NativeDevice, NativeMetal, NativeMetalHooks, NativePass, Phase, RenderMode,
+    ScenePainter, ScenePainterConfig, View, app_phase, configure, now, register_painter, status,
+    tick,
 };
 use engine_render::{FrameStage, FrameStages};
 use objc2::rc::Retained;

@@ -10,8 +10,8 @@ mod reference;
 mod trace;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use engine_render::streaming::ktx2;
 use engine_render::streaming::manifest::{AssetManifest, Limits};
@@ -19,7 +19,7 @@ use engine_render::streaming::texture::{Rejection, TextureLimits};
 use engine_render::streaming::{
     MemorySource, Pack, PackError, PackLimits, PackWriter, StreamError,
 };
-use engine_render::{wgpu::Features, GpuError, RenderError};
+use engine_render::{GpuError, RenderError, wgpu::Features};
 
 use playback::{CameraPath, Player};
 use trace::ObservedSource;
@@ -111,10 +111,11 @@ fn camera_driven_native_and_raw_pixels_match_independent_preloaded_chains() {
             for variant in variants.candidates() {
                 for mip in 0..2 {
                     let entry = pack.entry(variant.key.mip_key(mip)).unwrap();
-                    assert!(log
-                        .snapshot()
-                        .iter()
-                        .all(|read| read.range.start != entry.offset));
+                    assert!(
+                        log.snapshot()
+                            .iter()
+                            .all(|read| read.range.start != entry.offset)
+                    );
                 }
             }
         }
@@ -182,8 +183,10 @@ fn compare(
     let (mut alpha_mismatches, mut histogram) = (0, [0; 256]);
     for (actual, expected) in streamed
         .pixels
-        .chunks_exact(4)
-        .zip(preloaded.pixels.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(preloaded.pixels.as_chunks::<4>().0.iter())
     {
         for channel in 0..3 {
             histogram[actual[channel].abs_diff(expected[channel]) as usize] += 1;
@@ -191,7 +194,10 @@ fn compare(
         alpha_mismatches += usize::from(actual[3] != expected[3]);
     }
     let maximum = histogram.iter().rposition(|&count| count != 0).unwrap();
-    eprintln!("independent PBR choice {choice} base {base}: alpha mismatches {alpha_mismatches}, RGB absolute error counts {:?}", &histogram[..=maximum]);
+    eprintln!(
+        "independent PBR choice {choice} base {base}: alpha mismatches {alpha_mismatches}, RGB absolute error counts {:?}",
+        &histogram[..=maximum]
+    );
     assert_eq!(alpha_mismatches, 0);
     // The reference has a separate shader layout and compiler lowering.
     assert!(maximum <= 1);

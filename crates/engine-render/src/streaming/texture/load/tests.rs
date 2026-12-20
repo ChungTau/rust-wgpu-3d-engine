@@ -1,13 +1,13 @@
 #![cfg(test)]
 
 use std::io;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use engine_core::glam::{Mat4, Vec3};
-use engine_core::{primitives, AlphaMode, Color, ImageData, ModelData, PixelFormat};
+use engine_core::{AlphaMode, Color, ImageData, ModelData, PixelFormat, primitives};
 
 use super::*;
 use crate::scene::cooked::CookedMaterialKind;
@@ -480,11 +480,12 @@ fn pack_only_scene_shares_geometry_and_preserves_five_binding_identities() {
     let params: PbrParams = bytemuck::pod_read_unaligned(&material.params);
     assert_eq!(params.normal_scale, 0.32);
     let mesh = scene.mesh(a.mesh).unwrap();
-    assert!(mesh
-        .layout
-        .attributes
-        .iter()
-        .any(|attr| attr.semantic == engine_core::VertexSemantic::Tangent));
+    assert!(
+        mesh.layout
+            .attributes
+            .iter()
+            .any(|attr| attr.semantic == engine_core::VertexSemantic::Tangent)
+    );
     let CookedMaterialKind::Pbr(slots) = scene.cooked_material(a.material).unwrap().kind else {
         panic!("cooked PBR expected")
     };

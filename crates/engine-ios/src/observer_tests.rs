@@ -243,10 +243,11 @@ fn a_buffer_is_returned_unchanged_and_followed_to_its_end() {
     buffer.complete();
     assert!(rig.observer.resolved(1));
     assert_eq!(rig.observer.finished(1), Finished::Completed);
-    assert!(rig
-        .observer
-        .completed(swept.section, Uptime.now())
-        .is_some());
+    assert!(
+        rig.observer
+            .completed(swept.section, Uptime.now())
+            .is_some()
+    );
     assert_eq!(rig.counted(), (0, 0));
     assert!(!rig.observer.nearly_full());
 }

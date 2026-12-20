@@ -4,10 +4,9 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use crate::streaming::budget::lock;
 
 use super::{
-    increment, Access, AllocationId, BufferCandidate, BufferTarget, DualReservation, OwnerId,
-    PendingBuffer, PendingResource, PendingTexture, ResidentLease, ResourceUse, RetirementDomain,
-    SessionError, SessionLimits, StagingHold, TextureCandidate, TextureIntent, TextureTarget,
-    Usage,
+    Access, AllocationId, BufferCandidate, BufferTarget, DualReservation, OwnerId, PendingBuffer,
+    PendingResource, PendingTexture, ResidentLease, ResourceUse, RetirementDomain, SessionError,
+    SessionLimits, StagingHold, TextureCandidate, TextureIntent, TextureTarget, Usage, increment,
 };
 
 /// Identifies a FIFO execution lane within one renderer and device generation.
@@ -624,10 +623,10 @@ impl Timeline {
             return Err(SessionError::Capacity);
         }
         if let Some(candidate) = staged.as_ref().and_then(|staged| staged.candidate.as_ref()) {
-            if let StagedCandidate::Texture(texture) = candidate {
-                if !texture.intent().current() {
-                    return Err(SessionError::StaleTarget);
-                }
+            if let StagedCandidate::Texture(texture) = candidate
+                && !texture.intent().current()
+            {
+                return Err(SessionError::StaleTarget);
             }
             if state
                 .frames
@@ -1109,18 +1108,17 @@ impl Receipt {
             .get_mut(&self.0.id)
             .ok_or(SessionError::FrameState)?;
         frame.require_current_textures()?;
-        if let Some(allocation) = abandoned {
-            if frame
+        if let Some(allocation) = abandoned
+            && (frame
                 .candidates
                 .iter()
                 .any(|candidate| candidate.lease().id() == allocation)
                 || frame
                     .textures
                     .iter()
-                    .any(|candidate| candidate.lease().id() == allocation)
-            {
-                return Err(SessionError::InvalidResource);
-            }
+                    .any(|candidate| candidate.lease().id() == allocation))
+        {
+            return Err(SessionError::InvalidResource);
         }
         frame.transition(State::Sealed, State::Deferred)?;
         for usage in &mut frame.uses {

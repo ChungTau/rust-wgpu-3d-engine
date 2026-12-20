@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::GpuError;
-use crate::shader::{device_immediate_size, MAX_IMMEDIATE_SIZE};
-use crate::streaming::codec::{optional_texture_features, TextureCapabilities};
+use crate::shader::{MAX_IMMEDIATE_SIZE, device_immediate_size};
+use crate::streaming::codec::{TextureCapabilities, optional_texture_features};
 use crate::target::normalize_sample_count;
 
 /// Maximum number of uncaptured errors kept by [`GpuErrors`].
@@ -195,10 +195,8 @@ impl ErrorState {
         self.lost.store(true, Ordering::SeqCst);
         let observer = loss.destroyed.take();
         drop(loss);
-        if destroyed {
-            if let Some(observer) = observer {
-                observer();
-            }
+        if destroyed && let Some(observer) = observer {
+            observer();
         }
     }
 }
@@ -781,7 +779,9 @@ mod texture_capability_tests {
         let info = context.adapter_info();
         eprintln!(
             "Texture capabilities on {} ({:?}): requested all, optional offered/enabled {enabled:?}, max 2D {}",
-            info.name, info.backend, before.caps().max_texture_dimension_2d
+            info.name,
+            info.backend,
+            before.caps().max_texture_dimension_2d
         );
         assert_effective_formats(&context, &before);
 

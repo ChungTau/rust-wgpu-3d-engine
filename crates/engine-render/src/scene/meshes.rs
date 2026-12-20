@@ -282,7 +282,7 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_core::{primitives, VertexFormat, VertexSemantic};
+    use engine_core::{VertexFormat, VertexSemantic, primitives};
 
     #[test]
     fn dynamic_updates_track_dirty_ranges() {

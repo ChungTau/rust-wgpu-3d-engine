@@ -1,7 +1,7 @@
 //! The ownership and invalid input test uses the C entry points. Its thread becomes the UI
 //! thread, and its last step makes the host fail for good.
 use std::ffi::c_char;
-use std::ptr::{null, null_mut, NonNull};
+use std::ptr::{NonNull, null, null_mut};
 
 use super::*;
 use crate::registry::with_engine;

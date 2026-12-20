@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use engine_core::{Camera, OrbitController, Viewport};
 use engine_ios::{RenderMode, SceneClient};
 
-use crate::guard::{bad_handle, fail, Outcome};
+use crate::guard::{Outcome, bad_handle, fail};
 use crate::types::*;
 
 /// The top byte of every engine handle; resource handles have their own (see

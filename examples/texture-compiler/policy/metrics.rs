@@ -1,10 +1,10 @@
 use engine_render::streaming::manifest::WrapMode;
 
 use super::{
+    AlphaMode, Audit, Fault, Options, Outcome, Request, TextureRole as R,
     coverage::Coverage,
     fail, reserve,
     samples::{self, Extent, Pixel, Source},
-    AlphaMode, Audit, Fault, Options, Outcome, Request, TextureRole as R,
 };
 
 #[derive(Clone, Copy)]

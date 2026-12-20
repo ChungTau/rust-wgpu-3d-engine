@@ -2,15 +2,15 @@
 //! a model file) on a ground plane, viewed with an orbit camera, rendered
 //! on demand.
 
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::Arc;
 
 use engine_core::glam::{Mat4, Vec2, Vec3};
 use engine_core::{
-    primitives, Aabb, Camera, MeshData, ModelPrimitive, OrbitController, Projection,
+    Aabb, Camera, MeshData, ModelPrimitive, OrbitController, Projection, primitives,
 };
 use engine_render::{Engine, Material, Node, NodeHandle, Scene};
-use examples_common::{style, Example, ExampleError, ExampleInfo, Key, Setup};
+use examples_common::{Example, ExampleError, ExampleInfo, Key, Setup, style};
 
 /// Vertical field of view of the perspective camera.
 const FOV_Y: f32 = 40.0 * std::f32::consts::PI / 180.0;

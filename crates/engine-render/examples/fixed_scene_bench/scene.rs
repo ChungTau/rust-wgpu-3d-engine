@@ -1,11 +1,11 @@
 //! Fixed geometry, light placement and two-state edits driven by frame ordinal.
 
 use engine_core::{
-    primitives, AmbientLight, Camera, DirectionalLight, Indices, LocalLight, MeshData,
-    StandardVertex,
+    AmbientLight, Camera, DirectionalLight, Indices, LocalLight, MeshData, StandardVertex,
+    primitives,
 };
-use engine_render::prelude::*;
 use engine_render::ShadowSettings;
+use engine_render::prelude::*;
 
 use crate::{
     BenchResult, Config, OcclusionBatches, OcclusionVisibility, SceneKind, ShadowReceiver,
@@ -730,10 +730,12 @@ mod tests {
                     .instances
                     .as_ref()
                     .unwrap();
-                assert!(instances
-                    .iter()
-                    .zip(&before)
-                    .all(|(next, prior)| next.transform == prior.transform));
+                assert!(
+                    instances
+                        .iter()
+                        .zip(&before)
+                        .all(|(next, prior)| next.transform == prior.transform)
+                );
                 let changed = if frame % 2 == 0 { changed } else { 0 };
                 assert_eq!(
                     instances
@@ -776,14 +778,18 @@ mod tests {
             assert_eq!(single.scene.node_count(), 2);
             assert_eq!(single_group.len(), count);
             assert_eq!(short_groups.len(), count.div_ceil(32));
-            assert!(short_groups
-                .iter()
-                .all(|group| !group.is_empty() && group.len() <= 32));
-            assert!(short_groups
-                .into_iter()
-                .flatten()
-                .map(|instance| instance.transform)
-                .eq(single_group.iter().map(|instance| instance.transform)));
+            assert!(
+                short_groups
+                    .iter()
+                    .all(|group| !group.is_empty() && group.len() <= 32)
+            );
+            assert!(
+                short_groups
+                    .into_iter()
+                    .flatten()
+                    .map(|instance| instance.transform)
+                    .eq(single_group.iter().map(|instance| instance.transform))
+            );
             assert_eq!(
                 single_group
                     .iter()

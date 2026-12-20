@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use engine_core::ImageData;
 use engine_render::{
-    wgpu, Engine, EngineConfig, FrameOutcome, GpuConfig, RenderMode, RenderSettings, RenderStats,
-    ResourceCounts, Scene, TextureOptions, ToneMapping,
+    Engine, EngineConfig, FrameOutcome, GpuConfig, RenderMode, RenderSettings, RenderStats,
+    ResourceCounts, Scene, TextureOptions, ToneMapping, wgpu,
 };
 use examples_common::mem::{format_mib, resident_set_size};
 use examples_common::{Args, ExampleError, Size};
@@ -946,13 +946,18 @@ fn run() -> Result<(), ExampleError> {
                 "\n"
             });
         }
-        let _ =
-            writeln!(
+        let _ = writeln!(
             out,
             "  ],\n  \"resource_counts\": {{\"meshes\": {}, \"textures\": {}, \"buffers\": {}, \
              \"shaders\": {}, \"materials\": {}, \"pipelines\": {}, \"samplers\": {}, \
              \"mirror_slots\": {}}}\n}}",
-            c.meshes, c.textures, c.buffers, c.shaders, c.materials, c.pipelines, c.samplers,
+            c.meshes,
+            c.textures,
+            c.buffers,
+            c.shaders,
+            c.materials,
+            c.pipelines,
+            c.samplers,
             c.mirror_slots
         );
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {

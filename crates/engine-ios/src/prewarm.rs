@@ -1,5 +1,5 @@
 //! Start Metal's compiler service while the UI thread is still bringing up the app.
-use std::ffi::{c_int, c_uint, OsStr};
+use std::ffi::{OsStr, c_int, c_uint};
 use std::thread;
 
 use objc2::rc::autoreleasepool;
@@ -10,7 +10,7 @@ const QOS_CLASS_UTILITY: c_uint = 0x11;
 const SOURCE: &str =
     "#include <metal_stdlib>\nvertex metal::float4 w3d_prewarm() { return metal::float4(0.0); }";
 
-extern "C" {
+unsafe extern "C" {
     fn pthread_set_qos_class_self_np(class: c_uint, relative_priority: c_int) -> c_int;
 }
 

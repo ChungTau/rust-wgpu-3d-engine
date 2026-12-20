@@ -36,11 +36,11 @@ All `Mat4` values are glam matrices: four columns, column-major in memory, appli
 
 A node's matrix is world-from-object; an instance's matrix is applied before it (`world = node.transform * instance.transform`). The built-in shaders compute `frame.view_proj * model * vec4(position, 1)`. For normals, use `normal_matrix(model)` (cofactor matrix) in custom shaders, which is correct for non-uniform scale and mirroring.
 
-`frame.view_proj` (clip-from-world), `frame.view` and `frame.inv_view_proj` are provided to every shader (see [custom-rendering.md](custom-rendering.md)). If you build your own projection matrices, use the depth-0..1 variants (`glam::camera::rh::proj::directx`, or `Camera::projection_matrix`), not `perspective_rh_gl`.
+`frame.view_proj` (clip-from-world), `frame.view` and `frame.inv_view_proj` are provided to every shader (see [custom-rendering.md](custom-rendering.md)). If you build your own projection matrices, use the depth-0..1 variants (`glam::camera::rh::proj::directx`, or `Camera::projection_matrix`), not `glam::camera::rh::proj::opengl`.
 
 ## Screen space, NDC and picking
 
-`Viewport` converts between NDC and pixels: `ndc_to_screen` maps NDC (-1, 1) (left, top) to pixel (0, 0), and NDC (1, -1) (right, bottom) to the viewport's far corner; y flips because screen y points down. `Camera::world_to_screen` returns `x`, `y` in pixels and `z` as depth 0..1 (or `None` for a point on or behind the camera plane); `screen_to_world(screen, depth, &viewport)` inverts it; `screen_to_ray(screen, &viewport)` gives a unit-direction world ray for picking.
+`Viewport` converts between NDC and pixels: `ndc_to_screen` maps NDC (-1, 1) (left, top) to pixel (0, 0), and NDC (1, -1) (right, bottom) to the viewport's far corner; y flips because screen y points down. `Camera::world_to_screen` returns `x`, `y` in pixels and `z` as depth 0..1 (or `None` for a point on or behind the camera plane of a perspective camera; an orthographic camera projects every point, so test `z` against 0..1); `screen_to_world(screen, depth, &viewport)` inverts it; `screen_to_ray(screen, &viewport)` gives a unit-direction world ray for picking.
 
 Pixel coordinates are in physical pixels (a Retina view's bounds times its scale), and a viewport with a non-zero origin maps NDC into that sub-rectangle.
 
@@ -87,7 +87,7 @@ Transform a node by the matrix, or bake it into the mesh with `MeshData::transfo
 
 Other conventions you may meet:
 
-- **OpenGL clip space (-1..1) and `perspective_rh_gl`:** do not mix with engine matrices; the engine uses 0..1 depth.
+- **OpenGL clip space (-1..1) and `glam::camera::rh::proj::opengl`:** do not mix with engine matrices; the engine uses 0..1 depth.
 - **Y-down image or UI coordinates:** match the engine's screen space (top-left origin, y down), so pixel coordinates from UI toolkits can be used directly after scaling by the display scale.
 - **Texture coordinates with a bottom-left origin** (OpenGL, some DCC tools): flip v (`v = 1 - v`) when importing.
 - **glTF** needs no conversion; the `gltf` loader maps its data straight into engine conventions.

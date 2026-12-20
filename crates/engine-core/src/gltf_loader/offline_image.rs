@@ -1,7 +1,7 @@
 use crate::asset::AssetError;
 
-use super::images::{check_image_bound, image_bytes, jpeg_dimensions, png_dimensions, Encoded};
 use super::GltfResourceLimits;
+use super::images::{Encoded, check_image_bound, image_bytes, jpeg_dimensions, png_dimensions};
 
 pub use gltf::image::{Data as GltfDecodedImage, Format as GltfDecodedImageFormat};
 

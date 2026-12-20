@@ -5,7 +5,7 @@ use std::fmt;
 
 #[cfg(doc)]
 use super::{Indices, MeshBuilder, VertexLayoutBuilder};
-use super::{PrimitiveTopology, VertexFormat, VertexSemantic, VERTEX_ALIGNMENT};
+use super::{PrimitiveTopology, VERTEX_ALIGNMENT, VertexFormat, VertexSemantic};
 
 /// Errors produced when building, validating or editing mesh data.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,11 +300,13 @@ mod tests {
             let boxed: Box<dyn std::error::Error> = Box::new(e.clone());
             assert!(!boxed.to_string().is_empty());
         }
-        assert!(MeshError::NotInStandardLayout {
-            semantic: VertexSemantic::Custom(4)
-        }
-        .to_string()
-        .contains("Custom(4)"));
+        assert!(
+            MeshError::NotInStandardLayout {
+                semantic: VertexSemantic::Custom(4)
+            }
+            .to_string()
+            .contains("Custom(4)")
+        );
         let restart = MeshError::StripRestartIndex.to_string();
         assert!(restart.contains("restart") && restart.contains("Indices::compact"));
     }

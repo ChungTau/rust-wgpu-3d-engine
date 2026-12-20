@@ -1,9 +1,9 @@
 use crate::asset::{AlphaMode, AssetError, MaterialDesc};
-use crate::color::{linear_to_srgb, unorm_to_u8, Color};
+use crate::color::{Color, linear_to_srgb, unorm_to_u8};
 use crate::image::{ImageData, PixelFormat};
 
-use super::buffers::{data_uri, decoded_uri_len};
 use super::GltfResourceLimits;
+use super::buffers::{data_uri, decoded_uri_len};
 
 /// Where each glTF image ended up in [`crate::asset::ModelData::images`], in sRGB and linear order.
 type ImageRemap = Vec<[Option<usize>; 2]>;
@@ -426,14 +426,18 @@ pub(super) fn convert_material(
     material: &gltf::Material<'_>,
     image_remap: &ImageRemap,
 ) -> MaterialDesc {
-    let [base_color_texture, metallic_roughness_texture, normal_texture, occlusion_texture] =
-        material_textures(material).map(|(texture, srgb)| {
-            texture.and_then(|t| {
-                image_remap
-                    .get(t.source().index())
-                    .and_then(|slots| slots[usize::from(!srgb)])
-            })
-        });
+    let [
+        base_color_texture,
+        metallic_roughness_texture,
+        normal_texture,
+        occlusion_texture,
+    ] = material_textures(material).map(|(texture, srgb)| {
+        texture.and_then(|t| {
+            image_remap
+                .get(t.source().index())
+                .and_then(|slots| slots[usize::from(!srgb)])
+        })
+    });
     MaterialDesc {
         base_color_texture,
         metallic_roughness_texture,

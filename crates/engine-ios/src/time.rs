@@ -3,8 +3,8 @@
 //! Every decision in this crate takes its time as an argument or reads it from a [`Clock`], so
 //! tests inject time and nothing here depends on a platform clock. The real Apple clocks are
 //! provided elsewhere; [`MonotonicClock`] is a portable fallback built on [`std::time::Instant`].
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// One millisecond in nanoseconds.
@@ -38,20 +38,12 @@ impl Nanos {
 
     /// `Some(self)` unless unset.
     pub const fn known(self) -> Option<Self> {
-        if self.is_set() {
-            Some(self)
-        } else {
-            None
-        }
+        if self.is_set() { Some(self) } else { None }
     }
 
     /// The same moment, made distinguishable from [`Nanos::UNSET`] (0 becomes 1).
     pub const fn stamp(self) -> Self {
-        if self.0 == 0 {
-            Self(1)
-        } else {
-            self
-        }
+        if self.0 == 0 { Self(1) } else { self }
     }
 
     /// `ns` nanoseconds later, saturating.

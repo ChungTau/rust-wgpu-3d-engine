@@ -6,9 +6,9 @@ use crate::streaming::ktx2::KTX2_MIP_KIND;
 use crate::streaming::{Budget, Consumer, Cost, LimitError, ResourceKey, StreamError};
 
 use super::{
-    receipts::Timeline, AllocationId, AspectMask, DualReservation, PendingResource, ResidentLease,
-    ResourceDescriptor, ResourceRange, ResourceShape, SessionError, StagingHold, StreamSession,
-    TextureWait, Usage,
+    AllocationId, AspectMask, DualReservation, PendingResource, ResidentLease, ResourceDescriptor,
+    ResourceRange, ResourceShape, SessionError, StagingHold, StreamSession, TextureWait, Usage,
+    receipts::Timeline,
 };
 
 /// Logical binding identity, independent of a particular replacement proposal.
@@ -314,7 +314,7 @@ impl StreamSession {
     pub(crate) fn texture_opportunity(
         &self,
         generation: u64,
-    ) -> impl Fn(Option<&TextureIntent>, bool) -> (bool, bool) + Send + Sync + 'static {
+    ) -> impl Fn(Option<&TextureIntent>, bool) -> (bool, bool) + Send + Sync + 'static + use<> {
         let timeline = self.timeline.clone();
         move |intent, arm_frame_wait| {
             timeline.texture_opportunity(generation, intent, arm_frame_wait)

@@ -6,9 +6,9 @@ use engine_core::glam::{Vec2, Vec3};
 use engine_core::{AmbientLight, BoundingSphere, Color, DirectionalLight, Projection};
 use engine_render::AmbientOcclusion;
 
-use crate::guard::{bad_handle, guard, invalid, ui_thread, Outcome};
+use crate::guard::{Outcome, bad_handle, guard, invalid, ui_thread};
 use crate::read::{floats, out_ptr, write};
-use crate::registry::{with_engine, Engine};
+use crate::registry::{Engine, with_engine};
 use crate::types::*;
 
 fn engine_handle(engine: W3DEngine) -> Outcome {
@@ -34,7 +34,7 @@ fn change(engine: W3DEngine, body: impl FnOnce(&mut Engine) -> Outcome) -> Outco
 }
 
 /// Perspective projection; `fov_y` is the vertical field of view in radians.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_camera_set_perspective(
     engine: W3DEngine,
     fov_y: f32,
@@ -57,7 +57,7 @@ pub extern "C" fn w3d_camera_set_perspective(
 }
 
 /// Orthographic projection; `height` is the visible vertical extent in world units.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_camera_set_orthographic(
     engine: W3DEngine,
     height: f32,
@@ -84,7 +84,7 @@ pub extern "C" fn w3d_camera_set_orthographic(
 /// # Safety
 ///
 /// Each pointer is null or holds 3 floats.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_camera_look_at(
     engine: W3DEngine,
     eye: *const f32,
@@ -117,7 +117,7 @@ pub unsafe extern "C" fn w3d_camera_look_at(
 /// # Safety
 ///
 /// `target` is null or holds 3 floats.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_orbit_set(
     engine: W3DEngine,
     target: *const f32,
@@ -146,7 +146,7 @@ pub unsafe extern "C" fn w3d_orbit_set(
 }
 
 /// Limits of the orbit controller, applied at once.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_orbit_set_limits(
     engine: W3DEngine,
     min_distance: f32,
@@ -178,7 +178,7 @@ pub extern "C" fn w3d_orbit_set_limits(
 }
 
 /// Rotates around the target and applies the result to the camera.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_orbit_rotate(
     engine: W3DEngine,
     delta_yaw: f32,
@@ -198,7 +198,7 @@ pub extern "C" fn w3d_orbit_rotate(
 /// Moves the target so that it follows a drag of the given pixels, with the view size of the
 /// last tick that had one (`W3D_STATUS_REFUSED`, changing nothing, before a tick saw a sized
 /// view: a drag in pixels means nothing without one).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_orbit_pan(engine: W3DEngine, delta_x_px: f32, delta_y_px: f32) -> W3DStatus {
     guard(|| {
         engine_handle(engine)?;
@@ -217,7 +217,7 @@ pub extern "C" fn w3d_orbit_pan(engine: W3DEngine, delta_x_px: f32, delta_y_px: 
 }
 
 /// Zooms by a factor; above 1 moves closer.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_orbit_zoom(engine: W3DEngine, factor: f32) -> W3DStatus {
     guard(|| {
         engine_handle(engine)?;
@@ -240,7 +240,7 @@ pub extern "C" fn w3d_orbit_zoom(engine: W3DEngine, factor: f32) -> W3DStatus {
 /// # Safety
 ///
 /// `center` is null or holds 3 floats.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_orbit_frame_sphere(
     engine: W3DEngine,
     center: *const f32,
@@ -269,7 +269,7 @@ pub unsafe extern "C" fn w3d_orbit_frame_sphere(
 /// # Safety
 ///
 /// `out_origin` and `out_direction` are null or valid for writes of 3 floats.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_camera_screen_ray(
     engine: W3DEngine,
     x_px: f32,
@@ -303,7 +303,7 @@ pub unsafe extern "C" fn w3d_camera_screen_ray(
 /// # Safety
 ///
 /// `direction` and `color` are null or hold 3 floats.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_light_set_directional(
     engine: W3DEngine,
     direction: *const f32,
@@ -336,7 +336,7 @@ pub unsafe extern "C" fn w3d_light_set_directional(
 /// # Safety
 ///
 /// `color` is null or holds 3 floats.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_light_set_ambient(
     engine: W3DEngine,
     color: *const f32,
@@ -360,7 +360,7 @@ pub unsafe extern "C" fn w3d_light_set_ambient(
 
 /// Screen-space ambient occlusion: `intensity` 0 turns it off (the default); otherwise
 /// `radius` > 0, `intensity` up to 4 and `bias` >= 0, all finite.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_scene_set_ambient_occlusion(
     engine: W3DEngine,
     radius: f32,
@@ -385,7 +385,7 @@ pub extern "C" fn w3d_scene_set_ambient_occlusion(
 /// The scene's level-of-detail bias: the camera's distance to each node is divided by it before
 /// its level is chosen (above 1 keeps finer levels farther away). Positive and finite; 1 by
 /// default.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_scene_set_lod_bias(engine: W3DEngine, bias: f32) -> W3DStatus {
     guard(|| {
         engine_handle(engine)?;
@@ -402,7 +402,7 @@ pub extern "C" fn w3d_scene_set_lod_bias(engine: W3DEngine, bias: f32) -> W3DSta
 /// # Safety
 ///
 /// `rgba` is null or holds 4 floats.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_scene_set_clear_color(
     engine: W3DEngine,
     rgba: *const f32,

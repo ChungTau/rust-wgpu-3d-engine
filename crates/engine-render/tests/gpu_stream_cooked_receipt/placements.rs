@@ -161,11 +161,25 @@ impl Drain {
         let percentile = |p| self.calls[(self.calls.len() - 1) * p / 100];
         println!(
             "placement {label} calls={} p50_ns={} p95_ns={} settle_us={} allocations={} allocated={} posts={} submits={} reads={} body_reads={} body_bytes={} fresh={} staged={} submitted={} retained_peak={} cpu_global_peak={} logical_gpu_peak={} ledger_gpu_peak={} logical_gpu_settled={}",
-            self.calls.len(), percentile(50), percentile(95), self.start.elapsed().as_micros(),
-            self.allocations, self.allocated, fixture.wakes.load(Ordering::Relaxed) - self.wakes,
-            self.submissions, reads.len(), mips.len(), mips.iter().map(|(start, end, _)| end-start).sum::<u64>(),
-            stats.fresh_mip_bytes, stats.staged_bytes, stats.submitted_bytes, self.retained_peak,
-            stats.global_peak.cpu, self.logical_peak, stats.device_peak.gpu, stats.resident_gpu_bytes + stats.retained_tail_gpu_bytes,
+            self.calls.len(),
+            percentile(50),
+            percentile(95),
+            self.start.elapsed().as_micros(),
+            self.allocations,
+            self.allocated,
+            fixture.wakes.load(Ordering::Relaxed) - self.wakes,
+            self.submissions,
+            reads.len(),
+            mips.len(),
+            mips.iter().map(|(start, end, _)| end - start).sum::<u64>(),
+            stats.fresh_mip_bytes,
+            stats.staged_bytes,
+            stats.submitted_bytes,
+            self.retained_peak,
+            stats.global_peak.cpu,
+            self.logical_peak,
+            stats.device_peak.gpu,
+            stats.resident_gpu_bytes + stats.retained_tail_gpu_bytes,
         );
         (mips, stats)
     }
@@ -227,7 +241,10 @@ fn distant_repeats_match_singleton_io_and_the_offscreen_control_reads_no_body() 
             }
             let (allocations, allocated) = ALLOCATIONS.replace(None).unwrap();
             assert_eq!((allocations, allocated), (0, 0));
-            println!("placement unattached calls=1000 average_ns={} allocations={allocations} allocated={allocated}", start.elapsed().as_nanos() / 1_000);
+            println!(
+                "placement unattached calls=1000 average_ns={} allocations={allocations} allocated={allocated}",
+                start.elapsed().as_nanos() / 1_000
+            );
         }
         let mut cold = Drain::new(&fixture);
         fixture.draw_without_stream_receipt();

@@ -70,11 +70,7 @@ impl World {
 
     /// Runs the thread's next step; false, with nothing changed, if it cannot run now.
     fn step(&mut self, thread: usize) -> bool {
-        if thread == 0 {
-            self.act()
-        } else {
-            self.own()
-        }
+        if thread == 0 { self.act() } else { self.own() }
     }
 
     fn act(&mut self) -> bool {

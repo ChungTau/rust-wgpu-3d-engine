@@ -11,7 +11,7 @@ use crate::time::{Clock, Nanos};
 const CLOCK_UPTIME_RAW: c_uint = 8;
 const QOS_CLASS_USER_INTERACTIVE: c_uint = 0x21;
 
-extern "C" {
+unsafe extern "C" {
     fn clock_gettime_nsec_np(clock: c_uint) -> u64;
     #[cfg(any(not(target_os = "ios"), test))]
     fn pthread_threadid_np(thread: *mut std::ffi::c_void, id: *mut u64) -> c_int;

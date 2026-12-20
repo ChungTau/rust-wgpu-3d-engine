@@ -131,12 +131,11 @@ impl MeshData {
                 self.topology,
                 PrimitiveTopology::TriangleStrip | PrimitiveTopology::LineStrip
             );
-            if strip {
-                if let Indices::U16(values) = indices {
-                    if values.contains(&u16::MAX) {
-                        return Err(MeshError::StripRestartIndex);
-                    }
-                }
+            if strip
+                && let Indices::U16(values) = indices
+                && values.contains(&u16::MAX)
+            {
+                return Err(MeshError::StripRestartIndex);
             }
         }
         let count = self.element_count();
@@ -184,11 +183,7 @@ impl MeshData {
         (0..self.triangle_count()).map(move |t| {
             if strip {
                 let (a, b, c) = (self.element(t), self.element(t + 1), self.element(t + 2));
-                if t % 2 == 0 {
-                    [a, b, c]
-                } else {
-                    [b, a, c]
-                }
+                if t % 2 == 0 { [a, b, c] } else { [b, a, c] }
             } else {
                 [
                     self.element(3 * t),
@@ -314,12 +309,14 @@ mod tests {
         mesh.layout.stride = 0;
         assert_eq!(mesh.validate(), Err(MeshError::InvalidStride { stride: 0 }));
         // Points need no particular count.
-        assert!(MeshData::from_standard_vertices_with_topology(
-            vec![StandardVertex::zeroed(); 5],
-            None,
-            PrimitiveTopology::PointList
-        )
-        .is_ok());
+        assert!(
+            MeshData::from_standard_vertices_with_topology(
+                vec![StandardVertex::zeroed(); 5],
+                None,
+                PrimitiveTopology::PointList
+            )
+            .is_ok()
+        );
     }
 
     #[test]

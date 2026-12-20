@@ -1,6 +1,6 @@
 use std::ops::Bound::{Excluded, Unbounded};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::streaming::{
     Cost, Entry, Event, PageLease, Priority, RequestId, ResourceKey, SourceStatus, StreamError,
@@ -8,8 +8,8 @@ use crate::streaming::{
 };
 
 use super::{
-    increment, AllocationId, PageClient, PendingResource, ResidentLease, ResourceDescriptor,
-    SessionError, StagingHold, StreamSession, SubmittedFrame, Usage,
+    AllocationId, PageClient, PendingResource, ResidentLease, ResourceDescriptor, SessionError,
+    StagingHold, StreamSession, SubmittedFrame, Usage, increment,
 };
 
 /// Exact identity and padded byte extent of one Scene storage-buffer slot.
@@ -674,14 +674,13 @@ impl StreamSession {
         allocation: AllocationId,
         clock: u64,
     ) {
-        if let Some(binding) = self.bindings.get_mut(&target.slot()) {
-            if binding.target == target
-                && binding
-                    .resident()
-                    .is_some_and(|resident| resident.id() == allocation)
-            {
-                binding.recency = binding.recency.max(clock);
-            }
+        if let Some(binding) = self.bindings.get_mut(&target.slot())
+            && binding.target == target
+            && binding
+                .resident()
+                .is_some_and(|resident| resident.id() == allocation)
+        {
+            binding.recency = binding.recency.max(clock);
         }
     }
 

@@ -1,10 +1,10 @@
 //! Shaders: registering validated WGSL source, and removing it.
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{CStr, c_char, c_void};
 
 use engine_ios::ShaderId;
 
-use super::{engine_handle, nonzero, MAX_SHADER_SOURCE};
-use crate::guard::{guard, invalid, ui_thread, Outcome};
+use super::{MAX_SHADER_SOURCE, engine_handle, nonzero};
+use crate::guard::{Outcome, guard, invalid, ui_thread};
 use crate::read::{bytes, non_null, out_ptr, write};
 use crate::registry::with_engine;
 use crate::types::*;
@@ -16,7 +16,7 @@ use crate::types::*;
 ///
 /// `name` is null or a NUL-terminated string; `wgsl` is null or valid for `wgsl_len` initialized
 /// bytes; `out_shader` is null or valid for a write.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_shader_create(
     engine: W3DEngine,
     name: *const c_char,
@@ -65,7 +65,7 @@ pub unsafe extern "C" fn w3d_shader_create(
 /// initialized. The MSL itself is the caller's responsibility, as above (see
 /// `ValidatedShader::with_msl_fragment`).
 #[allow(clippy::too_many_arguments)]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_shader_create_with_msl_fragment(
     engine: W3DEngine,
     name: *const c_char,
@@ -163,7 +163,7 @@ unsafe fn label(name: *const c_char) -> String {
 }
 
 /// Removes a shader. The built-in shaders cannot be removed.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_shader_destroy(engine: W3DEngine, shader: W3DShader) -> W3DStatus {
     guard(|| {
         engine_handle(engine)?;

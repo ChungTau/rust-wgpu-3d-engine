@@ -2,9 +2,9 @@
 //! only re-rendered when something changes.
 
 use engine_core::glam::{Mat4, Vec3};
-use engine_core::{primitives, Camera, OrbitController};
+use engine_core::{Camera, OrbitController, primitives};
 use engine_render::{Engine, Material, MaterialHandle, Node, NodeHandle, RenderMode, Scene};
-use examples_common::{style, Example, ExampleError, ExampleInfo, Key, Setup};
+use examples_common::{Example, ExampleError, ExampleInfo, Key, Setup, style};
 
 /// Rotation applied to the torus by one `R` press or one mutation.
 pub const STEP: f32 = 15.0 * std::f32::consts::PI / 180.0;

@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use engine_core::math::Vec3;
@@ -12,10 +12,10 @@ use engine_render::streaming::texture::{
 use engine_render::streaming::{
     Budget, Cost, PackLimits, Source, SourceId, SourceStatus, StreamHub, StreamLimits,
 };
-use engine_render::{wgpu, Engine, EngineConfig, FrameOutcome, GpuConfig, RenderStats, SkipReason};
+use engine_render::{Engine, EngineConfig, FrameOutcome, GpuConfig, RenderStats, SkipReason, wgpu};
 
-use crate::trace::ReadLog;
 use crate::Result;
+use crate::trace::ReadLog;
 
 const WAIT: Duration = Duration::from_secs(12);
 const IDLE_WINDOW: Duration = Duration::from_millis(50);
@@ -284,7 +284,9 @@ impl Player {
         let failed = after.unknown_reads - before.1.unknown_reads;
         let submits = self.engine.submissions() - before.0;
         let wakes = self.wakes.load(Ordering::Relaxed) - wake;
-        println!("idle\tphase={phase}\tsubmits={submits}\treads={reads}\tfailed_reads={failed}\twakes={wakes}");
+        println!(
+            "idle\tphase={phase}\tsubmits={submits}\treads={reads}\tfailed_reads={failed}\twakes={wakes}"
+        );
         if reads != 0
             || failed != 0
             || submits != 0
@@ -307,12 +309,16 @@ impl Player {
         let clear = &image.pixels[..4];
         let pixels = image
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|pixel| *pixel != clear)
             .count();
         println!(
             "image\tphase={phase}\tcopy=diagnostic\twidth={}\theight={}\tbytes={}\tfnv1a64={checksum:016x}\tdifferent_from_corner={pixels}",
-            image.width, image.height, image.pixels.len()
+            image.width,
+            image.height,
+            image.pixels.len()
         );
         if pixels == 0 {
             return Err("the playback image is uniform".into());
@@ -384,16 +390,31 @@ impl Player {
         let frame = self.engine.submissions();
         println!(
             "frame\tphase={phase}\tframe={frame}\tdraws={}\tnodes={}\tinstances={}\ttriangles={}\tstaged_all={}\tencode_ns={}\tsubmit_ns={}",
-            stats.draw_calls, stats.nodes_drawn, stats.instances, stats.triangles, stats.upload_bytes,
-            stats.encode_time.as_nanos(), stats.submit_time.as_nanos()
+            stats.draw_calls,
+            stats.nodes_drawn,
+            stats.instances,
+            stats.triangles,
+            stats.upload_bytes,
+            stats.encode_time.as_nanos(),
+            stats.submit_time.as_nanos()
         );
         for info in residents {
             if let Some(image) = &info.image {
                 println!(
                     "resident\tphase={phase}\tframe={frame}\tindex={}\trole={:?}\tvariant={}\tvk={}\tfull={:?}\tresident={:?}\tbase={}\tlast={}\tepoch={}\tvisible={}\trequested={:?}\tfallback={}\trejection={:?}",
-                    info.logical_index, info.role, image.variant.variant, image.encoding.format.vk_format(),
-                    image.variant_dimensions, image.extent, image.source_base, image.last_level,
-                    image.view_epoch, image.visible_use, info.requested_base, info.fallback, info.last_failure
+                    info.logical_index,
+                    info.role,
+                    image.variant.variant,
+                    image.encoding.format.vk_format(),
+                    image.variant_dimensions,
+                    image.extent,
+                    image.source_base,
+                    image.last_level,
+                    image.view_epoch,
+                    image.visible_use,
+                    info.requested_base,
+                    info.fallback,
+                    info.last_failure
                 );
             }
         }
@@ -409,15 +430,39 @@ impl Player {
         let hub = self.hub.stats();
         println!(
             "stats\tphase={phase}\tframe={}\tsource={:016x}:{:016x}\texternal={}\treads={}\tread_bytes={}\tunknown_reads={}\tfresh={}\tdelivered={}\tshared={}\tdetached={}\treused={}\tmetadata={}\tgeometry={}\tlate={}\tstaged={}\tflushed={}\tsubmitted={}\tpublished={}\tnewly_visible={}\tresident_gpu={}\ttail_gpu={}\tretained_cpu={}\tcache_pages={}\tcache_bytes={}\tjobs={}\tglobal={:?}\tglobal_peak={:?}\tdevice={:?}\tdevice_peak={:?}\theld_frames={}\tquarantined_frames={}\tfaults={}",
-            self.engine.submissions(), self.source.namespace, self.source.version,
-            hub.external_source_bytes, hub.successful_reads, hub.read_bytes, hub.unknown_reads,
-            stats.fresh_mip_bytes, stats.delivered_mip_bytes, stats.shared_mip_bytes,
-            stats.captured_mip_bytes, stats.reused_mip_bytes, stats.metadata_bytes,
-            stats.geometry_bytes, stats.discarded_late_bytes, stats.staged_bytes, stats.flushed_bytes,
-            stats.submitted_bytes, stats.published_bytes, stats.newly_visible_images, stats.resident_gpu_bytes,
-            stats.retained_tail_gpu_bytes, stats.retained_cpu_bytes, hub.cached_pages,
-            hub.cached_bytes, hub.jobs, stats.global_used, stats.global_peak, stats.device_used,
-            stats.device_peak, session.held_frames, session.quarantined_frames, stats.faults
+            self.engine.submissions(),
+            self.source.namespace,
+            self.source.version,
+            hub.external_source_bytes,
+            hub.successful_reads,
+            hub.read_bytes,
+            hub.unknown_reads,
+            stats.fresh_mip_bytes,
+            stats.delivered_mip_bytes,
+            stats.shared_mip_bytes,
+            stats.captured_mip_bytes,
+            stats.reused_mip_bytes,
+            stats.metadata_bytes,
+            stats.geometry_bytes,
+            stats.discarded_late_bytes,
+            stats.staged_bytes,
+            stats.flushed_bytes,
+            stats.submitted_bytes,
+            stats.published_bytes,
+            stats.newly_visible_images,
+            stats.resident_gpu_bytes,
+            stats.retained_tail_gpu_bytes,
+            stats.retained_cpu_bytes,
+            hub.cached_pages,
+            hub.cached_bytes,
+            hub.jobs,
+            stats.global_used,
+            stats.global_peak,
+            stats.device_used,
+            stats.device_peak,
+            session.held_frames,
+            session.quarantined_frames,
+            stats.faults
         );
     }
 

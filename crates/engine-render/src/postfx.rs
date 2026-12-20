@@ -230,7 +230,7 @@ fn binding_type(
                 _ => {
                     return Err(
                         "storage and external textures need explicit bind group layouts".to_owned(),
-                    )
+                    );
                 }
             };
             Ok(wgpu::BindingType::Texture {
@@ -717,10 +717,10 @@ pub(crate) mod restricted {
             key: u64,
             create: impl FnOnce(&Self) -> Result<ext::BindGroup, E>,
         ) -> Result<ext::BindGroup, E> {
-            if let Some((cached, group)) = &self.bind_group {
-                if *cached == key {
-                    return Ok(group.clone());
-                }
+            if let Some((cached, group)) = &self.bind_group
+                && *cached == key
+            {
+                return Ok(group.clone());
             }
             let group = create(self)?;
             self.bind_groups_created += 1;

@@ -1,7 +1,7 @@
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
-use super::super::{session::TextureWait, Pack, Reservation};
+use super::super::{Pack, Reservation, session::TextureWait};
 use super::*;
 
 const RETAINED_TEXTURE_WAIT: usize = 3;
@@ -356,7 +356,7 @@ impl Page {
         // enough to exhaust its 64-bit clock. The cache key breaks exact ties.
         let previous = self
             .clock
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |age| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |age| {
                 Some(age.saturating_add(1))
             })
             .unwrap_or_default();
@@ -717,7 +717,7 @@ impl Shared {
             return Err(StreamError::Backpressure);
         }
         let id = ConsumerId(
-            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .map_err(|_| StreamError::IdExhausted)?,
         );
         let wake = Arc::new(Wake {
@@ -746,11 +746,11 @@ impl Shared {
 
     pub(super) fn notify_service(&self, id: ConsumerId) {
         let mut state = lock(&self.state);
-        if let Some(consumer) = state.consumers.iter_mut().find(|item| item.id == id) {
-            if !consumer.service_pending {
-                consumer.service_pending = true;
-                self.signal.notify();
-            }
+        if let Some(consumer) = state.consumers.iter_mut().find(|item| item.id == id)
+            && !consumer.service_pending
+        {
+            consumer.service_pending = true;
+            self.signal.notify();
         }
     }
 
@@ -1246,14 +1246,12 @@ impl Shared {
                 .events
                 .iter()
                 .any(|item| item.consumer == id && item.address == Address::Open(source))
+            && let Some(consumer) = state.consumers.iter_mut().find(|item| item.id == id)
+            && !consumer.source_watches.contains(&source)
         {
-            if let Some(consumer) = state.consumers.iter_mut().find(|item| item.id == id) {
-                if !consumer.source_watches.contains(&source) {
-                    // One watch per registered source. Completion removes it
-                    // before the registration can be forgotten or reused.
-                    consumer.source_watches.push(source);
-                }
-            }
+            // One watch per registered source. Completion removes it
+            // before the registration can be forgotten or reused.
+            consumer.source_watches.push(source);
         }
         Some(status)
     }

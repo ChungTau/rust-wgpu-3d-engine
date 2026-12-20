@@ -4,8 +4,8 @@ use super::shared::Queued;
 use super::*;
 use engine_core::glam::{Mat4, Vec2, Vec3};
 use engine_core::{
-    primitives, Camera, Color, ImageData, LocalLight, MeshData, PixelFormat, Projection, SpotCone,
-    VertexFormat, VertexLayout, VertexSemantic,
+    Camera, Color, ImageData, LocalLight, MeshData, PixelFormat, Projection, SpotCone,
+    VertexFormat, VertexLayout, VertexSemantic, primitives,
 };
 use engine_render::{
     AmbientOcclusion, ImmediateData, InstanceTransform, MeshUsage, RenderSettings,
@@ -150,9 +150,11 @@ fn invalid_input_is_refused_synchronously_and_nothing_is_sent() {
         ..Camera::default()
     };
     assert!(client.set_camera(camera).is_err());
-    assert!(client
-        .set_clear_color(Color::new(f32::NAN, 0.0, 0.0, 1.0))
-        .is_err());
+    assert!(
+        client
+            .set_clear_color(Color::new(f32::NAN, 0.0, 0.0, 1.0))
+            .is_err()
+    );
 
     // A static mesh takes no vertex updates; a dynamic one takes whole vertices in range.
     let quad = primitives::quad(Vec2::ONE);
@@ -160,15 +162,21 @@ fn invalid_input_is_refused_synchronously_and_nothing_is_sent() {
     let fixed = client.create_mesh(quad.clone(), MeshUsage::Static).unwrap();
     let dynamic = client.create_mesh(quad, MeshUsage::Dynamic).unwrap();
     let after_creation = sent(&client);
-    assert!(client
-        .update_mesh_vertices(fixed, 0, vec![0; stride])
-        .is_err());
-    assert!(client
-        .update_mesh_vertices(dynamic, 0, vec![0; stride - 4])
-        .is_err());
-    assert!(client
-        .update_mesh_vertices(dynamic, 4, vec![0; stride])
-        .is_err());
+    assert!(
+        client
+            .update_mesh_vertices(fixed, 0, vec![0; stride])
+            .is_err()
+    );
+    assert!(
+        client
+            .update_mesh_vertices(dynamic, 0, vec![0; stride - 4])
+            .is_err()
+    );
+    assert!(
+        client
+            .update_mesh_vertices(dynamic, 4, vec![0; stride])
+            .is_err()
+    );
     assert_eq!(
         sent(&client),
         after_creation,
@@ -930,10 +938,12 @@ fn pressure_keeps_accepted_commands_in_order_after_a_paused_consumer() {
         client.poll_error().as_deref(),
         Some("setting material parameters: no such material")
     );
-    assert!(client
-        .poll_error()
-        .unwrap()
-        .starts_with("destroying a mesh"));
+    assert!(
+        client
+            .poll_error()
+            .unwrap()
+            .starts_with("destroying a mesh")
+    );
     assert_eq!(client.poll_error(), None);
 }
 

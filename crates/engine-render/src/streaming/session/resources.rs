@@ -1,8 +1,8 @@
 use std::any::Any;
 use std::fmt;
 use std::ops::BitOr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::streaming::{Cost, Key, ResourceKey, SourceId};
 
@@ -15,7 +15,7 @@ pub struct OwnerId(u64);
 impl OwnerId {
     pub(super) fn next(next: &AtomicU64) -> Result<Self, SessionError> {
         let serial = next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| SessionError::IdentityExhausted)?;

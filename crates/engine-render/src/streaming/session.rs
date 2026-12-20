@@ -26,8 +26,8 @@ pub(crate) use textures::{PendingTexture, TextureCandidate, TextureIntent, Textu
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use super::{Budget, Consumer, Cost, LimitError, Reservation, StreamError};
 use buffers::{Binding, BufferSlot};

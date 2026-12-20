@@ -7,9 +7,9 @@ use engine_render::{
     EffectiveFeatures, FeatureStatus, RenderFeatures, RenderSettings, ResourceRetention,
 };
 
-use crate::guard::{bad_handle, copy_string, fail, guard, invalid, ui_thread, Outcome};
+use crate::guard::{Outcome, bad_handle, copy_string, fail, guard, invalid, ui_thread};
 use crate::read::{flag, out_ptr, value, write};
-use crate::registry::{new_engine_handle, with_engine, with_registry, Engine};
+use crate::registry::{Engine, new_engine_handle, with_engine, with_registry};
 use crate::types::*;
 
 /// The settings of an engine from its C configuration.
@@ -62,7 +62,7 @@ fn upload_budget_uses_16_mib_units_and_defaults_to_off() {
 /// # Safety
 ///
 /// `config` is null or points to a `W3DEngineConfig`; `out_engine` is null or valid for a write.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_engine_create(
     config: *const W3DEngineConfig,
     out_engine: *mut W3DEngine,
@@ -114,7 +114,7 @@ pub unsafe extern "C" fn w3d_engine_create(
 
 /// Destroys an engine and everything it owns. `W3D_STATUS_REFUSED` while a surface it opened is
 /// not retired.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_engine_destroy(engine: W3DEngine) -> W3DStatus {
     guard(|| {
         if engine == 0 {
@@ -200,7 +200,7 @@ fn refusal_code(refusal: Option<engine_ios::Refusal>) -> u32 {
 /// `layer` is null or a live object for the duration of the call (used only if it is a
 /// `CAMetalLayer`); `view` is null or points to a `W3DViewState`; `out_tick` is null or valid
 /// for a write.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_engine_tick(
     engine: W3DEngine,
     layer: *mut std::ffi::c_void,
@@ -308,7 +308,7 @@ unsafe fn tick(
 }
 
 /// Asks for one more frame.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_engine_request_frame(engine: W3DEngine) -> W3DStatus {
     guard(|| {
         if engine == 0 {
@@ -326,7 +326,7 @@ pub extern "C" fn w3d_engine_request_frame(engine: W3DEngine) -> W3DStatus {
 /// Starts detaching a surface: closes GPU submission first, then lets the render thread drop
 /// it once its work completed. Returns at once. `W3D_STATUS_INVALID_HANDLE` for a handle this
 /// library does not know.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_surface_detach(surface: W3DSurface) -> W3DStatus {
     guard(|| {
         if surface == 0 {
@@ -360,7 +360,7 @@ pub extern "C" fn w3d_surface_detach(surface: W3DSurface) -> W3DStatus {
 /// # Safety
 ///
 /// `out_result` is null or valid for a write of 4 bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_surface_destroy(
     surface: W3DSurface,
     out_result: *mut u32,
@@ -412,7 +412,7 @@ pub unsafe extern "C" fn w3d_surface_destroy(
 /// # Safety
 ///
 /// `out` is null or valid for a write of a `W3DEngineStats`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_engine_stats(
     engine: W3DEngine,
     out: *mut W3DEngineStats,
@@ -456,7 +456,7 @@ const RENDER_FEATURES: u32 = W3D_RENDER_FEATURE_DEPTH_PREPASS
 /// (`w3d_library_capabilities`), or on a GPU other than an Apple GPU. Its counter in
 /// `W3DRenderStats` stays 0; [`w3d_engine_effective_render_features`] tells which features a
 /// frame ran, and why the others did not run.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_engine_set_render_features(engine: W3DEngine, features: u32) -> W3DStatus {
     guard(|| {
         if engine == 0 {
@@ -494,7 +494,7 @@ pub extern "C" fn w3d_engine_set_render_features(engine: W3DEngine, features: u3
 /// # Safety
 ///
 /// `out` is null or valid for a write of a `W3DRenderStats`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_engine_render_stats(
     engine: W3DEngine,
     out: *mut W3DRenderStats,
@@ -631,7 +631,7 @@ pub(crate) fn feature_report(
 /// # Safety
 ///
 /// `out` is null or valid for a write of a `W3DRenderFeatureReport`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_engine_effective_render_features(
     engine: W3DEngine,
     out: *mut W3DRenderFeatureReport,
@@ -665,7 +665,7 @@ pub unsafe extern "C" fn w3d_engine_effective_render_features(
 /// # Safety
 ///
 /// `buf` is null or valid for writes of `cap` bytes; `out_len` is null or valid for a write.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_engine_poll_error(
     engine: W3DEngine,
     buf: *mut c_char,

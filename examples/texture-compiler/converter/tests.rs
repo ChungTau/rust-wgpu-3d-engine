@@ -5,9 +5,9 @@ use engine_render::streaming::{
 };
 
 use super::{
-    exr, read_float,
+    Converter, exr, read_float,
     recipe::{Recipe, Spec},
-    samples, Converter,
+    samples,
 };
 use crate::contract::{Audit, Encoder, Fault, Level, Outcome, Pixels, Quality};
 
@@ -94,9 +94,10 @@ fn recipe_matrix_has_exact_formats_and_transfer() {
         level.quality = Quality::Preview;
         let args = recipe.encode_args(level);
         assert!(args.iter().any(|arg| arg == "--max_mipmaps=1"));
-        assert!(args
-            .iter()
-            .any(|arg| arg == "--compression_quality=Fastest"));
+        assert!(
+            args.iter()
+                .any(|arg| arg == "--compression_quality=Fastest")
+        );
         assert!(args.iter().any(|arg| arg == "--wrap_mode=Mirror"));
         assert_eq!(
             args.iter().any(|arg| arg == "--srgb_format"),
@@ -444,11 +445,11 @@ fn ktx_stage_checks_dfd_format_range_and_layout() {
 
 #[cfg(unix)]
 mod unix {
-    use super::{Fault, Spec, TextureFormat, LIMITS};
+    use super::{Fault, LIMITS, Spec, TextureFormat};
     use crate::converter::process::{self, PrivateDir};
     use std::{
         fs,
-        os::unix::fs::{symlink, PermissionsExt},
+        os::unix::fs::{PermissionsExt, symlink},
         path::Path,
         time::{Duration, Instant},
     };
@@ -689,16 +690,17 @@ fn installed_texture_converter_mixed_wrap_and_preview_high() {
     let preview = converter.encode(preview, &mut audit).unwrap();
     let high = converter.encode(high, &mut audit).unwrap();
     assert_eq!(preview.blocks.len(), 16);
-    for row in preview.reference.chunks_exact(5) {
+    for row in preview.reference.as_chunks::<5>().0.iter() {
         let seam = row[4][0] - row[0][0];
         assert!((seam - 28.0 / 255.0).abs() < 0.08);
     }
     assert_eq!(high.blocks.len(), 16);
-    assert!(high
-        .reference
-        .iter()
-        .zip(image)
-        .all(|(decoded, original)| (decoded[0] - f32::from(original[0]) / 255.0).abs() < 0.06));
+    assert!(
+        high.reference
+            .iter()
+            .zip(image)
+            .all(|(decoded, original)| (decoded[0] - f32::from(original[0]) / 255.0).abs() < 0.06)
+    );
     assert_eq!(
         audit
             .0

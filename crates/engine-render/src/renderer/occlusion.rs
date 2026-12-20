@@ -27,8 +27,8 @@
 //! The material shaders are unchanged: they read the compacted instance
 //! records through the usual instance vertex buffer.
 
-use engine_core::glam::Mat4;
 use engine_core::Aabb;
+use engine_core::glam::Mat4;
 
 use super::shared::create_buffer;
 use crate::draw_list::Batch;
@@ -1192,8 +1192,9 @@ mod tests {
             Engine, EngineConfig, GpuConfig, Material, Node, OffscreenTarget, RenderSettings,
         };
         use engine_core::{
+            Camera, Color,
             glam::{Vec2, Vec3},
-            primitives, Camera, Color,
+            primitives,
         };
         let render = RenderSettings {
             sample_count: 1,

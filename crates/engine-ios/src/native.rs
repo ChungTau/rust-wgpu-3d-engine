@@ -21,9 +21,9 @@
 //! What cannot be checked is a contract ([`NativeMetal`]'s safety section): a native object can
 //! still reach private API, or make a command queue of its own from the device.
 use engine_render::{FrameContext, FrameHooks, FrameStage, FrameStages};
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::Message;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLComputeCommandEncoder, MTLDevice, MTLGPUFamily, MTLPixelFormat, MTLRenderCommandEncoder,
@@ -360,7 +360,8 @@ impl<N: NativeMetal> FrameHooks for NativeMetalHooks<N> {
         // opens the Metal command buffer through wgpu-hal from the observed queue). The command
         // buffer is never ended, committed or handed out here; every encoder made on it is ended
         // before the closure returns; `finish` ends the buffer.
-        let encoded = unsafe {
+
+        unsafe {
             trusted.encoder.as_hal_mut::<Metal, _, _>(|hal| {
                 let buffer = hal
                     .and_then(|hal| hal.raw_command_buffer())
@@ -381,8 +382,7 @@ impl<N: NativeMetal> FrameHooks for NativeMetalHooks<N> {
                 }
                 encoded
             })
-        };
-        encoded
+        }
     }
 
     fn frame_dropped(&mut self) {

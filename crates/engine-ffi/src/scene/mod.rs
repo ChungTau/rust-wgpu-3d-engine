@@ -9,7 +9,7 @@
 //! shares are here.
 use engine_core::Color;
 
-use crate::guard::{bad_handle, Outcome};
+use crate::guard::{Outcome, bad_handle};
 use crate::types::W3DEngine;
 
 mod buffer;

@@ -1,6 +1,6 @@
 use engine_core::gltf_loader::{GltfImageInfo, GltfImageMime};
 
-use super::{fail, Audit, ColorSpace, Fault, Outcome};
+use super::{Audit, ColorSpace, Fault, Outcome, fail};
 
 const MAX_CHUNKS: usize = 8192;
 const MAX_PROFILE_BYTES: usize = 4 * 1024 * 1024;
@@ -228,8 +228,8 @@ fn png_tags(bytes: &[u8], info: GltfImageInfo) -> Outcome<ImageTags> {
             }
             b"cHRM" if tags.primaries.is_none() && length == 32 => {
                 let mut values = [0; 8];
-                for (slot, value) in values.iter_mut().zip(chunk.chunks_exact(4)) {
-                    *slot = u32::from_be_bytes(value.try_into().map_err(|_| malformed())?);
+                for (slot, value) in values.iter_mut().zip(chunk.as_chunks::<4>().0.iter()) {
+                    *slot = u32::from_be_bytes(*value);
                 }
                 tags.primaries = Some(values);
             }
@@ -400,7 +400,7 @@ fn exif_color(bytes: &[u8]) -> Result<Option<u16>, ()> {
     };
     let root = entries(u32_at(bytes.get(4..).ok_or(())?)?)?;
     let mut exif = None;
-    for entry in root.chunks_exact(12) {
+    for entry in root.as_chunks::<12>().0.iter() {
         if u16_at(entry)? == 0x8769 {
             if exif.is_some() || u16_at(&entry[2..])? != 4 || u32_at(&entry[4..])? != 1 {
                 return Err(());
@@ -410,7 +410,7 @@ fn exif_color(bytes: &[u8]) -> Result<Option<u16>, ()> {
     }
     let mut color = None;
     if let Some(offset) = exif {
-        for entry in entries(offset)?.chunks_exact(12) {
+        for entry in entries(offset)?.as_chunks::<12>().0.iter() {
             if u16_at(entry)? == 0xa001 {
                 if color.is_some() || u16_at(&entry[2..])? != 3 || u32_at(&entry[4..])? != 1 {
                     return Err(());

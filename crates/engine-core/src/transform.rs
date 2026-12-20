@@ -478,9 +478,10 @@ mod tests {
         let mid = a.lerp(&b, 0.5);
         assert_vec3(mid.translation, Vec3::new(1.0, 2.0, 3.0), EPS);
         assert_vec3(mid.scale, Vec3::splat(2.0), EPS);
-        assert!(mid
-            .rotation
-            .abs_diff_eq(Quat::from_rotation_y(FRAC_PI_4), EPS));
+        assert!(
+            mid.rotation
+                .abs_diff_eq(Quat::from_rotation_y(FRAC_PI_4), EPS)
+        );
     }
 
     #[test]

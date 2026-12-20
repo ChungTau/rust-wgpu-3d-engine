@@ -158,7 +158,10 @@ mod gltf {
         assert_ne!(image.get_pixel(24, 40), image.get_pixel(0, 0));
         eprintln!(
             "mesh-viewer 100 nodes: GPU materials {baseline_materials} -> {}, main draws {} -> {}, identical {} pixels",
-            counts.materials, baseline.draw_calls, stats.draw_calls, image.width * image.height,
+            counts.materials,
+            baseline.draw_calls,
+            stats.draw_calls,
+            image.width * image.height,
         );
     }
 
@@ -288,7 +291,10 @@ mod gltf {
         assert!(red > blue && blue > green, "{red}, {green}, {blue}");
         eprintln!(
             "mesh-viewer: GPU materials {baseline_materials} -> {}, main draws {} -> {}, identical {} pixels",
-            counts.materials, baseline_stats.draw_calls, stats.draw_calls, image.width * image.height,
+            counts.materials,
+            baseline_stats.draw_calls,
+            stats.draw_calls,
+            image.width * image.height,
         );
     }
 

@@ -7,7 +7,7 @@
 //! a rule that names a file names exactly that path.
 use std::path::Path;
 
-use crate::scan_tests::{rust_files, tests_begin, IN_THE_QUEUE_MODULE, NOWHERE};
+use crate::scan_tests::{IN_THE_QUEUE_MODULE, NOWHERE, rust_files, tests_begin};
 
 /// The `engine-render` modules that a [`ScenePainter`](crate::ScenePainter) runs on the render
 /// thread: the renderer and everything it uses. (`engine.rs`, `offscreen.rs`, `context.rs` and
@@ -502,9 +502,11 @@ fn a_banned_call_in_a_nested_file_is_found_with_its_path() {
     ] {
         assert!(found.iter().any(|f| f == expected), "{expected}: {found:?}");
     }
-    assert!(found
-        .iter()
-        .all(|f| f.starts_with("renderer/pass/shadow.rs:")));
+    assert!(
+        found
+            .iter()
+            .all(|f| f.starts_with("renderer/pass/shadow.rs:"))
+    );
 
     // The exemptions stay with the top-level files `upload.rs` and `scope.rs`.
     let flush = format!("{FLUSH}\n        queue.write_buffer(x);\n    }}\n");

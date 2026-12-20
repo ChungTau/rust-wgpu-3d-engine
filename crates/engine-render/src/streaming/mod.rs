@@ -12,8 +12,8 @@ pub mod texture;
 
 pub use budget::{Budget, Cost, LimitError, Reservation};
 pub use pack::{
-    write_pack_atomic, Entry, Pack, PackError, PackLimits, PackPayload, PackWriter, PageSpec,
-    PayloadMeta,
+    Entry, Pack, PackError, PackLimits, PackPayload, PackWriter, PageSpec, PayloadMeta,
+    write_pack_atomic,
 };
 pub use scheduler::{
     Consumer, ConsumerId, DrainReport, Event, PageLease, Priority, PriorityClass, ReadRange,

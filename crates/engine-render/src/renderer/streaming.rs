@@ -5,26 +5,26 @@ mod frames;
 
 use std::collections::BTreeMap;
 
-use super::mirrors::{lookup, BufferMirror, BufferPin, MaterialBindings, MaterialGpu};
+use super::mirrors::{BufferMirror, BufferPin, MaterialBindings, MaterialGpu, lookup};
 use super::{RenderSettings, Renderer};
 use crate::error::RenderError;
 use crate::handle::{BufferHandle, MaterialHandle, Scoped};
 use crate::scene::Scene;
 use crate::streaming::{
+    Budget, ResourceKey,
     session::{
         BufferStatus, BufferTarget, FrameUses, PageClient, PendingResource, ResidentLease,
         Retirement, ServiceReport, SessionError, SessionStats, StreamSession, SubmittedFrame,
         TextureWait,
     },
     texture::{Rejection, TextureRuntime},
-    Budget, ResourceKey,
 };
 use crate::upload::{BatchState, UploadQueue};
 
 pub(super) use cooked::uses::{
-    bake_staging_cost, BakeCubes, BakeFrameReads, BakeUniforms, CubeShape, EnvironmentRead,
+    BakeCubes, BakeFrameReads, BakeUniforms, CubeShape, EnvironmentRead, bake_staging_cost,
 };
-use cooked::{texture_handle, texture_is_live, Cooked};
+use cooked::{Cooked, texture_handle, texture_is_live};
 pub(super) use cooked::{CookedSlots, SampledView, TexturePin};
 use frames::BindingRead;
 pub use frames::StreamFrameReceipt;
@@ -620,10 +620,11 @@ impl Renderer {
                 return Err(stream_error(SessionError::WrongDevice));
             }
         }
-        if let Some(cooked) = &streaming.cooked {
-            if cooked.runtime.is_some() && !cooked.matches(device, self.device_generation) {
-                return Err(stream_error(SessionError::WrongDevice));
-            }
+        if let Some(cooked) = &streaming.cooked
+            && cooked.runtime.is_some()
+            && !cooked.matches(device, self.device_generation)
+        {
+            return Err(stream_error(SessionError::WrongDevice));
         }
         let (supplied, readback) = readback.unzip();
         let environment_reads = self
@@ -802,10 +803,10 @@ impl Renderer {
                 if slot == 4 && !supports_emissive {
                     continue;
                 }
-                if let Some((texture, _)) = binding {
-                    if runtime.has_coverage_binding(*texture) {
-                        reads.note(BindingRead::Texture(*texture), pass, false);
-                    }
+                if let Some((texture, _)) = binding
+                    && runtime.has_coverage_binding(*texture)
+                {
+                    reads.note(BindingRead::Texture(*texture), pass, false);
                 }
             }
         }
@@ -865,13 +866,13 @@ impl Renderer {
     }
 
     pub(super) fn abandon_stream_recording(&mut self) {
-        if let Some(streaming) = &mut self.streaming {
-            if let Some(recording) = streaming.recording.take() {
-                streaming.forget_upload_selections(recording.upload_bindings());
-                streaming.forget_texture_uploads(recording.texture_uploads());
-                streaming.clear_texture_choices();
-                self.prune_stream_materials();
-            }
+        if let Some(streaming) = &mut self.streaming
+            && let Some(recording) = streaming.recording.take()
+        {
+            streaming.forget_upload_selections(recording.upload_bindings());
+            streaming.forget_texture_uploads(recording.texture_uploads());
+            streaming.clear_texture_choices();
+            self.prune_stream_materials();
         }
     }
 
@@ -1188,13 +1189,11 @@ impl Streaming {
         let discard = self.pending.as_ref().is_some_and(|pending| {
             pending.batch_state() != BatchState::Pending && !pending.can_reopen(self)
         });
-        if discard {
-            if let Some(pending) = self.pending.take() {
-                let buffers = self.forget_upload_selections(pending.upload_bindings());
-                self.forget_texture_uploads(pending.texture_uploads());
-                let textures = self.clear_texture_choices();
-                return buffers || textures;
-            }
+        if discard && let Some(pending) = self.pending.take() {
+            let buffers = self.forget_upload_selections(pending.upload_bindings());
+            self.forget_texture_uploads(pending.texture_uploads());
+            let textures = self.clear_texture_choices();
+            return buffers || textures;
         }
         false
     }

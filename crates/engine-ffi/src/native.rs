@@ -42,7 +42,7 @@ use crate::types::*;
 ///
 /// `hooks` is null or points to a `W3DNativeHooks` whose functions and context follow the
 /// contract in the header, until `release` is called.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_engine_set_native_hooks(
     engine: W3DEngine,
     hooks: *const W3DNativeHooks,
@@ -72,7 +72,7 @@ pub unsafe extern "C" fn w3d_engine_set_native_hooks(
 /// # Safety
 ///
 /// `descriptor` is null or a live Objective-C object.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_native_pass_render_encoder(
     pass: *mut c_void,
     descriptor: *mut c_void,
@@ -83,14 +83,14 @@ pub unsafe extern "C" fn w3d_native_pass_render_encoder(
 
 /// A compute command encoder (`id<MTLComputeCommandEncoder>`), as for
 /// `w3d_native_pass_render_encoder`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_native_pass_compute_encoder(pass: *mut c_void) -> *mut c_void {
     apple::compute(pass)
 }
 
 /// A blit command encoder (`id<MTLBlitCommandEncoder>`), as for
 /// `w3d_native_pass_render_encoder`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_native_pass_blit_encoder(pass: *mut c_void) -> *mut c_void {
     apple::blit(pass)
 }
@@ -99,7 +99,7 @@ pub extern "C" fn w3d_native_pass_blit_encoder(pass: *mut c_void) -> *mut c_void
 mod apple {
     use std::ffi::c_void;
 
-    use crate::guard::{fail, Outcome};
+    use crate::guard::{Outcome, fail};
     use crate::types::*;
 
     pub(super) fn set(_: W3DEngine, _: Option<W3DNativeHooks>) -> Outcome {
@@ -125,12 +125,12 @@ mod apple {
 #[cfg(all(target_vendor = "apple", feature = "experimental-metal"))]
 mod apple {
     use std::ffi::c_void;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use engine_ios::{NativeDevice, NativeMetal, NativeMetalHooks, NativePass};
     use engine_render::{FrameStage, FrameStages};
-    use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2::Message;
+    use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2_metal::MTLRenderPassDescriptor;
 
     use crate::guard::Outcome;

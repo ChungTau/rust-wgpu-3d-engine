@@ -1,6 +1,6 @@
 //! Textures: an RGBA8 image and its sampling from a `W3DTextureDesc`, and removing a texture.
 use engine_core::{ImageData, PixelFormat};
-use engine_ios::{TextureId, MAX_TEXTURE_SIZE};
+use engine_ios::{MAX_TEXTURE_SIZE, TextureId};
 use engine_render::{AddressMode, FilterMode, SamplerDesc, TextureOptions};
 
 use super::{engine_handle, nonzero};
@@ -15,7 +15,7 @@ use crate::types::*;
 ///
 /// `desc` is null or a `W3DTextureDesc` whose `pixels` holds `width * height * 4` bytes;
 /// `out_texture` is null or valid for a write.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn w3d_texture_create(
     engine: W3DEngine,
     desc: *const W3DTextureDesc,
@@ -81,7 +81,7 @@ pub unsafe extern "C" fn w3d_texture_create(
 }
 
 /// Removes a texture.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn w3d_texture_destroy(engine: W3DEngine, texture: W3DTexture) -> W3DStatus {
     guard(|| {
         engine_handle(engine)?;

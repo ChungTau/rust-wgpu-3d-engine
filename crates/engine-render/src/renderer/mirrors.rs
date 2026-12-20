@@ -8,7 +8,7 @@ use crate::handle::{BufferHandle, MeshHandle, ShaderHandle, TextureHandle};
 use crate::material::RenderState;
 use crate::pipeline::{CookedShaderKey, Group2Key, TargetKey};
 use crate::scene::Scene;
-use crate::shader::{ShaderInfo, MATERIAL_BUFFER_SLOTS};
+use crate::shader::{MATERIAL_BUFFER_SLOTS, ShaderInfo};
 use crate::streaming::session::ResidentLease;
 
 pub(super) struct MeshMirror {
@@ -317,10 +317,10 @@ impl Mirrors {
             gen_of: impl Fn(&T) -> u32,
         ) {
             for (i, entry) in table.iter_mut().enumerate() {
-                if let Some(m) = entry {
-                    if live(i as u32) != Some(gen_of(m)) {
-                        *entry = None;
-                    }
+                if let Some(m) = entry
+                    && live(i as u32) != Some(gen_of(m))
+                {
+                    *entry = None;
                 }
             }
             while matches!(table.last(), Some(None)) {

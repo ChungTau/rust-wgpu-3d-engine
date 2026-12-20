@@ -29,4 +29,4 @@ pub use args::{Args, ArgsError, Options, Size};
 pub use headless::{HeadlessExample, IdleCheck, IdleReport, IdleStep};
 pub use input::{OrbitInput, PointerButton};
 pub use png_io::write_png;
-pub use runner::{run, Example, ExampleError, ExampleInfo, Key, Setup};
+pub use runner::{Example, ExampleError, ExampleInfo, Key, Setup, run};

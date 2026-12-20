@@ -60,10 +60,10 @@ impl Renderer {
             self.invalidate_device();
             self.device = Some(device.clone());
         }
-        if let Some((cached, samples)) = self.resolved_samples {
-            if cached == key {
-                return samples;
-            }
+        if let Some((cached, samples)) = self.resolved_samples
+            && cached == key
+        {
+            return samples;
         }
         let samples = probe_sample_count(device, format, key.depth, key.requested);
         self.resolved_samples = Some((key, samples));

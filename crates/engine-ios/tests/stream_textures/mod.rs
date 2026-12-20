@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 use engine_core::math::Vec3;
 use engine_core::{AmbientLight, Camera, Color, DirectionalLight};
 use engine_ios::{
-    app_phase, close, configure, configure_with_textures, diagnostics, request_frame,
-    simulate_device_loss, status, CloseReason, Halt, HostConfig, Phase, RenderMode, SceneClient,
-    ScenePainter, ScenePainterConfig, State,
+    CloseReason, Halt, HostConfig, Phase, RenderMode, SceneClient, ScenePainter,
+    ScenePainterConfig, State, app_phase, close, configure, configure_with_textures, diagnostics,
+    request_frame, simulate_device_loss, status,
 };
 use engine_render::streaming::manifest::AssetManifest;
 use engine_render::streaming::session::SessionLimits;
@@ -27,7 +27,7 @@ use engine_render::{Engine, EngineConfig, GpuConfig, RenderSettings};
 
 use capture::{CaptureColor, Captures};
 use fixture::{ASSET, SOURCE};
-use host::{wait, App};
+use host::{App, wait};
 use source::{FixtureFile, ObservedSource, Read, ReadLog};
 
 const SIDE: u32 = 1024;
@@ -173,8 +173,10 @@ fn equal_pixels(phase: &str, visible: &[u8], reference: &[u8]) {
     assert_eq!(visible.len(), reference.len());
     let (mut max_rgb, mut alpha_mismatches, mut visible_pixels, mut right_pixels) = (0, 0, 0, 0);
     for (index, (actual, expected)) in visible
-        .chunks_exact(4)
-        .zip(reference.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(reference.as_chunks::<4>().0.iter())
         .enumerate()
     {
         if actual != &visible[..4] {
@@ -191,7 +193,9 @@ fn equal_pixels(phase: &str, visible: &[u8], reference: &[u8]) {
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
         });
-    println!("pixels {phase}: {visible_pixels} nonclear ({right_pixels} in right half), max RGB delta {max_rgb}, alpha mismatches {alpha_mismatches}, fnv1a64 {hash:016x}");
+    println!(
+        "pixels {phase}: {visible_pixels} nonclear ({right_pixels} in right half), max RGB delta {max_rgb}, alpha mismatches {alpha_mismatches}, fnv1a64 {hash:016x}"
+    );
     assert!(right_pixels > 20 && visible_pixels - right_pixels > 20);
     assert_eq!(alpha_mismatches, 0, "{phase}");
     // Separate materials use separate shader layouts. Allow one quantization unit of RGB.
@@ -277,9 +281,11 @@ fn verified_reads(
 fn assert_device(stats: &TextureStats, mode: Mode) {
     assert_eq!(stats.wanted, mode.wanted());
     assert_eq!(stats.enabled & COMPRESSION, mode.wanted());
-    assert!(stats
-        .offered
-        .contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC));
+    assert!(
+        stats
+            .offered
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC)
+    );
     assert!(stats.max_texture_dimension_2d >= SIDE);
 }
 
@@ -381,9 +387,13 @@ pub(super) fn run(mode: Mode) {
     let app = App::new(painter, captures);
     open(&app);
     let ordinary = wait_pixels(&app, "uncooked default frame");
-    assert!(ordinary
-        .chunks_exact(4)
-        .all(|pixel| pixel == &ordinary[..4]));
+    assert!(
+        ordinary
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel == &ordinary[..4])
+    );
     assert!(client.texture_stats().is_none());
     assert!(client.cooked_texture_info(SOURCE, ASSET, 0).is_none());
     assert_eq!(device.used(), Cost::default());
@@ -405,11 +415,13 @@ pub(super) fn run(mode: Mode) {
             && client.stats().nodes_drawn == 3
             && hub.stats().jobs == 0
     });
-    assert!(client
-        .cooked_texture_info(SOURCE, ASSET, 0)
-        .unwrap()
-        .image
-        .is_none());
+    assert!(
+        client
+            .cooked_texture_info(SOURCE, ASSET, 0)
+            .unwrap()
+            .image
+            .is_none()
+    );
     assert_eq!(device.used().gpu, CAP.gpu);
     assert_eq!(client.texture_stats().unwrap().submitted_bytes, 0);
     assert!(delayed.entered.try_recv().is_err());
@@ -543,9 +555,14 @@ pub(super) fn run(mode: Mode) {
     let recaptured = detail.delivered_mip_bytes - full_bytes;
     println!(
         "mip attribution: physical={full_bytes} fresh={} shared={} delivered={} captured={} canceled_before_reopen={canceled_fresh} recaptured_after_close={recaptured} stale={} staged={} flushed={} submitted={}",
-        detail.fresh_mip_bytes, detail.shared_mip_bytes, detail.delivered_mip_bytes,
-        detail.captured_mip_bytes, detail.discarded_late_bytes, detail.staged_bytes,
-        detail.flushed_bytes, detail.submitted_bytes
+        detail.fresh_mip_bytes,
+        detail.shared_mip_bytes,
+        detail.delivered_mip_bytes,
+        detail.captured_mip_bytes,
+        detail.discarded_late_bytes,
+        detail.staged_bytes,
+        detail.flushed_bytes,
+        detail.submitted_bytes
     );
     assert_eq!(detail.fresh_mip_bytes + canceled_fresh, full_bytes);
     assert_eq!(detail.shared_mip_bytes, canceled_fresh + recaptured);
@@ -862,6 +879,12 @@ fn lifecycle(
     assert_eq!(d.frames_in_flight, 0);
     assert_eq!(d.device_losses, 1);
     assert!(client.poll_error().is_none());
-    println!("Metal {mode:?}: {} presents, {} commitments, no lifecycle violations; old device peak {:?}; new device peak {:?}; global peak {:?}",
-        status().presented, d.ledger.committed, device.peak(), replacement.peak(), global.peak());
+    println!(
+        "Metal {mode:?}: {} presents, {} commitments, no lifecycle violations; old device peak {:?}; new device peak {:?}; global peak {:?}",
+        status().presented,
+        d.ledger.committed,
+        device.peak(),
+        replacement.peak(),
+        global.peak()
+    );
 }

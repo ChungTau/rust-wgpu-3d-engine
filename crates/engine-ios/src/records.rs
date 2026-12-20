@@ -13,12 +13,12 @@
 //! end of its buffer, the answer is [`Finished::Missing`], for good, and the caller keeps the
 //! surface and its layer alive for the rest of the process instead of freeing memory the GPU may
 //! still use. A timeout is never permission to free.
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::ledger::{
     ClosedSet, DeviceId, EpochTally, Finished, Ledger, LedgerDiagnostics, MissingReason, Present,
-    SectionId, SectionKind, Snapshot, Swept, RECENT_EPOCHS,
+    RECENT_EPOCHS, SectionId, SectionKind, Snapshot, Swept,
 };
 use crate::time::{AtomicNanos, Clock, Nanos};
 
@@ -229,11 +229,11 @@ impl Outcome {
             // Before the record: a reader that sees the record sees the code.
             self.error.store(code, Ordering::Relaxed);
         }
-        if status == COMPLETED {
-            if let Some(ns) = gpu().and_then(gpu_duration) {
-                // Likewise.
-                self.gpu_ns.store(ns, Ordering::Relaxed);
-            }
+        if status == COMPLETED
+            && let Some(ns) = gpu().and_then(gpu_duration)
+        {
+            // Likewise.
+            self.gpu_ns.store(ns, Ordering::Relaxed);
         }
         self.completed.store(Ran { at, status });
     }
@@ -755,10 +755,12 @@ impl<B: Buffer> Ledger for Records<B> {
             }
             self.timing.push(FrameGpu::new(section));
         }
-        if is_frame && present == Present::Ok && presents_seen != 1 {
-            if let Some(device) = self.devices.last_mut() {
-                device.taint(MissingReason::Presents);
-            }
+        if is_frame
+            && present == Present::Ok
+            && presents_seen != 1
+            && let Some(device) = self.devices.last_mut()
+        {
+            device.taint(MissingReason::Presents);
         }
         // After an error or a loss nothing can commit what the section or its frame left.
         if matches!(present, Present::Error | Present::Lost) {

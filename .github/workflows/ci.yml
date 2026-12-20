@@ -187,7 +187,7 @@ jobs:
       - run: cargo build --workspace --release
 
   msrv:
-    name: MSRV (Rust 1.87)
+    name: MSRV (Rust 1.100.1)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -195,8 +195,8 @@ jobs:
         os: [macos-latest, ubuntu-latest]
     env:
       # Makes every cargo and rustc call, including the cache action's,
-      # use 1.87.0 instead of the toolchain pinned in rust-toolchain.toml.
-      RUSTUP_TOOLCHAIN: 1.87.0
+      # use 1.100.1 instead of the toolchain pinned in rust-toolchain.toml.
+      RUSTUP_TOOLCHAIN: 1.100.1
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build dependencies
@@ -205,16 +205,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev
-      - name: Install Rust 1.87.0
-        run: rustup toolchain install 1.87.0 --profile minimal
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       - uses: Swatinem/rust-cache@v2
         with:
-          key: msrv-1.87.0
-      # --locked: the committed Cargo.lock pins ordered-float and image to
-      # releases that build on 1.87.
-      - run: cargo +1.87.0 check --workspace --all-targets --locked
-      - run: cargo +1.87.0 check -p engine-examples --all-targets --features gltf --locked
-      - run: cargo +1.87.0 test -p engine-core --no-default-features --features gltf --locked
+          key: msrv-1.100.1
+      - run: cargo +1.100.1 check --workspace --all-targets --locked
+      - run: cargo +1.100.1 check -p engine-examples --all-targets --features gltf --locked
+      - run: cargo +1.100.1 test -p engine-core --no-default-features --features gltf --locked
 
   docs:
     name: Rustdoc (warnings are errors)

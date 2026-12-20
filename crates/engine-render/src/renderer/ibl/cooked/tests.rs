@@ -16,9 +16,9 @@ use crate::{
     EncodedFrame, GpuConfig, GpuContext, NoHooks, OffscreenTarget, RenderSettings,
     ResourceRetention,
 };
-use engine_core::{half::f16_bits_to_f32, Camera, Color};
+use engine_core::{Camera, Color, half::f16_bits_to_f32};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(8);
@@ -426,13 +426,14 @@ fn environment_tail_detail_acceptance_and_defer_are_atomic_on_gpu() {
     rig.renderer.frame_dropped();
     drop(upgrade);
     rig.uploads.defer_into(&mut rig.deferred);
-    assert!(rig
-        .renderer
-        .cooked_environment
-        .as_ref()
-        .unwrap()
-        .pending
-        .is_none());
+    assert!(
+        rig.renderer
+            .cooked_environment
+            .as_ref()
+            .unwrap()
+            .pending
+            .is_none()
+    );
     assert_eq!(rig.baked().id, tail_id);
     assert!(rig.renderer.streaming_stats().unwrap().device.staging < staged);
 
@@ -461,13 +462,14 @@ fn environment_tail_detail_acceptance_and_defer_are_atomic_on_gpu() {
     rig.uploads.discard();
     rig.deferred.discard();
     assert_eq!(rig.baked().id, tail_id);
-    assert!(rig
-        .renderer
-        .cooked_environment
-        .as_ref()
-        .unwrap()
-        .pending
-        .is_none());
+    assert!(
+        rig.renderer
+            .cooked_environment
+            .as_ref()
+            .unwrap()
+            .pending
+            .is_none()
+    );
 
     let retry = rig.next_bake();
     assert_eq!(rig.baked().id, tail_id);
@@ -509,20 +511,22 @@ fn environment_tail_detail_acceptance_and_defer_are_atomic_on_gpu() {
     let frame = rig.encode();
     rig.submit(frame, true);
     assert!(rig.renderer.environment.is_none());
-    assert!(rig
-        .renderer
-        .resident_info(&rig.scene, rig.texture)
-        .unwrap()
-        .requested_base
-        .is_none());
+    assert!(
+        rig.renderer
+            .resident_info(&rig.scene, rig.texture)
+            .unwrap()
+            .requested_base
+            .is_none()
+    );
     assert!(rig.renderer.take_errors().is_empty());
 }
 
 #[test]
 fn accepted_pack_irradiance_lights_rotated_surface_normals() {
     use engine_core::{
+        AmbientLight, DirectionalLight,
         glam::{Mat4, Vec2},
-        primitives, AmbientLight, DirectionalLight,
+        primitives,
     };
 
     let Some(mut rig) = Rig::new(2 << 20, SessionLimits::default(), true) else {
@@ -683,12 +687,13 @@ fn replacement_rechecks_scene_and_derived_reads_survive_source_eviction() {
     rig.environment();
     let replacement = rig.next_bake();
     assert_eq!(rig.baked().id, old);
-    assert!(rig
-        .renderer
-        .resident_info(&rig.scene, first_handle)
-        .unwrap()
-        .requested_base
-        .is_none());
+    assert!(
+        rig.renderer
+            .resident_info(&rig.scene, first_handle)
+            .unwrap()
+            .requested_base
+            .is_none()
+    );
 
     // A plan baked at the previous cube size cannot pass host admission.
     let mut environment = *rig.scene.environment().unwrap();
@@ -698,13 +703,14 @@ fn replacement_rechecks_scene_and_derived_reads_survive_source_eviction() {
     drop(replacement);
     rig.uploads.discard();
     assert_eq!(rig.baked().id, old);
-    assert!(rig
-        .renderer
-        .cooked_environment
-        .as_ref()
-        .unwrap()
-        .pending
-        .is_none());
+    assert!(
+        rig.renderer
+            .cooked_environment
+            .as_ref()
+            .unwrap()
+            .pending
+            .is_none()
+    );
     let replacement = rig.next_bake();
     rig.submit(replacement, true);
     let new = rig.baked().id;
@@ -739,13 +745,14 @@ fn trim_rejects_the_unflushed_receipt_of_an_unadmitted_bake() {
     };
     rig.environment();
     let dropped = rig.next_bake();
-    assert!(rig
-        .renderer
-        .cooked_environment
-        .as_ref()
-        .unwrap()
-        .pending
-        .is_some());
+    assert!(
+        rig.renderer
+            .cooked_environment
+            .as_ref()
+            .unwrap()
+            .pending
+            .is_some()
+    );
     assert!(rig.renderer.streaming_stats().unwrap().device.staging > 0);
     rig.renderer.trim();
     assert!(rig.renderer.take_stream_receipt(&rig.scene).is_err());

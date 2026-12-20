@@ -225,17 +225,21 @@ fn one_frame_fits_exact_gpu_and_staging_with_delivery_slots_preserved() {
         intent.charge().checked_add(FRAME_SLOT).unwrap()
     );
     assert_eq!(setup.global.cap().slots - setup.global.used().slots, 2);
-    assert!(!setup
-        .session
-        .texture_frame_available(TARGET.device_generation));
+    assert!(
+        !setup
+            .session
+            .texture_frame_available(TARGET.device_generation)
+    );
     let (mut submitted, token) = submit(frame);
     let mut residents = submitted.take_textures(setup.session.owner()).unwrap();
     assert_eq!(residents.len(), 1);
     assert_eq!(residents[0].lease().id(), candidate.lease().id());
     assert!(setup.retirement.complete(token));
-    assert!(setup
-        .session
-        .texture_frame_available(TARGET.device_generation));
+    assert!(
+        setup
+            .session
+            .texture_frame_available(TARGET.device_generation)
+    );
     setup.wake.recv_timeout(WAIT).unwrap();
 
     assert_eq!(setup.device.used().staging, 0);
@@ -512,11 +516,13 @@ fn duplicate_proposals_are_atomic_and_replacements_may_share_the_content_key() {
         second.stage_texture(second_pass, pending_second, ()),
         Err(SessionError::FrameState)
     ));
-    assert!(setup
-        .session
-        .prepare_texture(old.clone())
-        .unwrap()
-        .is_none());
+    assert!(
+        setup
+            .session
+            .prepare_texture(old.clone())
+            .unwrap()
+            .is_none()
+    );
     let second_candidate = stage(&mut setup.session, &mut second, second_pass, &new);
     assert_ne!(first_candidate.lease().id(), second_candidate.lease().id());
     assert_eq!(
@@ -531,10 +537,12 @@ fn duplicate_proposals_are_atomic_and_replacements_may_share_the_content_key() {
         Err(SessionError::StaleTarget)
     ));
     let (mut submitted, token) = submit(second);
-    assert!(submitted
-        .take_visible_textures(setup.session.owner())
-        .unwrap()
-        .is_empty());
+    assert!(
+        submitted
+            .take_visible_textures(setup.session.owner())
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         submitted
             .take_textures(setup.session.owner())
@@ -573,10 +581,12 @@ fn defer_reissues_upload_only_with_a_new_pass_incarnation() {
         candidate.lease().id()
     );
     let (mut submitted, token) = submit(reopened);
-    assert!(submitted
-        .take_visible_textures(setup.session.owner())
-        .unwrap()
-        .is_empty());
+    assert!(
+        submitted
+            .take_visible_textures(setup.session.owner())
+            .unwrap()
+            .is_empty()
+    );
     assert!(setup.retirement.complete(token));
 }
 
@@ -695,10 +705,12 @@ fn stale_after_flush_cannot_publish_or_release_before_completion() {
     assert_eq!(setup.device.used().staging, STAGING_BYTES);
     let mut submitted = receipt.mark_submitted(&[token]).unwrap();
     drop(candidate);
-    assert!(submitted
-        .take_textures(setup.session.owner())
-        .unwrap()
-        .is_empty());
+    assert!(
+        submitted
+            .take_textures(setup.session.owner())
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(setup.device.used().gpu, TEXTURE_BYTES);
     assert!(setup.retirement.complete(token));
     assert_eq!(setup.device.used(), Cost::default());
@@ -722,14 +734,18 @@ fn wrong_generation_suppresses_proof_while_teardown_releases_only_the_right_devi
 
     let next = Budget::new(CAP);
     setup.session.replace_device(2, next.clone()).unwrap();
-    assert!(submitted
-        .take_textures(setup.session.owner())
-        .unwrap()
-        .is_empty());
-    assert!(submitted
-        .take_visible_textures(setup.session.owner())
-        .unwrap()
-        .is_empty());
+    assert!(
+        submitted
+            .take_textures(setup.session.owner())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        submitted
+            .take_visible_textures(setup.session.owner())
+            .unwrap()
+            .is_empty()
+    );
     assert!(matches!(
         setup.session.prepare_texture(proposal),
         Err(SessionError::WrongDevice)

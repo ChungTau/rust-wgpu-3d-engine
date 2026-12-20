@@ -1,5 +1,5 @@
 use glam::Vec3;
-use gltf::{mesh::util::ReadIndices, mesh::Mode, Semantic};
+use gltf::{Semantic, mesh::Mode, mesh::util::ReadIndices};
 
 use crate::asset::AssetError;
 use crate::mesh::{

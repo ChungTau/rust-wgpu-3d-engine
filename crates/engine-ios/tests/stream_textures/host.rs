@@ -5,8 +5,8 @@ use std::thread;
 use std::time::Instant;
 
 use engine_ios::{
-    destroy, detach, diagnostics, now, register_painter, status, tick, unregister_painter, wake,
     Destroyed, Halt, PaintError, PaintFrame, Painter, PainterId, ScenePainter, UploadSink, View,
+    destroy, detach, diagnostics, now, register_painter, status, tick, unregister_painter, wake,
 };
 use engine_render::ext;
 use engine_render::streaming::session::SessionStats;

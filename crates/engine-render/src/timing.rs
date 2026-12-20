@@ -7,8 +7,8 @@
 //! The resolve waits for completion because on Metal a pass's end timestamp is only guaranteed
 //! once its command buffer has completed; resolved in the same command buffer it can still hold
 //! the previous value.
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use crate::renderer::Renderer;

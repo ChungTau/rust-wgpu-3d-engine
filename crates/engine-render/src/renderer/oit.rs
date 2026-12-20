@@ -244,8 +244,9 @@ mod tests {
             OffscreenTarget, RenderError, RenderMode, RenderSettings, RenderStats, ToneMapping,
         };
         use engine_core::{
+            Camera, Color, ImageData,
             glam::{Mat4, Vec2, Vec3},
-            primitives, Camera, Color, ImageData,
+            primitives,
         };
 
         const SIZE: u32 = 32;

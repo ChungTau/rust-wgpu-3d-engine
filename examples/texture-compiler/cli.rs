@@ -158,19 +158,18 @@ fn compile(mut args: impl Iterator<Item = OsString>) -> Outcome<Command> {
     if options.targets.is_empty() && options.allowed.is_some() {
         return Err(fail(Fault::Usage, "--allow-vk requires compressed targets"));
     }
-    if let Some(format) = options.force {
-        if role.is_none()
+    if let Some(format) = options.force
+        && (role.is_none()
             || !options.targets.contains(&format_target(format))
             || options
                 .allowed
                 .as_ref()
-                .is_some_and(|allowed| !allowed.contains(&format))
-        {
-            return Err(fail(
-                Fault::Usage,
-                "--force-vk requires a standalone role, a matching target and device allowance",
-            ));
-        }
+                .is_some_and(|allowed| !allowed.contains(&format)))
+    {
+        return Err(fail(
+            Fault::Usage,
+            "--force-vk requires a standalone role, a matching target and device allowance",
+        ));
     }
     if seen.contains("--color-space")
         && !matches!(role, Some(TextureRole::BaseColor | TextureRole::Emissive))

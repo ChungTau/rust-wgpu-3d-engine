@@ -6,15 +6,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
 
+use engine_render::EffectiveFeatures;
 use engine_render::streaming::{
+    SourceId,
     manifest::AssetKey,
     texture::{ResidentInfo, TextureStats},
-    SourceId,
 };
-use engine_render::EffectiveFeatures;
 
 use super::command::queued;
-use super::{SceneCommand, MAX_QUEUED_ERRORS};
+use super::{MAX_QUEUED_ERRORS, SceneCommand};
 
 /// Counters of a scene drawn through the host, as last published by the render thread.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -197,10 +197,10 @@ impl CookedChannel {
             .then(|| snapshot.as_ref().map(read))
             .flatten();
         drop(snapshot);
-        if self.retry.load(Ordering::Acquire) {
-            if let Some(thread) = self.waker.get() {
-                thread.unpark();
-            }
+        if self.retry.load(Ordering::Acquire)
+            && let Some(thread) = self.waker.get()
+        {
+            thread.unpark();
         }
         value
     }
@@ -546,7 +546,10 @@ mod tests {
                 .map(|address| (address - base, address % LINE));
             eprintln!(
                 "Shared {} B align {}; Queued {} B; base mod 128 {}; (offset, residue) requested/applied/count/bytes/peak/slot {offsets:?}",
-                size_of::<Shared>(), align_of::<Shared>(), size_of::<Queued>(), base % LINE,
+                size_of::<Shared>(),
+                align_of::<Shared>(),
+                size_of::<Queued>(),
+                base % LINE,
             );
         }
     }

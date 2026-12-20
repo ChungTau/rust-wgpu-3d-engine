@@ -2,13 +2,14 @@
 
 use std::time::Duration;
 
-use super::{observe_completion, Engine};
+use super::{Engine, observe_completion};
 use crate::context::GpuContext;
 use crate::error::RenderError;
 use crate::handle::{BufferHandle, Scoped, TextureHandle};
 use crate::renderer::{Renderer, StreamFrameReceipt};
 use crate::scene::Scene;
 use crate::streaming::{
+    Budget, ResourceKey, SourceId,
     manifest::AssetKey,
     session::{
         CompletionSource, OwnerId, Retirement, ServiceReport, SessionError, SessionStats,
@@ -18,7 +19,6 @@ use crate::streaming::{
         AssetTicket, CookedAsset, CookedError, CookedInstance, ResidentInfo, TextureLimits,
         TextureStats,
     },
-    Budget, ResourceKey, SourceId,
 };
 
 const SERVICE_EVENTS: u32 = 8;
@@ -81,10 +81,10 @@ impl StreamHost {
         scene: &Scene,
     ) {
         self.presenting = false;
-        if let Some(frame) = self.deferred_publication.take() {
-            if accepted {
-                self.publish(renderer, scene, frame);
-            }
+        if let Some(frame) = self.deferred_publication.take()
+            && accepted
+        {
+            self.publish(renderer, scene, frame);
         }
     }
 
@@ -534,13 +534,13 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
-    use engine_core::{glam::Vec2, primitives, ModelData, ModelPrimitive};
+    use engine_core::{ModelData, ModelPrimitive, glam::Vec2, primitives};
 
     use super::*;
     use crate::streaming::{
+        Cost, Key, MemorySource, PackLimits, PackWriter, PageSpec, StreamHub, StreamLimits,
         manifest::{AssetManifest, Geometry, Limits},
         session::SessionLimits,
-        Cost, Key, MemorySource, PackLimits, PackWriter, PageSpec, StreamHub, StreamLimits,
     };
     use crate::{EngineConfig, FrameOutcome, GpuConfig, RenderMode, SkipReason};
 
@@ -824,13 +824,15 @@ mod tests {
             engine.install_cooked(second).unwrap().is_none(),
             "both geometries exceed one grant"
         );
-        assert!(engine
-            .stream_host
-            .as_ref()
-            .unwrap()
-            .ready_installs
-            .iter()
-            .any(|(ticket, _)| *ticket == second));
+        assert!(
+            engine
+                .stream_host
+                .as_ref()
+                .unwrap()
+                .ready_installs
+                .iter()
+                .any(|(ticket, _)| *ticket == second)
+        );
         assert_eq!(engine.scene().node_count(), 1);
         assert!(matches!(
             engine.render_frame(start.elapsed()).unwrap(),

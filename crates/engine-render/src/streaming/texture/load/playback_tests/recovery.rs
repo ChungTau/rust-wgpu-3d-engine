@@ -136,9 +136,10 @@ fn recovery_partial_global_cpu_relief_wakes_a_feasible_reclaim() {
     drop(gpu);
     host.ready_for(calibrated_tail.handle());
     let capture_bytes = retained.used().cpu - initial;
-    assert!(host
-        .runtime
-        .unbind_cooked(&host.session, &scene, &calibration));
+    assert!(
+        host.runtime
+            .unbind_cooked(&host.session, &scene, &calibration)
+    );
     scene.remove_cooked(&calibration).unwrap();
 
     host.runtime

@@ -81,8 +81,10 @@ fn read_counts(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Counts {
         .expect("poll");
     let mapped = slice.get_mapped_range().expect("mapped");
     let mut words = mapped
-        .chunks_exact(4)
-        .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b));
     let counts = Counts {
         tested: words.next().unwrap(),
         first: words.next().unwrap(),
@@ -132,8 +134,10 @@ fn assert_same(actual: &ImageData, expected: &ImageData, what: &str) {
     );
     let differing = actual
         .pixels
-        .chunks_exact(4)
-        .zip(expected.pixels.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.pixels.as_chunks::<4>().0.iter())
         .filter(|(a, b)| a != b)
         .count();
     if differing > 0 {

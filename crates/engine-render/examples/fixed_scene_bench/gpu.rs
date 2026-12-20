@@ -1,6 +1,6 @@
 //! Resolve distinct timestamp pairs after the last timed frame has completed.
 
-use engine_render::{wgpu, GpuContext, Renderer};
+use engine_render::{GpuContext, Renderer, wgpu};
 
 use crate::{BenchResult, GPU_DEADLINE};
 
@@ -110,7 +110,9 @@ impl MainPassQueries {
         readback
             .slice(..)
             .get_mapped_range()?
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .enumerate()
             .map(|(frame, pair)| {
                 let start = u64::from_le_bytes(pair[..8].try_into()?);

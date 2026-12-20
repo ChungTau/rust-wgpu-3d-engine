@@ -7,7 +7,7 @@ use engine_core::{AlphaMode, Color, MaterialDesc};
 
 use crate::handle::{BufferHandle, ShaderHandle, TextureHandle};
 use crate::shader::{MATERIAL_BUFFER_SLOTS, MATERIAL_TEXTURE_SLOTS, MAX_PARAMS_SIZE};
-use crate::uniforms::{PbrParams, StandardParams, PBR_FLAG_NORMAL_MAP};
+use crate::uniforms::{PBR_FLAG_NORMAL_MAP, PbrParams, StandardParams};
 
 /// Which triangle faces are discarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -340,8 +340,12 @@ impl Material {
         desc: &MaterialDesc,
         textures: [Option<TextureHandle>; MATERIAL_TEXTURE_SLOTS],
     ) -> Self {
-        let [base_color_texture, metallic_roughness_texture, normal_texture, occlusion_texture] =
-            textures;
+        let [
+            base_color_texture,
+            metallic_roughness_texture,
+            normal_texture,
+            occlusion_texture,
+        ] = textures;
         let mut material = PbrMaterial {
             base_color: desc.base_color,
             metallic: desc.metallic,
@@ -660,18 +664,24 @@ mod tests {
     #[test]
     fn validation_rules() {
         let shader = ShaderHandle::UNLIT;
-        assert!(Material::custom(shader)
-            .with_params(vec![0; 17])
-            .validate()
-            .is_err());
-        assert!(Material::custom(shader)
-            .with_params(vec![0; 272])
-            .validate()
-            .is_err());
-        assert!(Material::custom(shader)
-            .with_params(vec![0; 256])
-            .validate()
-            .is_ok());
+        assert!(
+            Material::custom(shader)
+                .with_params(vec![0; 17])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            Material::custom(shader)
+                .with_params(vec![0; 272])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            Material::custom(shader)
+                .with_params(vec![0; 256])
+                .validate()
+                .is_ok()
+        );
         let b = BufferHandle::from_raw_parts(0, 1);
         let five = (0..5).fold(Material::custom(shader), |m, _| m.with_buffer(b));
         assert!(five.validate().is_err());
@@ -727,10 +737,12 @@ mod tests {
         let p = m.pbr_params().unwrap();
         assert_eq!((p.base_color, p.alpha_cutoff), ([0.0, 0.0, 1.0, 1.0], 0.4));
         assert_eq!(p.roughness, 0.5);
-        assert!(Material::pbr(Color::new(1.0, 1.0, 1.0, 0.5))
-            .render_state
-            .blend
-            .is_blended());
+        assert!(
+            Material::pbr(Color::new(1.0, 1.0, 1.0, 0.5))
+                .render_state
+                .blend
+                .is_blended()
+        );
         assert!(m.validate().is_ok());
     }
 }
