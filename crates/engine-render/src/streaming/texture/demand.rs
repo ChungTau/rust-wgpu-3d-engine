@@ -7,6 +7,10 @@ use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::streaming::cluster::{
+    ClusterFeedbackStats, DispatchOrigin, FeedbackId, MipHint, QualifiedHint,
+    feedback::{HintLane, HintResult, Offered},
+};
 use crate::streaming::ktx2::{self, PackedTexture, TextureVariantKey};
 use crate::streaming::manifest::{CookedTexture, TextureVariant};
 use crate::streaming::session::{
@@ -242,6 +246,9 @@ pub(super) struct Demand {
     request_epoch: u64,
     intent_epoch: u64,
     view_epoch: u64,
+    feedback: Option<Box<HintLane<MipHint>>>,
+    #[cfg(test)]
+    cluster_cpu_exclusion: Option<ResourceKey>,
     stats: TextureStats,
 }
 
@@ -284,8 +291,117 @@ impl Demand {
             request_epoch: 0,
             intent_epoch: 0,
             view_epoch: 0,
+            feedback: None,
+            #[cfg(test)]
+            cluster_cpu_exclusion: None,
             stats,
         }
+    }
+
+    pub(super) fn cluster_mip(
+        &self,
+        handle: TextureHandle,
+        allocation: AllocationId,
+        view_epoch: u64,
+    ) -> Option<MipHint> {
+        let logical = self.bindings.get(&handle)?;
+        let resident = logical.resident.as_ref()?;
+        let choice = logical.checked.as_ref()?;
+        if allocation != resident.lease.id()
+            || view_epoch != resident.epoch
+            || logical.suspended
+            || logical.terminal
+            || logical.finer_failed
+            || !resident.intent.current()
+            || !resident.visible_use
+        {
+            return None;
+        }
+        let source_base = resident.intent.key().key.part;
+        let next_base = selection::source_base(
+            &choice.packed,
+            choice.variant,
+            Some(source_base),
+            source_base.checked_sub(1)?,
+        )?;
+        if logical.replay(choice.variant, next_base as usize).is_some() {
+            return None;
+        }
+        let key = choice.packed.mip_address(next_base as usize)?;
+        let stored = choice.packed.mip_entry(next_base as usize)?.stored;
+        Some(MipHint {
+            texture: handle,
+            binding: logical.target.binding_epoch,
+            revision: logical.target.logical_revision,
+            allocation,
+            view_epoch,
+            source_base,
+            next_base,
+            dimensions: choice.variant.base_dimensions,
+            key,
+            stored,
+        })
+    }
+
+    fn cluster_offer_live(&self, offer: Offered<MipHint>) -> bool {
+        let hint = offer.hint;
+        offer.source.frame.owner == self.owner
+            && offer.source.frame.device_generation == self.generation
+            && self
+                .cluster_mip(hint.texture, hint.allocation, hint.view_epoch)
+                .is_some_and(|live| {
+                    live.binding == hint.binding
+                        && live.revision == hint.revision
+                        && live.source_base == hint.source_base
+                        && live.next_base == hint.next_base
+                        && live.dimensions == hint.dimensions
+                        && live.key == hint.key
+                        && live.stored == hint.stored
+                })
+    }
+
+    pub(super) fn offer_cluster(
+        &mut self,
+        hint: QualifiedHint<MipHint>,
+        source: FeedbackId,
+    ) -> HintResult {
+        let offer = Offered {
+            key: hint.target.key,
+            stored: hint.target.stored,
+            hint: hint.target,
+            bit: hint.bit,
+            source,
+        };
+        if !self.cluster_offer_live(offer) {
+            return HintResult::Stale;
+        }
+        if HintLane::open(&mut self.feedback, &self.global, &self.retained).is_none() {
+            return HintResult::Capacity;
+        }
+        self.feedback
+            .as_mut()
+            .map_or(HintResult::Capacity, |lane| lane.offer(offer))
+    }
+
+    pub(super) fn cluster_dispatch_stats(&self) -> ClusterFeedbackStats {
+        self.feedback
+            .as_deref()
+            .map_or_else(ClusterFeedbackStats::default, HintLane::stats)
+    }
+
+    pub(super) fn clear_cluster_hints(&mut self) {
+        self.feedback = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_cluster_cpu(&mut self, key: ResourceKey) -> bool {
+        self.cluster_cpu_exclusion = Some(key);
+        self.cluster_cpu_locked(key)
+    }
+
+    #[cfg(test)]
+    pub(super) fn cluster_cpu_locked(&self, key: ResourceKey) -> bool {
+        self.cluster_cpu_exclusion == Some(key)
     }
 
     fn consumer<'a>(&self, session: &'a StreamSession) -> Result<&'a Consumer, CookedError> {
@@ -761,6 +877,21 @@ impl Demand {
         }
         let mut sweep = None;
         let mut passes = |handle: TextureHandle, logical: &Logical| {
+            #[cfg(test)]
+            if let Some(resident) = &logical.resident
+                && let Some(hint) = self.cluster_mip(handle, resident.lease.id(), resident.epoch)
+                && logical
+                    .desired()
+                    .is_some_and(|desired| desired < hint.source_base)
+                && self.cluster_cpu_locked(hint.key)
+                && self.feedback.as_ref().is_none_or(|lane| {
+                    !lane
+                        .offered()
+                        .any(|offer| offer.key == hint.key && self.cluster_offer_live(offer))
+                })
+            {
+                return false;
+            }
             self.requested_work(logical)
                 && match logical.wait.as_ref() {
                     None => true,
@@ -783,10 +914,30 @@ impl Demand {
                         .take_while(|&(&handle, _)| cursor.is_some_and(|cursor| handle <= cursor)),
                 )
         };
-        [false, true].into_iter().find_map(|detail| {
-            circular().find_map(|(&handle, logical)| {
-                (logical.resident.is_some() == detail && passes(handle, logical)).then_some(handle)
-            })
+        let tail = circular().find_map(|(&handle, logical)| {
+            (logical.resident.is_none() && passes(handle, logical)).then_some(handle)
+        });
+        if let Some(handle) = tail {
+            return Some(handle);
+        }
+        if let Some(lane) = &self.feedback {
+            for offer in lane.offered() {
+                let hint = offer.hint;
+                if self.cluster_offer_live(offer)
+                    && self.bindings.get(&hint.texture).is_some_and(|logical| {
+                        logical.manual.is_none()
+                            && logical
+                                .desired()
+                                .is_some_and(|desired| desired < hint.source_base)
+                            && passes(hint.texture, logical)
+                    })
+                {
+                    return Some(hint.texture);
+                }
+            }
+        }
+        circular().find_map(|(&handle, logical)| {
+            (logical.resident.is_some() && passes(handle, logical)).then_some(handle)
         })
     }
 
@@ -808,6 +959,10 @@ impl Demand {
             return false;
         }
         self.reconcile_groups();
+        if let Some(mut lane) = self.feedback.take() {
+            lane.retain_offers(|offer| self.cluster_offer_live(offer));
+            self.feedback = Some(lane);
+        }
         if let Some(build) = self.build.take() {
             if build.request.is_some() {
                 self.build = Some(build);
@@ -1005,6 +1160,24 @@ impl Demand {
             request_epoch: epoch,
         };
         let observed = consumer.capacity_epoch();
+        let mut origin = DispatchOrigin::Cpu;
+        if let Some(lane) = &self.feedback
+            && logical.desired().is_some_and(|goal| {
+                logical
+                    .resident
+                    .as_ref()
+                    .is_some_and(|resident| goal < resident.intent.key().key.part)
+            })
+            && let Some(offer) = lane.offered().find(|offer| {
+                offer.key == key
+                    && offer.hint.texture == build.handle
+                    && self.cluster_offer_live(*offer)
+            })
+        {
+            origin = offer.origin();
+        }
+        #[cfg(test)]
+        assert!(!self.cluster_cpu_locked(key) || matches!(origin, DispatchOrigin::Gpu(..)));
         let id = match consumer.request_cooked(key, stamp, priority) {
             Ok(id) => id,
             Err(StreamError::Backpressure) => {
@@ -1018,7 +1191,12 @@ impl Demand {
             }
             Err(error) => return Err(error.into()),
         };
+        #[cfg(test)]
+        crate::streaming::cluster::dispatch_audit::record_dispatch(key, id, origin);
         self.request_epoch = epoch;
+        if let Some(lane) = &mut self.feedback {
+            lane.dispatched(key, origin, id);
+        }
         build.request = Some(Request { id, stamp, key });
         Ok(true)
     }
@@ -1058,6 +1236,9 @@ impl Demand {
             }
             Err(error) => Err(error.into()),
         };
+        if let Some(lane) = &mut self.feedback {
+            lane.delivered(key, id, result.is_ok());
+        }
         match result {
             Ok(true) => self.build = Some(build),
             Ok(false) => {}
@@ -1229,6 +1410,9 @@ impl Demand {
             return;
         }
         if let Some(build) = self.build.take() {
+            if let Some(lane) = &mut self.feedback {
+                lane.retain(|offer| offer.hint.texture != handle);
+            }
             if let Some(request) = build.request {
                 consumer.cancel(request.id);
             }
@@ -1367,6 +1551,13 @@ impl Demand {
             last_use: clock,
         });
         self.groups_dirty = true;
+        if let Some(lane) = &mut self.feedback {
+            lane.published(intent.key(), |hint| {
+                hint.texture == handle
+                    && hint.binding == target.binding_epoch
+                    && hint.revision == target.logical_revision
+            });
+        }
         self.stats.published_bytes = self.stats.published_bytes.saturating_add(intent.bytes());
         self.bump_selection();
         true

@@ -150,10 +150,10 @@ fn decide(shared: &Shared) -> Action {
         let capacity = consumer
             .capacity_wait
             .is_some_and(|wait| wait != capacity_epoch);
-        let room = consumer
-            .budget_wait
-            .as_ref()
-            .is_some_and(|wait| wait.ready(&shared.budget));
+        let room = consumer.budget_wait.as_ref().is_some_and(|wait| {
+            wait.relieve_optional_cpu(&shared.budget);
+            wait.ready(&shared.budget)
+        });
         let mut page_room = false;
         for wait in &mut consumer.page_budget_waits {
             if wait.as_ref().is_some_and(|wait| wait.ready(&shared.budget)) {
@@ -164,10 +164,10 @@ fn decide(shared: &Shared) -> Action {
         for wait in &mut consumer.texture_budget_waits {
             // A freshly published index can make an earlier predicate permanently
             // impossible. Let the client retry once to classify that outcome.
-            if wait
-                .as_ref()
-                .is_some_and(|wait| wait.should_wake(&shared.budget, texture_room))
-            {
+            if wait.as_ref().is_some_and(|wait| {
+                wait.relieve_optional_cpu(&shared.budget, texture_room);
+                wait.should_wake(&shared.budget, texture_room)
+            }) {
                 *wait = None;
                 page_room = true;
             }
@@ -213,14 +213,10 @@ fn decide(shared: &Shared) -> Action {
             });
         }
     }
-    let available = shared
-        .budget
-        .cap()
-        .checked_sub(shared.budget.used())
-        .unwrap_or_default();
+    let (available, optional) = shared.budget.room_and_optional_cpu();
     let mut best: Option<Candidate> = None;
-    let mut rejection: Option<Candidate> = None;
-    let mut under_pressure = false;
+    let mut rejection: Option<(Candidate, Cost)> = None;
+    let mut cpu_pressure: Option<Cost> = None;
     let oldest = state.dispatched == 7;
     for sub in state.subscriptions.iter().filter(|sub| sub.pending) {
         let Some(consumer) = state.consumer(sub.consumer) else {
@@ -266,8 +262,10 @@ fn decide(shared: &Shared) -> Action {
         if available.checked_sub(required).is_none() {
             let cpu_shortage =
                 cpu != 0 && required.cpu > available.cpu && required.slots <= available.slots;
-            under_pressure |= cpu_shortage;
-            if cpu_shortage && sub.pressure_rejectable {
+            if cpu_shortage && cpu_pressure.is_none_or(|cost| required.cpu < cost.cpu) {
+                cpu_pressure = Some(required);
+            }
+            if cpu_shortage && sub.pressure_rejectable && required.cpu - available.cpu > optional {
                 let candidate = Candidate {
                     sub: *sub,
                     stored: entry.stored,
@@ -277,9 +275,9 @@ fn decide(shared: &Shared) -> Action {
                 };
                 if rejection
                     .as_ref()
-                    .is_none_or(|other| candidate.precedes(other, oldest))
+                    .is_none_or(|(other, _)| candidate.precedes(other, oldest))
                 {
-                    rejection = Some(candidate);
+                    rejection = Some((candidate, required));
                 }
             }
             continue;
@@ -301,12 +299,21 @@ fn decide(shared: &Shared) -> Action {
     if let Some(candidate) = best {
         return dispatch(shared, &mut state, candidate);
     }
-    if under_pressure && (state.trim(shared.limits.cache_low_water_bytes) > 0 || state.evict_one())
+    if let Some(required) = cpu_pressure
+        && (shared.budget.reclaim_optional_cpu(required)
+            || state.trim(shared.limits.cache_low_water_bytes) > 0
+            || state.evict_one())
     {
         return Action::Continue;
     }
-    if let Some(candidate) = rejection {
-        return dispatch(shared, &mut state, candidate);
+    if let Some((candidate, required)) = rejection {
+        let (available, optional) = shared.budget.room_and_optional_cpu();
+        if available.checked_sub(required).is_some() {
+            return Action::Continue;
+        }
+        if required.cpu.saturating_sub(available.cpu) > optional {
+            return dispatch(shared, &mut state, candidate);
+        }
     }
     Action::Wait(next)
 }

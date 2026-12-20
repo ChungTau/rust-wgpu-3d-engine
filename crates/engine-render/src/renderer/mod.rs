@@ -2,6 +2,7 @@
 
 mod batches;
 mod bloom;
+pub(crate) mod cluster;
 mod draws;
 mod encode;
 mod features;
@@ -25,6 +26,7 @@ mod streaming;
 mod sync;
 mod timestamps;
 mod tone_map;
+mod visibility;
 mod workers;
 
 use std::collections::HashMap;
@@ -100,6 +102,8 @@ pub struct Renderer {
     device_generation: u64,
     core: Option<Core>,
     streaming: Option<Box<streaming::Streaming>>,
+    cluster: Option<Box<cluster::State>>,
+    visibility: Option<Box<visibility::State>>,
     mirrors: Mirrors,
     pipelines: Pipelines,
     samplers: HashMap<SamplerDesc, wgpu::Sampler>,
@@ -215,6 +219,8 @@ impl Renderer {
             device_generation: ext::next_generation(),
             core: None,
             streaming: None,
+            cluster: None,
+            visibility: None,
             mirrors: Mirrors::default(),
             pipelines: Pipelines::default(),
             samplers: HashMap::new(),
@@ -399,8 +405,9 @@ impl Renderer {
         self.core.as_ref().map(|c| &c.frame_layout)
     }
 
-    /// Layout of the material bind group (`@group(1)`), available after
-    /// the first encode.
+    /// Full public material bind group layout (`@group(1)`), available
+    /// after the first encode. Specialized built-in pipelines may use a
+    /// private layout.
     pub fn material_layout(&self) -> Option<&wgpu::BindGroupLayout> {
         self.core.as_ref().map(|c| &c.material_layout)
     }
@@ -491,6 +498,12 @@ impl Renderer {
     pub fn invalidate_device(&mut self) {
         self.clear_cooked_environment();
         self.invalidate_stream_device();
+        if let Some(cluster) = &mut self.cluster {
+            cluster.invalidate_device();
+        }
+        if let Some(visibility) = &mut self.visibility {
+            visibility.invalidate_device();
+        }
         self.device_generation = ext::next_generation();
         self.effective_features = None;
         self.bloomer = None;
@@ -557,6 +570,9 @@ impl Renderer {
     /// use, transient attachments, scratch capacity). Call on memory
     /// pressure.
     pub fn trim(&mut self) {
+        if let Some(cluster) = &mut self.cluster {
+            cluster.invalidate_view();
+        }
         self.clear_cooked_environment();
         if let Some(core) = &mut self.core {
             core.instance_upload = None;

@@ -3,8 +3,10 @@ use std::sync::Arc;
 
 use engine_core::PixelFormat;
 
+use crate::streaming::geometry::GeometryIndex;
 use crate::streaming::manifest::{
-    AssetKey, AssetManifest, CookedTexture, Geometry, SourcePrecision, TextureRole, Transfer,
+    AssetKey, AssetManifest, CookedTexture, Geometry, GeometryPrimitive, SourcePrecision,
+    TextureRole, Transfer,
 };
 use crate::streaming::{Budget, Consumer, Cost, Reservation, SourceId, StreamError};
 use crate::{MaterialHandle, MeshHandle, NodeHandle, Scoped, TextureHandle};
@@ -41,7 +43,7 @@ pub(crate) struct AssetCharge {
 }
 
 impl AssetCharge {
-    pub(super) fn capture(
+    pub(crate) fn capture(
         consumer: &Consumer,
         retained: &Budget,
         bytes: u64,
@@ -56,11 +58,11 @@ impl AssetCharge {
         })
     }
 
-    pub(super) fn shrink(mut self, bytes: u64) -> Result<Self, CookedError> {
+    pub(crate) fn shrink(mut self, bytes: u64) -> Result<Self, CookedError> {
         self.split(bytes)
     }
 
-    pub(super) fn split(&mut self, bytes: u64) -> Result<Self, CookedError> {
+    pub(crate) fn split(&mut self, bytes: u64) -> Result<Self, CookedError> {
         let cost = cpu(bytes);
         if self.global.cost().checked_sub(cost).is_none()
             || self.retained.cost().checked_sub(cost).is_none()
@@ -73,11 +75,11 @@ impl AssetCharge {
         })
     }
 
-    pub(super) fn into_tokens(self) -> (Reservation, Reservation) {
+    pub(crate) fn into_tokens(self) -> (Reservation, Reservation) {
         (self.global, self.retained)
     }
 
-    pub(super) fn bytes(&self) -> u64 {
+    pub(crate) fn bytes(&self) -> u64 {
         self.global.cost().cpu
     }
 
@@ -99,13 +101,13 @@ impl AssetCharge {
         Ok(Self {
             retained: retained.reserve(cpu(bytes)).map_err(StreamError::from)?,
             global: global
-                .reserve_protecting(cpu(bytes), headroom)
+                .reserve_mandatory(cpu(bytes), headroom)
                 .map_err(StreamError::from)?,
         })
     }
 }
 
-/// Immutable manifest and any geometry decoded from a registered cooked pack.
+/// Immutable manifest and geometry metadata or legacy meshes from a registered cooked pack.
 #[derive(Clone)]
 pub struct CookedAsset(pub(super) Arc<AssetData>);
 
@@ -120,11 +122,32 @@ impl fmt::Debug for CookedAsset {
     }
 }
 
+pub(super) enum AssetGeometry {
+    Legacy(Geometry),
+    Paged(Box<GeometryIndex>),
+}
+
+impl AssetGeometry {
+    pub(super) fn primitives(&self) -> &[GeometryPrimitive] {
+        match self {
+            Self::Legacy(geometry) => geometry.primitives(),
+            Self::Paged(index) => index.primitives(),
+        }
+    }
+
+    pub(super) fn legacy(&self) -> Option<&Geometry> {
+        match self {
+            Self::Legacy(geometry) => Some(geometry),
+            Self::Paged(_) => None,
+        }
+    }
+}
+
 pub(super) struct AssetData {
     pub(super) source: SourceId,
     pub(super) pin: Arc<()>,
     pub(super) manifest: AssetManifest,
-    pub(super) geometry: Option<Geometry>,
+    pub(super) geometry: Option<AssetGeometry>,
     pub(super) uv_spans: Vec<Option<[f32; 2]>>,
     pub(super) geometry_upload_bytes: u64,
     pub(super) geometry_charge: Option<Arc<AssetCharge>>,
@@ -153,11 +176,34 @@ impl CookedAsset {
 
     /// Original shared mesh table and primitive placements, for scene assets.
     pub(crate) fn geometry(&self) -> Option<&Geometry> {
-        self.0.geometry.as_ref()
+        self.0.geometry.as_ref()?.legacy()
+    }
+
+    /// Metadata for the independently readable geometry pages, when present.
+    pub fn geometry_index(&self) -> Option<&GeometryIndex> {
+        match self.0.geometry.as_ref()? {
+            AssetGeometry::Paged(index) => Some(index),
+            AssetGeometry::Legacy(_) => None,
+        }
+    }
+
+    /// Whether the asset contains index-backed geometry.
+    pub fn is_paged(&self) -> bool {
+        self.geometry_index().is_some()
+    }
+
+    pub(crate) fn primitives(&self) -> &[GeometryPrimitive] {
+        self.0
+            .geometry
+            .as_ref()
+            .map_or(&[], AssetGeometry::primitives)
     }
 
     pub(crate) fn mesh_uv_spans(&self, index: usize) -> Option<[f32; 2]> {
-        self.0.uv_spans.get(index).copied().flatten()
+        match self.geometry_index() {
+            Some(geometry) => geometry.meshes().get(index)?.uv_span,
+            None => self.0.uv_spans.get(index).copied().flatten(),
+        }
     }
 
     /// Bytes of the initial ordinary Scene uploads, including material uniforms

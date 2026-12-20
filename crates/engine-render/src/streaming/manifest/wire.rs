@@ -2,7 +2,7 @@ use super::Error;
 
 const VERSION: u16 = 1;
 
-pub(super) fn reserve<T>(count: usize) -> Result<Vec<T>, Error> {
+pub(in crate::streaming) fn reserve<T>(count: usize) -> Result<Vec<T>, Error> {
     let mut values = Vec::new();
     values
         .try_reserve_exact(count)
@@ -10,7 +10,11 @@ pub(super) fn reserve<T>(count: usize) -> Result<Vec<T>, Error> {
     Ok(values)
 }
 
-pub(super) fn count(len: usize, limit: u32, name: &'static str) -> Result<u32, Error> {
+pub(in crate::streaming) fn count(
+    len: usize,
+    limit: u32,
+    name: &'static str,
+) -> Result<u32, Error> {
     let len = u32::try_from(len).map_err(|_| Error::Limit(name))?;
     if len > limit {
         return Err(Error::Limit(name));
@@ -18,19 +22,27 @@ pub(super) fn count(len: usize, limit: u32, name: &'static str) -> Result<u32, E
     Ok(len)
 }
 
-pub(super) fn check_label(value: Option<&str>, limit: u32) -> Result<(), Error> {
+pub(in crate::streaming) fn check_label(value: Option<&str>, limit: u32) -> Result<(), Error> {
     if let Some(value) = value {
         count(value.len(), limit.min(u32::MAX - 1), "label bytes")?;
     }
     Ok(())
 }
 
-pub(super) struct Reader<'a> {
+pub(in crate::streaming) struct Reader<'a> {
     bytes: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
-    pub(super) fn new(bytes: &'a [u8], magic: &[u8; 8], max_bytes: u64) -> Result<Self, Error> {
+    pub(in crate::streaming) fn raw(bytes: &'a [u8]) -> Self {
+        Self { bytes }
+    }
+
+    pub(in crate::streaming) fn new(
+        bytes: &'a [u8],
+        magic: &[u8; 8],
+        max_bytes: u64,
+    ) -> Result<Self, Error> {
         if bytes.len() as u64 > max_bytes {
             return Err(Error::Limit("page bytes"));
         }
@@ -48,7 +60,7 @@ impl<'a> Reader<'a> {
         Ok(reader)
     }
 
-    pub(super) fn finish(self) -> Result<(), Error> {
+    pub(in crate::streaming) fn finish(self) -> Result<(), Error> {
         if self.bytes.is_empty() {
             Ok(())
         } else {
@@ -56,7 +68,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    pub(super) fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
+    pub(in crate::streaming) fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
         let (head, rest) = self
             .bytes
             .split_at_checked(len)
@@ -65,17 +77,17 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    pub(super) fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+    pub(in crate::streaming) fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
         self.take(N)?
             .try_into()
             .map_err(|_| Error::Invalid("wire field length"))
     }
 
-    pub(super) fn u8(&mut self) -> Result<u8, Error> {
+    pub(in crate::streaming) fn u8(&mut self) -> Result<u8, Error> {
         Ok(self.array::<1>()?[0])
     }
 
-    pub(super) fn flag(&mut self) -> Result<bool, Error> {
+    pub(in crate::streaming) fn flag(&mut self) -> Result<bool, Error> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
@@ -83,27 +95,27 @@ impl<'a> Reader<'a> {
         }
     }
 
-    pub(super) fn u16(&mut self) -> Result<u16, Error> {
+    pub(in crate::streaming) fn u16(&mut self) -> Result<u16, Error> {
         Ok(u16::from_le_bytes(self.array()?))
     }
 
-    pub(super) fn u32(&mut self) -> Result<u32, Error> {
+    pub(in crate::streaming) fn u32(&mut self) -> Result<u32, Error> {
         Ok(u32::from_le_bytes(self.array()?))
     }
 
-    pub(super) fn maybe_u32(&mut self) -> Result<Option<u32>, Error> {
+    pub(in crate::streaming) fn maybe_u32(&mut self) -> Result<Option<u32>, Error> {
         self.flag()?.then(|| self.u32()).transpose()
     }
 
-    pub(super) fn u64(&mut self) -> Result<u64, Error> {
+    pub(in crate::streaming) fn u64(&mut self) -> Result<u64, Error> {
         Ok(u64::from_le_bytes(self.array()?))
     }
 
-    pub(super) fn f32(&mut self) -> Result<f32, Error> {
+    pub(in crate::streaming) fn f32(&mut self) -> Result<f32, Error> {
         Ok(f32::from_le_bytes(self.array()?))
     }
 
-    pub(super) fn floats<const N: usize>(&mut self) -> Result<[f32; N], Error> {
+    pub(in crate::streaming) fn floats<const N: usize>(&mut self) -> Result<[f32; N], Error> {
         let mut values = [0.0; N];
         for value in &mut values {
             *value = self.f32()?;
@@ -111,7 +123,7 @@ impl<'a> Reader<'a> {
         Ok(values)
     }
 
-    pub(super) fn count(
+    pub(in crate::streaming) fn count(
         &mut self,
         limit: u32,
         min_size: usize,
@@ -128,7 +140,7 @@ impl<'a> Reader<'a> {
         Ok(len)
     }
 
-    pub(super) fn label(&mut self, max_bytes: u32) -> Result<Option<String>, Error> {
+    pub(in crate::streaming) fn label(&mut self, max_bytes: u32) -> Result<Option<String>, Error> {
         let len = self.u32()?;
         if len == u32::MAX {
             return Ok(None);
@@ -147,13 +159,20 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub(super) struct Writer {
-    pub(super) bytes: Vec<u8>,
+pub(in crate::streaming) struct Writer {
+    pub(in crate::streaming) bytes: Vec<u8>,
     max_bytes: u64,
 }
 
 impl Writer {
-    pub(super) fn new(magic: &[u8; 8], max_bytes: u64) -> Result<Self, Error> {
+    pub(in crate::streaming) fn exact(capacity: usize) -> Result<Self, Error> {
+        Ok(Self {
+            bytes: reserve(capacity)?,
+            max_bytes: capacity as u64,
+        })
+    }
+
+    pub(in crate::streaming) fn new(magic: &[u8; 8], max_bytes: u64) -> Result<Self, Error> {
         let mut writer = Self {
             bytes: Vec::new(),
             max_bytes,
@@ -164,7 +183,7 @@ impl Writer {
         Ok(writer)
     }
 
-    pub(super) fn put(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    pub(in crate::streaming) fn put(&mut self, bytes: &[u8]) -> Result<(), Error> {
         if (self.bytes.len() as u64)
             .checked_add(bytes.len() as u64)
             .is_none_or(|end| end > self.max_bytes)
@@ -178,23 +197,23 @@ impl Writer {
         Ok(())
     }
 
-    pub(super) fn u8(&mut self, value: u8) -> Result<(), Error> {
+    pub(in crate::streaming) fn u8(&mut self, value: u8) -> Result<(), Error> {
         self.put(&[value])
     }
 
-    pub(super) fn flag(&mut self, value: bool) -> Result<(), Error> {
+    pub(in crate::streaming) fn flag(&mut self, value: bool) -> Result<(), Error> {
         self.u8(u8::from(value))
     }
 
-    pub(super) fn u16(&mut self, value: u16) -> Result<(), Error> {
+    pub(in crate::streaming) fn u16(&mut self, value: u16) -> Result<(), Error> {
         self.put(&value.to_le_bytes())
     }
 
-    pub(super) fn u32(&mut self, value: u32) -> Result<(), Error> {
+    pub(in crate::streaming) fn u32(&mut self, value: u32) -> Result<(), Error> {
         self.put(&value.to_le_bytes())
     }
 
-    pub(super) fn maybe_u32(&mut self, value: Option<u32>) -> Result<(), Error> {
+    pub(in crate::streaming) fn maybe_u32(&mut self, value: Option<u32>) -> Result<(), Error> {
         self.flag(value.is_some())?;
         if let Some(value) = value {
             self.u32(value)?;
@@ -202,22 +221,29 @@ impl Writer {
         Ok(())
     }
 
-    pub(super) fn u64(&mut self, value: u64) -> Result<(), Error> {
+    pub(in crate::streaming) fn u64(&mut self, value: u64) -> Result<(), Error> {
         self.put(&value.to_le_bytes())
     }
 
-    pub(super) fn f32(&mut self, value: f32) -> Result<(), Error> {
+    pub(in crate::streaming) fn f32(&mut self, value: f32) -> Result<(), Error> {
         self.put(&value.to_le_bytes())
     }
 
-    pub(super) fn floats(&mut self, values: impl IntoIterator<Item = f32>) -> Result<(), Error> {
+    pub(in crate::streaming) fn floats(
+        &mut self,
+        values: impl IntoIterator<Item = f32>,
+    ) -> Result<(), Error> {
         for value in values {
             self.f32(value)?;
         }
         Ok(())
     }
 
-    pub(super) fn label(&mut self, value: Option<&str>, max_bytes: u32) -> Result<(), Error> {
+    pub(in crate::streaming) fn label(
+        &mut self,
+        value: Option<&str>,
+        max_bytes: u32,
+    ) -> Result<(), Error> {
         check_label(value, max_bytes)?;
         if let Some(value) = value {
             self.u32(value.len() as u32)?;

@@ -8,9 +8,11 @@ use engine_render::StreamFrameReceipt;
 use engine_render::streaming::session::{
     CompletionSource, CompletionToken, OwnerId, Retirement, SessionError, SubmittedFrame,
 };
+use engine_render::visibility::FrameObserver;
 
 use crate::ledger::{Ledger, Present, SectionId, Swept};
 use crate::render::PaintService;
+use crate::time::Nanos;
 
 thread_local! {
     // Only the real backend establishes this context. A painter driven directly by an
@@ -114,19 +116,29 @@ pub(crate) struct StreamUpload {
     pub(crate) receipt: StreamFrameReceipt,
     pub(crate) retirement: Retirement,
     pub(crate) publish: PublishClaim,
+    pub(crate) timing: Option<FrameObserver>,
 }
 
 #[derive(Default)]
 pub(crate) struct FrameStreamUploads {
     streams: RefCell<Vec<StreamUpload>>,
     refused: Cell<bool>,
+    timed: Cell<bool>,
+    submitted_at: Cell<Option<Nanos>>,
 }
 
 impl FrameStreamUploads {
     pub(crate) fn admit(&self, mut stream: StreamUpload) -> Result<(), SessionError> {
         stream.receipt.mark_flushed()?;
+        self.timed.set(self.timed.get() || stream.timing.is_some());
         self.streams.borrow_mut().push(stream);
         Ok(())
+    }
+
+    pub(crate) fn note_submission(&self) {
+        if self.timed.get() {
+            self.submitted_at.set(Some(crate::sys::now()));
+        }
     }
 
     pub(crate) fn refuse(&self) {
@@ -141,7 +153,7 @@ impl FrameStreamUploads {
 /// Administrative ownership stays with the host, even when it drops a painter or parks a device.
 #[derive(Default)]
 pub(crate) struct StreamRetirements {
-    running: Vec<(CompletionToken, Retirement)>,
+    running: Vec<(CompletionToken, Retirement, Option<FrameObserver>)>,
     quarantined: BTreeMap<OwnerId, Retirement>,
 }
 
@@ -155,6 +167,8 @@ impl StreamRetirements {
         ledger: &impl Ledger,
     ) {
         uploads.refused.set(false);
+        uploads.timed.set(false);
+        let submitted_at = uploads.submitted_at.take();
         let streams = uploads.streams.get_mut();
         if streams.is_empty() {
             return;
@@ -169,7 +183,10 @@ impl StreamRetirements {
                 .id()
                 .completion(CompletionSource::WGPU, swept.section.0);
             if observed && let Ok(frame) = stream.receipt.mark_submitted(&[token]) {
-                self.running.push((token, stream.retirement));
+                if let (Some(timing), Some(nanos)) = (&stream.timing, submitted_at) {
+                    timing.observe_submission(&frame, nanos.0);
+                }
+                self.running.push((token, stream.retirement, stream.timing));
                 if present == Present::Ok {
                     // The painter publishes on its next bounded CPU pass. Retirement
                     // proceeds independently if it is removed before that pass.
@@ -182,16 +199,23 @@ impl StreamRetirements {
         }
     }
 
-    pub(crate) fn section_finished(&mut self, section: SectionId, ledger: &impl Ledger) {
+    pub(crate) fn section_finished(
+        &mut self,
+        section: SectionId,
+        completed: Nanos,
+        ledger: &impl Ledger,
+    ) {
         let mut index = 0;
         while index < self.running.len() {
             if self.running[index].0.value != section.0 {
                 index += 1;
                 continue;
             }
-            let (token, retirement) = self.running.swap_remove(index);
+            let (token, retirement, timing) = self.running.swap_remove(index);
             if ledger.missing().is_some() || !retirement.complete(token) {
                 self.quarantine(retirement);
+            } else if let Some(timing) = timing {
+                timing.observe_completion(completed.0);
             }
         }
     }
@@ -245,19 +269,19 @@ mod tests {
         let token = receipt.id().completion(CompletionSource::WGPU, 19);
         drop(receipt.mark_submitted(&[token]).unwrap());
         let mut host = StreamRetirements::default();
-        host.running.push((token, retirement));
+        host.running.push((token, retirement, None));
         drop(receipt);
         drop(session);
         let mut observer = Fake::default();
-        host.section_finished(SectionId(18), &observer);
+        host.section_finished(SectionId(18), Nanos(0), &observer);
         assert_eq!(host.running.len(), 1);
         assert_eq!(budget.used().slots, 1);
         observer.missing = Some(MissingReason::Unseen);
-        host.section_finished(SectionId(19), &observer);
+        host.section_finished(SectionId(19), Nanos(0), &observer);
         assert!(host.running.is_empty());
         assert_eq!(budget.used().slots, 1);
         assert_eq!(host.quarantined.len(), 1);
-        host.section_finished(SectionId(19), &observer);
+        host.section_finished(SectionId(19), Nanos(0), &observer);
         assert_eq!(budget.used().slots, 1);
         // This fixture never creates a physical device or submits work.
         assert_eq!(host.quarantined[&token.frame.owner].retire_device(1), 1);

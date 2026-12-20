@@ -17,6 +17,7 @@ mod lod;
 mod materials;
 mod meshes;
 mod nodes;
+mod placements;
 mod shaders;
 mod textures;
 
@@ -36,6 +37,7 @@ pub(crate) use materials::MaterialEntry;
 pub(crate) use meshes::MeshEntry;
 pub use meshes::{MeshInfo, MeshUsage};
 pub use nodes::{InstanceTransform, Node};
+pub(crate) use placements::PlacementSample;
 pub(crate) use shaders::ShaderEntry;
 pub(crate) use textures::TextureEntry;
 pub use textures::TextureInfo;
@@ -103,6 +105,8 @@ pub struct Scene {
     revision: u64,
     /// Changes affecting the node stream. Saturation disables reuse.
     node_revision: u64,
+    placement_population: Option<u64>,
+    keyed_placements: Option<placements::KeyedPlacements>,
     /// Revision of the last resource (non-node) mutation.
     pub(crate) resource_revision: u64,
     pub(crate) resource_changes: ResourceChanges,
@@ -218,6 +222,8 @@ impl Scene {
             retention: ResourceRetention::default(),
             revision: 1,
             node_revision: 0,
+            placement_population: Some(1),
+            keyed_placements: None,
             resource_revision: 1,
             resource_changes: ResourceChanges::default(),
             removal_epoch: 0,

@@ -198,7 +198,7 @@ impl TextureIntent {
         if needs_frame {
             device = device.checked_add(FRAME_SLOT)?;
         }
-        let global = device.checked_add(texture_delivery_headroom(consumer))?;
+        let global = device.checked_add(delivery_headroom(consumer))?;
         Some((global, device))
     }
 
@@ -275,21 +275,21 @@ impl TextureCandidate {
     }
 }
 
-const FRAME_SLOT: Cost = Cost {
+pub(super) const FRAME_SLOT: Cost = Cost {
     slots: 1,
     cpu: 0,
     staging: 0,
     gpu: 0,
 };
 
-fn has_room(ledger: &Budget, required: Cost) -> bool {
+pub(super) fn has_room(ledger: &Budget, required: Cost) -> bool {
     ledger
         .cap()
         .checked_sub(required)
         .is_some_and(|room| room.checked_sub(ledger.used()).is_some())
 }
 
-fn texture_delivery_headroom(consumer: &Consumer) -> Cost {
+pub(super) fn delivery_headroom(consumer: &Consumer) -> Cost {
     // A detail delivery preserves a separate root slot. If detail delivery is disabled
     // by the hub, only preserve a root slot.
     Cost {
@@ -378,7 +378,7 @@ impl StreamSession {
             return Err(SessionError::TooLarge);
         }
         let cost = intent.charge();
-        let headroom = texture_delivery_headroom(&self.consumer);
+        let headroom = delivery_headroom(&self.consumer);
         let allocation = (|| -> Result<DualReservation, LimitError> {
             let global = self.global.reserve_protecting(cost, headroom)?;
             let device = self.device.reserve(cost)?;

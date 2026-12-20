@@ -221,6 +221,71 @@ impl GltfDiscovery<'_> {
         decode_gltf_image(bytes, limits)
     }
 
+    /// Checks that immutable triangle-list compilation can preserve the source geometry.
+    ///
+    /// The ordinary glTF loader can intentionally convert or discard unsupported
+    /// source data. Paged importers call this check before converting geometry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an unsupported source error for deformation, unsupported attributes
+    /// or layouts that would change the source topology or logical index records.
+    pub fn validate_static_geometry(&self) -> Result<(), AssetError> {
+        use gltf::{Semantic, accessor::DataType, mesh::Mode};
+
+        if self.document.animations().next().is_some() {
+            return Err(AssetError::Unsupported("animated glTF geometry".into()));
+        }
+        if self.document.skins().next().is_some() {
+            return Err(AssetError::Unsupported("skinned glTF geometry".into()));
+        }
+        for mesh in self.document.meshes() {
+            for primitive in mesh.primitives() {
+                let unsupported = |reason| {
+                    AssetError::Unsupported(format!(
+                        "mesh {} primitive {}: {reason}",
+                        mesh.index(),
+                        primitive.index()
+                    ))
+                };
+                if primitive.mode() != Mode::Triangles {
+                    return Err(unsupported("paged geometry requires triangle lists"));
+                }
+                if primitive.morph_targets().next().is_some() {
+                    return Err(unsupported("paged geometry does not support morph targets"));
+                }
+                if primitive.attributes().any(|(attribute, _)| {
+                    !matches!(
+                        attribute,
+                        Semantic::Positions
+                            | Semantic::Normals
+                            | Semantic::Tangents
+                            | Semantic::TexCoords(0)
+                            | Semantic::Colors(0)
+                    )
+                }) {
+                    return Err(unsupported("vertex attribute excluded by the paged layout"));
+                }
+                let indices = primitive.indices();
+                if indices.as_ref().is_some_and(|indices| {
+                    !matches!(indices.data_type(), DataType::U16 | DataType::U32)
+                }) {
+                    return Err(unsupported(
+                        "paged geometry requires 16-bit or 32-bit indices",
+                    ));
+                }
+                if primitive.get(&Semantic::Normals).is_none()
+                    && (indices.is_some() || primitive.get(&Semantic::Tangents).is_some())
+                {
+                    return Err(unsupported(
+                        "paged geometry needs authored normals to preserve indices and tangents",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Converts admitted geometry, without decoding any source image.
     /// The returned model has scalar material properties and an empty image
     /// list. Each primitive's material index addresses the discovery list.

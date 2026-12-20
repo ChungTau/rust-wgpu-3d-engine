@@ -23,6 +23,9 @@ const MAX_INVOCATIONS: u32 = 16_384;
 const MAX_STAGE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CHILD_FOOTPRINT: u64 = 512 * 1024 * 1024;
 const RECORDED_DIAGNOSTIC_BYTES: usize = 1024;
+// Uncached xcrun lookup can start xcodebuild, which writes its own support files.
+const DISCOVERY_FILE_LIMIT: u64 = 1024 * 1024;
+const VERSION_FILE_LIMIT: u64 = 64 * 1024;
 const PROCESS_WORK_BYTES: u64 = 256 * 1024;
 const PNG_WORK_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -246,7 +249,11 @@ impl Offline {
             return Err(fail(Fault::Limit, "offline tool invocation limit reached"));
         }
         self.invocations += 1;
-        let file_limit = call.output.map_or(64 * 1024, |(_, limit)| limit);
+        let file_limit = match call.output {
+            Some((_, limit)) => limit,
+            None if call.stage == "discovery" => DISCOVERY_FILE_LIMIT,
+            None => VERSION_FILE_LIMIT,
+        };
         let run = process::run(
             call.program,
             &call.args,
@@ -527,5 +534,52 @@ impl<W: Write> Write for Capped<W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.out.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct IgnoreAudit;
+
+    impl Audit for IgnoreAudit {
+        fn record(&mut self, _: &'static str, _: &[(&str, &str)]) -> Outcome<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn discovery_allows_bounded_xcodebuild_support_files() {
+        for (stage, kib, expected) in [
+            ("discovery", 512, Ok(())),
+            ("discovery", 1025, Err(Fault::Limit)),
+            ("version", 512, Err(Fault::Limit)),
+        ] {
+            let dir = PrivateDir::new().unwrap();
+            let context = RunContext {
+                dir: &dir,
+                deadline: Instant::now() + Duration::from_secs(5),
+                footprint: MAX_CHILD_FOOTPRINT,
+                size: None,
+                version: "",
+            };
+            let result = Offline::new().invoke(
+                &mut IgnoreAudit,
+                &context,
+                Invocation {
+                    stage,
+                    program: Path::new("/bin/dd"),
+                    args: vec![
+                        "if=/dev/zero".into(),
+                        "of=lookup-support".into(),
+                        "bs=1024".into(),
+                        format!("count={kib}"),
+                    ],
+                    output: None,
+                },
+            );
+            assert_eq!(result.map(|_| ()).map_err(|error| error.kind), expected);
+        }
     }
 }

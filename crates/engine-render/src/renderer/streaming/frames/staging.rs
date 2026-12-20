@@ -1,8 +1,8 @@
-//! Preparation for new and carried buffer and texture uploads.
+//! Preparation for new and carried streamed uploads.
 
 use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Unbounded};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use super::super::Binding;
 use super::super::cooked::{PhysicalTexture, TextureSelection, texture_handle};
@@ -12,18 +12,61 @@ use super::{
 };
 use crate::handle::{BufferHandle, TextureHandle};
 use crate::renderer::shared::create_buffer;
+use crate::streaming::Reservation;
+use crate::streaming::geometry::{GeometryFailure, GeometryRuntime, MAX_GEOMETRY_BATCH};
 use crate::streaming::session::{
-    ExecutionLane, FrameUses, PassId, Phase, SessionError, StreamSession, TextureIntent,
-    TextureWait,
+    ExecutionLane, FrameUses, GeometryIntent, GeometryProposalWitness, PassId, Phase, SessionError,
+    StreamSession, TextureIntent, TextureWait, Usage,
 };
 use crate::streaming::texture::{ReadyChain, Rejection, TextureRuntime};
 use crate::upload::{Batch, UploadQueue};
+
+#[derive(Clone, Copy, Default)]
+enum Family {
+    #[default]
+    Buffer,
+    Texture,
+    Geometry,
+}
+
+impl Family {
+    fn order(self) -> [Self; 3] {
+        match self {
+            Self::Buffer => [Self::Buffer, Self::Texture, Self::Geometry],
+            Self::Texture => [Self::Texture, Self::Geometry, Self::Buffer],
+            Self::Geometry => [Self::Geometry, Self::Buffer, Self::Texture],
+        }
+    }
+
+    fn next(self) -> Self {
+        self.order()[1]
+    }
+}
 
 #[derive(Default)]
 pub(in crate::renderer::streaming) struct AdmissionCursor {
     buffer: Option<BufferHandle>,
     texture: Option<TextureHandle>,
     texture_first: bool,
+    next_family: Family,
+    geometry_owed: Option<Weak<GeometryIntent>>,
+    geometry_last: Option<Weak<GeometryIntent>>,
+    pub(in crate::renderer::streaming) visibility_enabled: bool,
+}
+
+#[cfg(test)]
+impl AdmissionCursor {
+    pub(in crate::renderer::streaming) fn set_last_geometry(
+        &mut self,
+        intent: &Arc<GeometryIntent>,
+    ) {
+        self.geometry_last = Some(Arc::downgrade(intent));
+    }
+}
+
+struct GeometryPayload {
+    bytes: Vec<u8>,
+    reservation: Reservation,
 }
 
 struct Staging<'a> {
@@ -83,12 +126,16 @@ impl Streaming {
                 }
             }
         }
+        let geometry_reads = self
+            .geometry_runtime()
+            .is_some_and(|runtime| !runtime.cut().is_empty());
         let readback = supplied.is_some();
         let (frame, carried) = if let Some(frame) = supplied {
             (frame, Vec::new())
         } else if let Some(deferred) = deferred {
             deferred.reopen()?
         } else if environment_reads
+            || geometry_reads
             || !selected.is_empty()
             || !textures.is_empty()
             || self.has_ready_uploads()
@@ -96,7 +143,10 @@ impl Streaming {
             let frame = match self.session.begin_frame(generation) {
                 Ok(frame) => frame,
                 Err(SessionError::Budget(_) | SessionError::Capacity)
-                    if !environment_reads && selected.is_empty() && textures.is_empty() =>
+                    if !environment_reads
+                        && !geometry_reads
+                        && selected.is_empty()
+                        && textures.is_empty() =>
                 {
                     return Ok(None);
                 }
@@ -113,6 +163,7 @@ impl Streaming {
             capacity_pending: false,
             draw_footprint: None,
             upload_pass: frame.deferred_passes().first().copied(),
+            cluster_draw: None,
             frame,
             selected,
             drawn: BTreeMap::new(),
@@ -123,6 +174,11 @@ impl Streaming {
             track_buffer_uses: self.texture_runtime().is_some(),
         };
         recording.restore_carried()?;
+        if geometry_reads {
+            // Exact geometry read footprints share the late material admission plan.
+            recording.capacity_pending = true;
+            return Ok(Some(recording));
+        }
         if let Some(cooked) = &self.cooked
             && let Some(runtime) = &cooked.runtime
         {
@@ -132,7 +188,13 @@ impl Streaming {
             let textures = cooked.installs.iter().fold(0usize, |n, install| {
                 n.saturating_add(install.textures().len())
             });
-            let writes = buffers.saturating_add(runtime.max_candidates_per_frame() as usize);
+            let writes = buffers
+                .saturating_add(runtime.max_candidates_per_frame() as usize)
+                .saturating_add(if cooked.geometry.is_some() {
+                    MAX_GEOMETRY_BATCH.saturating_sub(recording.geometry_upload_count())
+                } else {
+                    0
+                });
             let reads = buffers
                 .saturating_add(textures)
                 .saturating_mul(3)
@@ -169,15 +231,16 @@ impl Streaming {
             remaining: recording.upload_remaining,
         };
         let mut changed = false;
-        if let Some(runtime) = self
+        if let Some((runtime, geometry)) = self
             .cooked
             .as_mut()
-            .and_then(|cooked| cooked.runtime.as_mut())
+            .and_then(|cooked| Some((cooked.runtime.as_mut()?, cooked.geometry.as_deref_mut())))
         {
             changed = stage_mixed(
                 recording,
                 &mut staging,
                 runtime,
+                geometry,
                 &self.bindings,
                 &mut self.admission,
                 reads,
@@ -197,11 +260,18 @@ fn stage_mixed(
     recording: &mut Recording,
     staging: &mut Staging<'_>,
     runtime: &mut TextureRuntime,
+    mut geometry: Option<&mut GeometryRuntime>,
     bindings: &Bindings,
     cursor: &mut AdmissionCursor,
     mut reads: Option<&mut DrawReads>,
 ) -> Result<bool, SessionError> {
     staging.session.texture_wait(TextureWait::Upload, None)?;
+    if geometry.is_some() {
+        staging
+            .session
+            .texture_wait(TextureWait::GeometryUpload, None)?;
+    }
+
     let previous = cursor.buffer;
     let mut buffer_work = bindings
         .range((previous.map_or(Unbounded, Excluded), Unbounded))
@@ -217,24 +287,45 @@ fn stage_mixed(
         .iter()
         .filter(|upload| matches!(upload.binding, UploadBinding::Texture(_)))
         .count() as u32;
+    let mut geometry_count = recording.geometry_upload_count();
+    let (geometry_batch, owed_first) = geometry_batch(
+        geometry.as_deref(),
+        &mut cursor.geometry_owed,
+        cursor.geometry_last.as_ref(),
+        staging.remaining,
+    );
+    let mut geometry_work = geometry_batch.into_iter().flatten();
+    let fresh_allowance = staging.remaining;
     let limit = runtime.max_candidates_per_frame();
     let use_limit = staging.session.stream_use_limit();
     let mut changed = false;
-    cursor.texture_first = !cursor.texture_first;
-    while staging.remaining != 0 && recording.uploads.len() < use_limit {
-        if let Some(plan) = reads.as_deref() {
-            match plan.check_write(recording) {
-                Ok(()) => {}
-                Err(SessionError::Capacity) => break,
-                Err(error) => return Err(error),
-            }
+    let order = if owed_first && geometry_count < MAX_GEOMETRY_BATCH {
+        Family::Geometry
+    } else if geometry.is_some() {
+        cursor.next_family
+    } else {
+        cursor.texture_first = !cursor.texture_first;
+        if cursor.texture_first {
+            Family::Texture
+        } else {
+            Family::Buffer
         }
+    }
+    .order();
+    while staging.remaining != 0 && recording.uploads.len() < use_limit {
         let mut advanced = false;
-        for textures in [cursor.texture_first, !cursor.texture_first] {
-            if recording.uploads.len() >= use_limit {
+        for family in order {
+            if staging.remaining == 0 || recording.uploads.len() >= use_limit {
                 break;
             }
-            if textures {
+            if let Some(plan) = reads.as_deref() {
+                match plan.check_write(recording) {
+                    Ok(()) => {}
+                    Err(SessionError::Capacity) => return Ok(changed),
+                    Err(error) => return Err(error),
+                }
+            }
+            if matches!(family, Family::Texture) {
                 if texture_count >= limit {
                     continue;
                 }
@@ -255,10 +346,60 @@ fn stage_mixed(
                 if recording.stage_texture(staging, runtime, &intent, draw)? {
                     texture_count += 1;
                     cursor.texture = Some(handle);
+                    cursor.next_family = family.next();
                     changed |= draw;
                     if let Some(plan) = reads.as_deref_mut() {
                         plan.accept(binding, selection);
                     }
+                }
+            } else if matches!(family, Family::Geometry) {
+                if geometry_count >= MAX_GEOMETRY_BATCH {
+                    continue;
+                }
+                let Some(runtime) = geometry.as_deref_mut() else {
+                    continue;
+                };
+                // Size and liveness checks do not spend this family's allocation
+                // attempt. A short head cannot hand every grant to other families.
+                let Some(intent) = geometry_work.by_ref().find(|intent| {
+                    if !intent.current() {
+                        clear_geometry_turn(&mut cursor.geometry_owed, intent);
+                        return false;
+                    }
+                    if intent.bytes() > staging.remaining {
+                        // An owed turn can jump the family rotation once.
+                        // It cannot hand itself another turn before the other families run.
+                        if !owed_first && intent.bytes() <= fresh_allowance {
+                            cursor
+                                .geometry_owed
+                                .get_or_insert_with(|| Arc::downgrade(intent));
+                        }
+                        return false;
+                    }
+                    true
+                }) else {
+                    continue;
+                };
+                advanced = true;
+                cursor.geometry_last = Some(Arc::downgrade(&intent));
+                let proof = cursor.visibility_enabled;
+                match recording.stage_geometry(staging, &intent, proof, |witness| {
+                    let (bytes, reservation) = runtime.take_upload(&intent, witness)?;
+                    Ok(GeometryPayload { bytes, reservation })
+                }) {
+                    Ok(Some(_)) => {
+                        geometry_count += 1;
+                        clear_geometry_turn(&mut cursor.geometry_owed, &intent);
+                        runtime.note_staged(intent.bytes());
+                        cursor.next_family = family.next();
+                    }
+                    Ok(None) => {}
+                    Err(SessionError::TooLarge) => {
+                        clear_geometry_turn(&mut cursor.geometry_owed, &intent);
+                        runtime.reject(&intent, GeometryFailure::UploadTooLarge);
+                        staging.session.notify_service();
+                    }
+                    Err(error) => return Err(error),
                 }
             } else if let Some((&handle, &binding)) = buffer_work.next() {
                 advanced = true;
@@ -269,6 +410,7 @@ fn stage_mixed(
                 let draw = selection.draws();
                 if recording.stage_buffer(staging, binding, draw)? {
                     cursor.buffer = Some(handle);
+                    cursor.next_family = family.next();
                     changed |= draw;
                     if let Some(plan) = reads.as_deref_mut() {
                         plan.accept(read, selection);
@@ -281,6 +423,63 @@ fn stage_mixed(
         }
     }
     Ok(changed)
+}
+
+fn geometry_batch(
+    runtime: Option<&GeometryRuntime>,
+    owed: &mut Option<Weak<GeometryIntent>>,
+    last: Option<&Weak<GeometryIntent>>,
+    remaining: u64,
+) -> ([Option<Arc<GeometryIntent>>; MAX_GEOMETRY_BATCH], bool) {
+    let mut ready = runtime
+        .into_iter()
+        .flat_map(GeometryRuntime::ready)
+        .cloned();
+    let mut batch = std::array::from_fn(|_| ready.next());
+    let owed_first = order_geometry_batch(&mut batch, owed, last, remaining);
+    (batch, owed_first)
+}
+
+fn order_geometry_batch(
+    batch: &mut [Option<Arc<GeometryIntent>>; MAX_GEOMETRY_BATCH],
+    owed: &mut Option<Weak<GeometryIntent>>,
+    last: Option<&Weak<GeometryIntent>>,
+    remaining: u64,
+) -> bool {
+    let first = owed.as_ref().and_then(Weak::upgrade).and_then(|intent| {
+        let position = batch.iter().position(|entry| {
+            entry
+                .as_ref()
+                .is_some_and(|entry| Arc::ptr_eq(entry, &intent))
+        })?;
+        Some((position, intent.bytes() <= remaining))
+    });
+    if let Some((position, true)) = first {
+        batch.rotate_left(position);
+        return true;
+    }
+    if first.is_none() {
+        *owed = None;
+    }
+    if let Some(last) = last.and_then(Weak::upgrade)
+        && let Some(position) = batch.iter().position(|entry| {
+            entry
+                .as_ref()
+                .is_some_and(|entry| Arc::ptr_eq(entry, &last))
+        })
+    {
+        batch.rotate_left((position + 1) % MAX_GEOMETRY_BATCH);
+    }
+    false
+}
+
+fn clear_geometry_turn(owed: &mut Option<Weak<GeometryIntent>>, intent: &Arc<GeometryIntent>) {
+    if owed
+        .as_ref()
+        .is_some_and(|owed| std::ptr::eq(owed.as_ptr(), Arc::as_ptr(intent)))
+    {
+        *owed = None;
+    }
 }
 
 fn selection(
@@ -311,7 +510,11 @@ impl Recording {
                         Reselection::new(*binding, candidate.lease().clone()),
                     );
                 }
-                UploadBinding::BakeUniform(_) => return Err(SessionError::FrameState),
+                UploadBinding::BakeUniform(_)
+                | UploadBinding::ClusterInput(_)
+                | UploadBinding::Geometry { .. } => {
+                    return Err(SessionError::FrameState);
+                }
                 UploadBinding::Texture(texture) => {
                     let intent = &texture.intent;
                     let candidate = self
@@ -391,6 +594,72 @@ impl Recording {
         Ok(true)
     }
 
+    // The caller owns the ready payload until admission succeeds. A carried write
+    // uses the same lease and guard and never calls this method to obtain its bytes.
+    fn stage_geometry(
+        &mut self,
+        staging: &mut Staging<'_>,
+        intent: &Arc<GeometryIntent>,
+        proof: bool,
+        take_upload: impl FnOnce(GeometryProposalWitness) -> Result<GeometryPayload, SessionError>,
+    ) -> Result<Option<GeometryProposalWitness>, SessionError> {
+        let bytes = intent.bytes();
+        let usage = geometry_usage(intent, &staging.device.limits())?;
+        if bytes > staging.remaining || self.frame.geometry_candidate(intent).is_some() {
+            return Ok(None);
+        }
+        match self
+            .frame
+            .check_capacity(usize::from(self.upload_pass.is_none()), 1)
+        {
+            Ok(()) => {}
+            Err(SessionError::Capacity) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let pending = match staging.session.prepare_geometry(intent.clone()) {
+            Ok(Some(pending)) => pending,
+            Ok(None) | Err(SessionError::Budget(_) | SessionError::Capacity) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let witness = pending.proposal_witness();
+        let payload = take_upload(witness.clone())?;
+        if payload.bytes.len() as u64 != bytes
+            || payload.bytes.capacity() as u64 > payload.reservation.cost().cpu
+        {
+            return Err(SessionError::InvalidResource);
+        }
+        let pass = self.ensure_upload_pass()?;
+        let buffer = create_buffer(staging.device, "streamed geometry page", bytes, usage);
+        let hold = pending.staging_hold();
+        let candidate = self.frame.stage_geometry(pass, pending, buffer)?;
+        if proof {
+            staging
+                .session
+                .capture_visibility_proof(&candidate, &payload.bytes);
+        }
+        let lease = candidate.lease();
+        let buffer = lease
+            .downcast_resource::<wgpu::Buffer>()
+            .ok_or(SessionError::InvalidResource)?;
+        let guard = staging.uploads.stage_stream_buffer(
+            buffer,
+            payload.bytes,
+            lease.clone(),
+            hold.with_payload_reservation(payload.reservation),
+        );
+        self.uploads.push(StagedUpload {
+            binding: UploadBinding::Geometry {
+                intent: intent.clone(),
+                allocation: lease.id(),
+            },
+            draw: false,
+            guard: Some(guard),
+            batch: staging.batch.clone(),
+        });
+        staging.remaining -= bytes;
+        Ok(Some(witness))
+    }
+
     fn stage_texture(
         &mut self,
         staging: &mut Staging<'_>,
@@ -454,3 +723,24 @@ impl Recording {
         Ok(true)
     }
 }
+
+fn geometry_usage(
+    intent: &GeometryIntent,
+    limits: &wgpu::Limits,
+) -> Result<wgpu::BufferUsages, SessionError> {
+    let mut usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX;
+    let storage = intent.descriptor().usages
+        == (Usage::COPY_DST | Usage::VERTEX | Usage::INDEX | Usage::STORAGE);
+    if intent.bytes() > limits.max_buffer_size
+        || (storage && intent.bytes() > limits.max_storage_buffer_binding_size)
+    {
+        return Err(SessionError::TooLarge);
+    }
+    if storage {
+        usage |= wgpu::BufferUsages::STORAGE;
+    }
+    Ok(usage)
+}
+
+#[cfg(test)]
+mod tests;

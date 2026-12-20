@@ -9,10 +9,12 @@
 //! The source-scan tests know this module by its two marker lines, and allow the queue's
 //! commit-capable calls between them only.
 // queue module: begin
+use std::cell::OnceCell;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use engine_render::streaming::cluster::ClusterCapabilities;
 use engine_render::streaming::codec::{TextureCapabilities, optional_texture_features};
 
 use crate::gate::Section;
@@ -97,6 +99,7 @@ pub(crate) struct Device {
     generation: u64,
     /// Queried from this adapter and device before any painter can use the generation.
     texture_capabilities: Option<TextureCapabilities>,
+    cluster_capabilities: OnceCell<ClusterCapabilities>,
     /// Where [`UploadSink::write_buffer`] and [`UploadSink::write_texture`] stage each write
     /// before performing it: empty between writes, and kept so that its capacity is reused
     /// (the steady state allocates nothing per write). It never asks for a batch ticket, so it
@@ -146,6 +149,7 @@ impl Device {
             errors: Arc::default(),
             generation: engine_render::ext::next_generation(),
             texture_capabilities: None,
+            cluster_capabilities: OnceCell::new(),
             scratch: Mutex::default(),
         };
         this.errors.install(&this.device);
@@ -169,8 +173,26 @@ impl Device {
             .filter(|_| !self.errors.lost.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn clear_texture_capabilities(&mut self) {
+    pub(crate) fn cluster_capabilities(
+        &self,
+        adapter: &wgpu::Adapter,
+    ) -> Option<&ClusterCapabilities> {
+        if self.errors.lost.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(
+            self.cluster_capabilities
+                .get_or_init(|| ClusterCapabilities::query(adapter, &self.device)),
+        )
+    }
+
+    pub(crate) fn clear_cluster_capabilities(&mut self) {
+        self.cluster_capabilities.take();
+    }
+
+    pub(crate) fn clear_capabilities(&mut self) {
         self.texture_capabilities = None;
+        self.clear_cluster_capabilities();
     }
 
     pub(crate) fn reported(&self) -> Option<Reported> {

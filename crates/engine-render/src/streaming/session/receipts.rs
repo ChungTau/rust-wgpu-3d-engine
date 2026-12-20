@@ -1,12 +1,16 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::streaming::budget::lock;
 
+use super::geometry::GeometryProposals;
+use super::visibility_proof::VisibilityProof;
 use super::{
-    Access, AllocationId, BufferCandidate, BufferTarget, DualReservation, OwnerId, PendingBuffer,
-    PendingResource, PendingTexture, ResidentLease, ResourceUse, RetirementDomain, SessionError,
-    SessionLimits, StagingHold, TextureCandidate, TextureIntent, TextureTarget, Usage, increment,
+    Access, AllocationId, BufferCandidate, BufferTarget, DualReservation, GeometryCandidate,
+    GeometryIntent, OwnerId, PendingBuffer, PendingGeometry, PendingResource, PendingTexture,
+    ResidentLease, ResourceUse, RetirementDomain, SessionError, SessionLimits, StagingHold,
+    TextureCandidate, TextureIntent, TextureTarget, Usage, increment,
 };
 
 /// Identifies a FIFO execution lane within one renderer and device generation.
@@ -120,6 +124,7 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Pass {
     phase: Phase,
     lane: ExecutionLane,
@@ -138,6 +143,7 @@ struct RecordedUse {
 enum StagedCandidate {
     Buffer(BufferCandidate),
     Texture(TextureCandidate),
+    Geometry(GeometryCandidate),
 }
 
 impl StagedCandidate {
@@ -149,6 +155,24 @@ impl StagedCandidate {
             Self::Texture(candidate) => {
                 frame.has_texture_candidate(candidate.intent().target(), candidate.intent().epoch())
             }
+            Self::Geometry(candidate) => frame
+                .geometry
+                .staged
+                .iter()
+                .any(|prior| prior.same_page(candidate.intent())),
+        }
+    }
+
+    fn require_current(&self) -> Result<(), SessionError> {
+        let current = match self {
+            Self::Buffer(_) => true,
+            Self::Texture(candidate) => candidate.intent().current(),
+            Self::Geometry(candidate) => candidate.intent().current(),
+        };
+        if current {
+            Ok(())
+        } else {
+            Err(SessionError::StaleTarget)
         }
     }
 }
@@ -164,13 +188,64 @@ struct MixedDraws {
     buffers: Vec<(BufferTarget, AllocationId)>,
 }
 
+struct GeometryDraw {
+    intent: Arc<GeometryIntent>,
+    allocation: AllocationId,
+    color: bool,
+}
+
+#[derive(Default)]
+struct FrameGeometry {
+    staged: Vec<GeometryCandidate>,
+    draws: Vec<GeometryDraw>,
+    cut_epoch: Option<u64>,
+    paint: Option<GeometryPaint>,
+}
+
+impl FrameGeometry {
+    fn require_current_staged(&self) -> Result<(), SessionError> {
+        if self.staged.iter().all(|page| page.intent().current()) {
+            Ok(())
+        } else {
+            Err(SessionError::StaleTarget)
+        }
+    }
+
+    fn require_current_draws(&self) -> Result<(), SessionError> {
+        if self.draws.iter().all(|draw| draw.intent.current()) {
+            Ok(())
+        } else {
+            Err(SessionError::StaleTarget)
+        }
+    }
+
+    fn take_submission(&mut self, timeline: &Arc<Timeline>) -> Option<Box<SubmittedGeometry>> {
+        if self.staged.is_empty() && self.draws.is_empty() && self.paint.is_none() {
+            return None;
+        }
+        for page in &self.staged {
+            page.note_submitted();
+        }
+        Some(Box::new(SubmittedGeometry {
+            timeline: Arc::downgrade(timeline),
+            candidates: std::mem::take(&mut self.staged),
+            draws: std::mem::take(&mut self.draws),
+            cut_epoch: self.cut_epoch.take(),
+            paint: self.paint.take(),
+        }))
+    }
+}
+
 struct FrameRecord {
     state: State,
     incarnation: u64,
     passes: Vec<Pass>,
     uses: Vec<RecordedUse>,
+    // Exclusive end of the last write or read-write in uses.
+    write_prefix_len: usize,
     candidates: Vec<BufferCandidate>,
     textures: Vec<TextureCandidate>,
+    geometry: FrameGeometry,
     mixed_draws: Option<Box<MixedDraws>>,
     outstanding: Vec<CompletionToken>,
     deferred_passes: usize,
@@ -178,6 +253,14 @@ struct FrameRecord {
 }
 
 impl FrameRecord {
+    fn push_use(&mut self, usage: RecordedUse) {
+        let can_write = usage.usage.access != Access::Read;
+        self.uses.push(usage);
+        if can_write {
+            self.write_prefix_len = self.uses.len();
+        }
+    }
+
     fn transition(&mut self, from: State, to: State) -> Result<(), SessionError> {
         if self.state != from {
             return Err(SessionError::FrameState);
@@ -228,6 +311,9 @@ impl FrameRecord {
 
     fn discard_commands(&mut self) -> Vec<RecordedUse> {
         self.mixed_draws = None;
+        self.geometry.draws.clear();
+        self.geometry.cut_epoch = None;
+        self.geometry.paint = None;
         let retained = self
             .uses
             .iter()
@@ -238,6 +324,11 @@ impl FrameRecord {
             .into_iter()
             .partition(|usage| usage.staged);
         self.uses = kept;
+        self.write_prefix_len = self
+            .uses
+            .iter()
+            .rposition(|usage| usage.usage.access != Access::Read)
+            .map_or(0, |index| index + 1);
         for usage in &mut self.uses {
             usage.pass = remap(usage.pass);
         }
@@ -336,6 +427,8 @@ impl TimelineState {
 
 pub(super) struct Timeline {
     pub(super) owner: OwnerId,
+    pub(super) geometry_proposals: GeometryProposals,
+    pub(super) visibility_proof: VisibilityProof,
     limits: SessionLimits,
     notify_service: Box<dyn Fn() + Send + Sync>,
     state: Mutex<TimelineState>,
@@ -349,6 +442,8 @@ impl Timeline {
     ) -> Self {
         Self {
             owner,
+            geometry_proposals: GeometryProposals::default(),
+            visibility_proof: VisibilityProof::default(),
             limits,
             notify_service: Box::new(notify_service),
             state: Mutex::new(TimelineState::default()),
@@ -378,6 +473,8 @@ impl Timeline {
             // clone breaks this anchor after its final outstanding frame retires.
             state.orphan_recovery = Some(recovery);
         }
+        drop(state);
+        self.cancel_visibility_proof(None);
         outstanding
     }
 
@@ -495,6 +592,18 @@ impl Timeline {
         Ok(true)
     }
 
+    pub(super) fn geometry_recording_available(&self, generation: u64) -> Result<(), SessionError> {
+        let state = lock(&self.state);
+        state.require_generation(generation)?;
+        if state.frames.iter().any(|(id, frame)| {
+            id.device_generation == generation && frame.state == State::Recording
+        }) {
+            Ok(())
+        } else {
+            Err(SessionError::FrameState)
+        }
+    }
+
     pub(super) fn counts(&self) -> (usize, usize) {
         let state = lock(&self.state);
         let quarantined = state
@@ -527,8 +636,10 @@ impl Timeline {
                 incarnation: 0,
                 passes: Vec::new(),
                 uses: Vec::new(),
+                write_prefix_len: 0,
                 candidates: Vec::new(),
                 textures: Vec::new(),
+                geometry: FrameGeometry::default(),
                 mixed_draws: None,
                 outstanding: Vec::new(),
                 deferred_passes: 0,
@@ -543,6 +654,36 @@ impl Timeline {
 
     pub(super) fn has_candidate(&self, target: BufferTarget, epoch: u64) -> bool {
         lock(&self.state).has_candidate(target, epoch)
+    }
+
+    /// Newest still-held geometry upload in the checked generation and cohort.
+    pub(super) fn held_geometry_upload(
+        &self,
+        generation: u64,
+        through: u64,
+        pending: &dyn Fn(&ResidentLease) -> bool,
+    ) -> Option<u64> {
+        let state = lock(&self.state);
+        let end = FrameId {
+            owner: self.owner,
+            device_generation: generation,
+            serial: through,
+        };
+        let start = FrameId { serial: 0, ..end };
+        state
+            .frames
+            .range(start..=end)
+            .rev()
+            .find_map(|(id, record)| {
+                (record.state.may_have_device_work()
+                    && record.uses[..record.write_prefix_len].iter().any(|usage| {
+                        usage.staged
+                            && usage.lease.key().key.kind
+                                == crate::streaming::manifest::GEOMETRY_KIND
+                            && pending(&usage.lease)
+                    }))
+                .then_some(id.serial)
+            })
     }
 
     pub(super) fn is_referenced(&self, allocation: AllocationId) -> bool {
@@ -623,11 +764,7 @@ impl Timeline {
             return Err(SessionError::Capacity);
         }
         if let Some(candidate) = staged.as_ref().and_then(|staged| staged.candidate.as_ref()) {
-            if let StagedCandidate::Texture(texture) = candidate
-                && !texture.intent().current()
-            {
-                return Err(SessionError::StaleTarget);
-            }
+            candidate.require_current()?;
             if state
                 .frames
                 .values()
@@ -636,29 +773,13 @@ impl Timeline {
                 return Err(SessionError::FrameState);
             }
         }
-        for (other_id, other) in &state.frames {
-            for prior in &other.uses {
-                if prior.lease.id() != allocation || !usage.conflicts(prior.usage) {
-                    continue;
-                }
-                let ordered = if *other_id == id {
-                    pass_details.ancestors & pass_bit(prior.pass) != 0
-                        || other.passes[prior.pass].ancestors & pass_bit(pass.index) != 0
-                } else {
-                    other.state == State::Submitted
-                        && other.passes[prior.pass].lane == pass_details.lane
-                };
-                if !ordered {
-                    return Err(SessionError::UnorderedUse);
-                }
-            }
-        }
+        check_order(&state, id, pass, pass_details, allocation, usage)?;
         let record = state.recording(id)?;
         let is_staged = staged.is_some();
         let (staging, candidate) = staged
             .map(|staged| (staged.reservation, staged.candidate))
             .unwrap_or_default();
-        record.uses.push(RecordedUse {
+        record.push_use(RecordedUse {
             pass: pass.index,
             lease,
             usage,
@@ -669,6 +790,7 @@ impl Timeline {
         match candidate {
             Some(StagedCandidate::Buffer(candidate)) => record.candidates.push(candidate),
             Some(StagedCandidate::Texture(candidate)) => record.textures.push(candidate),
+            Some(StagedCandidate::Geometry(candidate)) => record.geometry.staged.push(candidate),
             None => {}
         }
         Ok(())
@@ -723,6 +845,7 @@ impl Timeline {
         let count = removed.len();
         let retry_textures = removed.iter().any(|frame| !frame.textures.is_empty());
         self.release_frames(state, removed, retry_textures);
+        self.cancel_visibility_proof(Some(generation));
         count
     }
 
@@ -752,6 +875,11 @@ impl Timeline {
         if record.state.may_have_device_work() {
             if record.state == State::Flushed {
                 record.state = State::Quarantined;
+                // Uncertain writes still charge the physical allocations and staging.
+                // This receipt can no longer deliver positive publication evidence.
+                let abandoned = std::mem::take(&mut record.geometry.staged);
+                drop(state);
+                drop(abandoned);
             }
             return false;
         }
@@ -763,6 +891,41 @@ impl Timeline {
         self.release_frames(state, removed, retry_textures);
         discarded
     }
+}
+
+fn check_order(
+    state: &TimelineState,
+    id: FrameId,
+    pass: PassId,
+    pass_details: &Pass,
+    allocation: AllocationId,
+    usage: ResourceUse,
+) -> Result<(), SessionError> {
+    for (other_id, other) in &state.frames {
+        let scan_len = if usage.access == Access::Read {
+            other.write_prefix_len
+        } else {
+            other.uses.len()
+        };
+        for prior in &other.uses[..scan_len] {
+            #[cfg(test)]
+            order_tests::count_comparison();
+            if prior.lease.id() != allocation || !usage.conflicts(prior.usage) {
+                continue;
+            }
+            let ordered = if *other_id == id {
+                pass_details.ancestors & pass_bit(prior.pass) != 0
+                    || other.passes[prior.pass].ancestors & pass_bit(pass.index) != 0
+            } else {
+                other.state == State::Submitted
+                    && other.passes[prior.pass].lane == pass_details.lane
+            };
+            if !ordered {
+                return Err(SessionError::UnorderedUse);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn checked_pass(id: FrameId, record: &FrameRecord, pass: PassId) -> Result<&Pass, SessionError> {
@@ -802,6 +965,12 @@ impl FrameUses {
         self.0.id
     }
 
+    /// Exact recording incarnation, including after reopening deferred uploads.
+    pub(crate) fn attempt(&self) -> Result<u64, SessionError> {
+        let mut state = lock(&self.0.timeline.state);
+        state.recording(self.0.id).map(|frame| frame.incarnation)
+    }
+
     /// Checks all additional passes and ranges before an optional bake records any.
     pub(crate) fn check_capacity(&self, passes: usize, uses: usize) -> Result<(), SessionError> {
         let mut state = lock(&self.0.timeline.state);
@@ -813,6 +982,11 @@ impl FrameUses {
             return Err(SessionError::Capacity);
         }
         Ok(())
+    }
+
+    pub(crate) fn fits_empty(&self, passes: usize, uses: usize) -> bool {
+        let limits = &self.0.timeline.limits;
+        passes <= limits.max_passes && uses <= limits.max_uses
     }
 
     /// Registers a real pass and its already recorded dependencies.
@@ -932,6 +1106,190 @@ impl FrameUses {
             .cloned()
     }
 
+    /// Register the one immutable allocation before moving its payload to the backend guard.
+    pub(crate) fn stage_geometry<T: Send + Sync + 'static>(
+        &mut self,
+        pass: PassId,
+        pending: PendingGeometry,
+        resource: T,
+    ) -> Result<GeometryCandidate, SessionError> {
+        let (candidate, staging) = pending.retain(resource)?;
+        let staged = candidate.staged_reference();
+        self.0.timeline.record(
+            self.0.id,
+            candidate.lease().clone(),
+            pass,
+            ResourceUse::buffer(
+                0,
+                candidate.intent().bytes(),
+                Usage::COPY_DST,
+                Access::Write,
+            ),
+            Some(Staged {
+                reservation: Some(staging),
+                candidate: Some(StagedCandidate::Geometry(candidate)),
+            }),
+        )?;
+        Ok(staged)
+    }
+
+    pub(crate) fn geometry_candidate(
+        &self,
+        intent: &Arc<GeometryIntent>,
+    ) -> Option<GeometryCandidate> {
+        if !intent.current() {
+            return None;
+        }
+        let mut state = lock(&self.0.timeline.state);
+        state
+            .recording(self.0.id)
+            .ok()?
+            .geometry
+            .staged
+            .iter()
+            .find(|candidate| Arc::ptr_eq(candidate.intent(), intent))
+            .map(GeometryCandidate::staged_reference)
+    }
+
+    /// Record both byte ranges atomically, with separate evidence for every real draw pass.
+    pub(crate) fn record_geometry(
+        &mut self,
+        pass: PassId,
+        candidate: &GeometryCandidate,
+        vertices: Range<u32>,
+        indices: Range<u32>,
+        color: bool,
+    ) -> Result<(), SessionError> {
+        self.record_geometry_reads(pass, candidate, color, || {
+            candidate.intent().reads(vertices, indices)
+        })
+    }
+
+    /// Records the actual complete storage range sampled by visibility resolve.
+    pub(crate) fn record_geometry_storage(
+        &mut self,
+        pass: PassId,
+        candidate: &GeometryCandidate,
+        color: bool,
+    ) -> Result<(), SessionError> {
+        self.record_geometry_reads(pass, candidate, color, || {
+            Ok([ResourceUse::buffer(
+                0,
+                candidate.lease().bytes(),
+                Usage::STORAGE,
+                Access::Read,
+            )])
+        })
+    }
+
+    fn record_geometry_reads<const N: usize>(
+        &mut self,
+        pass: PassId,
+        candidate: &GeometryCandidate,
+        color: bool,
+        reads: impl FnOnce() -> Result<[ResourceUse; N], SessionError>,
+    ) -> Result<(), SessionError> {
+        let id = self.0.id;
+        let lease = candidate.lease();
+        let allocation = lease.id();
+        if allocation.owner != id.owner {
+            return Err(SessionError::WrongOwner);
+        }
+        if allocation.device_generation != id.device_generation {
+            return Err(SessionError::WrongDevice);
+        }
+        candidate.require_published()?;
+        let reads = reads()?;
+
+        let mut state = lock(&self.0.timeline.state);
+        let frame = state.recording(id)?;
+        let details = *checked_pass(id, frame, pass)?;
+        match details.phase {
+            Phase::Draw => {}
+            Phase::Depth if !color => {}
+            _ => return Err(SessionError::InvalidUse),
+        }
+        if self
+            .0
+            .timeline
+            .limits
+            .max_uses
+            .saturating_sub(frame.uses.len())
+            < reads.len()
+        {
+            return Err(SessionError::Capacity);
+        }
+        for usage in reads {
+            if !usage.valid(lease) {
+                return Err(SessionError::InvalidUse);
+            }
+            check_order(&state, id, pass, &details, allocation, usage)?;
+        }
+        let frame = state.recording(id)?;
+        for usage in reads {
+            frame.push_use(RecordedUse {
+                pass: pass.index,
+                lease: lease.clone(),
+                usage,
+                staged: false,
+                visible: false,
+                _staging: None,
+            });
+        }
+        frame.geometry.draws.push(GeometryDraw {
+            intent: candidate.intent().clone(),
+            allocation,
+            color,
+        });
+        Ok(())
+    }
+
+    /// Associates the cut actually emitted by this frame with its geometry draws.
+    pub(crate) fn record_geometry_cut(&mut self, epoch: u64) -> Result<(), SessionError> {
+        let mut state = lock(&self.0.timeline.state);
+        let geometry = &mut state.recording(self.0.id)?.geometry;
+        if epoch == 0 || geometry.draws.is_empty() {
+            return Err(SessionError::InvalidUse);
+        }
+        if geometry.cut_epoch.is_some_and(|cut| cut != epoch) {
+            return Err(SessionError::StaleTarget);
+        }
+        geometry.cut_epoch = Some(epoch);
+        Ok(())
+    }
+
+    pub(crate) fn record_geometry_paint(
+        &mut self,
+        scene: u64,
+        revision: u64,
+        epoch: u64,
+        work: [[u64; 2]; 4],
+    ) -> Result<(), SessionError> {
+        let mut state = lock(&self.0.timeline.state);
+        let geometry = &mut state.recording(self.0.id)?.geometry;
+        if epoch == 0
+            || geometry.paint.is_some()
+            || geometry.cut_epoch.is_some_and(|cut| cut != epoch)
+            || geometry.draws.is_empty() != work.iter().all(|counts| counts[0] == 0)
+        {
+            return Err(SessionError::InvalidUse);
+        }
+        geometry.paint = Some(GeometryPaint {
+            scene,
+            revision,
+            epoch,
+            work,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn has_geometry_paint(&self) -> bool {
+        let mut state = lock(&self.0.timeline.state);
+        state
+            .recording(self.0.id)
+            .is_ok_and(|frame| frame.geometry.paint.is_some())
+    }
+
     /// Acknowledges an actual sampled use in a main-color draw, for subsequent publication.
     pub(crate) fn mark_visible(
         &mut self,
@@ -1014,14 +1372,15 @@ impl FrameUses {
         }
         let mut state = lock(&self.0.timeline.state);
         let frame = state.recording(id)?;
-        if checked_pass(id, frame, pass)?.phase != Phase::Draw
-            || !frame.uses.iter().any(|usage| {
-                usage.pass == pass.index
-                    && usage.lease.id() == lease.id()
-                    && usage.usage.usage == Usage::STORAGE
-                    && usage.usage.access == Access::Read
-            })
-        {
+        if !matches!(
+            checked_pass(id, frame, pass)?.phase,
+            Phase::Draw | Phase::Depth
+        ) || !frame.uses.iter().any(|usage| {
+            usage.pass == pass.index
+                && usage.lease.id() == lease.id()
+                && usage.usage.usage == Usage::STORAGE
+                && usage.usage.access == Access::Read
+        }) {
             return Err(SessionError::InvalidUse);
         }
         let draws = frame.mixed_draws.get_or_insert_with(Default::default);
@@ -1092,15 +1451,17 @@ impl Receipt {
     ///
     /// The host must defer the very same staged writes in its backend upload storage.
     pub fn defer(self) -> Result<DeferredUploads, SessionError> {
-        self.defer_except(None)
+        self.defer_many(&[])
     }
 
-    /// Defers only the still-live writes. The optional allocation is a
-    /// transient generic upload whose bake is recorded again next frame.
-    pub(crate) fn defer_except(
+    /// Removes the bounded transient staged generic allocations before compacting passes.
+    pub(crate) fn defer_many(
         self,
-        abandoned: Option<AllocationId>,
+        abandoned: &[AllocationId],
     ) -> Result<DeferredUploads, SessionError> {
+        if abandoned.len() > super::MAX_TRANSIENT_UPLOADS {
+            return Err(SessionError::InvalidResource);
+        }
         let mut state = lock(&self.0.timeline.state);
         state.require_generation(self.0.id.device_generation)?;
         let frame = state
@@ -1108,21 +1469,33 @@ impl Receipt {
             .get_mut(&self.0.id)
             .ok_or(SessionError::FrameState)?;
         frame.require_current_textures()?;
-        if let Some(allocation) = abandoned
-            && (frame
-                .candidates
-                .iter()
-                .any(|candidate| candidate.lease().id() == allocation)
+        frame.geometry.require_current_staged()?;
+        for (index, &allocation) in abandoned.iter().enumerate() {
+            if abandoned[..index].contains(&allocation)
+                || !frame
+                    .uses
+                    .iter()
+                    .any(|usage| usage.staged && usage.lease.id() == allocation)
+                || frame
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.lease().id() == allocation)
                 || frame
                     .textures
                     .iter()
-                    .any(|candidate| candidate.lease().id() == allocation))
-        {
-            return Err(SessionError::InvalidResource);
+                    .any(|candidate| candidate.lease().id() == allocation)
+                || frame
+                    .geometry
+                    .staged
+                    .iter()
+                    .any(|candidate| candidate.lease().id() == allocation)
+            {
+                return Err(SessionError::InvalidResource);
+            }
         }
         frame.transition(State::Sealed, State::Deferred)?;
         for usage in &mut frame.uses {
-            if Some(usage.lease.id()) == abandoned {
+            if abandoned.contains(&usage.lease.id()) {
                 usage.staged = false;
             }
         }
@@ -1144,6 +1517,8 @@ impl Receipt {
             .get_mut(&self.0.id)
             .ok_or(SessionError::FrameState)?;
         frame.require_current_textures()?;
+        frame.geometry.require_current_staged()?;
+        frame.geometry.require_current_draws()?;
         if frame
             .mixed_draws
             .as_ref()
@@ -1183,8 +1558,10 @@ impl Receipt {
         frame.outstanding.extend_from_slice(tokens);
         Ok(SubmittedFrame {
             id: self.0.id,
+            attempt: frame.incarnation,
             candidates: frame.candidates.clone(),
             textures: frame.submission_textures(&self.0.timeline),
+            geometry: frame.geometry.take_submission(&self.0.timeline),
         })
     }
 
@@ -1213,6 +1590,7 @@ impl DeferredUploads {
             .get_mut(&self.0.id)
             .ok_or(SessionError::FrameState)?;
         frame.require_current_textures()?;
+        frame.geometry.require_current_staged()?;
         frame.transition(State::Deferred, State::Recording)?;
         increment(&mut frame.incarnation)?;
         drop(state);
@@ -1229,8 +1607,33 @@ impl DeferredUploads {
 #[must_use]
 pub struct SubmittedFrame {
     id: FrameId,
+    attempt: u64,
     pub(super) candidates: Vec<BufferCandidate>,
     textures: Option<Box<SubmittedTextures>>,
+    geometry: Option<Box<SubmittedGeometry>>,
+}
+
+struct SubmittedGeometry {
+    timeline: Weak<Timeline>,
+    candidates: Vec<GeometryCandidate>,
+    draws: Vec<GeometryDraw>,
+    cut_epoch: Option<u64>,
+    paint: Option<GeometryPaint>,
+}
+
+pub(crate) struct GeometryPaint {
+    scene: u64,
+    revision: u64,
+    pub(crate) epoch: u64,
+    pub(crate) work: [[u64; 2]; 4],
+}
+
+impl SubmittedGeometry {
+    fn active(&self, generation: u64) -> bool {
+        self.timeline
+            .upgrade()
+            .is_some_and(|timeline| timeline.generation() == Some(generation))
+    }
 }
 
 struct SubmittedTextures {
@@ -1252,6 +1655,10 @@ impl SubmittedFrame {
     /// Exact identity of the submitted frame.
     pub fn id(&self) -> FrameId {
         self.id
+    }
+
+    pub(crate) fn attempt(&self) -> u64 {
+        self.attempt
     }
 
     pub(crate) fn take_textures(
@@ -1301,6 +1708,96 @@ impl SubmittedFrame {
         Ok(buffers)
     }
 
+    pub(crate) fn take_geometry(
+        &mut self,
+        owner: OwnerId,
+    ) -> Result<Vec<GeometryCandidate>, SessionError> {
+        self.require_owner(owner)?;
+        let Some(geometry) = &mut self.geometry else {
+            return Ok(Vec::new());
+        };
+        let mut candidates = std::mem::take(&mut geometry.candidates);
+        if geometry.active(self.id.device_generation) {
+            candidates.retain(|candidate| candidate.intent().current());
+        } else {
+            candidates.clear();
+        }
+        Ok(candidates)
+    }
+
+    /// Consumes the submitted color-frame observation and work for its four geometry passes.
+    pub(crate) fn take_geometry_paint(
+        &mut self,
+        owner: OwnerId,
+        scene: u64,
+        revision: u64,
+    ) -> Result<Option<GeometryPaint>, SessionError> {
+        self.require_owner(owner)?;
+        let Some(geometry) = &mut self.geometry else {
+            return Ok(None);
+        };
+        let paint = geometry.paint.take();
+        Ok(paint.filter(|paint| {
+            paint.scene == scene
+                && paint.revision == revision
+                && geometry.active(self.id.device_generation)
+                && geometry.draws.iter().all(|draw| draw.intent.current())
+        }))
+    }
+
+    /// Takes the cut before taking individual draw uses.
+    pub(crate) fn take_geometry_cut(
+        &mut self,
+        owner: OwnerId,
+    ) -> Result<Option<u64>, SessionError> {
+        self.require_owner(owner)?;
+        let Some(geometry) = &mut self.geometry else {
+            return Ok(None);
+        };
+        let epoch = geometry.cut_epoch.take();
+        if geometry.active(self.id.device_generation)
+            && !geometry.draws.is_empty()
+            && geometry.draws.iter().all(|draw| draw.intent.current())
+        {
+            return Ok(epoch);
+        }
+        Ok(None)
+    }
+
+    /// Visits current draw evidence once in recording order. Take paint and cut observations
+    /// first, since both validate their draw intents before this method consumes them.
+    pub(crate) fn visit_geometry_draws(
+        &mut self,
+        owner: OwnerId,
+        mut visit: impl FnMut(&Arc<GeometryIntent>, AllocationId, bool),
+    ) -> Result<(), SessionError> {
+        self.require_owner(owner)?;
+        let Some(geometry) = &mut self.geometry else {
+            return Ok(());
+        };
+        let draws = std::mem::take(&mut geometry.draws);
+        if geometry.active(self.id.device_generation) {
+            for draw in draws {
+                if draw.intent.current() {
+                    visit(&draw.intent, draw.allocation, draw.color);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_geometry_draws(
+        &mut self,
+        owner: OwnerId,
+    ) -> Result<Vec<(AllocationId, bool)>, SessionError> {
+        let mut draws = Vec::new();
+        self.visit_geometry_draws(owner, |_, allocation, color| {
+            draws.push((allocation, color));
+        })?;
+        Ok(draws)
+    }
+
     fn require_owner(&self, owner: OwnerId) -> Result<(), SessionError> {
         if owner == self.id.owner {
             Ok(())
@@ -1309,6 +1806,9 @@ impl SubmittedFrame {
         }
     }
 }
+
+#[cfg(test)]
+mod order_tests;
 
 #[cfg(test)]
 mod mixed_draw_tests {

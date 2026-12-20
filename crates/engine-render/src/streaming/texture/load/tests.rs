@@ -392,6 +392,7 @@ impl TestHost {
             }
         });
         runtime.advance(&self.consumer, 1);
+        runtime.refresh_waits(&self.consumer);
         report
     }
 
@@ -728,6 +729,7 @@ fn wrong_delivery_stamps_and_source_identity_cannot_consume_a_ticket() {
         Err(CookedError::WrongOwner)
     ));
     first.runtime.advance(&first.consumer, 1);
+    first.runtime.refresh_waits(&first.consumer);
     let (&request, &expected) = first.runtime.loads.pending.iter().next().unwrap();
     let stamp = expected.stamp;
     for changed in [
@@ -815,6 +817,7 @@ fn mixed_drain_releases_the_open_permit_before_a_queued_asset_read() {
     assert_eq!(host.hub.stats().deliveries, 1);
     let ticket = host.request(&Scene::new());
     host.runtime.advance(&host.consumer, 1);
+    host.runtime.refresh_waits(&host.consumer);
     assert_eq!(host.runtime.loads.pending.len(), 1);
     assert_eq!(host.take(ticket).unwrap().key(), KEY);
 }
@@ -836,6 +839,7 @@ fn capture_pressure_waits_for_the_real_peak_and_resumes_without_new_intent() {
         .unwrap();
     let ticket = host.request(&Scene::new());
     assert!(!host.runtime.advance(&host.consumer, 1));
+    host.runtime.refresh_waits(&host.consumer);
     assert!(!host.runtime.runnable());
     assert!(host.runtime.loads.pending.is_empty());
     assert!(host.runtime.take_cooked(ticket).unwrap().is_none());
@@ -995,3 +999,6 @@ fn corrupt_worker_page_returns_typed_checksum_failure_once() {
     assert_eq!(host.runtime.loads.retained.used(), Cost::default());
     assert!(host.hub.forget_source(SOURCE).unwrap());
 }
+
+#[path = "paged_tests.rs"]
+mod paged_tests;

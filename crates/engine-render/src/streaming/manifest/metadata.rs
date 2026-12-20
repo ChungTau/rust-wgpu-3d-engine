@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use engine_core::{AlphaMode, Color, MaterialDesc};
 
 use super::super::codec::{EncodingError, Sampling, TextureEncoding};
+use super::super::geometry::{GeometryIndex, INDEX_PAYLOAD};
 use super::super::{Entry, Key, Pack, PageLease, ResourceKey, SourceId};
 use super::variants::extent_fits;
 use super::wire::{Reader, Writer, check_label, count, reserve};
@@ -92,7 +93,11 @@ impl AssetManifest {
         if let Some(geometry) = self.geometry {
             let key = geometry.page_key(self.key);
             let entry = lookup(key).ok_or(Error::Directory(key))?;
-            geometry.check_entry(self.key, &entry, limits)?;
+            if entry.payload == INDEX_PAYLOAD {
+                GeometryIndex::check_entry(self.key, geometry, &entry, limits)?;
+            } else {
+                geometry.check_entry(self.key, &entry, limits)?;
+            }
         }
         for texture in &self.textures {
             for variant in texture.candidates() {

@@ -9,16 +9,29 @@ use crate::fail;
 pub(crate) const HELP: &str = "texture-compiler compile INPUT --out DIR [--target apple,bc,etc2|raw] [--quality preview|balanced|high]
     [--fallback raw] [--max-edge N] [--projected-edge N] [--far] [--resident-bytes N]
     [--tail-bytes N] [--allow-vk ID,...] [--force-vk ID]
+    scene: [--geometry paged [--coarse MODEL --splits FILE]...]
+    authored paths are relative to INPUT directory, coarsest first; each split row is
+    MESH PARENT CHILD or MESH PARENT CHILD_A CHILD_B CHILD_C (zero based)
     standalone: --role ROLE [--color-space auto|srgb|display-p3|linear]
     [--cutoff F] [--alpha-factor F] [--height-scale F] [--height-error F]
-texture-compiler fixture --size tiny|medium|large --out DIR
+texture-compiler fixture --size tiny|medium|large|stress --out DIR [--geometry paged]
+    stress requires paged geometry and generates 128×128 cells per patch
 texture-compiler inspect PACK [--verify]";
 
+// Parsed once per run, so the size of `Compile` does not matter.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Command {
     Help,
-    Compile(Compile),
-    Fixture { out: PathBuf, size: FixtureSize },
-    Inspect { pack: PathBuf, verify: bool },
+    Compile(Box<Compile>),
+    Fixture {
+        out: PathBuf,
+        size: FixtureSize,
+        paged: bool,
+    },
+    Inspect {
+        pack: PathBuf,
+        verify: bool,
+    },
 }
 
 pub(crate) struct Compile {
@@ -26,6 +39,13 @@ pub(crate) struct Compile {
     pub out: PathBuf,
     pub standalone: Option<Standalone>,
     pub options: Options,
+    pub paged_geometry: bool,
+    pub levels: Vec<LevelPaths>,
+}
+
+pub(crate) struct LevelPaths {
+    pub model: PathBuf,
+    pub splits: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -41,6 +61,7 @@ pub(crate) enum FixtureSize {
     Tiny,
     Medium,
     Large,
+    Stress,
 }
 
 impl FixtureSize {
@@ -48,7 +69,7 @@ impl FixtureSize {
         match self {
             Self::Tiny => [30, 18],
             Self::Medium => [240, 120],
-            Self::Large => [480, 240],
+            Self::Large | Self::Stress => [480, 240],
         }
     }
 }
@@ -99,14 +120,30 @@ fn compile(mut args: impl Iterator<Item = OsString>) -> Outcome<Command> {
     };
     let mut out = None;
     let mut role = None;
+    let mut paged_geometry = false;
+    let mut coarse = Vec::new();
+    let mut splits = Vec::new();
     let mut color = ColorSpace::Auto;
     let mut cutoff = None;
     let mut alpha_factor = 1.0;
     let mut seen = HashSet::new();
     while let Some(arg) = args.next() {
+        if let Some((flag, paths)) = match arg.to_str() {
+            Some("--coarse") => Some(("--coarse", &mut coarse)),
+            Some("--splits") => Some(("--splits", &mut splits)),
+            _ => None,
+        } {
+            let depth = engine_render::streaming::geometry::GeometryLimits::default().max_depth;
+            if paths.len() + 1 >= depth as usize {
+                return Err(fail(Fault::Usage, "too many authored levels"));
+            }
+            paths.push(path(args.next(), flag)?);
+            continue;
+        }
         let flag = flag(&arg, &mut seen)?;
         match flag {
             "--out" => out = Some(path(args.next(), "--out")?),
+            "--geometry" if value(&mut args, flag)? == "paged" => paged_geometry = true,
             "--role" => role = Some(parse_role(&value(&mut args, flag)?)?),
             "--target" => options.targets = targets(&value(&mut args, flag)?)?,
             "--quality" => {
@@ -151,6 +188,20 @@ fn compile(mut args: impl Iterator<Item = OsString>) -> Outcome<Command> {
             _ => return Err(fail(Fault::Usage, format!("invalid option {flag}"))),
         }
     }
+    if paged_geometry && role.is_some() {
+        return Err(fail(Fault::Usage, "--geometry applies only to scenes"));
+    }
+    if coarse.len() != splits.len() || (!coarse.is_empty() && !paged_geometry) {
+        return Err(fail(
+            Fault::Usage,
+            "authored levels require --geometry paged and paired --coarse and --splits",
+        ));
+    }
+    let levels = coarse
+        .into_iter()
+        .zip(splits)
+        .map(|(model, splits)| LevelPaths { model, splits })
+        .collect();
     let out = out.ok_or_else(|| fail(Fault::Usage, "--out is required"))?;
     if options.max_edge > options.ktx.max_dimension {
         return Err(fail(Fault::Usage, "--max-edge exceeds the KTX2 limit"));
@@ -195,7 +246,7 @@ fn compile(mut args: impl Iterator<Item = OsString>) -> Outcome<Command> {
             "height settings require height or displacement",
         ));
     }
-    Ok(Command::Compile(Compile {
+    Ok(Command::Compile(Box::new(Compile {
         input,
         out,
         standalone: role.map(|role| Standalone {
@@ -205,30 +256,47 @@ fn compile(mut args: impl Iterator<Item = OsString>) -> Outcome<Command> {
             alpha_factor,
         }),
         options,
-    }))
+        paged_geometry,
+        levels,
+    })))
 }
 
 fn fixture(mut args: impl Iterator<Item = OsString>) -> Outcome<Command> {
     let mut size = None;
+    let mut paged = false;
     let mut out = None;
     let mut seen = HashSet::new();
     while let Some(arg) = args.next() {
         match flag(&arg, &mut seen)? {
             "--out" => out = Some(path(args.next(), "--out")?),
+            "--geometry" if value(&mut args, "--geometry")? == "paged" => paged = true,
             "--size" => {
                 size = Some(match value(&mut args, "--size")?.as_str() {
                     "tiny" => FixtureSize::Tiny,
                     "medium" => FixtureSize::Medium,
                     "large" => FixtureSize::Large,
-                    _ => return Err(fail(Fault::Usage, "size must be tiny, medium or large")),
+                    "stress" => FixtureSize::Stress,
+                    _ => {
+                        return Err(fail(
+                            Fault::Usage,
+                            "size must be tiny, medium, large or stress",
+                        ));
+                    }
                 });
             }
             flag => return Err(fail(Fault::Usage, format!("unknown fixture option {flag}"))),
         }
     }
+    if matches!(size, Some(FixtureSize::Stress)) && !paged {
+        return Err(fail(
+            Fault::Usage,
+            "--size stress requires --geometry paged",
+        ));
+    }
     Ok(Command::Fixture {
         out: out.ok_or_else(|| fail(Fault::Usage, "--out is required"))?,
         size: size.ok_or_else(|| fail(Fault::Usage, "--size is required"))?,
+        paged,
     })
 }
 
@@ -376,6 +444,10 @@ mod tests {
     fn rejects_conflicting_flags_bad_numbers_and_wrong_force() {
         for invalid in [
             "compile a --out b --out c",
+            "compile a --out b --geometry paged --role normal",
+            "compile a --out b --geometry paged --coarse a",
+            "compile a --out b --geometry paged --splits x",
+            "compile a --out b --coarse a --splits x",
             "compile a --out b --target bc,bc",
             "compile a --out b --target raw,bc",
             "compile a --out b --target raw --allow-vk 146",
@@ -390,6 +462,7 @@ mod tests {
             "compile a --out b --max-edge 0",
             "inspect p --verify --verify",
             "fixture --out b --size enormous",
+            "fixture --out b --size stress",
         ] {
             assert_eq!(command(invalid).err().expect(invalid).kind, Fault::Usage);
         }

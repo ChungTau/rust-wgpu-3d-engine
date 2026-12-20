@@ -6,7 +6,11 @@ use engine_core::{
     MaterialDesc, MeshData, ModelPrimitive, VertexAttribute, VertexFormat, VertexSemantic,
 };
 
+use crate::streaming::cluster::{
+    ClusterFeedbackStats, FeedbackId, MipHint, QualifiedHint, feedback::HintResult,
+};
 use crate::streaming::codec::TextureCapabilities;
+use crate::streaming::geometry::{GeometryIndex, GeometryLimits, INDEX_PAYLOAD};
 use crate::streaming::manifest::{
     self, AssetKey, AssetManifest, CookedTexture, Geometry, GeometryPrimitive, TextureVariant,
 };
@@ -15,13 +19,13 @@ use crate::streaming::session::{
     TextureIntent, TextureWait,
 };
 use crate::streaming::{
-    Budget, Consumer, ConsumerId, Cost, PageLease, Priority, RequestId, Reservation, ResourceKey,
-    SourceId, SourceStatus, StreamError, TargetStamp,
+    Budget, Consumer, ConsumerId, Cost, Entry, PageLease, Priority, RequestId, Reservation,
+    ResourceKey, SourceId, SourceStatus, StreamError, TargetStamp,
 };
 use crate::uniforms::PbrParams;
 use crate::{Scene, Scoped, TextureHandle};
 
-use super::asset::{AssetCharge, AssetData, cpu, placeholder_format};
+use super::asset::{AssetCharge, AssetData, AssetGeometry, cpu, placeholder_format};
 use super::demand::{Coverage, Demand, ReadyChain, ResidentChain};
 use super::selection::DeviceFormats;
 use super::{
@@ -38,6 +42,46 @@ pub(crate) struct TextureRuntime {
 }
 
 impl TextureRuntime {
+    pub(crate) fn cluster_mip(
+        &self,
+        handle: TextureHandle,
+        allocation: AllocationId,
+        view_epoch: u64,
+    ) -> Option<MipHint> {
+        self.demand.cluster_mip(handle, allocation, view_epoch)
+    }
+
+    pub(crate) fn offer_cluster(
+        &mut self,
+        hint: QualifiedHint<MipHint>,
+        source: FeedbackId,
+    ) -> HintResult {
+        self.demand.offer_cluster(hint, source)
+    }
+
+    pub(crate) fn cluster_dispatch_stats(&self) -> ClusterFeedbackStats {
+        self.demand.cluster_dispatch_stats()
+    }
+
+    pub(crate) fn clear_cluster_hints(&mut self) {
+        self.demand.clear_cluster_hints();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_cluster_cpu(&mut self, key: ResourceKey) -> bool {
+        self.demand.lock_cluster_cpu(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cluster_cpu_locked(&self, key: ResourceKey) -> bool {
+        self.demand.cluster_cpu_locked(key)
+    }
+
+    /// Streaming cost of texture tails already pinned and still needed by this renderer.
+    pub(crate) fn geometry_obligations(&self, consumer: &Consumer) -> (Cost, Cost) {
+        self.demand.geometry_obligations(consumer)
+    }
+
     pub(crate) fn new(
         owner: OwnerId,
         generation: u64,
@@ -84,7 +128,7 @@ impl TextureRuntime {
             return Err(CookedError::TooLarge("asset controls"));
         }
         let control = global
-            .reserve(cpu(control_bytes))
+            .reserve_mandatory(cpu(control_bytes), Default::default())
             .map_err(StreamError::from)?;
         let mut loads = Vec::new();
         loads
@@ -236,6 +280,10 @@ impl TextureRuntime {
 
     pub(crate) fn set_receipt_available(&mut self, available: bool) {
         self.demand.set_receipt_available(available);
+    }
+
+    pub(crate) fn retained_budget(&self) -> Budget {
+        self.loads.retained.clone()
     }
 
     pub(crate) fn max_candidates_per_frame(&self) -> u32 {
@@ -427,6 +475,10 @@ impl TextureRuntime {
         self.demand.note_staged(bytes);
     }
 
+    fn loads_may_advance(&self, consumer: &Consumer) -> bool {
+        self.loads.consumer_id == Some(consumer.id()) && self.loads.next_action(consumer).is_some()
+    }
+
     fn sync_capture_wait(&mut self, consumer: &Consumer) {
         if self.loads.consumer_id != Some(consumer.id()) && !self.demand.owns(consumer) {
             return;
@@ -472,8 +524,7 @@ impl PageClient for TextureRuntime {
 
     fn advance(&mut self, consumer: &Consumer, steps: u32) -> bool {
         for _ in 0..steps {
-            let assets = self.loads.consumer_id == Some(consumer.id())
-                && self.loads.next_action(consumer).is_some();
+            let assets = self.loads_may_advance(consumer);
             let textures = self.demand.may_advance(consumer);
             if assets && (self.assets_first || !textures) {
                 self.assets_first = false;
@@ -485,13 +536,15 @@ impl PageClient for TextureRuntime {
                 break;
             }
         }
-        if steps == 0 {
-            return false;
-        }
+        steps != 0 && self.may_advance(consumer)
+    }
+
+    fn may_advance(&self, consumer: &Consumer) -> bool {
+        self.loads_may_advance(consumer) || self.demand.may_advance(consumer)
+    }
+
+    fn refresh_waits(&mut self, consumer: &Consumer) {
         self.sync_capture_wait(consumer);
-        (self.loads.consumer_id == Some(consumer.id())
-            && self.loads.next_action(consumer).is_some())
-            || self.demand.may_advance(consumer)
     }
 
     fn runnable(&self) -> bool {
@@ -535,6 +588,7 @@ enum State {
     Reading {
         id: RequestId,
         charge: AssetCharge,
+        entry: Entry,
         retry_cost: Cost,
     },
     Complete(Result<CookedAsset, CookedError>),
@@ -791,11 +845,20 @@ impl AssetLoads {
         let (capture_bytes, prior) = if let Some(prepared) = &load.manifest {
             let reference =
                 geometry.ok_or(manifest::Error::Invalid("missing geometry reference"))?;
-            reference.check_entry(load.asset, &entry, limits)?;
-            (
-                geometry_capture_bytes(page_bytes, &prepared.manifest, limits)?,
-                prepared.charge.bytes(),
-            )
+            let capture = if entry.payload == INDEX_PAYLOAD {
+                GeometryIndex::check_entry(load.asset, reference, &entry, limits)?;
+                if standalone_entry(consumer, key) != Some(entry) {
+                    return Err(manifest::Error::Directory(part).into());
+                }
+                add_bytes(
+                    GeometryIndex::capture_bytes(page_bytes, self.geometry_limits(consumer))?,
+                    INDEX_CHARGE_OVERHEAD,
+                )?
+            } else {
+                reference.check_entry(load.asset, &entry, limits)?;
+                geometry_capture_bytes(page_bytes, &prepared.manifest, limits)?
+            };
+            (capture, prepared.charge.bytes())
         } else {
             load.asset.check_manifest_entry(&entry, limits)?;
             (manifest_capture_bytes(page_bytes, limits)?, 0)
@@ -855,6 +918,7 @@ impl AssetLoads {
                 load.state = State::Reading {
                     id,
                     charge,
+                    entry,
                     retry_cost,
                 };
             }
@@ -895,13 +959,26 @@ impl AssetLoads {
         if let State::Reading {
             id,
             charge,
+            entry,
             retry_cost,
         } = state
         {
-            debug_assert_eq!(id, request);
+            if id != request {
+                load.state = State::Reading {
+                    id,
+                    charge,
+                    entry,
+                    retry_cost,
+                };
+                self.slots[index] = Some(load);
+                return;
+            }
             self.pending.remove(&request);
             let captured = match result {
-                Ok(lease) => self.capture_page(consumer, &mut load, charge, &lease),
+                Ok(lease) if lease.key() == key && lease.entry() == entry => {
+                    self.capture_page(consumer, &mut load, charge, &lease)
+                }
+                Ok(_) => Err(manifest::Error::Directory(key.key).into()),
                 Err(StreamError::Backpressure) => {
                     drop(charge);
                     load.wait_for_capture(retry_cost).map(|()| None)
@@ -943,11 +1020,32 @@ impl AssetLoads {
                 .manifest
                 .geometry
                 .ok_or(manifest::Error::Invalid("missing geometry reference"))?;
-            let geometry = reference.from_lease(load.source, load.asset, limits, lease, lookup)?;
-            // Validate the exact primitive/material relationship and shared geometry
-            // without keeping any temporary ModelData arrays.
-            drop(geometry.to_model(&prepared.manifest, limits)?);
-            let bytes = geometry_bytes(&geometry)?;
+            let (geometry, bytes) = if lease.entry().payload == INDEX_PAYLOAD {
+                let index = GeometryIndex::from_lease(
+                    load.source,
+                    load.asset,
+                    reference,
+                    self.geometry_limits(consumer),
+                    lease,
+                    |key| standalone_entry(consumer, key),
+                )?;
+                if index.primitives().iter().any(|primitive| {
+                    primitive
+                        .material
+                        .is_some_and(|id| id as usize >= prepared.manifest.materials.len())
+                }) {
+                    return Err(manifest::Error::Invalid("geometry placement material").into());
+                }
+                let bytes = add_bytes(index.retained_bytes(), INDEX_CHARGE_OVERHEAD)?;
+                (AssetGeometry::Paged(Box::new(index)), bytes)
+            } else {
+                let geometry =
+                    reference.from_lease(load.source, load.asset, limits, lease, lookup)?;
+                // Validate material mappings without keeping temporary ModelData arrays.
+                drop(geometry.to_model(&prepared.manifest, limits)?);
+                let bytes = geometry_bytes(&geometry)?;
+                (AssetGeometry::Legacy(geometry), bytes)
+            };
             let charge = Arc::new(charge.shrink(bytes)?);
             return self
                 .ready(consumer, load, prepared, Some((geometry, charge)))
@@ -965,12 +1063,20 @@ impl AssetLoads {
         }
     }
 
+    fn geometry_limits(&self, consumer: &Consumer) -> GeometryLimits {
+        let mut limits = self.limits.geometry;
+        let max_page_bytes = consumer.limits().max_page_bytes;
+        limits.max_index_bytes = limits.max_index_bytes.min(max_page_bytes);
+        limits.max_page_bytes = limits.max_page_bytes.min(max_page_bytes);
+        limits
+    }
+
     fn ready(
         &self,
         consumer: &Consumer,
         load: &Load,
         prepared: PreparedManifest,
-        geometry: Option<(Geometry, Arc<AssetCharge>)>,
+        geometry: Option<(AssetGeometry, Arc<AssetCharge>)>,
     ) -> Result<CookedAsset, CookedError> {
         let geometry_upload_bytes =
             install_upload_bytes(&prepared.manifest, geometry.as_ref().map(|pair| &pair.0))?;
@@ -981,7 +1087,7 @@ impl AssetLoads {
             .map(|(geometry, charge)| (Some(geometry), Some(charge)))
             .unwrap_or_default();
         let mut uv_spans = Vec::new();
-        if let Some(geometry) = &geometry {
+        if let Some(geometry) = geometry.as_ref().and_then(AssetGeometry::legacy) {
             uv_spans
                 .try_reserve_exact(geometry.meshes().len())
                 .map_err(|_| StreamError::Allocation)?;
@@ -1026,6 +1132,17 @@ impl Load {
         self.state = State::Queued(Wait::Budget(cost));
         Ok(())
     }
+}
+
+// The index accounts for its own allocation. Also keep the separate shared
+// reservation record and its strong/weak reference counts charged.
+const INDEX_CHARGE_OVERHEAD: u64 = 64;
+
+fn standalone_entry(consumer: &Consumer, key: ResourceKey) -> Option<Entry> {
+    if consumer.parent(key).is_some() || consumer.dependency(key, 0).is_some() {
+        return None;
+    }
+    consumer.entry(key)
 }
 
 fn fits(budget: &Budget, cost: Cost) -> bool {
@@ -1187,20 +1304,22 @@ fn label_bytes(label: &Option<String>) -> u64 {
 
 fn install_upload_bytes(
     manifest: &AssetManifest,
-    geometry: Option<&Geometry>,
+    geometry: Option<&AssetGeometry>,
 ) -> Result<u64, CookedError> {
     let mut bytes = manifest
         .textures
         .iter()
         .map(|texture| u64::from(placeholder_format(texture).bytes_per_pixel()))
         .sum::<u64>();
-    if let Some(geometry) = geometry {
-        let needs_default = geometry
+    let needs_default = geometry.is_some_and(|geometry| {
+        geometry
             .primitives()
             .iter()
-            .any(|primitive| primitive.material.is_none());
-        let materials = manifest.materials.len() + usize::from(needs_default);
-        bytes = add_bytes(bytes, array_bytes::<PbrParams>(materials)?)?;
+            .any(|primitive| primitive.material.is_none())
+    });
+    let materials = manifest.materials.len() + usize::from(needs_default);
+    bytes = add_bytes(bytes, array_bytes::<PbrParams>(materials)?)?;
+    if let Some(geometry) = geometry.and_then(AssetGeometry::legacy) {
         for mesh in geometry.meshes() {
             bytes = add_bytes(bytes, mesh.vertex_data.len() as u64)?;
             if let Some(indices) = &mesh.indices {

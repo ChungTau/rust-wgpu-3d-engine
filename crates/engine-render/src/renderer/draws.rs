@@ -10,6 +10,7 @@ use crate::draw_list::{self, DrawItem};
 use crate::error::RenderError;
 use crate::pipeline::{PipelineKey, TargetKey};
 use crate::scene::{MeshUsage, Scene};
+use crate::streaming::geometry::ResidentCut;
 
 /// Stands for a pipeline without an entry in the first pass of
 /// [`Renderer::build_draws`]; never drawn.
@@ -30,6 +31,7 @@ impl Renderer {
     /// are those of creating each pipeline when it is first needed. A
     /// depth-only variant whose pipeline failed is dropped unused, as it
     /// would never have been created.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_draws(
         &mut self,
         device: &wgpu::Device,
@@ -37,6 +39,7 @@ impl Renderer {
         target: TargetKey,
         aspect: f32,
         prepass: bool,
+        cut: Option<&ResidentCut>,
         stats: &mut RenderStats,
     ) {
         // Whatever an earlier build left (it panicked between compiling and
@@ -50,6 +53,7 @@ impl Renderer {
             target,
             aspect,
             prepass,
+            cut,
             stats,
             Some(&mut new_keys),
         );
@@ -66,7 +70,7 @@ impl Renderer {
             );
         }
         *stats = before;
-        self.collect_draws(device, scene, target, aspect, prepass, stats, None);
+        self.collect_draws(device, scene, target, aspect, prepass, cut, stats, None);
         self.pipelines.discard_prepared();
     }
 
@@ -81,6 +85,7 @@ impl Renderer {
         target: TargetKey,
         aspect: f32,
         prepass: bool,
+        cut: Option<&ResidentCut>,
         stats: &mut RenderStats,
         mut new_keys: Option<&mut Vec<PipelineKey>>,
     ) {
@@ -139,13 +144,21 @@ impl Renderer {
                 _ => None,
             };
             let mesh_index = mesh_handle.index();
-            let Some(mesh) = lookup(&mirrors.meshes, mesh_index, mesh_handle.generation(), |m| {
+            let ordinary = lookup(&mirrors.meshes, mesh_index, mesh_handle.generation(), |m| {
                 m.generation
-            }) else {
+            });
+            let mesh_layout = ordinary.map(|mesh| mesh.mesh_layout).or_else(|| {
+                let paged = mirrors.paged_meshes.get(&mesh_index)?;
+                if paged.handle != mesh_handle {
+                    return None;
+                }
+                cut?.pages(paged.handle)?;
+                Some(paged.layout)
+            });
+            let Some(mesh_layout) = mesh_layout else {
                 stats.nodes_skipped += 1;
                 continue;
             };
-            let mesh_layout = mesh.mesh_layout;
             let material_index = node.material.index();
             let Some(Some(material)) =
                 mirrors.materials.get_mut(material_index as usize).map(|m| {
@@ -278,7 +291,7 @@ impl Renderer {
                 blended,
                 immediates: node.immediates.is_some(),
                 prepass,
-                cull: prepass.is_some() && node.cull && static_bounds,
+                cull: ordinary.is_some() && prepass.is_some() && node.cull && static_bounds,
             });
             stats.nodes_drawn += 1;
             stats.nodes_lod_reduced += u32::from(level > 0);

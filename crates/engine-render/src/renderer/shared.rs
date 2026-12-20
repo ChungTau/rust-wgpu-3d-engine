@@ -2,9 +2,11 @@
 //! globals buffer, the default texture and sampler, the default-attribute
 //! and instance buffers), created lazily by the first encode.
 
+use std::sync::OnceLock;
+
 use super::Renderer;
 use crate::handle::NodeHandle;
-use crate::pipeline::{self, DEFAULT_ATTRIBUTE_BYTES};
+use crate::pipeline::{self, DEFAULT_ATTRIBUTE_BYTES, MaterialLayout};
 use crate::texture::SamplerDesc;
 use crate::uniforms::INSTANCE_STRIDE;
 use crate::upload::UploadQueue;
@@ -28,6 +30,7 @@ pub(super) enum InstanceUpload {
 pub(super) struct Core {
     pub(super) frame_layout: wgpu::BindGroupLayout,
     pub(super) material_layout: wgpu::BindGroupLayout,
+    unlit_material_layout: OnceLock<wgpu::BindGroupLayout>,
     /// `@group(3)`: the shadow map and its comparison sampler.
     pub(super) shadow_layout: wgpu::BindGroupLayout,
     pub(super) shadow_sampler: wgpu::Sampler,
@@ -49,6 +52,13 @@ pub(super) struct Core {
     pub(super) instance_capacity: u64,
     /// Applies only to this allocation of `instances`.
     pub(super) instance_upload: Option<InstanceUpload>,
+}
+
+impl Core {
+    pub(super) fn unlit_material_layout(&self, device: &wgpu::Device) -> &wgpu::BindGroupLayout {
+        self.unlit_material_layout
+            .get_or_init(|| pipeline::create_material_layout(device, MaterialLayout::UnlitFiltered))
+    }
 }
 
 pub(super) fn create_buffer(
@@ -164,6 +174,7 @@ impl Renderer {
         self.core = Some(Core {
             frame_layout,
             material_layout,
+            unlit_material_layout: OnceLock::new(),
             shadow_layout,
             shadow_sampler,
             shadow_placeholder,

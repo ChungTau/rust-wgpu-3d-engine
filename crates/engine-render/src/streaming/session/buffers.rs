@@ -659,6 +659,10 @@ impl StreamSession {
         self.limits.max_passes >= 2 && self.limits.max_uses >= 2
     }
 
+    pub(crate) fn stream_buffer_limit(&self) -> u64 {
+        self.limits.max_buffer_bytes
+    }
+
     pub(crate) fn stream_use_limit(&self) -> usize {
         self.limits.max_uses
     }
@@ -685,11 +689,18 @@ impl StreamSession {
     }
 
     pub(crate) fn logical_buffer_bytes(&self) -> u64 {
-        self.bindings
-            .values()
-            .filter_map(Binding::resident)
-            .map(ResidentLease::bytes)
-            .fold(0_u64, u64::saturating_add)
+        self.logical_buffer_cost().gpu
+    }
+
+    pub(crate) fn logical_buffer_cost(&self) -> Cost {
+        self.bindings.values().filter_map(Binding::resident).fold(
+            Cost::default(),
+            |mut cost, lease| {
+                cost.gpu = cost.gpu.saturating_add(lease.bytes());
+                cost.slots = cost.slots.saturating_add(1);
+                cost
+            },
+        )
     }
 
     pub(crate) fn oldest_idle_buffer(&self) -> Option<(u64, BufferTarget)> {

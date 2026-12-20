@@ -18,7 +18,10 @@ pub use stats::{
 
 use std::fmt;
 
-use super::{SourceId, StreamError, manifest, session::OwnerId, session::SessionError};
+use super::{
+    SourceId, StreamError, geometry::GeometryLimits, manifest, session::OwnerId,
+    session::SessionError,
+};
 use crate::SceneError;
 
 /// Identity of one load on one renderer and scene.
@@ -57,8 +60,10 @@ impl AssetTicket {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct TextureLimits {
-    /// Structural bounds for typed V1 asset pages.
+    /// Structural bounds for typed asset pages.
     pub manifest: manifest::Limits,
+    /// Additional limits for paged geometry, intersected with the host limits.
+    pub geometry: GeometryLimits,
     /// Maximum outstanding asset loads per renderer and installs per Scene.
     pub max_assets: u32,
     /// Maximum logical texture count.
@@ -93,6 +98,7 @@ impl Default for TextureLimits {
                 max_materials: 512,
                 ..manifest::Limits::default()
             },
+            geometry: GeometryLimits::default(),
             max_assets: 8,
             max_textures: 128,
             max_materials: 512,
@@ -131,6 +137,15 @@ impl TextureLimits {
         self.max_chain_bytes = self.max_chain_bytes.min(self.max_upload_bytes);
         self.manifest.max_textures = self.manifest.max_textures.min(self.max_textures);
         self.manifest.max_materials = self.manifest.max_materials.min(self.max_materials);
+        let embedded = self.geometry.manifest;
+        let host = self.manifest;
+        self.geometry.manifest.max_geometry_bytes =
+            embedded.max_geometry_bytes.min(host.max_geometry_bytes);
+        self.geometry.manifest.max_meshes = embedded.max_meshes.min(host.max_meshes);
+        self.geometry.manifest.max_primitives = embedded.max_primitives.min(host.max_primitives);
+        self.geometry.manifest.max_label_bytes = embedded.max_label_bytes.min(host.max_label_bytes);
+        self.geometry.max_index_bytes = self.geometry.max_index_bytes.min(self.max_page_bytes);
+        self.geometry.max_page_bytes = self.geometry.max_page_bytes.min(self.max_page_bytes);
         Ok(self)
     }
 }

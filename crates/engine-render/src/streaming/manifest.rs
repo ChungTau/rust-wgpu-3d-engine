@@ -15,10 +15,10 @@ use super::{
     SourceId,
 };
 
-mod geometry;
+pub(super) mod geometry;
 mod metadata;
 mod variants;
-mod wire;
+pub(super) mod wire;
 
 pub use geometry::{Geometry, GeometryPrimitive, GeometryRef};
 pub use variants::{GpuCaps, SelectedVariant, VariantError};
@@ -110,7 +110,7 @@ impl AssetKey {
         )
     }
 
-    const fn page_key(self, kind: u16, part: u32) -> Key {
+    pub(super) const fn page_key(self, kind: u16, part: u32) -> Key {
         Key {
             asset: self.asset,
             revision: self.revision,

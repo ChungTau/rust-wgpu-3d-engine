@@ -14,7 +14,7 @@ use super::mirrors::{
 use super::shared::{Core, create_buffer};
 use crate::error::{RenderError, ShaderError};
 use crate::handle::{MaterialHandle, ShaderHandle};
-use crate::pipeline::{self, Group2Key, MaterialLayout};
+use crate::pipeline::{self, CookedShaderKey, Group2Key, MaterialLayout};
 use crate::scene::{MaterialEntry, Scene};
 use crate::shader::{MATERIAL_BUFFER_SLOTS, MATERIAL_TEXTURE_SLOTS, MAX_PARAMS_SIZE};
 use crate::upload::UploadQueue;
@@ -246,22 +246,23 @@ impl Renderer {
             binding: 0,
             resource: params.as_entire_binding(),
         }];
-        let shape = cooked
+        let variant = cooked
             .as_ref()
-            .map_or(MaterialLayout::Public, |c| c.shader.layout());
+            .map_or(CookedShaderKey::Public, |c| c.shader);
+        let shape = MaterialLayout::for_shader(
+            material.shader,
+            variant,
+            material.raw_bind_group.is_some() || !material.buffers.is_empty(),
+        );
         let cache = self.pipelines.cooked.as_deref();
         let layout = match shape {
             MaterialLayout::Public => &core.material_layout,
+            MaterialLayout::UnlitFiltered => core.unlit_material_layout(device),
             _ => cache
                 .and_then(|cache| cache.layout(shape))
                 .ok_or("missing cooked material bind group layout")?,
         };
-        let slot_count = match shape {
-            MaterialLayout::Public => MATERIAL_TEXTURE_SLOTS,
-            MaterialLayout::Emissive => 5,
-            MaterialLayout::PreviewLoad => 1,
-        };
-        for i in 0..slot_count {
+        for i in 0..shape.texture_slots() {
             let selected = cooked.as_ref().and_then(|c| c.slots[i].as_ref());
             // A private slot beyond the public layout is present only when
             // its texture is resident. Ordinary slots retain their fallback.

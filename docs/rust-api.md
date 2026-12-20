@@ -216,6 +216,12 @@ Normal maps use the mesh's tangents (`VertexSemantic::Tangent`, `Float32x4`, han
 
 ## Streaming local assets
 
+For a paged mesh, [`ClusterOptions`](gpu-driven-rendering.md#choose-a-mode) selects direct, CPU reference or GPU indirect drawing. Use [keyed instances](gpu-driven-rendering.md#follow-a-placement-through-the-frame) to preserve placement identity across changes in instance order.
+
+Select [`VisibilityMode`](visibility-buffer.md#choose-how-to-draw) before uploading the geometry if you want to compare forward and visibility shading. After the host accepts the frame, check `visibility_stats()` for the chosen path and `frame_plan()` for the matching frame, attempt, dimensions and [product descriptions](visibility-buffer.md#read-an-accepted-frame). Both `Engine` and the Apple host's `ScenePainter` provide these methods.
+
+To stream a static mesh, [compile it with `--geometry paged`](geometry-streaming.md#build-and-check-an-example). Use the same cooked loader as for a texture pack. Each entry in `CookedInstance::meshes()` is a scoped handle in geometry table order. Pass it directly to `Engine::geometry_info` or pass the scene and handle to `Renderer::geometry_info`. See [geometry diagnostics](geometry-streaming.md#check-residency-in-rust) for the distinction between a pending mesh, an active level and a capacity limit.
+
 For a packed scene, [load cooked materials through Engine or ScenePainter](texture-streaming.md#load-through-a-host). The host publishes residency after submission. Query the effective image and its source mip when deciding whether a texture has reached the requested resolution.
 
 [Streaming local assets](streaming.md) shows how to build an asset pack and read individual pages with `engine_render::streaming`. Run synchronous pack and file operations off the render thread. The [texture compiler](texture-streaming.md) prepares native mip levels and per-material data from glTF, GLB and standalone images.

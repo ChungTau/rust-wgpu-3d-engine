@@ -203,7 +203,7 @@ impl Streaming {
         renderer.set_stream_upload_allowance(budget.remaining(ceiling));
         let page_ceiling = initial_stats
             .as_ref()
-            .map_or(0, |stats| stats.max_page_bytes);
+            .map_or(0, |stats| stats.max_page_bytes.max(cooked_ceiling));
         let report = renderer.service_streaming(
             inbox.scene(),
             EVENTS_PER_SERVICE,
@@ -270,10 +270,12 @@ impl Streaming {
             .publication
             .reserve()
             .map_err(|error| engine_render::RenderError::ResourceUnavailable(error.to_string()))?;
+        let timing = renderer.frame_observer(receipt.id());
         Ok(Some(StreamUpload {
             receipt,
             retirement: retirement.clone(),
             publish,
+            timing,
         }))
     }
 

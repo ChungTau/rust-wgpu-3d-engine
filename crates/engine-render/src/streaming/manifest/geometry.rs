@@ -346,8 +346,12 @@ impl Geometry {
     }
 }
 
-fn tangent_layout() -> VertexLayout {
+fn tangent_layout() -> Result<VertexLayout, Error> {
     let mut layout = VertexLayout::standard();
+    layout
+        .attributes
+        .try_reserve_exact(1)
+        .map_err(|_| Error::Allocation)?;
     let semantic = VertexSemantic::Tangent;
     let format = VertexFormat::Float32x4;
     layout.attributes.push(VertexAttribute {
@@ -357,20 +361,20 @@ fn tangent_layout() -> VertexLayout {
         shader_location: LOCATION_TANGENT,
     });
     layout.stride += format.size();
-    layout
+    Ok(layout)
 }
 
-fn layout_id(layout: &VertexLayout) -> Result<u8, Error> {
+pub(in crate::streaming) fn layout_id(layout: &VertexLayout) -> Result<u8, Error> {
     if layout.is_standard() {
         Ok(0)
-    } else if *layout == tangent_layout() {
+    } else if *layout == tangent_layout()? {
         Ok(1)
     } else {
         Err(Error::Invalid("nonstandard cooked vertex layout"))
     }
 }
 
-fn validate_mesh(mesh: &MeshData) -> Result<(), Error> {
+pub(in crate::streaming) fn validate_mesh(mesh: &MeshData) -> Result<(), Error> {
     layout_id(&mesh.layout)?;
     mesh.validate()?;
     if mesh
@@ -427,12 +431,16 @@ fn write_words(writer: &mut Writer, bytes: &[u8], word_bytes: usize) -> Result<(
     Ok(())
 }
 
-fn read_mesh(reader: &mut Reader<'_>) -> Result<MeshData, Error> {
-    let layout = match reader.u8()? {
-        0 => VertexLayout::standard(),
+pub(in crate::streaming) fn read_layout(id: u8) -> Result<VertexLayout, Error> {
+    match id {
+        0 => Ok(VertexLayout::standard()),
         1 => tangent_layout(),
-        _ => return Err(Error::Invalid("cooked vertex layout ID")),
-    };
+        _ => Err(Error::Invalid("cooked vertex layout ID")),
+    }
+}
+
+fn read_mesh(reader: &mut Reader<'_>) -> Result<MeshData, Error> {
+    let layout = read_layout(reader.u8()?)?;
     let topology = match reader.u8()? {
         0 => PrimitiveTopology::PointList,
         1 => PrimitiveTopology::LineList,

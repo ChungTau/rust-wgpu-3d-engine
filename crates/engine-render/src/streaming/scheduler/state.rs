@@ -105,7 +105,7 @@ pub(super) struct ConsumerRecord {
     pub(super) capacity_wait: Option<u64>,
     pub(super) budget_wait: Option<BudgetWait>,
     pub(super) page_budget_waits: [Option<BudgetWait>; 2],
-    pub(super) texture_budget_waits: [Option<TextureBudgetWait>; RETAINED_TEXTURE_WAIT + 1],
+    pub(super) texture_budget_waits: [Option<TextureBudgetWait>; TextureWait::SLOT_COUNT],
     mixed_blocked_bytes: Option<u64>,
     pub(super) source_watches: Vec<SourceId>,
     pub(super) service_pending: bool,
@@ -146,6 +146,17 @@ impl BudgetWait {
 
     pub(super) fn exceeds_global_room(&self, room: Cost) -> bool {
         room.checked_sub(self.global_cost).is_none()
+    }
+
+    pub(super) fn relieve_optional_cpu(&self, global: &Budget) {
+        if global.same_ledger(&self.device) {
+            if let Some(cost) = self.global_cost.checked_add(self.device_cost) {
+                global.reclaim_optional_cpu(cost);
+            }
+        } else {
+            global.reclaim_optional_cpu(self.global_cost);
+            self.device.reclaim_optional_cpu(self.device_cost);
+        }
     }
 
     pub(super) fn ready(&self, global: &Budget) -> bool {
@@ -203,6 +214,12 @@ impl TextureBudgetWait {
             existing.ready_on_registration |= relief.ready_on_registration;
         } else {
             self.reconsider = Some(Box::new(relief));
+        }
+    }
+
+    pub(super) fn relieve_optional_cpu(&self, budget: &Budget, room: Cost) {
+        if !self.exact.exceeds_global_room(room) {
+            self.exact.relieve_optional_cpu(budget);
         }
     }
 
@@ -449,7 +466,7 @@ impl Shared {
             .cap()
             .checked_sub(min_cap)
             .ok_or(StreamError::InvalidLimits)?;
-        let control = budget.reserve_protecting(fixed, protected_root)?;
+        let control = budget.reserve_mandatory(fixed, protected_root)?;
         let state = State {
             sources: array(limits.max_sources)?,
             consumers: array(limits.max_consumers)?,
@@ -543,7 +560,7 @@ impl Shared {
         }
         self.permanent_room(&state, required)?;
         let reserve = || self.budget.reserve_protecting(cost, headroom);
-        match reserve() {
+        match self.budget.reserve_mandatory(cost, headroom) {
             Err(LimitError::Exceeded) => {
                 // Pinned pages are required by a delivery, job, or application and cannot help.
                 let cap = self.budget.cap();
@@ -563,6 +580,10 @@ impl Shared {
             .checked_sub(required)
             .ok_or(StreamError::TooLarge)?;
         Ok(())
+    }
+
+    pub(super) fn permanent_budget_room(&self) -> Cost {
+        self.room_after_indexes(&lock(&self.state))
     }
 
     pub(super) fn room_after_indexes(&self, state: &State) -> Cost {
@@ -633,7 +654,7 @@ impl Shared {
         {
             return Err(StreamError::Backpressure);
         }
-        let mut peak = self.budget.reserve_protecting(requested, headroom)?;
+        let mut peak = self.budget.reserve_mandatory(requested, headroom)?;
         for index in 0..state.consumers.len() {
             let consumer = &state.consumers[index];
             let event = Delivery {
@@ -909,6 +930,8 @@ impl Shared {
         if !next.possible(&self.budget) {
             return Err(StreamError::TooLarge);
         }
+        // Check the new exact predicate before aggregating incomparable waits.
+        next.relieve_optional_cpu(&self.budget);
         let consumer = &mut state.consumers[at];
         let wait = &mut consumer.texture_budget_waits[slot];
         if let Some(existing) = wait

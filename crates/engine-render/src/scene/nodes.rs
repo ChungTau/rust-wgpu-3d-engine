@@ -158,7 +158,7 @@ impl Node {
 }
 
 impl Scene {
-    fn bump_nodes(&mut self) {
+    pub(super) fn bump_nodes(&mut self) {
         self.bump();
         self.node_revision = self.node_revision.saturating_add(1);
     }
@@ -173,6 +173,7 @@ impl Scene {
     pub fn add_node(&mut self, node: Node) -> NodeHandle {
         self.bump_nodes();
         let (index, generation) = self.nodes.insert(node);
+        self.advance_placement_population(None);
         NodeHandle::from_raw_parts(index, generation)
     }
 
@@ -184,11 +185,12 @@ impl Scene {
     /// Mutable access to a node. Always marks the scene changed (bumps the
     /// revision), whether or not the caller changes anything; prefer
     /// [`Scene::set_node`] and the `set_node_*` setters in code that runs
-    /// every tick.
+    /// every tick. Mutable access invalidates the node's placement keys.
     pub fn node_mut(&mut self, handle: NodeHandle) -> Option<&mut Node> {
         self.nodes.get(handle.index(), handle.generation())?;
         self.bump_nodes();
         self.forget_cooked_node(handle);
+        self.advance_placement_population(Some(handle));
         self.nodes.get_mut(handle.index(), handle.generation())
     }
 
@@ -216,7 +218,11 @@ impl Scene {
 
     /// Replaces a node wholesale. Returns whether it changed.
     pub fn set_node(&mut self, handle: NodeHandle, node: Node) -> Result<bool, SceneError> {
-        self.set_node_field(handle, node, |n| n)
+        let changed = self.set_node_field(handle, node, |n| n)?;
+        if changed {
+            self.advance_placement_population(Some(handle));
+        }
+        Ok(changed)
     }
 
     /// Sets a node's transform. Returns whether it changed.
@@ -272,13 +278,18 @@ impl Scene {
     }
 
     /// Sets a node's instances (`None` = not instanced). Returns whether
-    /// they changed.
+    /// they changed. An effective change clears the node's explicit keys.
+    /// Use [`Scene::set_node_keyed_instances`] to track members across reordering.
     pub fn set_node_instances(
         &mut self,
         handle: NodeHandle,
         instances: Option<Vec<InstanceTransform>>,
     ) -> Result<bool, SceneError> {
-        self.set_node_field(handle, instances, |n| &mut n.instances)
+        let changed = self.set_node_field(handle, instances, |n| &mut n.instances)?;
+        if changed {
+            self.advance_placement_population(Some(handle));
+        }
+        Ok(changed)
     }
 
     /// Removes a node.
@@ -287,6 +298,7 @@ impl Scene {
             .remove(handle.index(), handle.generation())
             .ok_or(SceneError::StaleHandle)?;
         self.forget_cooked_node(handle);
+        self.advance_placement_population(Some(handle));
         self.bump_nodes();
         Ok(())
     }

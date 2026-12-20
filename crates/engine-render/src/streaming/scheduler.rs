@@ -547,6 +547,10 @@ impl Consumer {
             .reserve_capture(self.id, cpu, largest_page, root)
     }
 
+    pub(crate) fn permanent_budget_room(&self) -> Cost {
+        self.shared.permanent_budget_room()
+    }
+
     pub(crate) fn capture_headroom(
         &self,
         largest_page: u64,
@@ -646,6 +650,26 @@ impl Consumer {
                 shared.notify_service(id);
             }
         }
+    }
+
+    /// Optional renderer retention must yield to a parked mandatory budget wait.
+    pub(crate) fn has_blocked_budget_wait(&self) -> bool {
+        let state = lock(&self.shared.state);
+        let Some(consumer) = state.consumer(self.id) else {
+            return false;
+        };
+        let budget = &self.shared.budget;
+        let texture_room = self.shared.room_after_indexes(&state);
+        consumer
+            .budget_wait
+            .iter()
+            .chain(consumer.page_budget_waits.iter().flatten())
+            .any(|wait| !wait.ready(budget))
+            || consumer
+                .texture_budget_waits
+                .iter()
+                .flatten()
+                .any(|wait| !wait.should_wake(budget, texture_room))
     }
 
     /// Independently watch admission for buffer page uploads.

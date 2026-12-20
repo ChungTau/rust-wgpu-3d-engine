@@ -562,3 +562,228 @@ fn inspect_skips_all_opaque_preferred_identifiers() {
         assert_eq!(corrupt.verify().unwrap_err().kind, Fault::Verify);
     }
 }
+
+#[test]
+fn authored_terrain_roundtrips_sharing_and_defers_content_crc_until_verify() {
+    let root = test_dir();
+    let source = root.path().join("source");
+    crate::fixture::generate_paged(&source, FixtureSize::Tiny).unwrap();
+    let originals = fs::read_dir(&source)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect::<Vec<_>>();
+    let compile = |target: &Path, coarse: &str| {
+        run([
+            "compile".into(),
+            source.join("fine.gltf").into_os_string(),
+            "--out".into(),
+            target.as_os_str().into(),
+            "--target".into(),
+            "raw".into(),
+            "--geometry".into(),
+            "paged".into(),
+            "--coarse".into(),
+            coarse.into(),
+            "--splits".into(),
+            "coarse.splits".into(),
+            "--coarse".into(),
+            "middle.gltf".into(),
+            "--splits".into(),
+            "middle.splits".into(),
+        ])
+    };
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    compile(&first, "coarse.gltf").unwrap();
+    compile(&second, "coarse.gltf").unwrap();
+    let path = first.join("asset.pack");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        fs::read(second.join("asset.pack")).unwrap()
+    );
+    assert_eq!(
+        fs::read(first.join("report.tsv")).unwrap(),
+        fs::read(second.join("report.tsv")).unwrap()
+    );
+    for (path, bytes) in originals {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    let denied = root.path().join("denied");
+    let absolute_path = source.join("coarse.gltf");
+    assert_eq!(
+        compile(&denied, absolute_path.to_str().unwrap())
+            .unwrap_err()
+            .kind,
+        Fault::Source
+    );
+    assert!(!denied.exists());
+    let checked = CheckedPack::open(&path, Limits::default()).unwrap();
+    let index = checked.geometry.as_ref().unwrap();
+    assert_eq!(index.levels(), 3);
+    assert_eq!(index.meshes().len(), 2);
+    assert_eq!(
+        index
+            .primitives()
+            .iter()
+            .map(|p| p.mesh)
+            .collect::<Vec<_>>(),
+        [0, 1, 0, 1]
+    );
+    assert_eq!(
+        index
+            .primitives()
+            .iter()
+            .map(|p| p.material)
+            .collect::<Vec<_>>(),
+        [Some(0), Some(1), Some(0), Some(1)]
+    );
+    assert!(
+        index
+            .nodes()
+            .iter()
+            .any(|node| node.children.len() >= 2 && node.error > 0.0)
+    );
+    assert_eq!(checked.verify().unwrap().primitives, 4);
+    let page = index.pages().last().unwrap();
+    let offset = checked.pack.entry(page.key.key).unwrap().offset;
+    drop(checked);
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    let mut byte = [0];
+    file.read_exact(&mut byte).unwrap();
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.write_all(&[byte[0] ^ 0x80]).unwrap();
+    let checked = CheckedPack::open(&path, Limits::default()).unwrap();
+    checked.print(Vec::new(), false).unwrap();
+    assert_eq!(checked.verify().unwrap_err().kind, Fault::Verify);
+}
+
+#[test]
+fn paged_inspection_reads_exactly_pack_metadata_and_native_prefixes() {
+    let root = test_dir();
+    let source = root.path().join("source");
+    crate::fixture::generate_paged(&source, FixtureSize::Tiny).unwrap();
+    let target = root.path().join("cooked");
+    run([
+        "compile".into(),
+        source.join("middle.gltf").into_os_string(),
+        "--target".into(),
+        "raw".into(),
+        "--geometry".into(),
+        "paged".into(),
+        "--coarse".into(),
+        "coarse.gltf".into(),
+        "--splits".into(),
+        "coarse.splits".into(),
+        "--out".into(),
+        target.as_os_str().into(),
+    ])
+    .unwrap();
+
+    let bytes = fs::read(target.join("asset.pack")).unwrap();
+    let source = Arc::new(ProbeSource::new(bytes));
+    let checked = CheckedPack::from_source(source.clone(), Limits::default()).unwrap();
+    let entries = checked.pack.entries();
+    let first_entry = entries.iter().map(|entry| entry.offset).min().unwrap();
+    let range = |key| {
+        let entry = checked.pack.entry(key).unwrap();
+        (entry.offset, entry.stored as usize)
+    };
+    let index = checked
+        .manifest
+        .geometry
+        .unwrap()
+        .page_key(checked.manifest.key);
+    let manifest = checked.manifest.key.manifest_key();
+    let opened = source.take_reads();
+    // Pack framing uses two reads into the pre-payload range. Typed preflight
+    // then reads exactly the manifest and the independent geometry index.
+    assert!(
+        opened[..2]
+            .iter()
+            .all(|&(offset, size)| offset + size as u64 <= first_entry)
+    );
+    assert_eq!(opened[2..], [range(manifest), range(index)]);
+
+    checked.print(io::sink(), false).unwrap();
+    let prefixes = checked
+        .manifest
+        .textures
+        .iter()
+        .flat_map(|texture| {
+            texture
+                .candidates()
+                .map(|variant| range(variant.key.prefix_key()))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(source.take_reads(), prefixes);
+
+    checked.print(io::sink(), true).unwrap();
+    let verified = source.take_reads();
+    for part in checked.geometry.as_ref().unwrap().pages() {
+        assert!(verified.contains(&range(part.key.key)));
+    }
+}
+
+#[test]
+fn authored_geometry_rejects_lod_differences_before_publication() {
+    let root = test_dir();
+    let source = root.path().join("source");
+    crate::fixture::generate_paged(&source, FixtureSize::Tiny).unwrap();
+    let coarse = source.join("coarse.gltf");
+    let original = fs::read_to_string(&coarse).unwrap();
+    let target = root.path().join("cooked");
+    let compile = || {
+        run([
+            "compile".into(),
+            source.join("middle.gltf").into_os_string(),
+            "--target".into(),
+            "raw".into(),
+            "--geometry".into(),
+            "paged".into(),
+            "--coarse".into(),
+            "coarse.gltf".into(),
+            "--splits".into(),
+            "coarse.splits".into(),
+            "--out".into(),
+            target.as_os_str().into(),
+        ])
+    };
+    for (before, replacement, expected) in [
+        (
+            r#""alphaCutoff":0.4"#,
+            r#""alphaCutoff":0.5"#,
+            "changes material",
+        ),
+        (
+            r#""translation":[0,-48,0]"#,
+            r#""translation":[1,-48,0]"#,
+            "placement",
+        ),
+        (
+            r#""material":0}"#,
+            r#""material":0,"mode":6}"#,
+            "triangle lists",
+        ),
+    ] {
+        let changed = original.replace(before, replacement);
+        assert_ne!(changed, original);
+        fs::write(&coarse, changed).unwrap();
+        let error = compile().unwrap_err();
+        assert_eq!(error.kind, Fault::Source);
+        assert!(error.detail.contains(expected), "{}", error.detail);
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    // Legacy compilation still accepts a topology that its glTF importer explicitly converts.
+    cook(&coarse, &target).unwrap();
+}

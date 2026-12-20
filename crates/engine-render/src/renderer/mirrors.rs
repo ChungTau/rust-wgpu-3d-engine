@@ -1,6 +1,7 @@
 //! GPU mirrors of scene resources: one table per resource kind, indexed
 //! by slot and checked against the handle generation.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::streaming::{CookedSlots, TexturePin};
@@ -24,6 +25,12 @@ pub(super) struct MeshMirror {
     pub(super) element_count: u32,
     pub(super) mesh_layout: u32,
     pub(super) triangles: u64,
+}
+
+pub(super) struct PagedMesh {
+    pub(super) handle: MeshHandle,
+    pub(super) asset_revision: u64,
+    pub(super) layout: u32,
 }
 
 pub(super) struct TextureMirror {
@@ -250,6 +257,7 @@ pub(super) fn slot<T>(table: &mut Vec<Option<T>>, index: u32) -> &mut Option<T> 
 #[derive(Default)]
 pub(crate) struct Mirrors {
     pub(super) meshes: Vec<Option<MeshMirror>>,
+    pub(super) paged_meshes: BTreeMap<u32, PagedMesh>,
     pub(super) textures: Vec<Option<TextureMirror>>,
     pub(super) buffers: Vec<Option<BufferMirror>>,
     pub(super) shaders: Vec<Option<ShaderMirror>>,

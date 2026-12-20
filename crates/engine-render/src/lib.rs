@@ -96,6 +96,7 @@ mod texture;
 mod timing;
 mod uniforms;
 mod upload;
+pub mod visibility;
 
 pub use context::{
     GpuCapabilities, GpuConfig, GpuContext, GpuErrors, LimitsPolicy, require_immediates,

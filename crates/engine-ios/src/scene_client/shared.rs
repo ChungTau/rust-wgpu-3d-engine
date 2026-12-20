@@ -9,6 +9,7 @@ use std::thread::Thread;
 use engine_render::EffectiveFeatures;
 use engine_render::streaming::{
     SourceId,
+    geometry::{GeometryInfo, GeometryStats},
     manifest::AssetKey,
     texture::{ResidentInfo, TextureStats},
 };
@@ -184,18 +185,28 @@ pub(crate) struct Shared {
 
 #[derive(Debug)]
 struct CookedChannel {
-    snapshot: Mutex<Option<(TextureStats, Vec<ResidentInfo>)>>,
+    snapshot: Mutex<Option<CookedSnapshot>>,
     waker: Arc<OnceLock<Thread>>,
-    stale: AtomicBool,
+    epoch: AtomicU64,
     retry: AtomicBool,
 }
 
+#[derive(Debug)]
+struct CookedSnapshot {
+    epoch: u64,
+    texture_stats: TextureStats,
+    textures: Vec<ResidentInfo>,
+    geometry_stats: Option<GeometryStats>,
+    geometry: Vec<GeometryInfo>,
+}
+
 impl CookedChannel {
-    fn read<T>(&self, read: impl FnOnce(&(TextureStats, Vec<ResidentInfo>)) -> T) -> Option<T> {
+    fn read<T>(&self, read: impl FnOnce(&CookedSnapshot) -> T) -> Option<T> {
         let snapshot = self.snapshot.try_lock().ok()?;
-        let value = (!self.stale.load(Ordering::Acquire))
-            .then(|| snapshot.as_ref().map(read))
-            .flatten();
+        let value = snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.epoch == self.epoch.load(Ordering::Acquire))
+            .map(read);
         drop(snapshot);
         if self.retry.load(Ordering::Acquire)
             && let Some(thread) = self.waker.get()
@@ -221,7 +232,7 @@ impl Shared {
             Box::new(CookedChannel {
                 snapshot: Mutex::new(None),
                 waker,
-                stale: AtomicBool::new(false),
+                epoch: AtomicU64::new(0),
                 retry: AtomicBool::new(false),
             })
         });
@@ -230,14 +241,17 @@ impl Shared {
     #[cfg(target_vendor = "apple")]
     pub(crate) fn invalidate_cooked_diagnostics(&self) {
         if let Some(channel) = self.cooked.get() {
-            channel.stale.store(true, Ordering::Release);
+            channel.epoch.fetch_add(1, Ordering::Release);
         }
     }
 
     #[cfg(target_vendor = "apple")]
     pub(crate) fn publish_cooked_diagnostics(
         &self,
-        collect: impl FnOnce() -> Option<(TextureStats, Vec<ResidentInfo>)>,
+        texture_stats: Option<TextureStats>,
+        geometry_stats: Option<GeometryStats>,
+        collect_textures: Option<impl FnOnce(&mut Vec<ResidentInfo>)>,
+        collect_geometry: Option<impl FnOnce(&mut Vec<GeometryInfo>)>,
     ) -> bool {
         let Some(channel) = self.cooked.get() else {
             return true;
@@ -247,8 +261,33 @@ impl Shared {
         let Ok(mut snapshot) = channel.snapshot.try_lock() else {
             return false;
         };
-        *snapshot = collect();
-        channel.stale.store(false, Ordering::Release);
+        if let Some(texture_stats) = texture_stats {
+            let epoch = channel.epoch.load(Ordering::Acquire);
+            let current = snapshot.get_or_insert_with(|| CookedSnapshot {
+                epoch,
+                texture_stats: texture_stats.clone(),
+                textures: Vec::new(),
+                geometry_stats: None,
+                geometry: Vec::new(),
+            });
+            if current.epoch != epoch {
+                current.epoch = epoch;
+                current.textures.clear();
+                current.geometry.clear();
+            }
+            current.texture_stats = texture_stats;
+            current.geometry_stats = geometry_stats;
+            if let Some(collect) = collect_textures {
+                current.textures.clear();
+                collect(&mut current.textures);
+            }
+            if let Some(collect) = collect_geometry {
+                current.geometry.clear();
+                collect(&mut current.geometry);
+            }
+        } else {
+            *snapshot = None;
+        }
         channel.retry.store(false, Ordering::Release);
         true
     }
@@ -261,8 +300,9 @@ impl Shared {
     ) -> Option<ResidentInfo> {
         self.cooked
             .get()?
-            .read(|(_, textures)| {
-                let i = textures
+            .read(|snapshot| {
+                let i = snapshot
+                    .textures
                     .binary_search_by_key(&(source, key.asset, key.revision, index), |info| {
                         (
                             info.source,
@@ -272,13 +312,47 @@ impl Shared {
                         )
                     })
                     .ok()?;
-                textures.get(i).cloned()
+                snapshot.textures.get(i).cloned()
             })
             .flatten()
     }
 
     pub(super) fn texture_stats(&self) -> Option<TextureStats> {
-        self.cooked.get()?.read(|(stats, _)| stats.clone())
+        self.cooked
+            .get()?
+            .read(|snapshot| snapshot.texture_stats.clone())
+    }
+
+    pub(super) fn cooked_geometry_info(
+        &self,
+        source: SourceId,
+        key: AssetKey,
+        mesh: u32,
+    ) -> Option<GeometryInfo> {
+        self.cooked
+            .get()?
+            .read(|snapshot| {
+                let i = snapshot
+                    .geometry
+                    .binary_search_by_key(&(source, key.asset, key.revision, mesh), |info| {
+                        (
+                            info.source,
+                            info.asset.asset,
+                            info.asset.revision,
+                            info.mesh,
+                        )
+                    })
+                    .ok()?;
+                snapshot.geometry.get(i).cloned()
+            })
+            .flatten()
+    }
+
+    pub(super) fn geometry_stats(&self) -> Option<GeometryStats> {
+        self.cooked
+            .get()?
+            .read(|snapshot| snapshot.geometry_stats.clone())
+            .flatten()
     }
 
     pub(super) fn stats(&self) -> SceneStats {
@@ -493,28 +567,55 @@ mod tests {
         let (inbox, client) = scene_channel(ResourceRetention::KeepCpuCopies);
         let shared = inbox.shared();
         shared.enable_cooked_diagnostics(Arc::new(OnceLock::new()));
-        let snapshot = || {
-            Some((
-                TextureStats {
-                    max_page_bytes: 16,
-                    ..TextureStats::default()
-                },
-                Vec::new(),
-            ))
+        let textures = Some(TextureStats {
+            max_page_bytes: 16,
+            ..TextureStats::default()
+        });
+        let mut geometry = super::GeometryStats::default();
+        geometry.index_bytes = 32;
+        let geometry = Some(geometry);
+        let no_textures = None::<fn(&mut Vec<super::ResidentInfo>)>;
+        let no_geometry = None::<fn(&mut Vec<super::GeometryInfo>)>;
+        let publish = || {
+            shared.publish_cooked_diagnostics(
+                textures.clone(),
+                geometry.clone(),
+                no_textures,
+                Some(|rows: &mut Vec<super::GeometryInfo>| rows.reserve_exact(8)),
+            )
         };
-        assert!(shared.publish_cooked_diagnostics(snapshot));
+        assert!(publish());
         assert_eq!(client.texture_stats().unwrap().max_page_bytes, 16);
+        assert_eq!(client.geometry_stats().unwrap().index_bytes, 32);
+        let channel = shared.cooked.get().unwrap();
+        let rows =
+            |snapshot: &Option<super::CookedSnapshot>| snapshot.as_ref().unwrap().geometry.as_ptr();
+        let before = rows(&channel.snapshot.try_lock().unwrap());
+        let mut steady_draw = geometry.clone().unwrap();
+        steady_draw.main_draw_calls += 1;
+        assert!(shared.publish_cooked_diagnostics(
+            textures.clone(),
+            Some(steady_draw),
+            no_textures,
+            no_geometry,
+        ));
+        assert_eq!(client.geometry_stats().unwrap().main_draw_calls, 1);
+        assert_eq!(before, rows(&channel.snapshot.try_lock().unwrap()));
+
         shared.invalidate_cooked_diagnostics();
         assert!(client.texture_stats().is_none());
+        assert!(client.geometry_stats().is_none());
 
-        let channel = shared.cooked.get().unwrap();
         let reader = channel.snapshot.try_lock().unwrap();
-        assert!(!shared.publish_cooked_diagnostics(snapshot));
+        assert!(!publish());
         assert!(channel.retry.load(std::sync::atomic::Ordering::Acquire));
         drop(reader);
-        assert!(shared.publish_cooked_diagnostics(|| None));
+        assert!(shared.publish_cooked_diagnostics(None, None, no_textures, no_geometry));
         assert!(!channel.retry.load(std::sync::atomic::Ordering::Acquire));
         assert!(client.texture_stats().is_none());
+        assert!(client.geometry_stats().is_none());
+        assert!(publish());
+        assert_eq!(client.geometry_stats().unwrap().index_bytes, 32);
     }
 
     #[test]

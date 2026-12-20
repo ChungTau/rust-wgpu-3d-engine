@@ -427,14 +427,21 @@ fn prepare(
         else {
             continue;
         };
-        let material_shape = key.cooked_shader.layout();
+        let material_shape = MaterialLayout::for_shader(
+            key.shader,
+            key.cooked_shader,
+            key.group2 != Group2Key::None,
+        );
         let cooked = pipelines.cooked.as_deref();
-        let private_module = cooked.and_then(|cache| cache.module(key.cooked_shader));
-        let private_layout = cooked.and_then(|cache| cache.layout(material_shape));
-        let (module, material_layout) = match (key.cooked_shader, material_shape) {
-            (CookedShaderKey::Public, _) => (Some(module), Some(&core.material_layout)),
-            (_, MaterialLayout::Public) => (private_module, Some(&core.material_layout)),
-            _ => (private_module, private_layout),
+        let module = if key.cooked_shader == CookedShaderKey::Public {
+            Some(module)
+        } else {
+            cooked.and_then(|cache| cache.module(key.cooked_shader))
+        };
+        let material_layout = match material_shape {
+            MaterialLayout::Public => Some(&core.material_layout),
+            MaterialLayout::UnlitFiltered => Some(core.unlit_material_layout(device)),
+            _ => cooked.and_then(|cache| cache.layout(material_shape)),
         };
         let (Some(module), Some(material_layout)) = (module, material_layout) else {
             out[slot].error = Some(RenderError::Shader(ShaderError::Interface {

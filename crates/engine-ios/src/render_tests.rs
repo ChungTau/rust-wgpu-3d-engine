@@ -267,7 +267,7 @@ impl Gpu for FakeGpu {
         }
     }
 
-    fn section_finished(&mut self, id: SectionId, ledger: &impl Ledger) {
+    fn section_finished(&mut self, id: SectionId, _: Nanos, ledger: &impl Ledger) {
         let mut world = self.world.borrow_mut();
         world.stream_completions.push(id);
         if let Some(stream) = &mut world.one_frame_stream

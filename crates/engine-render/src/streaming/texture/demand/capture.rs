@@ -271,6 +271,51 @@ impl Demand {
         })
     }
 
+    pub(in crate::streaming::texture) fn geometry_obligations(
+        &self,
+        consumer: &Consumer,
+    ) -> (Cost, Cost) {
+        let mut pinned = Cost::default();
+        let mut future = Cost::default();
+        for logical in self.bindings.values() {
+            if let Some(tail) = logical.tail.as_ref().or(logical.resident.as_ref()) {
+                add_tail(&mut pinned, tail.lease.bytes());
+                continue;
+            }
+            if logical.terminal || logical.suspended {
+                continue;
+            }
+            let variant = logical
+                .checked
+                .as_ref()
+                .map(|choice| choice.variant)
+                .or_else(|| {
+                    selection::select(
+                        logical.definition(),
+                        logical.variant_index,
+                        logical.pbr,
+                        &self.formats,
+                        consumer,
+                        logical.asset.source(),
+                        self.limits.manifest.ktx2,
+                    )
+                    .ok()
+                    .flatten()
+                });
+            let Some(variant) = variant else {
+                continue;
+            };
+            let Ok(plan) = self.plan_chain(consumer, logical, variant, variant.tail_base, |key| {
+                consumer.entry(key)
+            }) else {
+                continue;
+            };
+            add_tail(&mut pinned, plan.admission.bytes);
+            add_tail(&mut future, plan.admission.bytes);
+        }
+        (pinned, future)
+    }
+
     fn plan_chain(
         &self,
         consumer: &Consumer,
@@ -858,4 +903,9 @@ impl Demand {
         }
         (aggregate_visits, request_visits)
     }
+}
+
+fn add_tail(cost: &mut Cost, bytes: u64) {
+    cost.gpu = cost.gpu.saturating_add(bytes);
+    cost.slots = cost.slots.saturating_add(1);
 }

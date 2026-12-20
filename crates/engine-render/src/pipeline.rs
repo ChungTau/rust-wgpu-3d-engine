@@ -121,8 +121,32 @@ pub(crate) enum CookedShaderKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MaterialLayout {
     Public,
+    UnlitFiltered,
     Emissive,
     PreviewLoad,
+}
+
+impl MaterialLayout {
+    pub(crate) fn for_shader(
+        shader: ShaderHandle,
+        shader_variant: CookedShaderKey,
+        has_group2: bool,
+    ) -> Self {
+        if shader == ShaderHandle::UNLIT && shader_variant == CookedShaderKey::Public && !has_group2
+        {
+            Self::UnlitFiltered
+        } else {
+            shader_variant.layout()
+        }
+    }
+
+    pub(crate) const fn texture_slots(self) -> usize {
+        match self {
+            Self::Public => MATERIAL_TEXTURE_SLOTS,
+            Self::Emissive => 5,
+            Self::UnlitFiltered | Self::PreviewLoad => 1,
+        }
+    }
 }
 
 impl CookedShaderKey {
@@ -439,7 +463,11 @@ pub(crate) fn create_material_layout(
     device: &wgpu::Device,
     shape: MaterialLayout,
 ) -> wgpu::BindGroupLayout {
-    let visibility = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
+    let visibility = if shape == MaterialLayout::UnlitFiltered {
+        wgpu::ShaderStages::FRAGMENT
+    } else {
+        wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT
+    };
     let mut entries = vec![wgpu::BindGroupLayoutEntry {
         binding: 0,
         visibility,
@@ -450,12 +478,7 @@ pub(crate) fn create_material_layout(
         },
         count: None,
     }];
-    let slots = match shape {
-        MaterialLayout::Public => MATERIAL_TEXTURE_SLOTS,
-        MaterialLayout::Emissive => 5,
-        MaterialLayout::PreviewLoad => 1,
-    };
-    for slot in 0..slots as u32 {
+    for slot in 0..shape.texture_slots() as u32 {
         let visibility = if slot < MATERIAL_TEXTURE_SLOTS as u32 {
             visibility
         } else {

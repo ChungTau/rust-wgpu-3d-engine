@@ -93,7 +93,7 @@ impl Usage {
     /// A final presentable resource read.
     pub const PRESENT: Self = Self(1 << 9);
 
-    fn contains(self, other: Self) -> bool {
+    pub(crate) fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
 
@@ -409,6 +409,7 @@ impl PendingResource {
             })?;
             Some(StagingHold {
                 _charge: Arc::new(charge),
+                _payload_reservation: None,
             })
         };
         Ok(Self {
@@ -458,6 +459,202 @@ impl PendingResource {
             descriptor: self.descriptor,
         }));
         (lease, self.staging)
+    }
+}
+
+/// Charge for the actual capacities of one immutable table or dictionary.
+pub(crate) struct TableCharge(DualReservation);
+
+impl TableCharge {
+    pub(crate) fn cpu_bytes(&self) -> u64 {
+        self.0.device.cost().cpu
+    }
+
+    pub(crate) fn split(&mut self, cpu_bytes: u64) -> Result<Self, SessionError> {
+        Ok(Self(self.0.split(Cost {
+            cpu: cpu_bytes,
+            ..Cost::default()
+        })?))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ClusterBufferCost {
+    pub(crate) descriptor: ResourceDescriptor,
+    pub(crate) staging: u64,
+    pub(crate) cpu: u64,
+}
+
+impl ClusterBufferCost {
+    fn cost(self) -> Cost {
+        Cost {
+            cpu: self.cpu,
+            gpu: self.descriptor.gpu_bytes,
+            staging: self.staging,
+            slots: 1,
+        }
+    }
+}
+
+/// All new cluster buffers for one recording. An omitted slot reserves no allocation.
+pub(crate) struct ClusterCost {
+    pub(crate) buffers: [Option<ClusterBufferCost>; 5],
+}
+
+pub(crate) struct ClusterReservation {
+    pub(crate) buffers: [Option<PendingResource>; 5],
+}
+
+impl StreamSession {
+    pub(crate) fn reserve_cluster_table(
+        &self,
+        generation: u64,
+        cpu_bytes: u64,
+    ) -> Result<TableCharge, SessionError> {
+        self.require_host()?;
+        self.timeline.require_generation(generation)?;
+        Ok(TableCharge(self.reserve_optional_cluster(Cost {
+            cpu: cpu_bytes,
+            ..Cost::default()
+        })?))
+    }
+
+    pub(crate) fn reserve_cluster(
+        &mut self,
+        generation: u64,
+        cost: ClusterCost,
+    ) -> Result<ClusterReservation, SessionError> {
+        if cost
+            .buffers
+            .iter()
+            .flatten()
+            .any(|buffer| !matches!(buffer.descriptor.shape, ResourceShape::Buffer { .. }))
+        {
+            return Err(SessionError::InvalidResource);
+        }
+        self.reserve_optional_resources(generation, cost)
+    }
+
+    pub(crate) fn visibility_proof_room(&self, additional: u64) -> bool {
+        use super::textures::{FRAME_SLOT, delivery_headroom, has_room};
+
+        let required = Cost {
+            cpu: additional.saturating_add(256 << 10),
+            ..FRAME_SLOT
+        };
+        !self.consumer.has_blocked_budget_wait()
+            && required
+                .checked_add(delivery_headroom(&self.consumer))
+                .is_some_and(|global| {
+                    has_room(&self.global, global) && has_room(&self.device, required)
+                })
+    }
+
+    pub(crate) fn reserve_visibility_resources(
+        &mut self,
+        generation: u64,
+        cost: ClusterCost,
+    ) -> Result<ClusterReservation, SessionError> {
+        let [Some(id), Some(depth), Some(table), Some(sequence), readback] = cost.buffers else {
+            return Err(SessionError::InvalidResource);
+        };
+        let images = [(id, AspectMask::COLOR), (depth, AspectMask::DEPTH)];
+        let sampled = Usage::ATTACHMENT | Usage::SAMPLED;
+        let usage = if readback.is_some() {
+            sampled | Usage::COPY_SRC
+        } else {
+            sampled
+        };
+        if images.iter().any(|(image, aspects)| {
+            image.descriptor.shape
+                != (ResourceShape::Texture {
+                    mips: 1,
+                    layers: 1,
+                    aspects: *aspects,
+                })
+                || image.descriptor.usages != usage
+                || image.staging != 0
+        }) || [
+            (table, Usage::COPY_DST | Usage::STORAGE),
+            (sequence, Usage::COPY_DST | Usage::INDEX | Usage::VERTEX),
+        ]
+        .iter()
+        .any(|(buffer, usage)| {
+            !matches!(buffer.descriptor.shape, ResourceShape::Buffer { .. })
+                || buffer.descriptor.usages != *usage
+                || buffer.staging != buffer.descriptor.gpu_bytes
+        }) || readback.is_some_and(|buffer| {
+            !matches!(buffer.descriptor.shape, ResourceShape::Buffer { .. })
+                || buffer.descriptor.usages != Usage::COPY_DST
+                || buffer.staging != 0
+        }) {
+            return Err(SessionError::InvalidResource);
+        }
+        self.reserve_optional_resources(generation, cost)
+    }
+
+    fn reserve_optional_resources(
+        &mut self,
+        generation: u64,
+        cost: ClusterCost,
+    ) -> Result<ClusterReservation, SessionError> {
+        self.require_host()?;
+        self.timeline.require_generation(generation)?;
+        let mut total = Cost::default();
+        for resource in cost.buffers.into_iter().flatten() {
+            if !resource.descriptor.valid() {
+                return Err(SessionError::InvalidResource);
+            }
+            total = total
+                .checked_add(resource.cost())
+                .ok_or(SessionError::TooLarge)?;
+        }
+        let mut remaining = self.reserve_optional_cluster(total)?;
+        let mut buffers = [const { None }; 5];
+        for (slot, buffer) in buffers.iter_mut().zip(cost.buffers) {
+            let Some(buffer) = buffer else { continue };
+            let reservation = remaining.split(buffer.cost())?;
+            let id = self.allocation_id(generation)?;
+            let key = synthetic_key(id.serial);
+            *slot = Some(PendingResource::new(
+                id,
+                key,
+                id.serial,
+                buffer.descriptor,
+                reservation,
+                buffer.staging,
+            )?);
+        }
+        Ok(ClusterReservation { buffers })
+    }
+
+    fn reserve_optional_cluster(&self, cost: Cost) -> Result<DualReservation, SessionError> {
+        use super::textures::{FRAME_SLOT, delivery_headroom, has_room};
+
+        let reservation = self.reserve_without_wake(cost)?;
+        let global = FRAME_SLOT
+            .checked_add(delivery_headroom(&self.consumer))
+            .ok_or(SessionError::TooLarge)?;
+        if !has_room(&self.global, global) || !has_room(&self.device, FRAME_SLOT) {
+            return Err(SessionError::Capacity);
+        }
+        Ok(reservation)
+    }
+}
+
+fn synthetic_key(revision: u64) -> ResourceKey {
+    ResourceKey {
+        source: SourceId {
+            namespace: 0,
+            version: 0,
+        },
+        key: Key {
+            asset: 0,
+            revision,
+            variant: 0,
+            kind: 0,
+            part: 0,
+        },
     }
 }
 
@@ -570,19 +767,7 @@ impl StreamSession {
             ..Cost::default()
         })?;
         let revision = self.serial()?;
-        let key = ResourceKey {
-            source: SourceId {
-                namespace: 0,
-                version: 0,
-            },
-            key: Key {
-                asset: 0,
-                revision,
-                variant: 0,
-                kind: 0,
-                part: 0,
-            },
-        };
+        let key = synthetic_key(revision);
         let id = self.allocation_id(generation)?;
         let resource = PendingResource::new(id, key, revision, descriptor, allocation, 0)?;
         let frame = self
@@ -747,5 +932,238 @@ mod tests {
         drop(pending);
         assert_eq!(global.used().slots, 0);
         assert_eq!(device.used(), Cost::default());
+    }
+
+    #[test]
+    fn cluster_reservation_is_transactional_and_table_charge_splits_exactly() {
+        let (_hub, global, device, mut session, _host, _) = setup();
+        let base = global.used();
+        let mut table = session.reserve_cluster_table(GENERATION, 128).unwrap();
+        let dictionary = table.split(24).unwrap();
+        assert_eq!(table.cpu_bytes(), 104);
+        assert_eq!(dictionary.cpu_bytes(), 24);
+        assert_eq!(device.used().cpu, 128);
+        assert_eq!(global.used().cpu, base.cpu + 128);
+        assert!(table.split(105).is_err());
+        assert_eq!(table.cpu_bytes(), 104);
+        drop(table);
+        assert_eq!(device.used().cpu, 24);
+
+        let buffer = ClusterBufferCost {
+            descriptor: ResourceDescriptor::buffer(16, Usage::COPY_DST),
+            staging: 32,
+            cpu: 16,
+        };
+        let occupied = device
+            .reserve(Cost {
+                gpu: 100,
+                ..Cost::default()
+            })
+            .unwrap();
+        let before = (global.used(), device.used());
+        let pair = [Some(buffer), None, Some(buffer), None, None];
+        assert!(matches!(
+            session.reserve_cluster(GENERATION, ClusterCost { buffers: pair }),
+            Err(SessionError::Budget(_))
+        ));
+        assert_eq!((global.used(), device.used()), before);
+        drop(occupied);
+
+        let mut charged = session
+            .reserve_cluster(GENERATION, ClusterCost { buffers: pair })
+            .unwrap();
+        assert_eq!(
+            device.used(),
+            Cost {
+                cpu: 56,
+                gpu: 32,
+                staging: 64,
+                slots: 2
+            }
+        );
+        let first = charged.buffers[0].take().unwrap();
+        let third = charged.buffers[2].take().unwrap();
+        assert_ne!(first.id(), third.id());
+        assert_eq!(first.key.key.revision, first.id().serial);
+        assert_eq!(third.key.key.revision, third.id().serial);
+        assert_eq!(first.key.key.kind, 0);
+        drop(first);
+        drop(third);
+        drop(dictionary);
+        assert_eq!(device.used(), Cost::default());
+        assert_eq!(global.used(), base);
+    }
+
+    #[test]
+    fn deferred_optional_writes_release_only_transients_and_refresh_attempt() {
+        let (_hub, _, device, mut session, host, _) = setup();
+        let desc = ResourceDescriptor::buffer(16, Usage::COPY_DST | Usage::STORAGE);
+        let buffer = ClusterBufferCost {
+            descriptor: desc,
+            staging: 16,
+            cpu: 0,
+        };
+        let mut frame = session.begin_frame(GENERATION).unwrap();
+        let original = frame.attempt().unwrap();
+        let removed_pass = frame
+            .add_pass(Phase::Upload, ExecutionLane::WGPU, &[])
+            .unwrap();
+        let kept_pass = frame
+            .add_pass(Phase::Upload, ExecutionLane::WGPU, &[removed_pass])
+            .unwrap();
+        let range = ResourceRange::Buffer {
+            offset: 0,
+            size: 16,
+        };
+        let reservation = session
+            .reserve_cluster(
+                GENERATION,
+                ClusterCost {
+                    buffers: [Some(buffer); 5],
+                },
+            )
+            .unwrap();
+        let mut leases = Vec::new();
+        for pending in reservation.buffers.into_iter().flatten() {
+            leases.push(
+                frame
+                    .stage_resource(removed_pass, pending, (), range)
+                    .unwrap(),
+            );
+        }
+        for revision in 1..=2 {
+            let pending = session
+                .reserve_resource(synthetic_key(revision), revision, GENERATION, desc, 16)
+                .unwrap();
+            leases.push(frame.stage_resource(kept_pass, pending, (), range).unwrap());
+        }
+        for lease in &leases {
+            assert!(session.timeline.is_referenced(lease.id()));
+        }
+        let removed: [_; super::super::MAX_TRANSIENT_UPLOADS] =
+            std::array::from_fn(|index| leases[index].id());
+        let deferred = frame.seal().unwrap().defer_many(&removed).unwrap();
+        for id in removed {
+            assert!(!session.timeline.is_referenced(id));
+        }
+        assert_eq!(device.used().staging, 32);
+        let mut reopened = deferred.reopen().unwrap();
+        assert_eq!(reopened.attempt().unwrap(), original + 1);
+        assert_eq!(reopened.deferred_passes().len(), 1);
+        assert!(matches!(
+            reopened.add_pass(Phase::Compute, ExecutionLane::WGPU, &[kept_pass]),
+            Err(SessionError::InvalidUse)
+        ));
+        let read = ResourceUse::buffer(0, 16, Usage::STORAGE, Access::Read);
+        let free = reopened
+            .add_pass(Phase::Compute, ExecutionLane::WGPU, &[])
+            .unwrap();
+        reopened.record_use(free, &leases[0], read).unwrap();
+        assert!(matches!(
+            reopened.record_use(free, &leases[5], read),
+            Err(SessionError::UnorderedUse)
+        ));
+        let done = reopened
+            .add_pass(
+                Phase::Compute,
+                ExecutionLane::WGPU,
+                &reopened.deferred_passes(),
+            )
+            .unwrap();
+        reopened.record_use(done, &leases[5], read).unwrap();
+        let mut receipt = reopened.seal().unwrap();
+        receipt.mark_flushed().unwrap();
+        let token = receipt
+            .id()
+            .completion(super::super::CompletionSource::WGPU, 1);
+        let submitted = receipt.mark_submitted(&[token]).unwrap();
+        assert_eq!(submitted.attempt(), original + 1);
+        assert!(session.timeline.is_referenced(leases[5].id()));
+        assert!(host.complete(token));
+        assert!(!session.timeline.is_referenced(leases[5].id()));
+        drop(leases);
+        assert_eq!(device.used(), Cost::default());
+    }
+
+    #[test]
+    fn visibility_reservation_checks_mixed_shapes_and_exact_peak_without_retry() {
+        let (_hub, global, device, mut session, _host, wake) = setup();
+        let global_base = global.used();
+        let texture = |gpu_bytes, aspects| ClusterBufferCost {
+            descriptor: ResourceDescriptor {
+                shape: ResourceShape::Texture {
+                    mips: 1,
+                    layers: 1,
+                    aspects,
+                },
+                gpu_bytes,
+                usages: Usage::ATTACHMENT | Usage::SAMPLED,
+            },
+            staging: 0,
+            cpu: 0,
+        };
+        let buffer = |role| ClusterBufferCost {
+            descriptor: ResourceDescriptor::buffer(16, role | Usage::COPY_DST),
+            staging: 16,
+            cpu: 16,
+        };
+        let valid = [
+            Some(texture(32, AspectMask::COLOR)),
+            Some(texture(16, AspectMask::DEPTH)),
+            Some(buffer(Usage::STORAGE)),
+            Some(buffer(Usage::INDEX | Usage::VERTEX)),
+            None,
+        ];
+        assert!(matches!(
+            session.reserve_cluster(GENERATION, ClusterCost { buffers: valid }),
+            Err(SessionError::InvalidResource)
+        ));
+        let mut invalid = valid;
+        invalid[1] = Some(texture(16, AspectMask::COLOR));
+        assert!(matches!(
+            session.reserve_visibility_resources(GENERATION, ClusterCost { buffers: invalid }),
+            Err(SessionError::InvalidResource)
+        ));
+        assert_eq!(global.used(), global_base);
+
+        let hold = device
+            .reserve(Cost {
+                gpu: 49,
+                ..Cost::default()
+            })
+            .unwrap();
+        assert!(matches!(
+            session.reserve_visibility_resources(GENERATION, ClusterCost { buffers: valid }),
+            Err(SessionError::Budget(_))
+        ));
+        assert_eq!(global.used(), global_base);
+        drop(hold);
+        assert_eq!(
+            wake.recv_timeout(Duration::from_millis(40)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let hold = device
+            .reserve(Cost {
+                gpu: 48,
+                ..Cost::default()
+            })
+            .unwrap();
+        let all = session
+            .reserve_visibility_resources(GENERATION, ClusterCost { buffers: valid })
+            .unwrap();
+        assert_eq!(
+            device.used(),
+            Cost {
+                cpu: 32,
+                gpu: 128,
+                staging: 32,
+                slots: 4
+            }
+        );
+        assert!(all.buffers[4].is_none());
+        drop(all);
+        drop(hold);
+        assert_eq!(device.used(), Cost::default());
+        assert_eq!(global.used(), global_base);
     }
 }

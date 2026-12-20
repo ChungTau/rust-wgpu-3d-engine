@@ -175,6 +175,7 @@ pub use apple::{PaintFrame, PaintTarget, Painter, TrustedPaint};
 
 #[cfg(target_vendor = "apple")]
 mod apple {
+    use engine_render::streaming::cluster::ClusterCapabilities;
     use engine_render::streaming::codec::TextureCapabilities;
     use engine_render::{RenderError, ext};
 
@@ -294,7 +295,8 @@ mod apple {
         device: &'a wgpu::Device,
         view: &'a wgpu::TextureView,
         commands: &'a mut Vec<wgpu::CommandBuffer>,
-        texture_capabilities: Option<&'a TextureCapabilities>,
+        capabilities: Option<(&'a Device, &'a wgpu::Adapter)>,
+        pub(crate) surface_generation: u64,
     }
 
     impl std::fmt::Debug for PaintFrame<'_> {
@@ -334,22 +336,26 @@ mod apple {
                 device,
                 view,
                 commands,
-                texture_capabilities: None,
+                capabilities: None,
+                surface_generation: 0,
             }
         }
 
-        pub(crate) fn set_texture_capabilities(&mut self, device: &'a Device) {
-            self.texture_capabilities =
-                if self.device == device.device() && self.gpu.generation() == device.generation() {
-                    device.texture_capabilities()
-                } else {
-                    None
-                };
+        pub(crate) fn set_capabilities(&mut self, device: &'a Device, adapter: &'a wgpu::Adapter) {
+            self.capabilities = (self.device == device.device()
+                && self.gpu.generation() == device.generation())
+            .then_some((device, adapter));
         }
 
         /// Native texture support for this frame's exact host device and physical generation.
         pub(crate) fn texture_capabilities(&self) -> Option<&TextureCapabilities> {
-            self.texture_capabilities
+            self.capabilities?.0.texture_capabilities()
+        }
+
+        /// Captured only when an indirect cluster strategy is requested on this device.
+        pub(crate) fn cluster_capabilities(&self) -> Option<&ClusterCapabilities> {
+            let (device, adapter) = self.capabilities?;
+            device.cluster_capabilities(adapter)
         }
 
         /// Records one command buffer of the frame: the host opens an encoder, `record` records
