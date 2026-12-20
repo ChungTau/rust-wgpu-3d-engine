@@ -110,7 +110,7 @@ pub(crate) trait Gpu {
     ) {
     }
     /// A section whose real completion the barrier just consumed.
-    fn section_finished(&mut self, _section: SectionId, _ledger: &impl Ledger) {}
+    fn section_finished(&mut self, _section: SectionId, _completed: Nanos, _ledger: &impl Ledger) {}
     /// Nothing if there are none, like the next; neither commits anything.
     fn drop_commands(&mut self);
     /// Unpresented.
@@ -250,10 +250,14 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         // A completed stream receipt can free the last session slot. Service sees that capacity
         // before this pass decides whether an idle Continuous painter needs another frame.
         let gpu = &mut self.gpu;
-        self.barrier
-            .finish_with(gpu.now(), phase, &mut self.ledger, |id, ledger| {
-                gpu.section_finished(id, ledger);
-            });
+        self.barrier.finish_with(
+            gpu.now(),
+            phase,
+            &mut self.ledger,
+            |id, completed, ledger| {
+                gpu.section_finished(id, completed, ledger);
+            },
+        );
         let size = self.mail.geometry();
         let drawable = if word.is_open()
             && phase != Phase::Background

@@ -270,7 +270,7 @@ impl Barrier {
     /// Forgets the sections whose buffers all finished, and marks late ones. Also while open.
     /// Nothing is marked in the background: a suspended process is not timed out.
     pub fn finish(&mut self, now: Nanos, phase: Phase, ledger: &mut impl Ledger) {
-        self.finish_with(now, phase, ledger, |_, _| {});
+        self.finish_with(now, phase, ledger, |_, _, _| {});
     }
 
     /// Delivers each observed completion at the single point that consumes its ledger record.
@@ -279,15 +279,15 @@ impl Barrier {
         now: Nanos,
         phase: Phase,
         ledger: &mut L,
-        mut finished: impl FnMut(SectionId, &L),
+        mut finished: impl FnMut(SectionId, Nanos, &L),
     ) {
         if phase == Phase::Background {
             return;
         }
         let timeout = self.config.finish_timeout_ns;
         self.running.retain_mut(|running| {
-            if ledger.completed(running.id, now).is_some() {
-                finished(running.id, ledger);
+            if let Some(completed) = ledger.completed(running.id, now) {
+                finished(running.id, completed, ledger);
                 return false;
             }
             let over = |timeout: u64| now.since(running.end) > timeout;

@@ -23,7 +23,11 @@ The images are output of the examples (960x640).
 - **Scene model**: a device-free, `Send` `Scene` with generational handles. Stale handles are rejected, never reused for another resource.
 - **Geometry**: meshes with arbitrary interleaved vertex layouts, application-defined vertex attributes, procedural primitives (triangle, quad, plane, cube, cuboid, UV sphere, cylinder, torus), normal and tangent generation, instanced nodes. Static glTF 2.0 geometry and metallic-roughness materials through the optional `gltf` feature.
 - **Asset streaming** uses [local files, memory or a custom source](docs/streaming.md). A bounded worker reads priority requests, and the renderer tracks CPU, staging and GPU budgets. [Texture streaming](docs/texture-streaming.md) starts with coarse mip levels and uploads compatible ASTC, BC or ETC2 blocks directly as coverage grows.
-- **Materials**: built-in unlit, Lambert-lit and metallic-roughness PBR shaders (one directional light with optional filtered shadows, up to 16 point and spot lights per frame with optional shadows, or 256 with tiled light culling, ambient, and image-based lighting from an equirectangular image or a sky gradient; PBR adds normal maps, occlusion and emission, and glTF materials map to it), four texture slots per material, blend modes (blended surfaces sorted back to front, or experimental order-independent transparency on Apple GPUs), cull and depth state, alpha test. Custom WGSL materials are validated on the CPU with naga before they reach a device. Application storage buffers or a raw bind group can be bound per material.
+- **[Geometry streaming](docs/geometry-streaming.md)** loads static mesh pages on demand. Supply authored detail levels to draw a coarse model first. Each group of finer pages replaces its parent only when the group is complete.
+- **[GPU-driven drawing](docs/gpu-driven-rendering.md)** can cull meshlets and issue indexed indirect draws for opaque paged geometry. The desktop engine can also use GPU feedback to request missing detail. Direct drawing stays the default.
+- **[Visibility buffer](docs/visibility-buffer.md)** records which triangle is visible at each pixel, then shades it from the original geometry and streamed texture. This optional Rust path supports single-sample opaque PBR scenes and keeps forward rendering as the fallback.
+- **Materials** support built-in Unlit, Lambert and metallic-roughness PBR shaders, four public texture slots, alpha testing, culling, depth state and back-to-front sorting for blended surfaces. Apple GPUs also support experimental order-independent transparency. The [built-in Unlit path](docs/performance.md#unlit-material-bindings-on-metal) binds just the parameters, base texture and sampler when no extra binding group is needed. Custom WGSL shaders keep the full material layout and pass CPU validation with naga. Applications can provide storage buffers or a raw bind group.
+- **Lighting** includes one directional light with optional filtered shadows, up to 16 point and spot lights per frame with optional shadows, or up to 256 with tiled light culling. Scenes can use ambient lighting and image-based lighting from a sky gradient or an equirectangular image. PBR supports normal maps, occlusion, emission and glTF materials.
 - **Rendering**: MSAA and depth, HDR rendering with tone mapping (Reinhard, an ACES fit, Khronos PBR Neutral), exposure and bloom, a skybox, screen-space ambient occlusion, an optional depth prepass, frustum culling of nodes with built-in shaders, optional GPU occlusion culling (two-phase, against a depth pyramid, with indirect draws), distance-based levels of detail, draw-list sorting and batching, offscreen targets with pixel readback, surface presentation. Each frame reports which optional features it actually ran and why a requested one did not (`Engine::effective_features`; C `w3d_engine_effective_render_features`, Swift `Engine.effectiveRenderFeatures`).
 - **Extension points**: frame hooks that run inside the frame's command encoder, a fullscreen-pass helper for post-processing, a compute-task helper, and custom painters on the Apple host. Hooks and painters are restricted by default: they create resources, record and stage writes through opaque `engine_render::ext` handles and are never given a device, a queue or any wgpu object that leads to one. Raw wgpu takes `unsafe` (`FrameContext::trusted`), and that code, like native Metal stages, is trusted and outside the host's guarantees (see [Extension tiers](docs/architecture.md#extension-tiers)).
 - **Scheduling**: continuous or on-demand rendering with optional frame-rate pacing. An unchanged scene in on-demand mode submits no GPU work. On the Apple host this holds per engine: a change that leaves a scene as it was draws nothing, and editing one engine (attached or not) never makes another engine's idle view draw.
@@ -144,9 +148,66 @@ cargo run --locked --offline -p engine-render --example cooked_streaming -- \
 
 Look for five textures progressing from 60×60 to 240×240 as the camera approaches. The `idle` row should show zero additional reads, submissions and wakes. The `unload` row reports the remaining GPU and staging bytes. `--frames 0` skips the steady-state timing batch. The example still draws the camera sequence. For a comparison on your GPU, repeat the second command with `--mode auto` and check the selected format for each texture.
 
-For your own model, [compile a glTF or GLB](docs/texture-streaming.md#try-an-authored-scene) into a new directory. The compiler keeps the originals, builds mip levels by material use and writes a quality report. Native compressed encoding uses Xcode’s TextureConverter on macOS. Automatic selection can fall back to uncompressed data. [Playback](docs/texture-streaming.md#play-the-pack) uses the asset and revision printed by `inspect`. This path loads static geometry at installation and streams texture detail as needed.
+For your own model, [compile a glTF or GLB](docs/texture-streaming.md#try-an-authored-scene) into a new directory. The compiler keeps the originals, builds mip levels by material use and writes a quality report. Native compressed encoding uses Xcode’s TextureConverter on macOS. Automatic selection can fall back to uncompressed data. [Playback](docs/texture-streaming.md#play-the-pack) uses the asset and revision printed by `inspect`. By default, installation loads static geometry and streams texture detail as needed. To prepare independently readable meshlets or supply authored detail levels, follow the [paged geometry example](docs/geometry-streaming.md#build-and-check-an-example).
 
 Streaming is opt-in through [Rust on desktop and Apple platforms](docs/texture-streaming.md#load-through-a-host). Existing applications keep the default wgpu path and the Swift and C ABI at revision 1.
+
+### Try geometry streaming
+
+Build a three-level pack and render a close view using a deliberately slow source. This example needs a GPU and a local Cargo cache. It creates the source model and textures in a temporary directory.
+
+```sh
+export CARGO_NET_OFFLINE=true
+work=$(mktemp -d)
+cargo run --locked --offline -p engine-examples --features gltf --bin texture-compiler -- \
+  fixture --size tiny --geometry paged --out "$work/source"
+cargo run --locked --offline -p engine-examples --features gltf --bin texture-compiler -- \
+  compile "$work/source/fine.gltf" --geometry paged --target raw \
+  --coarse coarse.gltf --splits coarse.splits \
+  --coarse middle.gltf --splits middle.splits --out "$work/model"
+cargo run --locked --offline -p engine-render --example geometry_streaming -- \
+  "$work/model/asset.pack" --mode paged --source slow --trace fixed-near \
+  --size 640x480 --height 2.2 --center 1,0.5,0 --lod-bias 16 --out "$work/view"
+```
+
+Open `$work/view/fixed-near.png` and look for `first-complete-root-draw` in the log. Each `cut` row reports the pages and triangles selected for one mesh. To follow a moving camera, try the [six-view trace](docs/geometry-streaming.md#play-a-pack) on the same pack. For a single model with no authored levels, paging preserves the source triangles and needs every root page before drawing.
+
+For a larger model, compare the [bytes read, uploaded and drawn](docs/verification.md#geometry-content-reads) at different distances. A distant camera can skip finer levels. If the whole model fits and most placements need the same detail, try an ordinary pack first. The [side-by-side measurements](docs/performance.md#when-paging-costs-more) show how extra draws and retained parent pages affect CPU time and memory. See [how to size a session](docs/geometry-streaming.md#how-the-renderer-chooses-detail) if an asset stays at its starting level.
+
+### Try GPU-driven drawing
+
+Reuse the pack and camera from [the geometry example](#try-geometry-streaming) in the same shell. This check needs compute shaders and indexed indirect drawing.
+
+```sh
+cargo run --locked --offline -p engine-render --example cluster_streaming -- \
+  "$work/model/asset.pack" --mode indirect --require-effective indirect \
+  --feedback cpu --geometry paged --trace fixed-near --size 640x480 \
+  --height 2.2 --center 1,0.5,0 --lod-bias 16 --out "$work/indirect"
+cmp "$work/view/fixed-near.png" "$work/indirect/fixed-near.png"
+```
+
+The final `cluster` row should show `effective=Indirect` and `indirect_calls=4`. The opaque patch uses GPU culling. The masked patch still draws directly. A successful `cmp` prints nothing. Omit `--require-effective indirect` to inspect the [reason for fallback](docs/gpu-driven-rendering.md#check-eligibility) on a device that does not support this path.
+
+### Try the visibility buffer
+
+This standalone example generates a small two-page PBR model and renders it with one sample per pixel. Run it on a GPU that supports [visibility rendering](docs/visibility-buffer.md#check-whether-a-frame-qualifies) and indexed indirect draws.
+
+```sh
+export CARGO_NET_OFFLINE=true
+work=$(mktemp -d)
+cargo run --locked --offline -p engine-render --example visibility_streaming -- \
+  fixture "$work/shared.pack"
+cargo run --locked --offline -p engine-render --example visibility_streaming -- \
+  "$work/shared.pack" --mode forward --input indirect \
+  --require-effective forward --require-input indirect --out "$work/forward"
+cargo run --locked --offline -p engine-render --example visibility_streaming -- \
+  "$work/shared.pack" --mode visibility --input indirect \
+  --require-effective visibility --require-input indirect --out "$work/visibility"
+```
+
+Compare `forward/color.png` and `visibility/color.png` in the temporary directory. Both runs use the same geometry, camera and texture detail. The example checks that the requested path ran. Omit the two `--require-*` options to see why an unsupported request fell back. See the [image comparisons](docs/verification.md#visibility-rendering-on-metal-2026-12-20) for measured differences.
+
+Start with forward shading. In the [Metal measurements](docs/performance.md#visibility-shading-on-metal), visibility reduced GPU color time for a heavily overlapping scene with indirect draws, while CPU work and total time per frame increased. Compare both paths with your own content before enabling it.
 
 ## Examples
 
@@ -163,6 +224,9 @@ The application examples live in [`examples/`](examples). Run them with `cargo r
 | [`streaming`](crates/engine-render/examples/streaming) | `cargo run --locked --offline -p engine-render --example streaming -- all` | Read two material buffers from a file, memory and a custom source. Check the rendered colors and idle submissions. |
 | [`texture-compiler`](examples/texture-compiler) | `cargo run --locked --offline -p engine-examples --features gltf --bin texture-compiler -- --help` | [Compile glTF or individual images](docs/texture-streaming.md) into packs with native mip levels, quality reports and fallbacks. |
 | [`cooked_streaming`](crates/engine-render/examples/cooked_streaming) | [Create and play a sample pack](#try-texture-streaming) | Compare mip requests, bytes read, GPU uploads and resident formats as the camera moves. |
+| [`geometry_streaming`](crates/engine-render/examples/geometry_streaming) | [Build and play a paged model](#try-geometry-streaming) | Inspect the first complete draw, detail changes, actual page reads and GPU uploads. |
+| [`cluster_streaming`](crates/engine-render/examples/cluster_streaming) | [Compare GPU culling with direct drawing](#try-gpu-driven-drawing) | Check the accepted mode, indirect commands and asynchronous requests. |
+| [`visibility_streaming`](crates/engine-render/examples/visibility_streaming) | [Try the visibility buffer](#try-the-visibility-buffer) | Generate a PBR scene, compare shading paths and inspect the accepted frame. |
 | [`benchmark`](examples/benchmark) | `cargo run --release -p engine-examples --bin benchmark` | Headless measurements on the local GPU (see [docs/performance.md](docs/performance.md)). |
 
 ## Platform support
@@ -187,6 +251,9 @@ CI also runs `cargo check -p engine-core --target wasm32-unknown-unknown`, which
 | [docs/architecture.md](docs/architecture.md) | Crate layering, scene/renderer split, the encode/upload split, bind-group and vertex-buffer contract, frame flow, threading on Apple platforms, C ABI conventions, extension points and their trust tiers, the wgpu upgrade checklist. |
 | [docs/rust-api.md](docs/rust-api.md) | Guided tour of the main types with short snippets. |
 | [docs/streaming.md](docs/streaming.md) | Local packs, asynchronous workers, memory budgets, Metal submission and retirement. |
+| [docs/geometry-streaming.md](docs/geometry-streaming.md) | Compile and inspect geometry pages, supply authored detail levels and verify triangle correspondence. |
+| [docs/gpu-driven-rendering.md](docs/gpu-driven-rendering.md) | Choose a culling mode, track individual placements, check fallback and interpret asynchronous feedback. |
+| [docs/visibility-buffer.md](docs/visibility-buffer.md) | Choose a shading path, check material and device requirements, inspect frame products and estimate the extra memory. |
 | [docs/texture-streaming.md](docs/texture-streaming.md) | Offline asset compiler, per-use texture formats, quality checks, mip selection and device configuration. |
 | [docs/custom-rendering.md](docs/custom-rendering.md) | Custom WGSL materials, vertex attributes, storage buffers, raw bind groups, frame hooks (restricted and trusted), post-processing, compute. |
 | [docs/resource-lifecycle.md](docs/resource-lifecycle.md) | Handles, CPU copies and GPU realisation, deferred uploads, device loss, trimming, and the Apple surface lifecycle guarantees. |

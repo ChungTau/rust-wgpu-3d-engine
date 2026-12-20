@@ -1,4 +1,4 @@
-use std::{fs::File, io::Write, path::Path};
+use std::{fmt::Write as _, fs::File, io::Write, path::Path};
 
 use crate::{
     cli::FixtureSize,
@@ -53,6 +53,193 @@ pub(crate) fn generate(out: &Path, size: FixtureSize) -> Outcome<()> {
     let embedded = glb(embedded, mesh)?;
     save(&root.join("scene.glb"), &embedded)?;
     pending.publish()
+}
+
+pub(crate) fn generate_paged(out: &Path, size: FixtureSize) -> Outcome<()> {
+    let pending = Pending::new(out)?;
+    let root = pending.path();
+    let side = match size {
+        FixtureSize::Tiny => 1,
+        FixtureSize::Medium => 8,
+        FixtureSize::Large => 32,
+        FixtureSize::Stress => 128,
+    };
+    let mut patches = [Terrain::grid(side, 0), Terrain::grid(side, 1)];
+    save(&root.join("terrain-color.png"), &png(size.extent(), 0)?)?;
+    save_terrain(root, "coarse", &patches)?;
+    for (parent, child) in [("coarse", "middle"), ("middle", "fine")] {
+        let mut mapping = String::new();
+        for (mesh, patch) in patches.iter_mut().enumerate() {
+            patch.refine(mesh, &mut mapping);
+        }
+        save(&root.join(format!("{parent}.splits")), mapping.as_bytes())?;
+        save_terrain(root, child, &patches)?;
+    }
+    pending.publish()
+}
+
+const TERRAIN_STRIDE: usize = 64;
+
+struct Terrain {
+    vertices: Vec<[f32; TERRAIN_STRIDE / 4]>,
+    triangles: Vec<[u32; 3]>,
+    side: u32,
+}
+
+impl Terrain {
+    fn grid(side: u32, patch: u32) -> Self {
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::new();
+        let stride = side + 1;
+        for y in 0..=side {
+            for x in 0..=side {
+                vertices.push([
+                    (x + patch * side) as f32,
+                    y as f32,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    x as f32 / side as f32,
+                    y as f32 / side as f32,
+                    0.45 + patch as f32 * 0.4,
+                    0.75,
+                    0.35,
+                    1.0,
+                ]);
+            }
+        }
+        for y in 0..side {
+            for x in 0..side {
+                let corner = y * stride + x;
+                triangles.push([corner, corner + 1, corner + stride + 1]);
+                triangles.push([corner, corner + stride + 1, corner + stride]);
+            }
+        }
+        Self {
+            vertices,
+            triangles,
+            side,
+        }
+    }
+
+    fn refine(&mut self, mesh: usize, mapping: &mut String) {
+        let parents = std::mem::take(&mut self.triangles);
+        self.triangles.reserve(parents.len() * 3);
+        for (parent, [a, b, c]) in parents.into_iter().enumerate() {
+            let mut center = self.vertices[a as usize];
+            for attribute in [0, 1, 2, 10, 11] {
+                center[attribute] = (center[attribute]
+                    + self.vertices[b as usize][attribute]
+                    + self.vertices[c as usize][attribute])
+                    / 3.0;
+            }
+            // Lift some fan centers while preserving every boundary vertex.
+            if parent % 13 == 0 {
+                center[2] += 0.125;
+            }
+            let vertex = self.vertices.len() as u32;
+            self.vertices.push(center);
+            let first = self.triangles.len();
+            self.triangles
+                .extend([[a, b, vertex], [b, c, vertex], [c, a, vertex]]);
+            writeln!(
+                mapping,
+                "{mesh} {parent} {first} {} {}",
+                first + 1,
+                first + 2
+            )
+            .unwrap();
+        }
+    }
+}
+
+fn save_terrain(root: &Path, name: &str, patches: &[Terrain; 2]) -> Outcome<()> {
+    let mut bin = Vec::new();
+    let mut views = Vec::new();
+    let mut accessors = Vec::new();
+    let mut meshes = Vec::new();
+    for (mesh, patch) in patches.iter().enumerate() {
+        let vertex_offset = bin.len();
+        bin.extend(
+            patch
+                .vertices
+                .iter()
+                .flatten()
+                .flat_map(|value| value.to_le_bytes()),
+        );
+        let index_offset = bin.len();
+        bin.extend(
+            patch
+                .triangles
+                .iter()
+                .flatten()
+                .flat_map(|value| value.to_le_bytes()),
+        );
+        let buffer_view = views.len();
+        views.push(format!(
+            r#"{{"buffer":0,"byteOffset":{vertex_offset},"byteLength":{},"byteStride":{TERRAIN_STRIDE},"target":34962}}"#,
+            index_offset - vertex_offset
+        ));
+        views.push(format!(
+            r#"{{"buffer":0,"byteOffset":{index_offset},"byteLength":{},"target":34963}}"#,
+            bin.len() - index_offset
+        ));
+        let accessor = accessors.len();
+        let count = patch.vertices.len();
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for vertex in &patch.vertices {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(vertex[axis]);
+                max[axis] = max[axis].max(vertex[axis]);
+            }
+        }
+        accessors.push(format!(
+            r#"{{"bufferView":{buffer_view},"componentType":5126,"count":{count},"type":"VEC3","min":{min:?},"max":{max:?}}}"#
+        ));
+        for (offset, layout) in [(12, "VEC3"), (24, "VEC4"), (40, "VEC2"), (48, "VEC4")] {
+            accessors.push(format!(
+                r#"{{"bufferView":{buffer_view},"byteOffset":{offset},"componentType":5126,"count":{count},"type":"{layout}"}}"#
+            ));
+        }
+        accessors.push(format!(
+            r#"{{"bufferView":{},"componentType":5125,"count":{},"type":"SCALAR"}}"#,
+            buffer_view + 1,
+            patch.triangles.len() * 3
+        ));
+        meshes.push(format!(
+            r#"{{"name":"Terrain patch {mesh}","primitives":[{{"attributes":{{"POSITION":{accessor},"NORMAL":{},"TANGENT":{},"TEXCOORD_0":{},"COLOR_0":{}}},"indices":{},"material":{mesh}}}]}}"#,
+            accessor + 1, accessor + 2, accessor + 3, accessor + 4, accessor + 5
+        ));
+    }
+    let placement_shift = -((patches[0].side + 16).max(48) as i32);
+    let document = format!(
+        r#"{{
+    "asset":{{"version":"2.0","generator":"texture-compiler paged fixture v1"}},
+    "scene":0,"scenes":[{{"nodes":[0,1,2,3]}}],
+    "nodes":[{{"mesh":0}},{{"mesh":1}},{{"mesh":0,"translation":[0,{placement_shift},0]}},{{"mesh":1,"translation":[0,{placement_shift},0]}}],
+    "buffers":[{{"uri":"{name}.bin","byteLength":{}}}],
+    "bufferViews":[{}],"accessors":[{}],"meshes":[{}],
+    "images":[{{"uri":"terrain-color.png"}}],
+    "textures":[{{"source":0}}],
+    "materials":[
+      {{"name":"opaque terrain","pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}},
+      {{"name":"masked terrain","alphaMode":"MASK","alphaCutoff":0.4,"doubleSided":true,
+        "pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}
+    ]
+}}"#,
+        bin.len(),
+        views.join(","),
+        accessors.join(","),
+        meshes.join(",")
+    );
+    save(&root.join(format!("{name}.bin")), &bin)?;
+    save(&root.join(format!("{name}.gltf")), document.as_bytes())
 }
 
 fn scene(images: &str, image_views: &str, buffer: &str) -> String {

@@ -33,6 +33,18 @@ Platform-independent and GPU-free, with `#![forbid(unsafe_code)]`. It contains e
 
 `Engine` is the batteries-included owner of a `GpuContext`, a `Renderer`, a `Scene`, an `UploadQueue`, a `FrameScheduler` and either a `RenderSurface` or an internal offscreen target. Applications that must control submission themselves (a host with lifecycle rules, an existing render loop) use `Renderer` and `UploadQueue` directly.
 
+### Paged meshes
+
+An opt-in [paged pack](geometry-streaming.md) changes where a static mesh lives. The scene keeps its layout, bounds and authored placements. Each renderer owns a separate set of resident pages. A page contains interleaved vertices followed by 32-bit indices. The renderer binds both ranges of the same immutable buffer and can draw adjacent meshlets in one indexed call. Ordinary meshes continue to use the scene's CPU data and GPU mirrors.
+
+The renderer records from a snapshot of the selected pages, called a cut. A cut covers the mesh exactly once. A submitted parent remains available until all required siblings have passed validation and their uploads have been submitted. Repeated placements share the mesh and cut in that renderer. The selection can change between recordings. Already recorded work keeps its [page leases](resource-lifecycle.md#streamed-pages) until completion.
+
+### Draw selection and shading
+
+The optional [cluster path](gpu-driven-rendering.md) makes a table of placements, meshlets and material bindings for the selected pages. GPU culling writes one indexed indirect command per candidate. An invisible meshlet keeps its slot with zero instances. The CPU reference and direct drawing use the same placement order.
+
+The [visibility buffer](visibility-buffer.md) can consume this order independently of how the renderer selects draws. An integer attachment identifies the winning draw slot and triangle. A second pass uses those identifiers, the recorded depth, the original page buffers and the current texture binding to reconstruct and shade the surface. A compatibility check covers the entire frame before either pass is registered. Both passes share the existing upload and submission rules.
+
 ### The encode/upload split
 
 `Renderer::encode(device, scene, target, hooks, uploads)` records the frame into a command buffer and returns it, unsubmitted, as an `EncodedFrame`. It never touches a `wgpu::Queue`. Every buffer and texture write the frame needs (new or changed meshes and textures, material parameters, instance data, frame globals, writes made by hooks) is staged in an `UploadQueue`. The caller then performs, in this order:

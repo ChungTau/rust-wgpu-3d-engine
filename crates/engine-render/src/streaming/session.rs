@@ -4,14 +4,24 @@
 //! commands. Only the host that attaches the session receives retirement authority.
 
 mod buffers;
+mod geometry;
 mod pages;
 mod receipts;
 mod resources;
 mod retirement;
 mod textures;
+mod visibility_proof;
+
+// One bake uniform, two cluster inputs and two visibility inputs.
+pub(crate) const MAX_TRANSIENT_UPLOADS: usize = 5;
 
 pub use buffers::{BufferCandidate, BufferStatus, BufferTarget, PendingBuffer, ServiceReport};
-pub(crate) use pages::{PageClient, TextureWait};
+#[cfg(test)]
+pub(crate) use geometry::GeometryProposalState;
+pub(crate) use geometry::{
+    GeometryCandidate, GeometryIntent, GeometryProposalWitness, GeometryTarget, PendingGeometry,
+};
+pub(crate) use pages::{PageClient, PagePair, TextureWait};
 pub use receipts::{
     CompletionSource, CompletionToken, DeferredUploads, ExecutionLane, FrameId, FrameUses, PassId,
     Phase, Receipt, SubmittedFrame,
@@ -20,18 +30,23 @@ pub use resources::{
     Access, AllocationId, AspectMask, OwnerId, PendingResource, ResidentLease, ResourceDescriptor,
     ResourceRange, ResourceShape, ResourceUse, Usage,
 };
+pub(crate) use resources::{ClusterBufferCost, ClusterCost, TableCharge};
 
 pub use retirement::{OrphanedRetirementStats, Retirement, RetirementDomain};
 pub(crate) use textures::{PendingTexture, TextureCandidate, TextureIntent, TextureTarget};
+pub(crate) use visibility_proof::PositionPin;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Weak};
 
 use super::{Budget, Consumer, Cost, LimitError, Reservation, StreamError};
 use buffers::{Binding, BufferSlot};
 use receipts::Timeline;
+
+pub(crate) type GeometryRetirementObserver =
+    dyn Fn(u64, &dyn Fn(&ResidentLease) -> bool) -> Option<u64> + Send + Sync;
 
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
@@ -155,6 +170,19 @@ impl From<LimitError> for SessionError {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ClusterServiceWake(Weak<Timeline>);
+
+impl ClusterServiceWake {
+    pub(crate) fn notify(&self, generation: u64) {
+        if let Some(timeline) = self.0.upgrade()
+            && timeline.generation() == Some(generation)
+        {
+            timeline.notify_proposal_released();
+        }
+    }
+}
+
 struct DualReservation {
     global: Reservation,
     device: Reservation,
@@ -173,6 +201,15 @@ impl DualReservation {
 #[derive(Clone)]
 pub(crate) struct StagingHold {
     _charge: Arc<DualReservation>,
+    _payload_reservation: Option<Arc<Reservation>>,
+}
+
+impl StagingHold {
+    /// Keeps the moved Vec charged on the upload guard's clone until flush or discard.
+    pub(crate) fn with_payload_reservation(mut self, reservation: Reservation) -> Self {
+        self._payload_reservation = Some(Arc::new(reservation));
+        self
+    }
 }
 
 /// Snapshot of renderer residency and its two accounting scopes.
@@ -290,6 +327,7 @@ impl StreamSession {
     /// Selects the effective device generation; subsequent generations must increase.
     pub fn activate_device(&mut self, generation: u64) -> Result<(), SessionError> {
         if self.timeline.activate(generation)? {
+            self.discard_visibility_proof();
             let _ = self.consumer.set_page_budget_wait(&self.device, None);
             let _ = self
                 .consumer
@@ -315,6 +353,7 @@ impl StreamSession {
         }
         self.consumer.set_page_budget_wait(&budget, None)?;
         self.timeline.activate(generation)?;
+        self.discard_visibility_proof();
         let _ = self.consumer.set_texture_budget_wait(&budget, None, None);
         self.device = budget;
         self.retain_buffers(|_| false);
@@ -329,6 +368,17 @@ impl StreamSession {
     /// Epoch of changes that require refreshed buffer mirrors and draw bindings.
     pub fn resident_epoch(&self) -> u64 {
         self.resident_epoch
+    }
+
+    /// Read-only observation used only after a geometry GPU budget shortfall.
+    pub(crate) fn geometry_retirement_observer(
+        &self,
+        generation: u64,
+    ) -> Box<GeometryRetirementObserver> {
+        let timeline = self.timeline.clone();
+        Box::new(move |through, pending| {
+            timeline.held_geometry_upload(generation, through, pending)
+        })
     }
 
     /// Current renderer and ledger totals.
@@ -363,6 +413,10 @@ impl StreamSession {
         })?;
         let serial = self.serial()?;
         self.timeline.begin_frame(generation, serial, charge, true)
+    }
+
+    pub(crate) fn cluster_service_wake(&self) -> ClusterServiceWake {
+        ClusterServiceWake(Arc::downgrade(&self.timeline))
     }
 
     fn require_host(&self) -> Result<(), SessionError> {
@@ -405,6 +459,7 @@ impl StreamSession {
 
 impl Drop for StreamSession {
     fn drop(&mut self) {
+        self.discard_visibility_proof();
         self.timeline.close();
         self.retain_buffers(|_| false);
     }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::Mirrors;
 use super::Renderer;
 use super::mirrors::{
-    BufferMirror, MeshMirror, ResourceArena, ShaderMirror, TextureMirror, lookup, slot,
+    BufferMirror, MeshMirror, PagedMesh, ResourceArena, ShaderMirror, TextureMirror, lookup, slot,
 };
 use super::shared::create_buffer;
 use crate::MeshHandle;
@@ -306,12 +306,41 @@ impl Renderer {
         let mut complete = true;
         let (scene_id, serial) = (scene.id(), self.batch_serial);
         let cooked = scene.cooked.as_deref();
+        self.mirrors.paged_meshes.clear();
+        if cooked.is_some() {
+            for (index, generation, entry) in scene.meshes.iter() {
+                let handle = MeshHandle::from_raw_parts(index, generation);
+                if entry.data.is_none()
+                    && let Some((asset, _)) = scene.paged_mesh(handle)
+                {
+                    let layout = self.pipelines.intern_layout(MeshLayoutKey {
+                        layout: entry.info.layout.clone(),
+                        topology: entry.info.topology,
+                        index_format: entry.info.index_format,
+                    });
+                    self.mirrors.paged_meshes.insert(
+                        index,
+                        PagedMesh {
+                            handle,
+                            asset_revision: asset.manifest().key.revision,
+                            layout,
+                        },
+                    );
+                }
+            }
+        }
         for (index, generation, entry) in scene.meshes.iter_mut() {
             let charge = || {
                 cooked.and_then(|ledger| {
                     ledger.mesh_charge(MeshHandle::from_raw_parts(index, generation))
                 })
             };
+            if entry.data.is_none() && self.mirrors.paged_meshes.contains_key(&index) {
+                if let Some(mirror) = self.mirrors.meshes.get_mut(index as usize) {
+                    *mirror = None;
+                }
+                continue;
+            }
             let mirror = slot(&mut self.mirrors.meshes, index);
             if let Some(m) = mirror
                 .as_mut()

@@ -82,6 +82,10 @@ impl CookedCache {
             .or_insert_with(|| device.create_sampler(&sampler_descriptor(sampler)));
     }
 
+    pub(in crate::renderer) fn checked_sampler(&self, sampler: Sampler) -> Option<&wgpu::Sampler> {
+        self.samplers.get(&sampler_key(sampler))
+    }
+
     pub(super) fn sampler(&self, sampler: Sampler) -> &wgpu::Sampler {
         &self.samplers[&sampler_key(sampler)]
     }

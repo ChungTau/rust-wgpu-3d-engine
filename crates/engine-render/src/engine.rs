@@ -2,6 +2,7 @@
 //! upload queue and frame scheduler.
 
 use std::any::Any;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use engine_core::{FrameDecision, FramePacing, FrameScheduler, ImageData, RenderMode};
@@ -18,8 +19,12 @@ use crate::surface::{AcquireOutcome, RenderSurface, SurfaceConfig};
 use crate::target::FrameTarget;
 use crate::timing::GpuTimer;
 use crate::upload::UploadQueue;
+use crate::visibility::{FrameObserver, HistoryReset, VisibilityMode};
 
+mod cluster;
 mod streaming;
+#[cfg(test)]
+mod visibility;
 use streaming::{StreamHost, native_submission_evidence, stream_render_error};
 
 /// Engine configuration. Read it back with [`Engine::config`].
@@ -532,8 +537,14 @@ impl Engine {
         }
         match self.scheduler.should_render(now) {
             FrameDecision::Render => self.time = now.as_secs_f64(),
-            FrameDecision::SkipIdle => return Ok(FrameOutcome::Skipped(SkipReason::Idle)),
-            FrameDecision::SkipPaused => return Ok(FrameOutcome::Skipped(SkipReason::Paused)),
+            FrameDecision::SkipIdle => {
+                self.renderer.invalidate_visibility_view(HistoryReset::Idle);
+                return Ok(FrameOutcome::Skipped(SkipReason::Idle));
+            }
+            FrameDecision::SkipPaused => {
+                self.renderer.invalidate_visibility_view(HistoryReset::Idle);
+                return Ok(FrameOutcome::Skipped(SkipReason::Paused));
+            }
             FrameDecision::SkipPaced => return Ok(FrameOutcome::Skipped(SkipReason::Paced)),
         }
         let (width, height) = self.size();
@@ -606,6 +617,7 @@ impl Engine {
             let (stats, _) = result?;
             if frame.suboptimal {
                 surface.reconfigure(device);
+                self.renderer.advance_frame_surface();
             }
             return Ok(FrameOutcome::Rendered(stats));
         }
@@ -641,10 +653,16 @@ impl Engine {
         target: &FrameTarget<'_>,
         time: f64,
         mut timer: Option<&mut GpuTimer>,
-        streaming: Option<&mut StreamHost>,
+        mut streaming: Option<&mut StreamHost>,
         readback: Option<(FrameUses, ReadbackCopy)>,
     ) -> Result<(RenderStats, Option<PixelReadback>), RenderError> {
+        if let Some(host) = streaming.as_deref_mut() {
+            host.prepare_cluster_frame(renderer);
+        }
         renderer.set_time(time);
+        if renderer.visibility_mode() != VisibilityMode::Disabled {
+            renderer.note_engine_frame(frame_nanos());
+        }
         let mut timing = timer
             .as_deref_mut()
             .map(|timer| timer.before_encode(context.device(), renderer));
@@ -692,6 +710,7 @@ impl Engine {
             Ok(result) => result,
             Err(error) => {
                 uploads.discard();
+                renderer.invalidate_visibility_view(HistoryReset::Dropped);
                 if let (Some(timer), Some(timing)) = (timer, timing) {
                     timer.abandoned(timing);
                 }
@@ -723,12 +742,18 @@ impl Engine {
             if streaming.is_none() {
                 return Err(stream_render_error(SessionError::HostNotAttached));
             }
-            receipt.mark_flushed().map_err(stream_render_error)?;
+            if let Err(error) = receipt.mark_flushed() {
+                renderer.discard_cluster_feedback(receipt.id());
+                return Err(stream_render_error(error));
+            }
         }
         let started = Instant::now();
         uploads.flush(context.queue());
         let submission = context.queue().submit(commands.into_iter().chain(copy));
         if submission.is_none() && (with_copy || native_submission_evidence(context)) {
+            if let Some(receipt) = &receipt {
+                renderer.discard_cluster_feedback(receipt.id());
+            }
             // Dropping an armed receipt quarantines the writes. Nothing has been published.
             return Err(if context.is_device_lost() {
                 RenderError::DeviceLost
@@ -926,6 +951,7 @@ impl Engine {
                 self.headless = None;
             }
         }
+        self.renderer.advance_frame_surface();
         self.apply_sample_count();
         self.scheduler.request_frame();
         Ok(())
@@ -950,7 +976,14 @@ impl Engine {
     pub fn recover_device(&mut self) -> Result<(), RenderError> {
         self.context
             .recreate_device(self.surface.as_ref().map(RenderSurface::surface))?;
+        if let Some(host) = &mut self.stream_host {
+            host.cancel_cluster_feedback();
+        }
         self.renderer.invalidate_device();
+        self.restore_unattached_clusters()
+            .map_err(stream_render_error)?;
+        self.restore_visibility_mode()
+            .map_err(stream_render_error)?;
         self.uploads.discard();
         self.image_target = None;
         self.timer = self
@@ -1004,8 +1037,23 @@ impl Engine {
     }
 }
 
+fn map_cluster_readback(
+    buffer: &wgpu::Buffer,
+    bytes: u64,
+    complete: impl FnOnce(Result<(), wgpu::BufferAsyncError>) + Send + 'static,
+) {
+    buffer
+        .slice(..bytes)
+        .map_async(wgpu::MapMode::Read, complete);
+}
+
 fn poll_once(device: &wgpu::Device) -> Result<wgpu::PollStatus, wgpu::PollError> {
     device.poll(wgpu::PollType::Poll)
+}
+
+fn frame_nanos() -> u64 {
+    static CLOCK: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(CLOCK.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Register only after a successful native submission, along its real queue.
@@ -1014,14 +1062,18 @@ fn observe_completion(
     errors: &GpuErrors,
     retirement: &Retirement,
     token: CompletionToken,
+    frame: Option<FrameObserver>,
 ) {
     let errors = errors.clone();
     let retirement = retirement.clone();
     queue.on_submitted_work_done(move || {
         // Native queue teardown can dispatch these callbacks even when its idle wait failed
         // with device loss. That is not completion evidence for a live allocation.
-        if !errors.is_device_lost() {
-            retirement.complete(token);
+        if !errors.is_device_lost()
+            && retirement.complete(token)
+            && let Some(frame) = frame
+        {
+            frame.observe_completion(frame_nanos());
         }
     });
 }

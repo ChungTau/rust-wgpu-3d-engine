@@ -16,17 +16,89 @@ pub(crate) trait PageClient {
         result: Result<PageLease, StreamError>,
     );
 
+    /// Whether this client owns a pending request. Delivery still checks its full identity.
+    fn accepts(&self, _request: RequestId) -> bool {
+        false
+    }
+
     /// Use up to the given steps and report whether further scheduling can progress now.
     fn advance(&mut self, consumer: &Consumer, steps: u32) -> bool;
 
     /// Whether local scheduling can progress immediately without an external wake.
     fn runnable(&self) -> bool;
+
+    /// Also consider current scheduler and ledger state on an external wake.
+    fn may_advance(&self, _consumer: &Consumer) -> bool {
+        self.runnable()
+    }
+
+    /// Recheck admission waits after service, even if this client could not schedule.
+    /// An earlier wake may have been consumed before its capacity could be claimed.
+    fn refresh_waits(&mut self, _consumer: &Consumer) {}
 }
 
-/// Independent admission waits owned by a single cooked runtime.
+/// Multiplex two renderer-local page clients over one service allowance.
+pub(crate) struct PagePair<'a> {
+    pub(crate) first: &'a mut dyn PageClient,
+    pub(crate) second: &'a mut dyn PageClient,
+    pub(crate) second_next: &'a mut bool,
+}
+
+impl PageClient for PagePair<'_> {
+    fn deliver(
+        &mut self,
+        consumer: &Consumer,
+        request: RequestId,
+        target: TargetStamp,
+        key: ResourceKey,
+        result: Result<PageLease, StreamError>,
+    ) {
+        let client = if self.second.accepts(request) {
+            &mut self.second
+        } else {
+            &mut self.first
+        };
+        client.deliver(consumer, request, target, key, result);
+    }
+
+    fn advance(&mut self, consumer: &Consumer, steps: u32) -> bool {
+        if steps == 0 {
+            return false;
+        }
+        let mut first_ready = self.first.may_advance(consumer);
+        let mut second_ready = self.second.may_advance(consumer);
+        for _ in 0..steps {
+            // Each selected attempt takes a step, even if it loses a reservation
+            // race. The return value describes subsequent progress.
+            if first_ready && (!second_ready || !*self.second_next) {
+                *self.second_next = true;
+                first_ready = self.first.advance(consumer, 1);
+                second_ready = self.second.may_advance(consumer);
+            } else if second_ready {
+                *self.second_next = false;
+                second_ready = self.second.advance(consumer, 1);
+                first_ready = self.first.may_advance(consumer);
+            } else {
+                break;
+            }
+        }
+        first_ready || second_ready
+    }
+
+    fn runnable(&self) -> bool {
+        self.first.runnable() || self.second.runnable()
+    }
+
+    fn refresh_waits(&mut self, consumer: &Consumer) {
+        self.first.refresh_waits(consumer);
+        self.second.refresh_waits(consumer);
+    }
+}
+
+/// Independent admission waits owned by the cooked runtimes.
 ///
-/// Capture accumulates the asset and texture predicates waiting to enter the
-/// single detached texture capture. Frame and Upload serve recording sweeps.
+/// Capture slots accumulate predicates waiting to enter the corresponding
+/// detached capture. Frame and Upload slots serve recording sweeps.
 /// Clear the corresponding slot before each sweep or when cancelling its work.
 /// Keep blocked waits armed so exact readiness or actual pressure relief can wake it.
 #[derive(Clone, Copy)]
@@ -34,6 +106,15 @@ pub(crate) enum TextureWait {
     Capture,
     Upload,
     Frame,
+    // Slot 3 belongs to the private retained texture CPU ledger.
+    GeometryCapture = 4,
+    GeometryUpload,
+    GeometryFrame,
+    GeometryRoots,
+}
+
+impl TextureWait {
+    pub(crate) const SLOT_COUNT: usize = Self::GeometryRoots as usize + 1;
 }
 
 impl StreamSession {
@@ -43,7 +124,11 @@ impl StreamSession {
         max_bytes: u64,
         client: &mut dyn PageClient,
     ) -> ServiceReport {
-        self.service_inner(max_events, max_bytes, Some(client))
+        let report = self.service_inner(max_events, max_bytes, Some(client));
+        if max_events != 0 {
+            client.refresh_waits(&self.consumer);
+        }
+        report
     }
 
     #[cfg(test)]
@@ -82,8 +167,8 @@ mod tests {
     use super::*;
     use crate::streaming::session::{BufferStatus, BufferTarget, Retirement, SessionLimits};
     use crate::streaming::{
-        Event, Key, MemorySource, Pack, PackError, PackLimits, PackWriter, PageSpec, Priority,
-        Source, SourceId, StreamHub, StreamLimits,
+        ConsumerId, Event, Key, MemorySource, Pack, PackError, PackLimits, PackWriter, PageSpec,
+        Priority, Source, SourceId, StreamHub, StreamLimits,
     };
 
     const SOURCE: SourceId = SourceId {
@@ -93,9 +178,9 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(5);
     const QUIET: Duration = Duration::from_millis(40);
     const LIMITS: PackLimits = PackLimits {
-        max_entries: 5,
+        max_entries: 6,
         max_dependencies: 0,
-        max_directory_bytes: 400,
+        max_directory_bytes: 480,
         max_page_bytes: 128,
         max_decoded_bytes: 512,
         max_dependency_depth: 1,
@@ -104,6 +189,8 @@ mod tests {
     const TAIL: ResourceKey = key(4, 0);
     const LARGE: ResourceKey = key(4, 1);
     const TOO_LARGE: ResourceKey = key(4, 2);
+    const LEGACY: ResourceKey = key(5, 7);
+    const GEOMETRY: ResourceKey = key(5, 8);
 
     const fn key(kind: u16, part: u32) -> ResourceKey {
         ResourceKey {
@@ -144,11 +231,13 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let mut writer = PackWriter::new(LIMITS);
-        let entries: [(&[u8], [PageSpec<'_>; 1]); 4] = [
+        let entries: [(&[u8], [PageSpec<'_>; 1]); 6] = [
             (&[7; 16], [PageSpec::whole(BUFFER.key, 16)]),
             (&[9; 16], [PageSpec::whole(TAIL.key, 16)]),
             (&[11; 64], [PageSpec::whole(LARGE.key, 64)]),
             (&[13; 128], [PageSpec::whole(TOO_LARGE.key, 128)]),
+            (&[15; 16], [PageSpec::whole(LEGACY.key, 16)]),
+            (&[17; 16], [PageSpec::whole(GEOMETRY.key, 16)]),
         ];
         for (bytes, pages) in &entries {
             writer.push_blob(bytes, pages).unwrap();
@@ -257,13 +346,23 @@ mod tests {
         waiting: Vec<(RequestId, TargetStamp, ResourceKey)>,
         outcomes: Vec<(ResourceKey, Result<u64, StreamError>)>,
         probes: usize,
-        blocked: bool,
+        refreshes: usize,
+        listener: Option<ConsumerId>,
+        blocked_epoch: Option<u64>,
+        gate: Option<(TextureWait, Budget)>,
     }
 
     impl Client {
-        fn request(&mut self, consumer: &Consumer, key: ResourceKey) {
-            let request = consumer.request_cooked(key, STAMP, Priority::ROOT).unwrap();
+        fn track(&mut self, consumer: &Consumer, request: RequestId, key: ResourceKey) {
+            assert!(self.listener.is_none_or(|id| id == consumer.id()));
+            self.listener = Some(consumer.id());
             self.waiting.push((request, STAMP, key));
+        }
+
+        fn request(&mut self, consumer: &Consumer, key: ResourceKey) -> RequestId {
+            let request = consumer.request_cooked(key, STAMP, Priority::ROOT).unwrap();
+            self.track(consumer, request, key);
+            request
         }
     }
 
@@ -276,17 +375,22 @@ mod tests {
             key: ResourceKey,
             result: Result<PageLease, StreamError>,
         ) {
-            // Reacquiring the scheduler here would deadlock if delivery held its lock.
-            assert!(consumer.entry(key).is_some());
-            let index = self
+            if self.listener != Some(consumer.id()) {
+                return;
+            }
+            let Some(index) = self
                 .waiting
                 .iter()
                 .position(|id| *id == (request, target, key))
-                .unwrap();
+            else {
+                return;
+            };
             self.waiting.swap_remove(index);
             self.outcomes.push((
                 key,
                 result.map(|page| {
+                    // Delivery must allow reentry into the scheduler.
+                    assert!(consumer.entry(key).is_some());
                     assert_eq!(page.key(), key);
                     assert!(consumer.stats().deliveries > 0);
                     page.fresh_read_bytes()
@@ -294,27 +398,58 @@ mod tests {
             ));
         }
 
+        fn accepts(&self, request: RequestId) -> bool {
+            self.waiting.iter().any(|entry| entry.0 == request)
+        }
+
         fn advance(&mut self, consumer: &Consumer, steps: u32) -> bool {
             assert_eq!(steps, 1);
             self.probes += 1;
-            self.blocked = false;
+            self.blocked_epoch = None;
+            if let Some((slot, budget)) = self.gate.take() {
+                consumer
+                    .set_texture_budget_wait(&budget, Some(slot), None)
+                    .unwrap();
+            }
             if let Some(key) = self.todo.pop_front() {
                 let epoch = consumer.capacity_epoch();
                 match consumer.request_cooked(key, STAMP, Priority::ROOT) {
-                    Ok(request) => self.waiting.push((request, STAMP, key)),
+                    Ok(request) => self.track(consumer, request, key),
                     Err(StreamError::Backpressure) => {
-                        self.blocked = true;
+                        self.blocked_epoch = Some(epoch);
                         self.todo.push_front(key);
                         consumer.wake_on_capacity_change(epoch).unwrap();
                     }
                     Err(error) => self.outcomes.push((key, Err(error))),
                 }
             }
-            self.runnable()
+            self.may_advance(consumer)
         }
 
         fn runnable(&self) -> bool {
-            !self.todo.is_empty() && !self.blocked
+            !self.todo.is_empty() && self.blocked_epoch.is_none() && self.gate.is_none()
+        }
+
+        fn may_advance(&self, consumer: &Consumer) -> bool {
+            !self.todo.is_empty()
+                && self.blocked_epoch != Some(consumer.capacity_epoch())
+                && self
+                    .gate
+                    .as_ref()
+                    .is_none_or(|(_, budget)| budget.used() == Cost::default())
+        }
+
+        fn refresh_waits(&mut self, consumer: &Consumer) {
+            self.refreshes += 1;
+            if let Some((slot, budget)) = &self.gate {
+                consumer
+                    .set_texture_budget_wait(
+                        budget,
+                        Some(*slot),
+                        Some((Cost::default(), budget.cap())),
+                    )
+                    .unwrap();
+            }
         }
     }
 
@@ -339,12 +474,12 @@ mod tests {
         };
 
         assert_eq!(session.service_with_pages(0, 0, &mut client).count, 0);
-        assert_eq!(client.probes, 0);
+        assert_eq!((client.probes, client.refreshes), (0, 0));
         let opened = session.service_with_pages(1, 64, &mut client);
         assert_eq!(opened.count, 1);
         assert!(opened.more);
         assert!(!opened.changed);
-        assert_eq!(client.probes, 0);
+        assert_eq!((client.probes, client.refreshes), (0, 1));
 
         let mut delivered = u32::from(opened.count != 0);
         let mut changed = 0;
@@ -373,6 +508,276 @@ mod tests {
     }
 
     #[test]
+    fn mixed_pair_rotates_legacy_texture_geometry_and_buffers_with_one_grant() {
+        let hub = hub(StreamLimits {
+            max_cached_pages: 0,
+            max_deliveries: 1,
+            max_deliveries_per_consumer: 1,
+            max_subscriptions: 1,
+            max_subscriptions_per_consumer: 1,
+            max_jobs: 1,
+            ..stream_limits()
+        });
+        let (mut session, _retirement, wake) = session(&hub);
+        open(&hub, fixture());
+        expect_open(&session.consumer, &wake);
+
+        let targets: [BufferTarget; 6] = std::array::from_fn(|index| BufferTarget {
+            slot: STAMP.slot + index as u32,
+            ..TARGET
+        });
+        for target in targets {
+            session.bind_buffer(target, BUFFER).unwrap();
+        }
+        let mut first = Client {
+            todo: [LEGACY, TAIL, LEGACY, TAIL].into(),
+            ..Client::default()
+        };
+        let mut second = Client {
+            todo: [GEOMETRY; 4].into(),
+            ..Client::default()
+        };
+        let mut second_next = false;
+        let mut delivered = 0;
+        let mut schedule = Vec::new();
+
+        let buffers_started = |session: &StreamSession| {
+            targets
+                .iter()
+                .filter(|&&target| session.buffer_status(target) != Some(BufferStatus::Waiting))
+                .count()
+        };
+        for _ in 0..20 {
+            let before = buffers_started(&session);
+            let (first_probes, second_probes) = (first.probes, second.probes);
+            let first_key = first.todo.front().copied();
+            let report = session.service_with_pages(
+                1,
+                16,
+                &mut PagePair {
+                    first: &mut first,
+                    second: &mut second,
+                    second_next: &mut second_next,
+                },
+            );
+            assert!(report.count <= 1);
+            assert_eq!(report.bytes, 16 * u64::from(report.count));
+            delivered += report.count;
+            let buffer_steps = buffers_started(&session) - before;
+            let steps =
+                buffer_steps + (first.probes - first_probes) + (second.probes - second_probes);
+            assert!(steps <= 1);
+            if steps == 1 {
+                let key = if first.probes != first_probes {
+                    first_key.unwrap()
+                } else if second.probes != second_probes {
+                    GEOMETRY
+                } else {
+                    BUFFER
+                };
+                schedule.push(key);
+                wake.recv_timeout(TIMEOUT).unwrap();
+            }
+            if delivered == 14 {
+                assert!(!report.more);
+                break;
+            }
+        }
+        assert_eq!(delivered, 14);
+        assert_eq!(
+            schedule,
+            [
+                BUFFER, LEGACY, BUFFER, GEOMETRY, BUFFER, TAIL, BUFFER, GEOMETRY, BUFFER, LEGACY,
+                BUFFER, GEOMETRY, TAIL, GEOMETRY,
+            ]
+        );
+        assert_eq!((first.outcomes.len(), second.outcomes.len()), (4, 4));
+        assert!(
+            first
+                .outcomes
+                .iter()
+                .chain(&second.outcomes)
+                .all(|(_, result)| matches!(result, Ok(16)))
+        );
+        assert!(
+            targets
+                .iter()
+                .all(|&target| session.buffer_status(target) == Some(BufferStatus::Ready))
+        );
+        assert_eq!(hub.stats().subscriptions, 0);
+        no_wake(&wake);
+    }
+
+    #[test]
+    fn pair_refreshes_a_blocked_side_after_a_consumed_capacity_wake() {
+        for blocked_second in [false, true] {
+            let hub = hub(stream_limits());
+            let (mut session, _, wake) = session(&hub);
+            open(&hub, fixture());
+            expect_open(&session.consumer, &wake);
+
+            let device = Budget::new(Cost {
+                gpu: 16,
+                ..Cost::default()
+            });
+            let hold = device.reserve(device.cap()).unwrap();
+            let mut blocked = Client {
+                todo: [GEOMETRY].into(),
+                gate: Some((TextureWait::GeometryCapture, device.clone())),
+                ..Client::default()
+            };
+            let mut ready = Client {
+                todo: [TAIL].into(),
+                ..Client::default()
+            };
+            let mut second_next = blocked_second;
+            let (first, second) = if blocked_second {
+                (&mut ready, &mut blocked)
+            } else {
+                (&mut blocked, &mut ready)
+            };
+            let mut pair = PagePair {
+                first,
+                second,
+                second_next: &mut second_next,
+            };
+            assert_eq!(session.service_with_pages(0, 16, &mut pair).count, 0);
+            assert_eq!(session.service_with_pages(1, 16, &mut pair).count, 0);
+            wake.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(session.service_with_pages(1, 16, &mut pair).count, 1);
+            no_wake(&wake);
+
+            drop(hold);
+            wake.recv_timeout(TIMEOUT).unwrap();
+            let hold = device.reserve(device.cap()).unwrap();
+            let pressure = session.service_with_pages(1, 16, &mut pair);
+            assert_eq!(pressure.count, 0);
+            assert!(!pressure.more);
+            no_wake(&wake);
+            drop(hold);
+            wake.recv_timeout(TIMEOUT).unwrap();
+            assert!(!pair.runnable());
+            assert_eq!(session.service_with_pages(1, 16, &mut pair).count, 0);
+            wake.recv_timeout(TIMEOUT).unwrap();
+            let settled = session.service_with_pages(1, 16, &mut pair);
+            assert_eq!(settled.count, 1);
+            assert!(!settled.more);
+            assert_eq!((blocked.probes, ready.probes), (1, 1));
+            assert_eq!((blocked.refreshes, ready.refreshes), (5, 5));
+            assert!(matches!(blocked.outcomes.as_slice(), [(GEOMETRY, Ok(16))]));
+            assert!(matches!(ready.outcomes.as_slice(), [(TAIL, Ok(16))]));
+            no_wake(&wake);
+        }
+    }
+
+    #[test]
+    fn pair_uses_the_request_owner_and_ignores_canceled_and_mismatched_deliveries() {
+        let hub = hub(stream_limits());
+        let (mut session, _, wake) = session(&hub);
+        let (other, other_wake) = listen(&hub);
+        let bytes = fixture();
+        let pack = Pack::open(Arc::new(MemorySource::new(SOURCE, bytes.clone())), LIMITS).unwrap();
+        let (started, reading) = mpsc::channel();
+        let (go, release) = mpsc::channel();
+        hub.open(
+            Arc::new(GatedSource {
+                memory: MemorySource::new(SOURCE, bytes),
+                block_at: pack.entry(TAIL.key).unwrap().offset,
+                started,
+                release: Mutex::new(release),
+                entered: AtomicBool::new(false),
+            }),
+            LIMITS,
+        )
+        .unwrap();
+        expect_open(&session.consumer, &wake);
+        expect_open(&other, &other_wake);
+        let mut first = Client::default();
+        let mut second = Client::default();
+        let canceled = second.request(&session.consumer, TAIL);
+        reading.recv_timeout(TIMEOUT).unwrap();
+        assert!(session.cancel_page(canceled));
+        second.waiting.retain(|entry| entry.0 != canceled);
+        first.request(&session.consumer, LEGACY);
+        let live = second.request(&session.consumer, GEOMETRY);
+        let mut second_next = false;
+        let mut pair = PagePair {
+            first: &mut first,
+            second: &mut second,
+            second_next: &mut second_next,
+        };
+        let old_stamp = TargetStamp {
+            request_epoch: 0,
+            ..STAMP
+        };
+        let wrong_source = ResourceKey {
+            source: SourceId {
+                version: 2,
+                ..SOURCE
+            },
+            ..GEOMETRY
+        };
+        for (consumer, request, stamp, key) in [
+            (&other, live, STAMP, GEOMETRY),
+            (&session.consumer, live, old_stamp, GEOMETRY),
+            (&session.consumer, live, STAMP, LEGACY),
+            (&session.consumer, live, STAMP, wrong_source),
+            (&session.consumer, canceled, STAMP, TAIL),
+        ] {
+            pair.deliver(consumer, request, stamp, key, Err(StreamError::Closed));
+        }
+
+        go.send(()).unwrap();
+        wake.recv_timeout(TIMEOUT).unwrap();
+        let zero_bytes = session.service_with_pages(1, 0, &mut pair);
+        assert_eq!((zero_bytes.count, zero_bytes.next_required), (0, Some(16)));
+        assert!(!zero_bytes.more);
+
+        let mut delivered = 0;
+        let mut more = true;
+        for _ in 0..3 {
+            if !more {
+                wake.recv_timeout(TIMEOUT).unwrap();
+            }
+            let report = session.service_with_pages(1, 16, &mut pair);
+            assert!(report.count <= 1);
+            delivered += report.count;
+            if delivered == 2 {
+                break;
+            }
+            more = report.more;
+        }
+        assert_eq!(delivered, 2);
+        assert!(matches!(first.outcomes.as_slice(), [(LEGACY, Ok(16))]));
+        assert!(matches!(second.outcomes.as_slice(), [(GEOMETRY, Ok(16))]));
+        assert!(first.waiting.is_empty());
+        assert!(second.waiting.is_empty());
+        assert_eq!(hub.stats().subscriptions, 0);
+
+        // Closing an idle source registration leaves a stale request terminal.
+        assert!(hub.forget_source(SOURCE).unwrap());
+        second.todo.push_back(GEOMETRY);
+        let report = session.service_with_pages(
+            1,
+            16,
+            &mut PagePair {
+                first: &mut first,
+                second: &mut second,
+                second_next: &mut second_next,
+            },
+        );
+        assert_eq!(report.count, 0);
+        assert!(!report.more);
+        assert!(matches!(
+            second.outcomes.last(),
+            Some((GEOMETRY, Err(StreamError::SourceNotReady(SOURCE))))
+        ));
+        while wake.try_recv().is_ok() {}
+        no_wake(&wake);
+        no_wake(&other_wake);
+    }
+
+    #[test]
     fn oversized_ready_page_does_not_hide_a_later_fitting_wake_or_corrupt_result() {
         let hub = hub(StreamLimits {
             max_deliveries: 2,
@@ -395,7 +800,7 @@ mod tests {
             .consumer
             .request_cooked(LARGE, STAMP, Priority::DETAIL)
             .unwrap();
-        client.waiting.push((detail, STAMP, LARGE));
+        client.track(&session.consumer, detail, LARGE);
         wake.recv_timeout(TIMEOUT).unwrap();
         let report = session.service_with_pages(1, 16, &mut client);
         assert_eq!(report.next_required, Some(64));
@@ -780,6 +1185,82 @@ mod tests {
             .unwrap();
         drop(cpu_hold);
         wake.recv_timeout(TIMEOUT).unwrap();
+        no_wake(&wake);
+    }
+
+    #[test]
+    fn cooked_waits_preserve_independent_slots_and_clear_on_device_change() {
+        let hub = hub(stream_limits());
+        let (mut session, _, wake) = session(&hub);
+        let slots = [
+            Some(TextureWait::Capture),
+            Some(TextureWait::Upload),
+            Some(TextureWait::Frame),
+            None,
+            Some(TextureWait::GeometryCapture),
+            Some(TextureWait::GeometryUpload),
+            Some(TextureWait::GeometryFrame),
+            Some(TextureWait::GeometryRoots),
+        ];
+        assert_eq!(slots.len(), TextureWait::SLOT_COUNT);
+
+        let cost = Cost {
+            cpu: 16,
+            ..Cost::default()
+        };
+        let ledgers = slots.map(|_| Budget::new(cost));
+        let set_wait = |session: &StreamSession, index: usize, blocked: bool| {
+            let ledger = &ledgers[index];
+            let costs = blocked.then_some((Cost::default(), cost));
+            if let Some(slot) = slots[index] {
+                session
+                    .consumer
+                    .set_texture_budget_wait(ledger, Some(slot), costs)
+                    .unwrap();
+            } else {
+                session
+                    .consumer
+                    .set_texture_retention_wait(ledger, costs)
+                    .unwrap();
+            }
+        };
+        let arm_waits = |session: &StreamSession| {
+            ledgers
+                .iter()
+                .enumerate()
+                .map(|(index, ledger)| {
+                    let hold = ledger.reserve(cost).unwrap();
+                    set_wait(session, index, true);
+                    hold
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let holds = arm_waits(&session);
+        no_wake(&wake);
+        set_wait(&session, 6, false);
+        for (index, hold) in holds.into_iter().enumerate() {
+            drop(hold);
+            if index != 6 {
+                wake.recv_timeout(TIMEOUT).unwrap();
+            }
+        }
+        no_wake(&wake);
+
+        let holds = arm_waits(&session);
+        set_wait(&session, 3, false);
+        let mut holds: Vec<_> = holds.into_iter().map(Some).collect();
+        drop(holds[3].take());
+        no_wake(&wake);
+        drop(holds[6].take());
+        wake.recv_timeout(TIMEOUT).unwrap();
+        session.activate_device(2).unwrap();
+        drop(holds);
+        no_wake(&wake);
+
+        let holds = arm_waits(&session);
+        session.replace_device(3, Budget::new(caps())).unwrap();
+        drop(holds);
         no_wake(&wake);
     }
 

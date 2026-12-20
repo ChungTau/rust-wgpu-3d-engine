@@ -75,7 +75,7 @@ impl MeshInfo {
 }
 
 pub(crate) struct MeshEntry {
-    /// CPU copy; `None` once released.
+    /// CPU copy. Paged geometry and released meshes have no copy.
     pub data: Option<Arc<MeshData>>,
     pub info: MeshInfo,
     /// Scene revision of the last wholesale (re)definition.
@@ -101,8 +101,11 @@ impl Scene {
 
     fn check_mesh(mesh: &MeshData) -> Result<(), SceneError> {
         mesh.validate()?;
-        if let Some(a) = mesh
-            .layout
+        Self::check_mesh_locations(&mesh.layout)
+    }
+
+    fn check_mesh_locations(layout: &VertexLayout) -> Result<(), SceneError> {
+        if let Some(a) = layout
             .attributes
             .iter()
             .find(|a| a.shader_location > MAX_MESH_LOCATION)
@@ -144,17 +147,31 @@ impl Scene {
         usage: MeshUsage,
     ) -> Result<MeshHandle, SceneError> {
         Self::check_mesh(&mesh)?;
+        Ok(self.insert_mesh(MeshInfo::of(&mesh, usage), Some(mesh)))
+    }
+
+    pub(super) fn insert_paged_mesh(
+        &mut self,
+        mut info: MeshInfo,
+    ) -> Result<MeshHandle, SceneError> {
+        info.layout.validate()?;
+        Self::check_mesh_locations(&info.layout)?;
+        info.usage = MeshUsage::Static;
+        Ok(self.insert_mesh(info, None))
+    }
+
+    fn insert_mesh(&mut self, info: MeshInfo, data: Option<Arc<MeshData>>) -> MeshHandle {
         let revision = self.bump_resource();
         let (index, generation) = self.meshes.insert(MeshEntry {
-            info: MeshInfo::of(&mesh, usage),
-            data: Some(mesh),
+            info,
+            data,
             revision,
             vertex_revision: revision,
             dirty: None,
             patch_base_revision: None,
             patches: Vec::new(),
         });
-        Ok(MeshHandle::from_raw_parts(index, generation))
+        MeshHandle::from_raw_parts(index, generation)
     }
 
     /// Overwrites vertices of a [`MeshUsage::Dynamic`] mesh, starting at
@@ -260,7 +277,7 @@ impl Scene {
         Ok(())
     }
 
-    /// The mesh's CPU data (`None` if stale or released).
+    /// The mesh's CPU data (`None` for a stale handle, released data or paged geometry).
     pub fn mesh(&self, handle: MeshHandle) -> Option<&MeshData> {
         self.meshes
             .get(handle.index(), handle.generation())?

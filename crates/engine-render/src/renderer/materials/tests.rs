@@ -18,7 +18,11 @@ struct TestGpu {
 
 impl TestGpu {
     fn new() -> Option<Self> {
-        let gpu = match GpuContext::new_headless(&GpuConfig::default()) {
+        Self::with_config(&GpuConfig::default())
+    }
+
+    fn with_config(config: &GpuConfig) -> Option<Self> {
+        let gpu = match GpuContext::new_headless(config) {
             Ok(gpu) => gpu,
             Err(e) if std::env::var("W3D_REQUIRE_GPU").as_deref() == Ok("1") => panic!("{e}"),
             Err(e) => {
@@ -888,6 +892,11 @@ const HEIGHT_ASSET: crate::streaming::manifest::AssetKey = crate::streaming::man
     asset: 2,
     revision: 1,
 };
+const DIRECT_PREVIEW_ASSET: crate::streaming::manifest::AssetKey =
+    crate::streaming::manifest::AssetKey {
+        asset: 3,
+        revision: 1,
+    };
 const PLAYBACK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn material_source() -> Arc<crate::streaming::MemorySource> {
@@ -948,6 +957,14 @@ fn material_source() -> Arc<crate::streaming::MemorySource> {
             vec![[128, 0, 0, 255].repeat(4), vec![0, 188, 0, 255]],
         ),
         (
+            DIRECT_PREVIEW_ASSET,
+            TextureRole::BaseColor,
+            TextureFormat::Rgba8UnormSrgb,
+            Decode::Direct,
+            Sampling::Filtering,
+            vec![[128, 0, 0, 255].repeat(4), vec![0, 188, 0, 255]],
+        ),
+        (
             HEIGHT_ASSET,
             TextureRole::Height,
             TextureFormat::Rg8Unorm,
@@ -967,11 +984,11 @@ fn material_source() -> Arc<crate::streaming::MemorySource> {
             .unwrap();
         let manifest = AssetManifest {
             key: asset,
-            geometry: (!is_height).then_some(geometry),
-            materials: if is_height {
-                Vec::new()
-            } else {
+            geometry: (asset == EMISSIVE_ASSET).then_some(geometry),
+            materials: if asset == EMISSIVE_ASSET {
                 vec![authored.clone()]
+            } else {
+                Vec::new()
             },
             textures: vec![CookedTexture {
                 name: None,
@@ -1271,4 +1288,312 @@ fn exact_height_preview_reassembles_bytes_at_the_selected_level() {
         gpu.cooked_shader(),
         pipeline::CookedShaderKey::PreviewHeightLoad
     );
+}
+
+#[test]
+fn compact_unlit_keeps_cooked_preview_pinned_across_mip_changes() {
+    let Some(gpu) = TestGpu::new() else { return };
+    let mut playback = MaterialPlayback::new(&gpu);
+    let (mut scene, _) = quad_scene();
+    let instance = playback.install(&mut scene, DIRECT_PREVIEW_ASSET);
+    let preview = scene.add_cooked_preview(&instance, 0).unwrap();
+    let material = scene
+        .node(scene.resolve(preview).unwrap())
+        .unwrap()
+        .material;
+    let texture = instance.textures()[0];
+    let handle = scene.resolve(texture).unwrap();
+    let pinned_epoch = |renderer: &Renderer| {
+        let gpu = mirror(renderer, material).gpu.as_ref().unwrap();
+        assert_eq!(gpu.cooked_shader(), pipeline::CookedShaderKey::Public);
+        assert_eq!(gpu.group2_key, Group2Key::None);
+        let MaterialBindings::Streamed(groups) = gpu.bindings() else {
+            panic!("cooked preview lost its stream pins");
+        };
+        let pin = groups.textures[0].as_ref().unwrap();
+        assert_eq!(pin.handle, handle);
+        assert!(groups.textures[1..].iter().all(Option::is_none));
+        pin.epoch
+    };
+
+    let (tail, _) = playback.select(&mut scene, texture, 1);
+    assert_eq!(color_at(&tail, 16, 16), [0, 188, 0, 255]);
+    let tail_epoch = pinned_epoch(&playback.renderer);
+    let tail_group = playback.group(material).clone();
+    assert!(
+        playback
+            .renderer
+            .pipelines
+            .layouts
+            .keys()
+            .any(|key| { key.0 == MaterialLayout::UnlitFiltered && key.1 == Group2Key::None })
+    );
+
+    let (detail, _) = playback.select(&mut scene, texture, 0);
+    assert_eq!(color_at(&detail, 16, 16), [128, 0, 0, 255]);
+    assert_ne!(pinned_epoch(&playback.renderer), tail_epoch);
+    assert_ne!(*playback.group(material), tail_group);
+}
+
+#[test]
+fn compact_unlit_pixels_match_public_layout_with_storage_and_raw_groups() {
+    let Some(mut gpu) = TestGpu::new() else {
+        return;
+    };
+    let device = gpu.gpu.device().clone();
+    let (mut scene, mesh) = quad_scene();
+    let add_texture = |scene: &mut Scene, color| {
+        scene
+            .add_texture(
+                ImageData::solid(color, 2, 2).unwrap(),
+                TextureOptions::default(),
+            )
+            .unwrap()
+    };
+    let base = add_texture(&mut scene, Color::new(0.22, 0.66, 0.32, 1.0));
+    let other = add_texture(&mut scene, Color::MAGENTA);
+    let buffer = scene.add_buffer(vec![0; 16]);
+    let raw_layout = Arc::new(
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("unlit full-layout comparison"),
+            entries: &[],
+        }),
+    );
+    let raw = Arc::new(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("unlit full-layout comparison"),
+        layout: &raw_layout,
+        entries: &[],
+    }));
+    let raw = crate::RawBindGroup::new(raw_layout, raw);
+    let compact = Material::unlit_textured(Color::WHITE, base)
+        .with_texture(1, other)
+        .with_texture(2, other)
+        .with_texture(3, other);
+    let material = scene.add_material(compact.clone()).unwrap();
+    scene.add_node(Node::new(mesh, material));
+    let mut renderer = gpu.renderer();
+    for (format, samples, occlusion) in [
+        (wgpu::TextureFormat::Rgba8UnormSrgb, 1, true),
+        (wgpu::TextureFormat::Rgba8Unorm, 1, false),
+        (wgpu::TextureFormat::Rgba8UnormSrgb, 4, false),
+    ] {
+        gpu.target = OffscreenTarget::new(&device, 32, 32, format).unwrap();
+        renderer.set_settings(RenderSettings {
+            sample_count: samples,
+            depth_prepass: true,
+            occlusion_culling: occlusion,
+            ..RenderSettings::default()
+        });
+        let (image, stats, _) = gpu.draw_ok(&mut renderer, &mut scene);
+        assert!(stats.prepass_draw_calls > 0);
+        if cfg!(target_os = "macos") {
+            assert_eq!(stats.sample_count, samples);
+            if occlusion {
+                assert_eq!(stats.occlusion_tested_instances, 1);
+            }
+        }
+        let center = &image.pixels[(16 * 32 + 16) * 4..][..4];
+        assert!(center[1] > center[0] && center[1] > center[2], "{center:?}");
+        let public = renderer.material_layout().unwrap().clone();
+        assert!(
+            renderer
+                .pipelines
+                .layouts
+                .keys()
+                .any(|(shape, group2, _)| *shape == MaterialLayout::UnlitFiltered
+                    && *group2 == Group2Key::None)
+        );
+
+        for fallback in [
+            compact.clone().with_buffer(buffer),
+            compact.clone().with_raw_bind_group(raw.clone()),
+        ] {
+            scene.set_material(material, fallback).unwrap();
+            let frame = gpu.draw_ok(&mut renderer, &mut scene);
+            assert_eq!(frame.0.pixels, image.pixels);
+            assert_eq!(frame.1.prepass_draw_calls, stats.prepass_draw_calls);
+            let gpu = mirror(&renderer, material).gpu.as_ref().unwrap();
+            assert!(
+                renderer
+                    .pipelines
+                    .layouts
+                    .keys()
+                    .any(|(shape, group2, _)| *shape == MaterialLayout::Public
+                        && *group2 == gpu.group2_key)
+            );
+            assert_eq!(renderer.material_layout(), Some(&public));
+        }
+        scene.set_material(material, compact.clone()).unwrap();
+        let restored = gpu.draw_ok(&mut renderer, &mut scene);
+        assert_eq!(restored.0.pixels, image.pixels);
+        assert_eq!(restored.1.pipelines_created, 0);
+    }
+
+    let alpha = add_texture(&mut scene, Color::new(1.0, 1.0, 1.0, 0.25));
+    let mask = Material::unlit_textured(Color::WHITE, alpha).with_alpha_cutoff(0.5);
+    scene.set_material(material, mask.clone()).unwrap();
+    let compact_mask = gpu.draw_ok(&mut renderer, &mut scene);
+    assert_eq!(compact_mask.1.prepass_draw_calls, 0);
+    assert_eq!(
+        &compact_mask.0.pixels[(16 * 32 + 16) * 4..][..4],
+        [0, 0, 0, 255]
+    );
+    scene
+        .set_material(material, mask.with_raw_bind_group(raw))
+        .unwrap();
+    let public_mask = gpu.draw_ok(&mut renderer, &mut scene);
+    assert_eq!(public_mask.1.prepass_draw_calls, 0);
+    assert_eq!(public_mask.0.pixels, compact_mask.0.pixels);
+}
+
+#[test]
+fn unlit_and_custom_slot_four_keep_distinct_layouts_and_bindings() {
+    const LAST_PAIR: &str = r#"
+@group(1) @binding(7) var color: texture_2d<f32>;
+@group(1) @binding(8) var color_sampler: sampler;
+
+@vertex
+fn vs_main(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(position.xy, 0.5, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return textureSample(color, color_sampler, vec2<f32>(0.5));
+}
+"#;
+    let Some(gpu) = TestGpu::new() else { return };
+    let (mut scene, mesh) = quad_scene();
+    let shader = scene
+        .add_shader("last public material pair", LAST_PAIR)
+        .unwrap();
+    let texture = scene
+        .add_texture(
+            ImageData::solid(Color::GREEN, 1, 1).unwrap(),
+            TextureOptions::default(),
+        )
+        .unwrap();
+    let unlit = Material::unlit(Color::RED).with_texture(3, texture);
+    let material = scene.add_material(unlit.clone()).unwrap();
+    scene.add_node(Node::new(mesh, material));
+    let mut renderer = gpu.renderer();
+    let before = gpu.draw_ok(&mut renderer, &mut scene);
+    let groups = bind_groups(&renderer);
+    assert!(scene.set_material_color(material, Color::BLUE).unwrap());
+    let updated = gpu.draw_ok(&mut renderer, &mut scene);
+    assert_eq!(bind_groups(&renderer), groups);
+    assert_eq!(updated.1.pipelines_created, 0);
+
+    scene
+        .set_material(material, Material::custom(shader).with_texture(3, texture))
+        .unwrap();
+    let custom = gpu.draw_ok(&mut renderer, &mut scene);
+    let center = &custom.0.pixels[(16 * 32 + 16) * 4..][..4];
+    assert_eq!(center, [0, 255, 0, 255]);
+    assert!(
+        renderer
+            .pipelines
+            .layouts
+            .contains_key(&(MaterialLayout::Public, Group2Key::None, 0))
+    );
+    assert!(renderer.pipelines.layouts.contains_key(&(
+        MaterialLayout::UnlitFiltered,
+        Group2Key::None,
+        0
+    )));
+    scene.set_material(material, unlit).unwrap();
+    let restored = gpu.draw_ok(&mut renderer, &mut scene);
+    assert_eq!(restored.0.pixels, before.0.pixels);
+    assert_eq!(restored.1.pipelines_created, 0);
+}
+
+#[cfg(all(target_os = "macos", feature = "experimental-metal"))]
+#[test]
+fn compact_unlit_paints_both_metal_oit_entry_points() {
+    let Some(gpu) = TestGpu::with_config(&GpuConfig {
+        passthrough_shaders: true,
+        ..Default::default()
+    }) else {
+        return;
+    };
+    let (mut scene, mesh) = quad_scene();
+    let buffer = scene.add_buffer(vec![0; 16]);
+    let material = scene.add_material(Material::unlit(Color::RED)).unwrap();
+    scene.add_node(Node::new(mesh, material));
+    let mut renderer = gpu.renderer();
+    renderer.set_settings(RenderSettings {
+        order_independent_transparency: true,
+        ..renderer.settings()
+    });
+    for blend in [
+        crate::BlendMode::AlphaBlend,
+        crate::BlendMode::Premultiplied,
+    ] {
+        let compact = Material::unlit(Color::new(0.5, 0.15, 0.08, 0.5)).with_blend(blend);
+        scene.set_material(material, compact.clone()).unwrap();
+        let (image, stats, _) = gpu.draw(&mut renderer, &mut scene);
+        assert!(renderer.take_errors().is_empty());
+        assert_eq!(stats.transparency_draw_calls, 1);
+        assert!(image.pixels[(16 * 32 + 16) * 4] > 0);
+        scene
+            .set_material(material, compact.with_buffer(buffer))
+            .unwrap();
+        let (reference, stats, _) = gpu.draw(&mut renderer, &mut scene);
+        assert!(renderer.take_errors().is_empty());
+        assert_eq!(stats.transparency_draw_calls, 1);
+        assert_eq!(image.pixels, reference.pixels);
+    }
+}
+
+#[test]
+fn compact_unlit_and_environment_lit_pbr_draw_in_the_same_pass() {
+    use engine_core::{AmbientLight, DirectionalLight, SkyGradient, glam::Mat4};
+
+    let Some(gpu) = TestGpu::new() else { return };
+    let (mut scene, mesh) = quad_scene();
+    scene.set_ambient(AmbientLight::new(Color::WHITE, 0.0));
+    scene.set_directional(DirectionalLight::new(Vec3::NEG_Y, Color::WHITE, 0.0));
+    let red = Material::unlit(Color::RED);
+    let unlit = scene.add_material(red.clone()).unwrap();
+    scene.add_node(Node::new(mesh, unlit));
+    let reflective = crate::PbrMaterial {
+        metallic: 1.0,
+        roughness: 0.35,
+        ..crate::PbrMaterial::new(Color::WHITE)
+    };
+    let pbr = scene.add_material(reflective.into_material()).unwrap();
+    scene.add_node(Node::new(mesh, pbr).with_transform(
+        Mat4::from_translation(Vec3::X * 0.72) * Mat4::from_scale(Vec3::splat(0.4)),
+    ));
+    let storage = scene.add_buffer(vec![0; 16]);
+    let mut renderer = gpu.renderer();
+    let (without, _, _) = gpu.draw(&mut renderer, &mut scene);
+    assert!(renderer.take_errors().is_empty());
+
+    let radiance = Color::new(0.38, 0.71, 0.26, 1.0);
+    assert!(scene.set_environment(Some(crate::Environment {
+        source: crate::EnvironmentSource::Gradient(SkyGradient {
+            zenith: radiance,
+            horizon: radiance,
+            ground: radiance,
+        }),
+        intensity: 1.0,
+        skybox: false,
+        cube_size: 16,
+    })));
+    let (compact, stats, _) = gpu.draw(&mut renderer, &mut scene);
+    assert!(renderer.take_errors().is_empty());
+    assert_eq!(stats.draw_calls, 2);
+    let center = (16 * 32 + 16) * 4;
+    let right = (16 * 32 + 27) * 4;
+    assert_eq!(compact.pixels[center..center + 4], [255, 0, 0, 255]);
+    assert_eq!(without.pixels[right..right + 4], [0, 0, 0, 255]);
+    assert!(compact.pixels[right + 1] > 32);
+    assert!(compact.pixels[right + 1] > compact.pixels[right]);
+
+    scene.set_material(unlit, red.with_buffer(storage)).unwrap();
+    let (reference, stats, _) = gpu.draw(&mut renderer, &mut scene);
+    assert!(renderer.take_errors().is_empty());
+    assert_eq!(stats.draw_calls, 2);
+    assert_eq!(compact.pixels, reference.pixels);
 }

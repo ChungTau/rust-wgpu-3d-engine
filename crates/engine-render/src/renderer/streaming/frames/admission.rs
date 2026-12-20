@@ -1,10 +1,13 @@
 //! Receipt capacity for the passes that will bind streamed material resources.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
+use super::super::geometry::GeometryRead;
 use super::{Recording, StagedUpload, UploadBinding};
 use crate::streaming::session::{FrameUses, SessionError};
-use crate::{BufferHandle, TextureHandle};
+use crate::uniforms::MAX_SHADOW_CASCADES;
+use crate::{BufferHandle, MeshHandle, TextureHandle};
 
 /// One selected allocation and whole sampled/storage range for each binding.
 /// A replacement takes the same read positions as its preceding selection.
@@ -36,15 +39,34 @@ struct ReadPasses {
 #[derive(Clone, Copy, Default)]
 pub(in crate::renderer) struct ReadFootprint {
     passes: [usize; 3],
+    geometry_uses: [usize; 3],
+    shadow_passes: usize,
+    shadow_uses: usize,
     readback: usize,
 }
 
+struct Footprint {
+    passes: usize,
+    uses: usize,
+}
+
 impl ReadFootprint {
+    fn work(self) -> Footprint {
+        let (passes, uses) = self.material_reads();
+        Footprint {
+            passes: passes.saturating_add(self.readback),
+            uses: uses.saturating_add(self.readback),
+        }
+    }
+
     pub(in crate::renderer) fn material_reads(self) -> (usize, usize) {
-        (
-            self.passes.iter().filter(|&&count| count != 0).count(),
-            self.passes.iter().sum(),
-        )
+        let mut passes = self.shadow_passes;
+        let mut uses = self.shadow_uses;
+        for (materials, geometry) in self.passes.into_iter().zip(self.geometry_uses) {
+            passes = passes.saturating_add(usize::from(materials != 0 || geometry != 0));
+            uses = uses.saturating_add(materials).saturating_add(geometry);
+        }
+        (passes, uses)
     }
 
     pub(in crate::renderer) fn with_environment(mut self, uses: usize) -> Self {
@@ -52,7 +74,7 @@ impl ReadFootprint {
         self
     }
 
-    fn check(
+    pub(in crate::renderer::streaming) fn check(
         self,
         frame: &FrameUses,
         extra_passes: usize,
@@ -76,9 +98,23 @@ impl ReadFootprint {
     }
 }
 
+struct GeometryContribution {
+    read: GeometryRead,
+    domains: u64,
+}
+
+#[derive(Default)]
+struct InstallationReads {
+    mesh: Option<MeshHandle>,
+    domains: u64,
+    uses: usize,
+}
+
 pub(in crate::renderer) struct DrawReads {
     // At most one entry per live streaming binding, irrespective of draw count.
     bindings: BTreeMap<BindingRead, ReadPasses>,
+    geometry: BTreeMap<MeshHandle, GeometryContribution>,
+    geometry_domains: u64,
     footprint: ReadFootprint,
     environment: usize,
 }
@@ -87,9 +123,12 @@ impl DrawReads {
     pub(in crate::renderer) fn new(environment: usize, readback: bool) -> Self {
         Self {
             bindings: BTreeMap::new(),
+            geometry: BTreeMap::new(),
+            geometry_domains: 0,
             footprint: ReadFootprint {
                 passes: [0, 0, environment],
                 readback: usize::from(readback),
+                ..ReadFootprint::default()
             },
             environment,
         }
@@ -103,6 +142,186 @@ impl DrawReads {
             self.footprint = self.footprint.with_reads(bit & !entry.selected);
             entry.selected |= bit;
         }
+    }
+
+    /// Adds each paged mesh once in a material pass, regardless of placements.
+    pub(in crate::renderer) fn note_geometry(&mut self, pass: DrawPass, read: GeometryRead) {
+        if self.note_geometry_domain(read, 1 << pass as u32) {
+            self.footprint.geometry_uses[pass as usize] = self.footprint.geometry_uses
+                [pass as usize]
+                .saturating_add(read.ranges.saturating_mul(2));
+        }
+    }
+
+    fn shadow_domain(layer: u32, local: bool) -> u64 {
+        1 << (3 + layer + u32::from(local) * MAX_SHADOW_CASCADES as u32)
+    }
+
+    pub(in crate::renderer) fn has_geometry_shadow(
+        &self,
+        mesh: MeshHandle,
+        layer: u32,
+        local: bool,
+    ) -> bool {
+        self.geometry
+            .get(&mesh)
+            .is_some_and(|row| row.domains & Self::shadow_domain(layer, local) != 0)
+    }
+
+    pub(in crate::renderer) fn note_geometry_shadow(
+        &mut self,
+        layer: u32,
+        local: bool,
+        read: GeometryRead,
+    ) {
+        let domain = Self::shadow_domain(layer, local);
+        let new_layer = self.geometry_domains & domain == 0;
+        if self.note_geometry_domain(read, domain) {
+            self.footprint.shadow_passes += usize::from(new_layer);
+            self.footprint.shadow_uses = self
+                .footprint
+                .shadow_uses
+                .saturating_add(read.ranges.saturating_mul(2));
+        }
+    }
+
+    fn note_geometry_domain(&mut self, read: GeometryRead, domain: u64) -> bool {
+        let entry = self
+            .geometry
+            .entry(read.mesh)
+            .or_insert(GeometryContribution { read, domains: 0 });
+        let new = entry.domains & domain == 0;
+        entry.domains |= domain;
+        self.geometry_domains |= domain;
+        new
+    }
+
+    pub(in crate::renderer) fn geometry_contributors(
+        &self,
+    ) -> impl Iterator<Item = MeshHandle> + '_ {
+        self.geometry.keys().copied()
+    }
+
+    fn installations(&self) -> BTreeMap<u64, InstallationReads> {
+        let mut installs = BTreeMap::<u64, InstallationReads>::new();
+        for row in self.geometry.values() {
+            let install = installs.entry(row.read.binding).or_default();
+            install.mesh.get_or_insert(row.read.mesh);
+            install.domains |= row.domains;
+            install.uses = install.uses.saturating_add(
+                row.read
+                    .ranges
+                    .saturating_mul(2)
+                    .saturating_mul(row.domains.count_ones() as usize),
+            );
+        }
+        installs
+    }
+
+    pub(in crate::renderer) fn geometry_progress(&self) -> (usize, usize) {
+        let uses = self
+            .footprint
+            .geometry_uses
+            .into_iter()
+            .fold(self.footprint.shadow_uses, usize::saturating_add);
+        (uses, self.installations().len())
+    }
+
+    pub(in crate::renderer::streaming) fn detail_relief(
+        &self,
+        frame: &FrameUses,
+        mut roots: impl FnMut(MeshHandle) -> Option<usize>,
+    ) -> Vec<MeshHandle> {
+        let (work, _) = self.empty_frame_work(frame);
+        if frame.fits_empty(0, work.uses) {
+            return Vec::new();
+        }
+        let mut contributing = Vec::new();
+        let mut sufficient = None;
+        for row in self.geometry.values() {
+            let Some(roots) = roots(row.read.mesh) else {
+                continue;
+            };
+            if roots >= row.read.ranges {
+                continue;
+            }
+            let savings = (row.read.ranges - roots)
+                .saturating_mul(2)
+                .saturating_mul(row.domains.count_ones() as usize);
+            if frame.fits_empty(work.passes, work.uses.saturating_sub(savings))
+                && sufficient.is_none_or(|(prior, _)| savings > prior)
+            {
+                sufficient = Some((savings, row.read.mesh));
+            }
+            contributing.push(row.read.mesh);
+        }
+        if let Some((_, mesh)) = sufficient {
+            contributing.clear();
+            contributing.push(mesh);
+        }
+        contributing
+    }
+
+    pub(in crate::renderer::streaming) fn suppression_victim(
+        &self,
+        frame: &FrameUses,
+    ) -> Option<MeshHandle> {
+        let (work, material_domains) = self.empty_frame_work(frame);
+        let needs_passes = !frame.fits_empty(work.passes, 0);
+        let installs = self.installations();
+        let mut used_by_one = 0_u64;
+        let mut shared_domains = material_domains;
+        for install in installs.values() {
+            shared_domains |= used_by_one & install.domains;
+            used_by_one |= install.domains;
+        }
+        installs
+            .into_iter()
+            .filter_map(|(binding, install)| {
+                let passes = (install.domains & !shared_domains).count_ones() as usize;
+                let uses = install.uses;
+                let fits = frame.fits_empty(
+                    work.passes.saturating_sub(passes),
+                    work.uses.saturating_sub(uses),
+                );
+                let (priority, secondary) = if needs_passes {
+                    (passes, uses)
+                } else {
+                    (uses, passes)
+                };
+                Some(((fits, priority, secondary, Reverse(binding)), install.mesh?))
+            })
+            .max_by_key(|(score, _)| *score)
+            .map(|(_, mesh)| mesh)
+    }
+
+    pub(in crate::renderer::streaming) fn geometry_fits_empty(&self, frame: &FrameUses) -> bool {
+        let (work, _) = self.empty_frame_work(frame);
+        frame.fits_empty(work.passes, work.uses)
+    }
+
+    fn empty_frame_work(&self, frame: &FrameUses) -> (Footprint, u64) {
+        let mut baseline = self.footprint;
+        baseline.shadow_passes = 0;
+        baseline.shadow_uses = 0;
+        baseline.geometry_uses = [0; 3];
+        let baseline = baseline.work();
+        if frame.fits_empty(baseline.passes, baseline.uses) {
+            let material_domains = self
+                .footprint
+                .passes
+                .into_iter()
+                .enumerate()
+                .fold(0, |domains, (i, uses)| {
+                    domains | (u64::from(uses != 0) << i)
+                });
+            return (self.footprint.work(), material_domains);
+        }
+
+        // Existing material-only admission can select frame-local fallback bindings.
+        let mut geometry = self.footprint;
+        geometry.passes = [0; 3];
+        (geometry.work(), 0)
     }
 
     pub(in crate::renderer) fn material_footprint(&self) -> ReadFootprint {
@@ -143,6 +362,11 @@ impl DrawReads {
         recording: &Recording,
     ) -> Result<(), SessionError> {
         self.footprint.check(&recording.frame, 0, 0)
+    }
+
+    pub(in crate::renderer::streaming) fn write_fits_empty(&self, frame: &FrameUses) -> bool {
+        let work = self.footprint.work();
+        frame.fits_empty(work.passes.saturating_add(1), work.uses.saturating_add(1))
     }
 
     pub(in crate::renderer::streaming) fn check_write(
@@ -219,11 +443,140 @@ impl Recording {
                     BindingRead::Texture(super::super::texture_handle(&texture.intent))
                 }
                 UploadBinding::Buffer(buffer) => BindingRead::Buffer(buffer.handle()),
-                UploadBinding::BakeUniform(_) => continue,
+                UploadBinding::BakeUniform(_)
+                | UploadBinding::ClusterInput(_)
+                | UploadBinding::Geometry { .. } => continue,
             };
             if uploaded == binding {
                 *draw = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(
+        max_passes: usize,
+        max_uses: usize,
+    ) -> (
+        crate::streaming::session::Retirement,
+        FrameUses,
+        crate::streaming::StreamHub,
+    ) {
+        use crate::streaming::session::{SessionLimits, StreamSession};
+        use crate::streaming::{Budget, Cost, StreamHub, StreamLimits};
+        let cost = Cost {
+            cpu: 32 << 20,
+            gpu: 4096,
+            staging: 4096,
+            slots: 64,
+        };
+        let hub = StreamHub::new(Budget::new(cost), StreamLimits::default()).unwrap();
+        let consumer = hub.subscribe(std::sync::Arc::new(|| {})).unwrap();
+        let mut session = StreamSession::new(
+            consumer,
+            Budget::new(cost),
+            SessionLimits {
+                max_passes,
+                max_uses,
+                ..SessionLimits::default()
+            },
+        )
+        .unwrap();
+        let retirement = session.attach_host().unwrap();
+        session.activate_device(1).unwrap();
+        let frame = session.begin_frame(1).unwrap();
+        (retirement, frame, hub)
+    }
+
+    #[test]
+    fn solo_layer_relief_beats_many_shared_geometry_uses_for_a_pass_limit() {
+        let (_retirement, frame, _hub) = frame(3, 64);
+        let a = GeometryRead {
+            mesh: MeshHandle::from_raw_parts(0, 1),
+            binding: 1,
+            ranges: 5,
+        };
+        let b = GeometryRead {
+            mesh: MeshHandle::from_raw_parts(1, 1),
+            binding: 2,
+            ranges: 1,
+        };
+        let c = GeometryRead {
+            mesh: MeshHandle::from_raw_parts(2, 1),
+            binding: 3,
+            ranges: 1,
+        };
+        let mut reads = DrawReads::new(0, true);
+        reads.note_geometry(DrawPass::Main, a);
+        reads.note_geometry(DrawPass::Main, b);
+        reads.note_geometry(DrawPass::Main, c);
+        reads.note_geometry_shadow(0, false, a);
+        reads.note_geometry_shadow(0, false, c);
+        reads.note_geometry_shadow(0, true, b);
+        let mut queried = false;
+        assert!(
+            reads
+                .detail_relief(&frame, |_| {
+                    queried = true;
+                    Some(1)
+                })
+                .is_empty()
+        );
+        assert!(
+            !queried,
+            "coarsening the same active domains cannot relieve a pass limit"
+        );
+        assert_eq!(reads.suppression_victim(&frame), Some(b.mesh));
+    }
+
+    #[test]
+    fn detail_relief_requires_positive_savings_and_prefers_a_sufficient_mesh() {
+        let (_retirement, frame, _hub) = frame(4, 12);
+        let a = GeometryRead {
+            mesh: MeshHandle::from_raw_parts(0, 1),
+            binding: 1,
+            ranges: 1,
+        };
+        let b = GeometryRead {
+            mesh: MeshHandle::from_raw_parts(1, 1),
+            binding: 2,
+            ranges: 4,
+        };
+        let c = GeometryRead {
+            mesh: MeshHandle::from_raw_parts(2, 1),
+            binding: 2,
+            ranges: 2,
+        };
+        let mut reads = DrawReads::new(0, false);
+        reads.note_geometry(DrawPass::Main, a);
+        reads.note_geometry(DrawPass::Main, b);
+        reads.note_geometry(DrawPass::Main, c);
+        reads.note_geometry(DrawPass::DepthFirst, c);
+        assert_eq!(reads.geometry_progress(), (18, 2));
+        let candidates = reads.detail_relief(&frame, |_| Some(1));
+        assert_eq!(candidates, [b.mesh]);
+    }
+
+    #[test]
+    fn geometry_range_uses_share_passes_but_keep_separate_shadow_layers() {
+        let buffer = BufferHandle::from_raw_parts(2, 3);
+        let mut reads = DrawReads::new(2, true);
+        reads.note(BindingRead::Buffer(buffer), DrawPass::DepthFirst, true);
+        let mesh = |index, ranges| GeometryRead {
+            mesh: MeshHandle::from_raw_parts(index, 3),
+            binding: 7,
+            ranges,
+        };
+        reads.note_geometry(DrawPass::DepthFirst, mesh(0, 2));
+        reads.note_geometry(DrawPass::DepthFirst, mesh(0, 2));
+        reads.note_geometry(DrawPass::Main, mesh(1, 1));
+        reads.note_geometry_shadow(0, false, mesh(2, 3));
+        reads.note_geometry_shadow(0, true, mesh(3, 1));
+        assert_eq!(reads.footprint.material_reads(), (4, 17));
+        assert_eq!(reads.material_footprint().material_reads(), (4, 15));
     }
 }

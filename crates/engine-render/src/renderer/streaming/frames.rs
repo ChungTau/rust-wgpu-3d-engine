@@ -10,12 +10,13 @@ pub(super) use staging::AdmissionCursor;
 
 use super::cooked::uses::EnvironmentRead;
 use super::cooked::{SampledView, TextureIdentity, TexturePin, TextureSelection, UploadTotals};
-use super::{Binding, Streaming};
+use super::{Binding, GeometryDrawPin, Streaming};
 use crate::handle::{BufferHandle, TextureHandle};
 use crate::renderer::mirrors::BufferPin;
 use crate::streaming::session::{
     Access, AllocationId, CompletionToken, DeferredUploads, ExecutionLane, FrameId, FrameUses,
-    PassId, Phase, Receipt, ResidentLease, ResourceUse, SessionError, SubmittedFrame, Usage,
+    GeometryIntent, PassId, Phase, Receipt, ResidentLease, ResourceUse, SessionError,
+    SubmittedFrame, Usage,
 };
 use crate::streaming::texture::TextureRuntime;
 use crate::upload::{Batch, BatchState, StreamUpload};
@@ -33,14 +34,20 @@ pub(super) struct StagedUpload {
 pub(super) enum UploadBinding {
     Buffer(Binding),
     Texture(TextureIdentity),
+    Geometry {
+        intent: Arc<GeometryIntent>,
+        allocation: AllocationId,
+    },
     BakeUniform(AllocationId),
+    ClusterInput(AllocationId),
 }
 
 impl UploadBinding {
     fn current(&self, bindings: &Bindings, runtime: Option<&TextureRuntime>) -> bool {
         match self {
             Self::Buffer(binding) => current(bindings, *binding),
-            Self::BakeUniform(_) => true,
+            Self::BakeUniform(_) | Self::ClusterInput(_) => true,
+            Self::Geometry { intent, .. } => intent.current(),
             Self::Texture(texture) => runtime.is_some_and(|runtime| texture.current(runtime)),
         }
     }
@@ -48,7 +55,10 @@ impl UploadBinding {
     fn carried_by(&self, frame: &FrameUses) -> bool {
         match self {
             Self::Buffer(binding) => frame.buffer_candidate(binding.target).is_some(),
-            Self::BakeUniform(_) => false,
+            Self::BakeUniform(_) | Self::ClusterInput(_) => false,
+            Self::Geometry { intent, allocation } => frame
+                .geometry_candidate(intent)
+                .is_some_and(|candidate| candidate.lease().id() == *allocation),
             Self::Texture(texture) => frame
                 .texture_candidate(&texture.intent)
                 .is_some_and(|candidate| candidate.lease().id() == texture.id),
@@ -57,8 +67,17 @@ impl UploadBinding {
 
     fn texture_bytes(&self) -> u64 {
         match self {
-            Self::Buffer(_) | Self::BakeUniform(_) => 0,
+            Self::Buffer(_)
+            | Self::BakeUniform(_)
+            | Self::ClusterInput(_)
+            | Self::Geometry { .. } => 0,
             Self::Texture(texture) => texture.intent.bytes(),
+        }
+    }
+    fn geometry_bytes(&self) -> u64 {
+        match self {
+            Self::Geometry { intent, .. } => intent.bytes(),
+            _ => 0,
         }
     }
 }
@@ -68,6 +87,10 @@ pub(in crate::renderer) struct PassPins {
     pub(in crate::renderer) buffers: Vec<BufferHandle>,
     pub(in crate::renderer) textures: Vec<TextureHandle>,
     pub(in crate::renderer) color_write: bool,
+    pub(in crate::renderer) geometry: Vec<GeometryDrawPin>,
+    pub(super) geometry_slots: Option<Box<[usize]>>,
+    pub(in crate::renderer) geometry_cut: Option<u64>,
+    pub(in crate::renderer) geometry_work: [u64; 2],
 }
 
 pub(super) struct Reselection {
@@ -101,7 +124,8 @@ pub(super) struct Recording {
     pub(super) textures: BTreeMap<TextureHandle, TextureSelection>,
     pub(super) drawn_textures: BTreeMap<TextureHandle, TextureIdentity>,
     pub(super) upload_pass: Option<PassId>,
-    draw_passes: Vec<PassId>,
+    pub(super) cluster_draw: Option<super::cluster::ArgumentRead>,
+    pub(super) draw_passes: Vec<PassId>,
     has_readback: bool,
     track_buffer_uses: bool,
 }
@@ -133,6 +157,7 @@ pub struct StreamFrameReceipt {
 struct ReceiptUpload {
     guard: Arc<StreamUpload>,
     texture_bytes: u64,
+    geometry_bytes: u64,
 }
 
 struct ReceiptUploads {
@@ -146,13 +171,11 @@ impl ReceiptUploads {
         if let Some(totals) = &self.totals
             && !self.counted_flush
         {
-            let bytes = self
-                .writes
-                .iter()
-                .filter(|write| write.guard.consumed())
-                .map(|write| write.texture_bytes)
-                .fold(0_u64, u64::saturating_add);
-            UploadTotals::add(&totals.flushed, bytes);
+            record_upload_totals(
+                self.writes.iter().filter(|write| write.guard.consumed()),
+                &totals.flushed,
+                &totals.geometry_flushed,
+            );
             self.counted_flush = true;
         }
     }
@@ -160,13 +183,34 @@ impl ReceiptUploads {
     fn note_submitted(&mut self) {
         self.note_flushed();
         if let Some(totals) = &self.totals {
-            let bytes = self
-                .writes
-                .iter()
-                .map(|write| write.texture_bytes)
-                .fold(0_u64, u64::saturating_add);
-            UploadTotals::add(&totals.submitted, bytes);
+            record_upload_totals(
+                self.writes.iter(),
+                &totals.submitted,
+                &totals.geometry_submitted,
+            );
         }
+    }
+}
+
+fn record_upload_totals<'a>(
+    writes: impl Iterator<Item = &'a ReceiptUpload>,
+    texture: &std::sync::atomic::AtomicU64,
+    geometry: &super::cooked::GeometryUploadTotals,
+) {
+    let mut texture_bytes = 0_u64;
+    let mut geometry_bytes = 0_u64;
+    let mut geometry_pages = 0_u64;
+    for upload in writes {
+        texture_bytes = texture_bytes.saturating_add(upload.texture_bytes);
+        geometry_bytes = geometry_bytes.saturating_add(upload.geometry_bytes);
+        geometry_pages += u64::from(upload.geometry_bytes != 0);
+    }
+    if texture_bytes != 0 {
+        UploadTotals::add(texture, texture_bytes);
+    }
+    if geometry_pages != 0 {
+        UploadTotals::add(&geometry.bytes, geometry_bytes);
+        UploadTotals::add(&geometry.pages, geometry_pages);
     }
 }
 
@@ -278,7 +322,10 @@ impl EncodedStream {
         self.uploads
             .iter()
             .filter_map(|upload| match &upload.binding {
-                UploadBinding::Buffer(_) | UploadBinding::BakeUniform(_) => None,
+                UploadBinding::Buffer(_)
+                | UploadBinding::BakeUniform(_)
+                | UploadBinding::ClusterInput(_)
+                | UploadBinding::Geometry { .. } => None,
                 UploadBinding::Texture(texture) => Some(texture),
             })
     }
@@ -288,19 +335,30 @@ impl EncodedStream {
             .iter()
             .filter_map(|upload| match upload.binding {
                 UploadBinding::Buffer(binding) => Some(binding),
-                UploadBinding::Texture(_) | UploadBinding::BakeUniform(_) => None,
+                UploadBinding::Texture(_)
+                | UploadBinding::BakeUniform(_)
+                | UploadBinding::ClusterInput(_)
+                | UploadBinding::Geometry { .. } => None,
             })
     }
 
     pub(super) fn keep_uploads(mut self) -> Option<Self> {
         let mut abandoned = None;
-        self.uploads.retain(|upload| {
-            if let UploadBinding::BakeUniform(allocation) = upload.binding {
-                abandoned = Some(allocation);
-                false
-            } else {
-                true
+        let mut count = 0;
+        for upload in &self.uploads {
+            if let UploadBinding::BakeUniform(id) | UploadBinding::ClusterInput(id) = upload.binding
+            {
+                *abandoned
+                    .get_or_insert([id; crate::streaming::session::MAX_TRANSIENT_UPLOADS])
+                    .get_mut(count)? = id;
+                count += 1;
             }
+        }
+        self.uploads.retain(|upload| {
+            !matches!(
+                upload.binding,
+                UploadBinding::BakeUniform(_) | UploadBinding::ClusterInput(_)
+            )
         });
         if self.uploads.is_empty() {
             return None;
@@ -308,7 +366,11 @@ impl EncodedStream {
         self.drawn.clear();
         self.drawn_textures.clear();
         if let PendingWork::Sealed(receipt) = self.work {
-            self.work = PendingWork::Deferred(receipt.defer_except(abandoned).ok()?);
+            self.work = PendingWork::Deferred(
+                receipt
+                    .defer_many(abandoned.as_ref().map_or(&[][..], |ids| &ids[..count]))
+                    .ok()?,
+            );
         }
         Some(self)
     }
@@ -340,6 +402,7 @@ impl EncodedStream {
                 Ok(ReceiptUpload {
                     guard,
                     texture_bytes: upload.binding.texture_bytes(),
+                    geometry_bytes: upload.binding.geometry_bytes(),
                 })
             })
             .collect::<Result<_, SessionError>>()?;
@@ -356,6 +419,13 @@ impl EncodedStream {
 }
 
 impl Recording {
+    pub(super) fn geometry_upload_count(&self) -> usize {
+        self.uploads
+            .iter()
+            .filter(|upload| matches!(upload.binding, UploadBinding::Geometry { .. }))
+            .count()
+    }
+
     pub(super) fn selected_count(&self) -> usize {
         self.selected.len()
     }
@@ -387,7 +457,10 @@ impl Recording {
         self.uploads
             .iter()
             .filter_map(|upload| match &upload.binding {
-                UploadBinding::Buffer(_) | UploadBinding::BakeUniform(_) => None,
+                UploadBinding::Buffer(_)
+                | UploadBinding::BakeUniform(_)
+                | UploadBinding::ClusterInput(_)
+                | UploadBinding::Geometry { .. } => None,
                 UploadBinding::Texture(texture) => Some(texture),
             })
     }
@@ -397,7 +470,10 @@ impl Recording {
             .iter()
             .filter_map(|upload| match upload.binding {
                 UploadBinding::Buffer(binding) => Some(binding),
-                UploadBinding::Texture(_) | UploadBinding::BakeUniform(_) => None,
+                UploadBinding::Texture(_)
+                | UploadBinding::BakeUniform(_)
+                | UploadBinding::ClusterInput(_)
+                | UploadBinding::Geometry { .. } => None,
             })
     }
 
@@ -425,14 +501,50 @@ impl Recording {
         textures: &[TextureHandle],
         main_color: bool,
         environment: Option<EnvironmentRead<'_>>,
+        geometry: &[GeometryDrawPin],
+        cut: Option<u64>,
     ) -> Result<(), SessionError> {
         let after = environment
             .as_ref()
             .and_then(|reads| reads.after)
             .or(self.upload_pass);
-        let pass = self
-            .frame
-            .add_pass(Phase::Draw, ExecutionLane::WGPU, after.as_slice())?;
+        let phase = if main_color || geometry.is_empty() {
+            Phase::Draw
+        } else {
+            Phase::Depth
+        };
+        if !geometry.is_empty() {
+            self.frame.check_capacity(
+                1,
+                handles
+                    .len()
+                    .saturating_add(textures.len())
+                    .saturating_add(geometry.len().saturating_mul(2))
+                    .saturating_add(2 * usize::from(environment.is_some()))
+                    .saturating_add(usize::from(main_color && self.cluster_draw.is_some())),
+            )?;
+        }
+        let cluster = main_color.then_some(self.cluster_draw.as_ref()).flatten();
+        let pass = match (after, cluster) {
+            (Some(after), Some(cluster)) => {
+                self.frame
+                    .add_pass(phase, ExecutionLane::WGPU, &[after, cluster.compute])?
+            }
+            (None, Some(cluster)) => {
+                self.frame
+                    .add_pass(phase, ExecutionLane::WGPU, &[cluster.compute])?
+            }
+            (_, None) => self
+                .frame
+                .add_pass(phase, ExecutionLane::WGPU, after.as_slice())?,
+        };
+        if let Some(cluster) = cluster {
+            self.frame.record_use(
+                pass,
+                &cluster.lease,
+                ResourceUse::buffer(0, cluster.lease.bytes(), Usage::INDIRECT, Access::Read),
+            )?;
+        }
         if let Some(reads) = environment {
             reads.record(&mut self.frame, pass)?;
         }
@@ -468,6 +580,19 @@ impl Recording {
             self.drawn_textures
                 .insert(*handle, selection.identity.clone());
         }
+        if !geometry.is_empty() {
+            for pin in geometry {
+                self.frame.record_geometry(
+                    pass,
+                    &pin.candidate,
+                    pin.vertices.clone(),
+                    pin.indices.clone(),
+                    main_color && pin.color,
+                )?;
+            }
+            self.frame
+                .record_geometry_cut(cut.ok_or(SessionError::InvalidUse)?)?;
+        }
         self.draw_passes.push(pass);
         Ok(())
     }
@@ -499,6 +624,7 @@ impl Recording {
             && self.draw_passes.is_empty()
             && self.drawn_textures.is_empty()
             && self.uploads.is_empty()
+            && !self.frame.has_geometry_paint()
         {
             return Ok(None);
         }
@@ -609,6 +735,7 @@ mod tests {
             textures: BTreeMap::new(),
             drawn_textures: BTreeMap::new(),
             upload_pass: None,
+            cluster_draw: None,
             draw_passes: Vec::new(),
             has_readback: false,
             track_buffer_uses: false,
@@ -624,6 +751,8 @@ mod tests {
             admission: AdmissionCursor::default(),
             selection_revision: 0,
             capacity_block: None,
+            geometry_receipt_view: None,
+            geometry_binding_revision: 0,
             buffer_paint_pending: false,
             recording: Some(recording),
             pending: None,
@@ -673,7 +802,7 @@ mod tests {
             stream.queue_draw_pins(&mut used, pins.iter()).unwrap();
             let recording = stream.recording.as_mut().unwrap();
             assert!(matches!(
-                recording.record_pins(&used, &[], true, None),
+                recording.record_pins(&used, &[], true, None, &[], None),
                 Err(SessionError::Capacity)
             ));
             assert_eq!(recording.draw_passes.len(), 2);

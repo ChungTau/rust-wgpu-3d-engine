@@ -60,8 +60,14 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Outcome<()> {
             println!("{}", cli::HELP);
             Ok(())
         }
-        cli::Command::Compile(command) => compile::run(command),
-        cli::Command::Fixture { out, size } => fixture::generate(&out, size),
+        cli::Command::Compile(command) => compile::run(*command),
+        cli::Command::Fixture { out, size, paged } => {
+            if paged {
+                fixture::generate_paged(&out, size)
+            } else {
+                fixture::generate(&out, size)
+            }
+        }
         cli::Command::Inspect { pack, verify } => {
             publish::CheckedPack::open(&pack, Limits::default())?
                 .print(std::io::stdout().lock(), verify)

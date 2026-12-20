@@ -37,6 +37,13 @@ pub(super) struct Readback {
 
 impl Readback {
     pub(super) fn completed_pixels(&self) -> Option<Vec<u8>> {
+        self.completed_pixels_after(None)
+    }
+
+    pub(super) fn completed_pixels_after(&self, after: Option<Nanos>) -> Option<Vec<u8>> {
+        if after.is_some_and(|boundary| self.recorded <= boundary) {
+            return None;
+        }
         let host = status();
         let proof = diagnostics()?;
         if host.last_present? < self.recorded

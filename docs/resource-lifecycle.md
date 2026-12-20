@@ -68,6 +68,24 @@ Streamed storage buffers use the exact scene slot, handle generation, write revi
 
 The Apple host validates the stream receipt inside the admitted section before flushing either upload batch. A present buffer alone cannot identify the submitted work. The host retains submitted resources until the original Metal ledger confirms that the section has completed, including after painter removal. After a device replacement, attach a new device budget and bind the desired buffers again.
 
+For [paged geometry](geometry-streaming.md), an installed mesh handle identifies metadata. Its pages can arrive, be evicted and arrive again without replacing the handle. A recorded read pins the vertex and index ranges of the selected allocation. Moving to another detail level or unloading a model can remove logical residency while older submissions still hold that allocation. Use the session ledger when checking how much budget has actually returned. Keep the source registration alive to serve later detail requests and rebuilds.
+
+The renderer keeps the previously drawn parent until all required child pages have been validated and successfully submitted. One submission can advance several independent groups. If a page loses its authorization, that group keeps its parent. Other complete groups can still advance. A deferred recording that loses an upload before submission must discard its pending writes together.
+
+An abandoned upload can still occupy GPU memory. If that allocation is the reason a new group cannot fit, the runtime waits for the relevant outstanding work and checks the budget again on release. A newer, unrelated frame cannot extend that wait. A page with no completion proof stays charged until the host supplies that proof or tears down the device.
+
+### GPU draw arguments and feedback
+
+When [GPU-driven drawing](gpu-driven-rendering.md) is enabled, the streaming session also tracks the immutable candidate table, compute outputs and any readback allocation. Compute reads the table after upload. The main pass reads the resulting indexed arguments after compute. The renderer can reuse an accepted table only while its page leases, placements and material bindings still match. A cache hit does not make the output of an earlier frame valid for this one.
+
+The desktop engine has three asynchronous feedback slots. If all are busy, it skips a sample and CPU demand continues. A report can only schedule work after the engine accepts the originating frame and checks it against the current scene, view, texture selection and geometry pages. An absent or stale bit cannot evict a page. The Apple painter uses CPU demand and never maps a feedback buffer.
+
+### Visibility attachments
+
+The [visibility pass](visibility-buffer.md) reserves the ID image, depth image, draw table and sequential indices before registering optional commands. While recording, the first pass reads the page buffers and writes both images. The shading pass reads them and the same pages, then samples the selected texture. A diagnostic copy in the desktop tests also reserves a padded readback buffer. The submission tracks these uses and their ordering until completion.
+
+An accepted frame can describe its products after the host has released them. Keep the description for correlation only. It cannot extend a lease, read the texture or synchronize GPU work.
+
 ## Deferred uploads
 
 `Renderer::encode` never writes to the GPU. Every write is staged in an `UploadQueue`, and the caller flushes it right before submitting the frame ([architecture.md](architecture.md#the-encodeupload-split)). Consequences:

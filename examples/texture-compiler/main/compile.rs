@@ -9,23 +9,29 @@ use engine_core::{
 };
 use engine_render::streaming::{
     codec::TextureFormat,
+    geometry::{GeometryCompiler, GeometryLimits},
     manifest::{AssetKey, AssetManifest, Geometry, Limits, Material, TextureRole, WrapMode},
 };
 
 use crate::{
-    cli::{Compile, Standalone},
+    cli::{Compile, LevelPaths, Standalone},
     contract::{Audit, Fault, Input, Options, Outcome, Product, Request},
     converter::{self, Converter},
     fail,
     local_source::LocalSource,
     policy,
-    publish::{self, Blobs, Pending},
+    publish::{self, Blobs, PackGeometry, Pending},
     report::{DECODER_VERSION, DIGEST_ALGORITHM, Digest, POLICY_VERSION, Report},
     reserve,
 };
 
 #[path = "compile/bindings.rs"]
 mod bindings;
+
+#[path = "compile/paged.rs"]
+mod paged;
+
+pub(crate) use paged::PagedSource;
 
 const MIB: u64 = 1 << 20;
 const ENCODED_INPUT: u64 = 512 * MIB;
@@ -58,6 +64,7 @@ fn run_with_document_limit(command: Compile, document_limit: u64) -> Outcome<()>
         products: Vec::new(),
         next_variant: 1,
         retained: 0,
+        paged_model: None,
         other_memory: MISC_RESERVE,
         limits,
     };
@@ -86,9 +93,10 @@ fn run_with_document_limit(command: Compile, document_limit: u64) -> Outcome<()>
             primary.capacity() as u64,
             document_limit,
             &mut local,
+            command.paged_geometry.then_some(command.levels.as_slice()),
             &mut report,
         )?;
-        (Some(geometry), materials)
+        (geometry, materials)
     };
     let bytes = local.read_bytes(ENCODED_INPUT);
     drop((primary, local));
@@ -104,6 +112,24 @@ fn run_with_document_limit(command: Compile, document_limit: u64) -> Outcome<()>
         ],
     )?;
     let limits = cooker.limits;
+    let geometry = match (geometry, cooker.paged_model.take()) {
+        (None, Some(source)) => {
+            let mut geometry_limits = geometry_limits(limits);
+            geometry_limits.max_compile_bytes =
+                geometry_limits.max_compile_bytes.min(cooker.work(0)?);
+            let compiled =
+                GeometryCompiler::compile(key, &source.model, &source.levels()?, geometry_limits)
+                    .map_err(|err| match err {
+                    engine_render::streaming::manifest::Error::Limit(_) => fail(Fault::Limit, err),
+                    _ => fail(
+                        Fault::Source,
+                        format!("{err}. Omit --geometry paged to compile legacy geometry"),
+                    ),
+                })?;
+            Some(PackGeometry::Paged { compiled, source })
+        }
+        (legacy, _) => legacy.map(PackGeometry::Legacy),
+    };
     let (textures, blobs) = cooker.finish(key, &mut report)?;
     report.set_texture(None);
     let mut manifest = AssetManifest {
@@ -133,6 +159,7 @@ struct Cooker {
     retained: u64,
     other_memory: u64,
     limits: Limits,
+    paged_model: Option<PagedSource>,
 }
 
 impl Cooker {
@@ -142,8 +169,9 @@ impl Cooker {
         primary_capacity: u64,
         document_limit: u64,
         local: &mut LocalSource,
+        authored: Option<&[LevelPaths]>,
         report: &mut Report,
-    ) -> Outcome<(Geometry, Vec<Material>)> {
+    ) -> Outcome<(Option<Geometry>, Vec<Material>)> {
         let fixed_memory = scene_fixed_memory(
             primary_capacity,
             self.limits.max_geometry_bytes,
@@ -191,12 +219,25 @@ impl Cooker {
                     .max_primitives
                     .min(GltfLimits::DEFAULT.max_primitives as u32) as usize,
             );
+        if authored.is_some() {
+            paged::validate_static_geometry(&source)?;
+        }
         let model = source
             .load_geometry(&geometry_limits)
             .map_err(source_error)?;
-        let geometry =
-            Geometry::from_model(&model, self.limits).map_err(|err| fail(Fault::Source, err))?;
-        drop(model);
+        let geometry = if let Some(paths) = authored {
+            let levels = self.load_authored_levels(paths, &source, local, report)?;
+            self.paged_model = Some(PagedSource {
+                model,
+                authored: levels,
+            });
+            None
+        } else {
+            Some(
+                Geometry::from_model(&model, self.limits)
+                    .map_err(|err| fail(Fault::Source, err))?,
+            )
+        };
 
         for (index, job) in jobs.into_iter().enumerate() {
             let image = source
@@ -558,7 +599,35 @@ fn settings(command: &Compile, report: &mut Report) -> Outcome<()> {
     for (key, value) in fields {
         report.digest.field(key.as_bytes(), value.as_bytes());
     }
-    report.record("settings", &fields)
+    report.record("settings", &fields)?;
+    if command.paged_geometry {
+        let limits = geometry_limits(Limits::default());
+        let caps = format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            limits.max_index_bytes,
+            limits.max_page_bytes,
+            limits.max_pages,
+            limits.max_nodes,
+            limits.max_meshlets,
+            limits.max_depth,
+            limits.max_sibling_bytes
+        );
+        let geometry = [
+            ("format", "w3d-paged-geometry-v1"),
+            ("limits", caps.as_str()),
+        ];
+        for (key, value) in geometry {
+            report.digest.field(key.as_bytes(), value.as_bytes());
+        }
+        report.record("geometry_settings", &geometry)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn geometry_limits(manifest: Limits) -> GeometryLimits {
+    let mut limits = GeometryLimits::default();
+    limits.manifest = manifest;
+    limits
 }
 
 fn scene_fixed_memory(
@@ -621,7 +690,44 @@ mod tests {
         .unwrap() else {
             panic!("expected a compile command");
         };
-        command
+        *command
+    }
+
+    #[test]
+    fn compiles_verified_paged_and_legacy_packs_deterministically() {
+        let tmp = test_dir();
+        let input_dir = tmp.path().join("fixture");
+        fixture::generate(&input_dir, cli::FixtureSize::Tiny).unwrap();
+        for extension in ["gltf", "glb"] {
+            let input = input_dir.join(format!("scene.{extension}"));
+            let before = fs::read(&input).unwrap();
+            let legacy = tmp.path().join(format!("legacy-{extension}"));
+            run(scene_command(&input, &legacy)).unwrap();
+            let legacy =
+                publish::CheckedPack::open(&legacy.join("asset.pack"), Limits::default()).unwrap();
+            for mode in ["one", "two"] {
+                let output = tmp.path().join(format!("{mode}-{extension}"));
+                let mut command = scene_command(&input, &output);
+                command.paged_geometry = true;
+                run(command).unwrap();
+                let paged =
+                    publish::CheckedPack::open(&output.join("asset.pack"), Limits::default())
+                        .unwrap();
+                assert_ne!(paged.manifest.key, legacy.manifest.key);
+                assert_eq!(paged.manifest.materials, legacy.manifest.materials);
+                let mut inspection = Vec::new();
+                paged.print(&mut inspection, true).unwrap();
+                let inspection = String::from_utf8(inspection).unwrap();
+                assert!(
+                    inspection.contains("geometry_format=paged levels=1 meshes=2 placements=2")
+                );
+                assert!(inspection.contains("primitives=2"));
+            }
+            let pack =
+                |mode| fs::read(tmp.path().join(format!("{mode}-{extension}/asset.pack"))).unwrap();
+            assert_eq!(pack("one"), pack("two"));
+            assert_eq!(fs::read(input).unwrap(), before);
+        }
     }
 
     #[test]
@@ -689,6 +795,7 @@ mod tests {
             products: Vec::new(),
             next_variant: 1,
             retained: 0,
+            paged_model: None,
             other_memory: 0,
             limits: Limits::default(),
         };
@@ -705,6 +812,7 @@ mod tests {
                 primary.capacity() as u64,
                 GLTF_DOCUMENT,
                 &mut local,
+                None,
                 &mut report,
             )
             .unwrap();

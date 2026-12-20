@@ -97,9 +97,156 @@ A separate image comparison of 12 frames with directional and local shadows at 1
 
 **Levels of detail.** Each frame, every node with a `Lod` gets a level from its distance to the camera (one bounds lookup and a few comparisons per node), shared by the main pass and the shadow passes, so a coarse level also makes its shadows cheaper and the cull distance removes the node from both. Different levels of one mesh are different meshes, so nodes at different levels do not batch together. Nodes without levels cost nothing extra.
 
-**What the renderer does not do.** Frustum culling on the CPU covers only the nodes described above, and occlusion culling (optional, below) only nodes of the depth prepass with static meshes; for the rest, culling is the application's job (`Node::visible`, `Frustum`, `Aabb`, `BoundingSphere`, camera helpers). Materials are still bound per batch (no bindless resources) and each culled batch is its own indirect draw (no multi-draw). Level-of-detail selection is by distance, per node, on the CPU (below); there is no GPU-driven rendering. Draw submission is a single main pass (after the optional depth prepass) on a single thread.
+**Culling and draw cost.** CPU frustum culling covers the nodes described above. Optional occlusion culling covers static meshes in the depth prepass. For other objects, applications can use `Node::visible` and the camera and bounds helpers. The renderer selects node detail on the CPU, binds materials per batch and records draws on one thread.
+
+**[GPU-driven drawing](gpu-driven-rendering.md).** For supported paged geometry, a compute pass can reject individual meshlets before the main pass. A rejected meshlet still has an indirect command with zero instances. This can reduce vertex work while increasing command count. Check the cost of table uploads, compute and command recording against direct rendering before choosing a minimum slot count for `Auto`.
+
+**Paged geometry.** The [geometry streaming guide](geometry-streaming.md#how-the-renderer-chooses-detail) describes how to give a static mesh a coarse starting level and refine it after the parent has been drawn. Each page has its own vertex and index ranges in a GPU buffer. Placements can share those bytes. Each visible placement still issues draws for the selected pages in each eligible pass. At full detail the extra buffer bindings and draws can cost more than a single ordinary mesh. Keep a conventional pack for comparison.
 
 ## Measured results
+
+### Unlit material bindings on Metal
+
+A built-in Unlit draw needs its parameters, the base texture and a sampler in the fragment stage. The renderer uses a private layout with those three bindings when the material uses the regular Unlit module without a storage or raw binding group. This includes a filtered streaming preview that uses that module. The public material layout still has four texture and sampler pairs. Custom shaders, raw groups, storage buffers and other cooked shader variants keep their existing layouts.
+
+Sampling the CPU on Apple M5 Pro showed both the baseline and the earlier rendering build spending most of their encoding time in command finalization. Binding work accounted for about two thirds of the samples there. This identifies a cost shared by both builds. The samples could not isolate the cause of the earlier 22 µs increase.
+
+The target workload changes all 1,000 visible Unlit colors before each frame. Every measured frame still issues 1,000 draws, 1,002 buffer writes and 114,896 upload bytes at 96 × 96 with one sample per pixel. Each comparison uses ten same-build pairs and ten alternating version pairs with 192 warm-up frames and 128 measured frames per process. The table gives medians of per-process p95 times for setters and CPU encoding in microseconds. The paired differences and percentages are calculated separately. The last column is the 90th percentile of the absolute paired differences between two runs of the reference build.
+
+These CPU results compare the first rendering build (`df2e66de782d`) with the private layout (`7644851a3f5b`) on Apple M5 Pro using Rust 1.100.1. The six workloads matched the final image, the next image where applicable and the work counters across 240 launches and 30,720 measured frames.
+
+| Unlit scene | Previous p95 | Smaller layout p95 | Paired change | Change | Same-build spread |
+|---|---:|---:|---:|---:|---:|
+| 1,000 colors changed every frame | 549.3 | 431.0 | −117.9 | −21.5% | 55.5 |
+| Same edits with camera motion | 563.5 | 433.2 | −125.9 | −22.6% | 33.6 |
+| Same edits with 4× MSAA | 569.4 | 439.4 | −133.4 | −23.5% | 389.6 |
+| Replace 10% of visible materials each frame | 916.7 | 759.5 | −152.5 | −16.7% | 97.7 |
+| 127 colors changed every frame | 82.5 | 63.0 | −18.7 | −22.8% | 4.4 |
+| Steady frames after revealing 976 more materials | 524.6 | 387.4 | −143.4 | −27.2% | 78.7 |
+
+The 4× MSAA improvement stayed within same-build variation. For the 1,000 color updates at one sample per pixel, the GPU main pass and the time from flushing uploads through waiting for completion also stayed within variation. The first frame that expanded the visible set from 24 to 1,000 at 192 × 192 matched its reference image and took 117.3 µs less CPU time in the paired median (same-build spread 112.4 µs).
+
+Separate runs with allocation counting enabled covered 80 launches and 10,240 frames. Both builds averaged 33 allocations, 17 reallocations and 262,056 requested bytes per frame on the encoding thread in both the visible and post-reveal workloads. The setters made no allocation requests. These counts include wgpu and exclude driver memory.
+
+The first comparison of the private layout against the previous rendering build saved 115.6 µs in the visible-material workload, but the same-build spread was 374.4 µs. Against `947d70a` it saved 119.8 µs (21.8%) with a spread of 75.3 µs. Both comparisons ran faster in all ten pairs.
+
+A separate experiment cached a render bundle for stable draws. Adding it to the smaller layout saved another 59.0 µs in the visible-material workload, within 404.6 µs of same-build variation. When the visible set grew from 24 to 1,000, the next frame spent 72.1 µs more on the CPU in the paired median (19.8%, higher in all ten pairs, same-build spread 18.0 µs). The renderer keeps the smaller layout and records fresh commands each frame.
+
+#### Integrated build against the main branch
+
+The [verified build](verification.md#unlit-material-bindings-on-metal-2026-12-20) (`f14b4e340c70`) includes the regression tests and API documentation for the layout measured above. In seven fixed scenes against `947d70a`, streaming and visibility rendering stayed disabled. None of the 21 comparisons crossed both slowdown thresholds of 3% and the same-build spread. The table shows the 1,000 visible color updates, in microseconds.
+
+| Metric | Main p95 | Integrated p95 | Paired change | Change | Same-build spread |
+|---|---:|---:|---:|---:|---:|
+| Setters and encoding | 540.9 | 435.2 | −102.6 | −19.0% | 79.6 |
+| Encoding alone | 535.1 | 427.5 | −103.0 | −19.3% | 75.7 |
+| GPU main pass | 245.6 | 245.7 | +0.3 | +0.1% | 35.6 |
+| Flush, submit and wait | 5,844.0 | 5,866.3 | −93.5 | −1.6% | 559.8 |
+
+The two CPU rows overlap. Both were faster in all ten pairs. With the same 1,000 draws and no color edits, setter and encode p95 fell by 121.2 µs (24.2%, same-build spread 26.6 µs). The evidence supports a CPU encoding improvement. GPU time, completion time and battery use require separate evidence.
+
+### Visibility shading on Metal
+
+**Start with forward shading.** With one layer, visibility shading added GPU work on both draw paths. Even with 64 layers and GPU culling at 640 × 480, a shorter GPU color pass came with higher CPU cost and a longer batch. GPU color p95 fell by 24.6% in paired runs. CPU render p95 rose by 72.2% and elapsed time per frame rose by 68.9%.
+
+The [visibility example](../README.md#try-the-visibility-buffer) draws two opaque PBR pages with a shared base-color texture. The one-layer test uses six draw slots. The 64-layer test uses 258. Two slots are offscreen in each case. The forward and visibility runs kept the same view, mesh detail, mip zero and single sample per pixel. The indirect comparisons used GPU selection on both sides.
+
+The Apple M5 Pro runs used ten pairs of forward launches to estimate variation, followed by ten forward and visibility pairs in alternating order. Each process warmed up for 192 frames and timed 128. Changes are medians of the paired differences or percentages. Noise is the 90th percentile of the absolute difference in percent between two forward runs. Times are in microseconds. Forward and visibility times are medians across launches. Because the changes are paired, subtracting two time columns can give a different number.
+
+#### CPU time per render call
+
+Only successful render calls contribute to these samples. CPU p95 increased in all eight cases. Six increases exceeded same-build variation.
+
+| Size | Layers | Draw | Forward p95 | Visibility p95 | p50 Δ | p95 Δ | p95 Δ % | Noise |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| 96 × 72 | 1 | Direct | 145.1 | 148.9 | +48.8 | +13.3 | +10.4% | 25.0% |
+| 96 × 72 | 1 | Indirect | 215.4 | 252.8 | +48.8 | +36.1 | +17.1% | 29.5% |
+| 96 × 72 | 64 | Direct | 156.8 | 231.1 | +110.8 | +73.3 | +46.7% | 25.2% |
+| 96 × 72 | 64 | Indirect | 171.9 | 296.6 | +120.9 | +123.8 | +72.2% | 14.0% |
+| 640 × 480 | 1 | Direct | 137.5 | 256.1 | +42.2 | +122.2 | +84.3% | 11.9% |
+| 640 × 480 | 1 | Indirect | 227.6 | 311.2 | +35.1 | +77.9 | +32.8% | 16.9% |
+| 640 × 480 | 64 | Direct | 167.6 | 231.5 | +97.5 | +68.1 | +38.9% | 28.6% |
+| 640 × 480 | 64 | Indirect | 163.8 | 284.8 | +102.2 | +118.5 | +72.2% | 14.3% |
+
+#### Encoding, submission and batch completion
+
+Encoding and submission are parts of the same render call. Their p95 values can come from different frames. The two completion columns give median wall time per frame through the final GPU wait, including retries, host waits and checks on each accepted frame. The noise column applies to completion. Encoding p95 rose beyond its own same-build variation in all eight cases.
+
+| Size | Layers | Draw | Encode p95 Δ | Submit p95 Δ | Forward completion | Visibility completion | Completion Δ % | Noise |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| 96 × 72 | 1 | Direct | +41.9 | −0.9 | 407.4 | 227.6 | −41.9% | 12.1% |
+| 96 × 72 | 1 | Indirect | +31.0 | +20.1 | 395.6 | 291.1 | −24.2% | 26.1% |
+| 96 × 72 | 64 | Direct | +93.8 | +27.0 | 307.4 | 205.0 | −23.7% | 56.4% |
+| 96 × 72 | 64 | Indirect | +94.1 | +38.2 | 142.1 | 263.0 | +89.3% | 20.5% |
+| 640 × 480 | 1 | Direct | +46.7 | +14.2 | 398.4 | 396.0 | +0.9% | 18.2% |
+| 640 × 480 | 1 | Indirect | +38.4 | +8.9 | 406.0 | 383.9 | −5.6% | 11.9% |
+| 640 × 480 | 64 | Direct | +81.2 | +27.5 | 409.5 | 205.7 | −41.0% | 39.7% |
+| 640 × 480 | 64 | Indirect | +70.0 | +43.6 | 145.2 | 246.8 | +68.9% | 19.7% |
+
+#### GPU color pass and CPU preparation
+
+A separate instrumented release build measured 640 × 480. It used the same warmup, batch length and pairing, with one timestamp pair per accepted frame. Each pair was matched to its frame, attempt and output generation. The batch resolved the queries once after completion. The forward interval spans the main color pass. The visibility interval runs from the start of the ID pass through the end of shading. Both exclude selection compute, setup, upload and presentation. CPU preparation includes the projection checks and resources for the selected path. Preparation is part of encoding. The CPU columns below cover this preparation step only.
+
+| Layers | Draw | Visibility CPU p50 | Forward CPU p95 | Visibility CPU p95 | GPU p50 Δ | Forward GPU p95 | Visibility GPU p95 | GPU p95 Δ % | GPU noise |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | Direct | 36.6 | 0.1 | 46.1 | +51.1 | 107.8 | 205.9 | +90.7% | 37.3% |
+| 1 | Indirect | 30.2 | 0.1 | 37.2 | +43.2 | 74.2 | 199.3 | +167.7% | 75.4% |
+| 64 | Direct | 71.8 | 0.1 | 85.0 | −74.0 | 175.7 | 88.0 | −47.3% | 58.6% |
+| 64 | Indirect | 66.6 | 0.1 | 83.0 | −35.3 | 89.8 | 70.9 | −24.6% | 6.1% |
+
+For 64 layers with indirect draws, the median elapsed time for 128 frames rose from 18.59 to 31.59 ms. The final GPU wait rose from 0.24 to 0.34 ms. Most of the increase occurred before the final wait. Profile CPU preparation and command recording first.
+
+The 64-layer direct comparison had high same-build variation. The color p95 reduction of 47.3% was smaller than the 58.6% noise estimate. For indirect drawing the reduction of 24.6% exceeded the 6.1% noise estimate. The forward preparation step was so short that 682 of 15,360 host samples rounded to zero. Those samples remain in the results. None of the GPU intervals used the rolling timer's previous value.
+
+#### Memory and traffic
+
+At 640 × 480, one set of ID and depth attachments used 3,686,400 logical bytes. Writing and reading both once accounts for 7,372,800 bytes per frame. The per-frame table and sequential index uploads together grew from 1,080 to 46,440 bytes as the layer count increased. These counts do not measure external memory bandwidth or device energy. Each triangle also needs three separate vertex invocations to preserve its identity. The CPU checks projected triangles before it knows which slots will be culled.
+
+For 64 layers at 640 × 480 the median peak GPU reservation was 29,869,856 bytes for direct visibility and 18,719,136 bytes for indirect visibility. The respective forward peaks were 7,136 and 137,496 bytes. These are streaming budget totals across work in flight. They exclude the rest of the renderer and driver. After completion, the two shading paths held the same GPU bytes for a given draw mode. The visibility run retained 536 extra CPU bytes for projection checks. See the [control results](verification.md#visibility-measurements-and-ordinary-controls) for idle behavior and the cost of the default path.
+
+### GPU-driven drawing on Metal
+
+**Keep direct drawing as the starting point.** The benefit of GPU culling depended on how much work it could reject. In two full-detail views with 1,179,648 triangles, the GPU path took longer even with cached draw tables. In the changing-camera and changing-identity tests, the batch completed sooner while the CPU spent more time encoding commands.
+
+These measurements used an Apple M5 Pro at 640 × 480 with the [cluster example](gpu-driven-rendering.md#compare-the-costs). Both arms used CPU requests for missing detail. Each row covers ten pairs of direct runs for noise and ten alternating direct/indirect pairs for comparison. Each process warmed up for 192 frames and timed 128. CPU time covers a successful render call. Completion time is elapsed time for the entire measured batch through the final GPU wait, divided by 128. It includes workload updates, any skipped attempts and host waits. It is a throughput measure. It cannot isolate time spent executing GPU commands.
+
+Times are in microseconds. Changes are medians of paired differences or percentages. Noise is the 90th percentile of the absolute paired percentage difference between two direct runs. The two completion columns give medians of the run averages.
+
+| View | CPU p50 Δ | CPU p95 Δ | CPU p95 Δ % | CPU noise | Direct completion | Indirect completion | Completion Δ % | Completion noise |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Small mixed scene | +38.6 | +89.9 | +64.1% | 25.5% | 420.7 | 417.1 | −2.7% | 12.0% |
+| 128 pages | +680.2 | +670.0 | +443.9% | 21.1% | 768.5 | 901.0 | +16.5% | 3.4% |
+| 1,024 pages | +750.3 | +774.7 | +143.7% | 6.4% | 796.1 | 1,238.8 | +55.1% | 7.1% |
+| Moving camera | +41.9 | −5.0 | −3.2% | 14.5% | 438.8 | 211.3 | −52.3% | 7.5% |
+| Changing placement IDs | +42.3 | +4.4 | +3.1% | 20.7% | 397.7 | 196.1 | −50.3% | 26.4% |
+| 75% culled | +117.7 | +75.8 | +53.3% | 33.5% | 400.8 | 183.8 | −52.3% | 40.4% |
+| 95% culled | +112.8 | +76.9 | +54.8% | 25.6% | 342.8 | 184.7 | −45.1% | 52.0% |
+| 99% culled | +116.0 | +67.8 | +45.0% | 17.9% | 378.7 | 191.5 | −49.5% | 12.7% |
+
+Encoding p95 increased beyond same-build variation in all eight tests. For the two large models, the extra encoding time was 636 and 737 µs. At full detail the renderer issued 5,504 and 6,144 indirect commands plus the remaining direct draws. Even a rejected slot still needs an indirect command. Check [the actual draw and argument counts](verification.md#cluster-commands-and-rejection) before choosing this mode.
+
+The moving camera and changing placement tests each used 16 placements per node, with 75% offscreen. Changing the last placement's key each frame invalidated the cached table. The three fixed rejection controls used 400 resident slots. At 95% rejection, same-build variation was larger than the observed completion improvement. None of these runs measured device energy.
+
+### Geometry residency and draw cost on Metal
+
+For the [three-level stress fixture](geometry-streaming.md#build-and-check-an-example), a view of the roots needed 5,144,576 bytes of vertex and index buffers. At full detail the active pages used 29,491,200 bytes. Retaining their coarser ancestors brought total geometry residency to 45,973,504 bytes. These figures exclude textures and other renderer resources.
+
+The [matched full-detail images](verification.md#geometry-image-and-depth-controls) illustrate the draw cost. Ordinary instancing took two main-pass draws. Splitting the same triangles into 128 pages took 256 draws. With authored subdivisions, the finest selection spanned 1,024 active pages and took 2,048 draws. The geometry and placement counts were the same. Choose the paged path when loading a smaller starting level or controlling which parts arrive matters enough to justify that cost.
+
+#### When paging costs more
+
+In a separate two-level test on Apple M5 Pro, the ordinary pack contained just the level needed for each view. The paged pack contained both levels. The final images matched byte for byte at 640 × 480. A close view drew coarse pages first and kept the ancestors resident after refinement. The ordinary pack could draw the final mesh immediately after loading it.
+
+| View | Pack | Final triangles | Main draws | First draw (ms) | View settled (ms) | CPU p50 / p95 (µs) | Peak RSS (MiB) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Far | Ordinary | 131,072 | 2 | 10.18 | 20.66 | 41 / 112 | 46.96 |
+| Far | Paged | 131,072 | 512 | 32.74 | 40.45 | 166 / 205 | 54.53 |
+| Close | Ordinary | 393,216 | 2 | 20.85 | 34.24 | 34 / 75 | 60.72 |
+| Close | Paged | 393,216 | 1,024 | 32.53 | 142.64 | 264 / 320 | 73.59 |
+
+These are medians over ten independent runs per side, in alternating order. The clock starts when the example opens its source after device setup. First draw means the first nonempty submission. The CPU columns cover 128 frames after 192 warmup frames. Peak RSS covers the whole process. See the [paired checks](verification.md#geometry-playback-comparisons) for methodology and variation.
+
+Use an ordinary pack when the full asset fits and most placements need the same detail. In the close view, the ordinary pack read 8,736,105 bytes in 24 requests. The paged pack read 21,328,255 bytes in 792 requests. Paging lets the application defer that additional detail when the camera stays far away. The far view read 7,479,679 bytes from the same paged pack.
 
 ### Texture streaming on Metal
 

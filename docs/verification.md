@@ -2,6 +2,196 @@
 
 The original record is dated 2026-12-15. Later checks are dated separately. Results apply to the listed hardware, toolchain and revision.
 
+## Unlit material bindings on Metal, 2026-12-20
+
+The [binding change](performance.md#unlit-material-bindings-on-metal) and its regression tests produced source fingerprint `f14b4e340c70`. Rust 1.100.1 passed 878 default renderer tests and 896 with `experimental-metal`. The all-feature workspace run passed 1,673 tests with three ignored. Both strict Clippy configurations, formatting, rustdoc, shader and MSRV checks passed. All seven manifests, the lockfile and C ABI version 1 stayed unchanged.
+
+On Apple M5 Pro, the material tests compared the built-in Unlit shader with the smaller layout and with the full layout forced by storage or raw bindings. They covered sRGB and linear targets, alpha rejection, 4× MSAA, depth and occlusion passes, a custom shader using the fourth texture slot, a PBR draw using environment lighting in the same pass and both Metal transparency entry points. A streamed preview changed the displayed color and the pinned texture version together when the selected mip changed. Each Apple host configuration passed 305 unit tests and five Metal integration tests.
+
+The release replays passed 17 geometry image comparisons and 27 exact GPU-driven image comparisons. All 24 visibility comparisons reproduced the previous error counts, with at most three code values of difference in any channel and no silhouette errors. Both independent XCFramework builds matched the source fingerprint and passed 12 link checks. The macOS Swift suite passed 62 tests. The iOS simulator passed 76 tests, 23 self-test steps and two background cycles. Both lifecycle checks reported zero for `commitsAfterClose`, `commitsOutsideSections` and `createdAfterClose`.
+
+The final [seven ordinary rendering checks](performance.md#unlit-material-bindings-on-metal) used 280 fresh processes and 35,840 measured frames against `947d70a`. Frame counters and final and replay image checksums agreed for each workload. With 1,000 visible colors changed each frame, the paired median setter and encode p95 dropped 102.6 µs (19.0%, faster in ten of ten pairs). None of the 21 comparisons showed an increase above both 3% and that workload's same-build spread.
+
+Three alternating iOS simulator pairs against `947d70a` each used 128 CPU samples per run with 13 draws, 84 instances, 11,586 triangles and 4× MSAA. Median CPU p50/p95 moved from 1,251/1,477 to 1,222/1,419 µs. The three paired CPU p95 changes were −78, −5 and −34 µs. Provisional GPU p50/p95 moved from 393/491 to 396/480 µs, with paired p95 changes of +3, +19 and −25 µs. The GPU direction varied. The simulator runs do not establish physical iPhone performance or energy use.
+
+## Visibility rendering on Metal, 2026-12-20
+
+The Rust 1.100.1 build with source fingerprint `df2e66de782d` passed 874 default renderer tests, 891 with `experimental-metal` and 1,668 workspace tests with all features. Three workspace tests were ignored. Both strict Clippy checks, formatting, rustdoc, shader checks and 15 playback cases passed. The build kept the same seven manifests, lockfile and C ABI version 1. The rebuilt XCFramework passed all 12 link checks in both checkouts. Swift passed 62 tests on macOS and 76 on the iOS simulator. All 23 self-test steps and two background cycles passed. The self-test and final background check both reported zero for `commitsAfterClose`, `commitsOutsideSections` and `createdAfterClose`.
+
+The [visibility example](../README.md#try-the-visibility-buffer) generated the same 8,112-byte pack as the independent renderer tests. On Apple M5 Pro, all nine combinations of disabled, forward and visibility shading with direct, CPU reference and GPU indirect drawing ran on the selected paths.
+
+A 96 × 72 Metal test used a two-page PBR model with three keyed placements, two material factors and a shared sRGB texture. It waited for mip zero and checked that the texture allocation, encoding and view generation stayed the same. Capturing a forward image during the switch from the coarse mip had produced a maximum channel difference of 75. That comparison mixed detail levels and was discarded.
+
+With the texture fixed, the direct, CPU-selected and GPU-indirect visibility results matched each other byte for byte. The CPU path drew four of six slots. The indirect path dispatched one workgroup and issued six indexed indirect commands. Compared with forward shading, 54 of 6,912 pixels differed (0.78%). The largest channel difference was one 8-bit code value. The silhouettes matched. These figures describe this fixture and do not set an image tolerance.
+
+The attachments occupied 82,944 logical bytes per frame. The table used 1,056 bytes and the sequential index buffer used 24. Both 4× MSAA and a triangle crossing the frustum selected forward shading with zero visibility upload. Restoring the original view and sample count restored indirect visibility drawing.
+
+### Public example and independent raster checks
+
+The [example](../README.md#try-the-visibility-buffer) uses the shared playback camera. Its framing differs slightly from the initial 96 × 72 test. At each size the direct and indirect visibility images matched exactly. Disabling visibility matched the forward reference. The table compares forward with visibility shading for the same camera, selection and mip. The high-overdraw case draws 64 layers at increasing depth toward the camera. An extra offscreen placement occupies two slots in every case.
+
+| Size | Layers | Slots | Pixels with a difference | Maximum channel difference | Silhouette mismatches |
+|---|---:|---:|---:|---:|---:|
+| 96 × 72 | 1 | 6 | 84 | 1 | 0 |
+| 96 × 72 | 64 | 258 | 81 | 2 | 0 |
+| 640 × 480 | 1 | 6 | 1,035 | 3 | 0 |
+| 640 × 480 | 64 | 258 | 1,074 | 3 | 0 |
+
+The MSAA and clipping controls matched their forward images byte for byte. The example's generated pack, memory source, file source and slow source were checked on macOS Metal. The GPU profiling switch returned delayed main-pass observations. Several consecutive frames reported the same latest value, so the timing comparison excludes those readings.
+
+The independent desktop test copied both ID words and depth from the accepted frame into a 198,656-byte buffer, including row padding. At 129 × 97 the ID pairs matched the CPU projection for all 12,513 pixels, with 2,738 foreground pixels. Background depth was exactly one. The maximum depth difference was 1.21 × 10⁻⁹ or less. The six actual indirect commands had instance counts of 1, 1, 0, 0, 1 and 1. All three visibility inputs produced identical output. With the texture magnified, the streamed forward image matched the ordinary model and the visibility image differed in 278 pixels by at most one code value.
+
+The perspective test used two meshlets from one page, with 378 indices starting at zero and six starting at 378. The second meshlet exposed both local primitive IDs. The test covered overlapping triangles at equal depth, tilted placements, nonuniform scale and vertex tint. Direct and indirect rendering gave identical IDs, depth bits and color. The comparison with forward shading found 253 pixels with a one-code-value difference and no silhouette changes. Raw forward depth was unavailable.
+
+In the original framing the center of pixel (27, 25) was 0.00050 pixels inside an ideal triangle edge. Both GPU paths drew the clear color there. Visibility returned a zero ID pair and depth one. After moving the nearest edge at least 0.016 pixels away from a pixel center, every GPU ID matched the independent projection without masking. The maximum difference from ideal depth was 2.205 × 10⁻⁷, or four `Depth32Float` steps in this scene.
+
+The 1 × 1 subpixel case selected forward rendering. A separate 1 × 1 case with wholly offscreen geometry produced a 512-byte padded readback with background IDs and depth one. A rejected presentation transferred no readback. At a camera distance of 4 × 10¹² units, reciprocal clip W fell below the resolve shader's cutoff. The projection check now rejects that frame before visibility uploads. This removed all 1,012 error pixels and reproduced the forward image exactly.
+
+### Detail changes and shared memory pressure
+
+Two tests held an exact byte range in a custom source while rendering on Metal. Both used a fixed camera. The texture test held back mip zero. The first frame that sampled the new view changed 2,738 pixels, by up to 103 code values. That change requires discarding history on the sampling frame. The following frame kept the new view and had no second reset. The ID and depth buffers stayed identical. Against forward rendering at the new mip, 278 pixels differed by one code value.
+
+The geometry test held back a 321-byte child page. The asset catalog advanced from one page to three while the renderer was still drawing the original triangle. That frame kept the same ID, depth, color and history. The first frame to draw the new cut used all three triangles and reset history. With mip zero fixed, the one-page and three-page images differed from their forward counterparts in 54 and 40 pixels respectively, by at most one code value.
+
+The memory tests paired an idle renderer with a second consumer in the same service, two services sharing a global budget, and separate global budgets sharing a device budget. Mandatory geometry and texture requests regained space from optional positions. A reader holding a position page kept its bytes charged. Releasing the last reader allowed the blocked request to proceed without an extra frame from the idle owner. Synchronous source opening and metadata capture also reclaimed space before rejecting a request.
+
+### Apple host visibility checks
+
+The macOS Metal `ScenePainter` test exercised the real submission gate at 192 × 192 with one sample, two pages and two materials. Forward and visibility shading covered the same 10,512 foreground pixels. Of 36,864 pixels, 147 differed by at most one code value. A 550-byte allowance selected forward rendering. A rejected submission left the previous accepted plan intact. Reopening the gate, changing the camera, resizing, reattaching and replacing the device all exercised the history checks. A registered host resumed from zero size with a new allocation and no previous projection.
+
+The default and `experimental-metal` configurations each passed 305 Apple library tests and three native integration tests. The simulator checks below exercise the default app. The Apple visibility results come from macOS Metal.
+
+### Visibility measurements and ordinary controls
+
+The [eight visibility comparisons](performance.md#visibility-shading-on-metal) covered 320 release processes and 40,960 timed frames. Every 40 ms idle window recorded zero reads, submissions and wakes. Neither the warmup nor the timed batches added any source bytes. A separate instrumented build collected 20,480 matched GPU intervals in 160 processes. All 480 final images, including the instrumented runs, matched their corresponding replays. The GPU period was one nanosecond per tick. Neither run measured whole-frame GPU execution or power.
+
+Before the follow-up material experiment, seven ordinary workloads with the new rendering options disabled matched images and counters against `947d70a` across 280 launches and 35,840 measured frames. One of 21 p95 comparisons crossed both checks for a slowdown. Updating 1,000 visible materials each frame added 22.0 µs to setters and encoding (+4.1%, higher in nine of ten pairs). The absolute same-build p90 spread was 17.2 µs. The GPU main pass and time through submission and wait stayed within same-build variation in that scene. The [earlier geometry result](#ordinary-rendering-with-paging-disabled) showed the same direction. The [Unlit binding comparison](performance.md#unlit-material-bindings-on-metal) addresses that workload. The specific cause of the earlier difference remains unknown.
+
+In the iOS simulator, three alternating pairs against `947d70a` used 128 CPU samples per run. Every run reported 13 draws, 84 instances, 11,586 triangles and four samples per pixel. Median CPU p50/p95 moved from 1,207/1,368 to 1,234/1,400 µs. Provisional GPU p50/p95 moved from 372/457 to 384/472 µs. The three GPU p95 differences were +12, +12 and +19 µs. The median of the three paired changes was +12 µs (2.6%). The simulator exercises the default forward app. These short runs do not measure iPhone performance, power or the optional visibility pass.
+
+## GPU-driven drawing on Metal, 2026-12-20
+
+The Rust 1.100.1 build with source fingerprint `dc7024ffa076` passed 845 default renderer tests, 862 with `experimental-metal` and 1,637 workspace tests with all features. Three workspace tests were ignored. Both strict Clippy checks, rustdoc, formatting, the shader checks and 15 asset playback cases passed. The rebuilt XCFramework matched the sources and passed all 12 link checks. Swift passed 62 tests on macOS and 76 on the iOS simulator. All 23 self-test steps and two background cycles completed. The self-test and the final background check both reported zero for `commitsAfterClose`, `commitsOutsideSections` and `createdAfterClose`.
+
+The [cluster drawing](gpu-driven-rendering.md) tests used macOS Metal on Apple M5 Pro with `W3D_REQUIRE_GPU=1`. The two-page PBR model used two materials and three keyed placements. Ordinary drawing, direct page drawing, CPU selection and GPU indirect drawing produced identical RGBA images. The test copied the 120 bytes of indexed arguments consumed by the actual draw. Four records drew one triangle each. Both records for the offscreen placement had zero instances. Reducing the slot allowance by one preserved the direct image. Exhausting the frame's resource-use capacity with a depth prepass also preserved the image and both pages. Restoring capacity restored indirect drawing.
+
+Separate tests excluded CPU dispatch for one missing geometry page or texture mip. The worker read the indicated range once, delivered it and published the same number of bytes. A second session cleared just the corresponding bit after the GPU report arrived. In that run the worker left the range unread and the parent or coarse mip remained visible.
+
+| Request | Pack offset in bytes | Bytes read and published | Reads with the bit cleared |
+|---|---:|---:|---:|
+| Child geometry page | 2,272 | 321 | 0 |
+| Finer texture mip | 3,344 | 4,096 | 0 |
+
+These controls establish draw and request behavior on the test fixtures. They do not measure a speedup.
+
+### Cluster commands and rejection
+
+The [README example](../README.md#try-gpu-driven-drawing) recorded four indirect calls for the opaque patch and kept the masked patch on the direct path. Its output matched the original paged PNG byte for byte. A separate clip test compared actual argument words with a double-precision reference for 63, 64 and 65 candidates. Stable bounds entirely behind the camera were rejected. A triangle crossing the eye plane was retained.
+
+The two larger packs each represented 1,179,648 triangles at full detail. Direct, CPU reference and GPU indirect images matched the ordinary two-draw reference from the earlier geometry test. The new example refused the original oversized ordinary page under the default page limit. The reference came from the earlier run with a larger allowance.
+
+| Pack | Active pages | Direct draws | Indirect calls | Argument bytes | Total draws with GPU culling |
+|---|---:|---:|---:|---:|---:|
+| Single level | 128 | 256 | 5,504 | 110,080 | 5,632 |
+| Three authored levels | 1,024 | 2,048 | 6,144 | 122,880 | 7,168 |
+
+A separate fixture used two opaque patches with standard vertex layouts. In three far views the GPU tested 400 resident slots and retained 100, 20 and 4 respectively. Each frame also reserved 400 request records. All four view images in each run matched direct rendering. The streaming worker fetched all 14 geometry ranges in each run. The split between CPU and GPU requests can change with worker timing.
+
+### Apple host cluster checks
+
+The Rust `ScenePainter` used one indirect command for the parent and three after refinement. A desktop feedback request on the restricted Apple host produced CPU demand, `RestrictedHost` and zero readback copies. A separate Metal test captured the result after admission and completion using a test surface with copy access. Direct, indirect, two capacity fallbacks and restored indirect rendering produced identical 192 × 192 images with 11,781 foreground pixels.
+
+Unloading the last cooked asset previously retained one cached table, costing 2,535 CPU bytes, 208 GPU bytes and one slot. Both explicit unload and removal detected by binding validation released it in the corrected build. The last accepted frame identity remained available. A request to unload a different scene left the live table reusable.
+
+### Cluster measurements and ordinary controls
+
+The [eight cluster comparisons](performance.md#gpu-driven-drawing-on-metal) covered 320 release processes and 40,960 timed frames. All 320 idle windows recorded zero new reads, submissions and wakes for 40 ms. The timed sequences added no source reads. Every indirect run used CPU demand with zero request-only argument slots. The separate feedback checks above include those extra records. Replay verified 27 exact RGBA comparisons, two full-detail packs and three rejection controls.
+
+The 128-page pack read 34,800,363 bytes in each arm. Median time to the first complete root draw was 66.6 ms with direct drawing and 68.6 ms with indirect drawing. The first view settled in 79.4 and 82.2 ms, respectively. Peak GPU charges in the streaming ledger were 31.10 and 32.23 MB. The three-level pack read 58,143,127 bytes in each arm. Its roots appeared in 38.8 and 40.7 ms. Reaching the settled view took 506.1 and 807.6 ms, with peak GPU charges of 47.28 and 48.11 MB. Median wake counts through the idle check were 4,055 and 4,120. These measurements describe the loading sequence and tracked allocations. They exclude process memory and whole-device power.
+
+Seven ordinary controls against `947d70a` matched images and counters over 35,840 measured frames. With 1,000 visible materials updated every frame, the paired median increase in setter and encode p95 was 37.4 µs (6.8%, positive in eight of ten pairs). Same-build variation reached 64.5 µs. The increase had the same direction as the earlier [geometry test](#ordinary-rendering-with-paging-disabled). Its cause remains unresolved.
+
+The iOS simulator compared three alternating pairs against `947d70a`. All six runs reported 13 draws, 84 instances, 11,586 triangles and four samples per pixel. With 128 steady CPU samples per run, median CPU p50/p95 changed from 1,134/1,373 to 1,171/1,385 µs. Provisional GPU p50/p95 changed from 340/467 to 366/469 µs. The simulator values cannot establish physical iPhone performance or energy use.
+
+## Paged geometry integration, 2026-12-20
+
+On Apple M5 Pro with Rust 1.100.1 and Metal required, the default renderer suite passed 818 tests. The `experimental-metal` configuration passed 835. The all-features workspace run passed 1,608, with three ignored. Formatting, both workspace Clippy configurations, strict rustdoc, toolchain checks and six shader synchronization tests passed. The [README example](../README.md#try-geometry-streaming) reproduced the reference pack and final PNG byte for byte.
+
+The rebuilt XCFramework passed all 12 link checks and matched the source fingerprint in both the integration and verification checkouts. Swift passed 62 tests on macOS and 76 on the iOS simulator. The demo completed 23 self-test steps and two background cycles. At both checks, `commitsAfterClose`, `commitsOutsideSections` and `createdAfterClose` were zero. The Apple streaming tests used macOS Metal. This run has no physical iPhone or energy measurement.
+
+### Geometry playback comparisons
+
+The Apple M5 Pro run on December 20 used the paged geometry build with source fingerprint `7108e6ac4fff`. Seven default-renderer controls covered 35,840 measured frames. Six playback comparisons covered another 30,720. Each comparison used ten same-build pairs and ten alternating comparison pairs. Each process rendered 192 warmup frames and 128 measured frames. The tests checked the final image and timing records of every process. One interrupted set of leaf-level runs was excluded and repeated in full with the same executables and pack.
+
+For the [two-level comparison](performance.md#when-paging-costs-more), the paired median increases in CPU p95 were 93.6 µs at the roots and 248.5 µs at the leaves. The corresponding 90th percentiles of absolute same-build differences were 40.3 and 13.4 µs. More draws increased CPU cost at equal triangle counts. GPU timestamps covered the main pass. Neither view showed a GPU change beyond same-build variation.
+
+Holding the paged asset and draw counts fixed gave a different comparison. Relative to the earlier implementation before batching, median paired CPU p95 fell by 214 µs for roots and 1,345 µs for leaves, above same-build differences of 121 and 1,167 µs. Root submission p95 increased by 2.75 µs against 2.58 µs of same-build variation. The cause of that small increase is unresolved. During loading the median wake count rose from 320.5 to 369 for roots and fell from 1,848 to 1,088.5 for leaves. All current paged runs recorded zero new reads, submissions and wakes in the 40 ms idle window. These counters do not measure energy.
+
+### Ordinary rendering with paging disabled
+
+The same release build showed a regression against `947d70a` when all 1,000 materials were edited and visible. CPU encode p95 increased in all ten pairs. The paired median increase was 39.4 µs (7.3%) against 20.9 µs of same-build variation. The other six default scenes stayed below the combined threshold of 3% and the 90th percentile of same-build absolute differences.
+
+An experiment selected a separate ordinary draw loop when no pages were drawable. In the direct comparison with the original paged-capable build, the 44.3 µs reduction in encode p95 was smaller than the 131.3 µs of same-build variation. Against the original baseline, the experimental loop still added 42.3 µs. The experiment was left out.
+
+Two diagnostic builds timed individual stages. In the first, the final steps including command-buffer completion accounted for a 37.9 µs p95 increase. In the second, the narrower `CommandEncoder::finish` measurement rose by 8.9 µs against 32.3 µs of same-build variation. Both runs found a small extra cost recording the main batches, 3.1 and 2.6 µs respectively. Images, draw counts, instances and upload volumes matched. The diagnostics do not explain the full release-build difference. Retest the uninstrumented workload when changing the renderer.
+
+### Fixed-scene simulator controls
+
+The same build and `947d70a` ran the demo at 1206 × 2622 with 13 draws, 84 instances, 11,586 triangles and 4× MSAA. Every run used 128 stable frames. In the first three pairs, median CPU p50 / p95 went from 1,177 / 1,339 to 1,167 / 1,416 µs. Provisional GPU p50 / p95 went from 375 / 454 to 367 / 453 µs.
+
+Ten same-build pairs and ten further alternating pairs tested whether that CPU difference persisted. All 40 runs matched the original workload and source hashes for the demo. The columns below show each side’s median and the median of the ten within-pair differences, computed separately. All times are in microseconds.
+
+| Metric | Baseline | Paged-capable build | Paired difference | Same-build absolute difference p90 |
+|---|---:|---:|---:|---:|
+| CPU p50 | 1,163 | 1,161.5 | −4 | 154 |
+| CPU p95 | 1,411.5 | 1,385 | −11 | 74 |
+| Provisional GPU p50 | 394 | 394 | +1 | 38 |
+| Provisional GPU p95 | 518.5 | 498 | +1.5 | 37 |
+
+CPU p95 rose in five pairs and fell in five. None of the four differences exceeded same-build variation. The demo exercises the default path. The simulator cannot establish physical-device GPU time or battery impact.
+
+### Competing geometry requests
+
+The Metal regression held four detail pages ready for upload for one model, then enabled depth and shadow passes. The selected level needed 12 tracked uses against a limit of 11. The renderer kept the complete parent and made room for a second model. The test counted one read of the second model’s root and confirmed both models were drawn together.
+
+Hiding the second model preserved its reservation. Unloading it let the first recover all seven triangles without a camera change. Both stages returned to idle. This sequence passed ten consecutive runs in each renderer configuration. A separate pressure test required the release of two ready pages. The scheduler released at most one per service step, and kept all the pages while releasing them would still leave too little memory.
+
+### Placement notifications
+
+An earlier run counted one late notification in a warm interval. A controlled worker delay reproduced it after the last cold upload. Encoding a camera change could also post a notification. The test now waits for the worker before each interval and after the idle probes. Ten release runs passed all 40 tests. All 80 placement cases recorded one setup notification and zero warm notifications, reads, submissions or allocations on the service thread. For 10,000 distant placements, the native ASTC case used 5 calls with the default view budget. The uncompressed control used 10,002 calls with a one-placement budget.
+
+## Paged geometry compiler, 2026-12-20
+
+On the M5 Pro with Rust 1.100.1, the [offline compiler](geometry-streaming.md#build-and-check-an-example) passed 82 tests. Two more tests ran separately with the installed Xcode TextureConverter. They covered 96 combinations of compressed texture format and dimensions and checked decoded pixels. The glTF core suite passed 287 tests with one ignored.
+
+The compiler produced byte-identical three-level stress packs on two runs. Full verification checked all 1,814 pages. Input hashes stayed unchanged. The ordinary inspector skipped geometry bodies, and full verification rejected a corrupted body. An oversized split file left no published output. Each row below covers geometry only. The last column sums the packed vertices and indices for every level, including levels that can replace each other.
+
+| Fixture | Parts | Index bytes | Total geometry bytes on disk | Vertex and index bytes |
+|---|---:|---:|---:|---:|
+| Tiny, three levels | 14 | 2,228 | 10,232 | 5,232 |
+| Stress, two levels | 768 | 89,668 | 20,035,140 | 16,482,304 |
+| Stress, three levels | 1,792 | 208,476 | 56,768,092 | 45,973,504 |
+
+### Geometry content reads
+
+The [stress example](geometry-streaming.md#check-a-large-scene) ran from a local file, an in-memory pack and a delayed source on Apple M5 Pro Metal. Each row reached the same reference image with all three sources. The file runs read each requested content part once. The byte counts exclude the geometry index, pack probe, material data and textures. Uploaded bytes include retained ancestors. The last two columns describe the final frame.
+
+| Pack and view | Parts read | File content bytes | Uploaded bytes | Active bytes | Main draws | Triangles |
+|---|---:|---:|---:|---:|---:|---:|
+| Two levels, far | 256 | 6,096,896 | 5,144,576 | 5,144,576 | 512 | 131,072 |
+| Two levels, near | 768 | 19,945,472 | 16,482,304 | 11,337,728 | 1,024 | 393,216 |
+| Three levels, near | 1,792 | 56,559,616 | 45,973,504 | 29,491,200 | 2,048 | 1,179,648 |
+
+All nine runs reported zero additional submissions, reads and wakes over the 40 ms idle window. Eight more comparisons covered glTF and GLB with ordinary and paged geometry, each using raw and native textures. Each output matched the corresponding ordinary reference. The six-view example also returned to identical far and near images.
+
+### Geometry image and depth controls
+
+On Apple M5 Pro Metal, the three-level stress fixture at full detail, the same source split into pages without authored levels and the ordinary mesh produced identical 640 × 480 images. All three drew 1,179,648 triangles across four placements and covered 64,541 foreground pixels. The ordinary geometry body was 25,985,582 bytes. The default single-page loader rejected it. The ordinary comparison used a diagnostic build with 32 MiB limits for the geometry body, page, root read and upload. The paged runs kept their usual page limits.
+
+An independent test varied one interior vertex attribute at a time on a flat subdivision. Vertex color, UV, normal, tangent direction, tangent sign and alpha masking all changed visible pixels. The complete child selection matched the ordinary source in every case. A separate off-camera caster changed both directional and local shadow results on a visible receiver.
+
+A desktop diagnostic copied the single-sample `Depth32Float` attachment after the depth prepass and before the main pass. Each 64 × 64 comparison checked every depth word and RGBA pixel against an ordinary mesh. All differences were zero. The number of pixels where foreground geometry hid a separately rendered background was 221 for orthographic overlap, 1,516 for perspective near-plane clipping and 1,456 for the mirrored perspective case. This check applies to the single-sample prepass. The renderer defaults to 4× MSAA.
+
 ## Rust 2024 migration checks, 2026-12-20
 
 On macOS with Rust 1.100.1, workspace checks passed for all targets with default features and with all features. Formatting, workspace Clippy with all features, and workspace rustdoc passed with warnings denied for Clippy and rustdoc. The locked, offline `engine-core` run with the glTF feature passed 286 tests, with one ignored.

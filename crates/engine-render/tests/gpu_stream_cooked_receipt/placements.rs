@@ -2,6 +2,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::mpsc;
 
 use engine_render::streaming::texture::TextureStats;
 
@@ -68,6 +69,26 @@ fn placement_case(
         .set_node_instances(node, Some(vec![InstanceTransform::new(transform); count]))
         .unwrap();
     node
+}
+
+// The hub worker invokes callbacks serially and rotates a notified consumer to
+// the back of its queue. Two zero-charge rounds ensure this observer has
+// passed the fixture's ready or in-flight callbacks without creating page work.
+fn fence_worker(hub: &StreamHub) {
+    let (posted, wake) = mpsc::channel();
+    let observer = hub
+        .subscribe(Arc::new(move || {
+            let _ = posted.send(());
+        }))
+        .unwrap();
+    let budget = observer.budget();
+    for _ in 0..2 {
+        observer
+            .wake_on_budget_available(Cost::default(), &budget, Cost::default())
+            .unwrap();
+        wake.recv_timeout(TIMEOUT)
+            .expect("placement worker callback fence timed out");
+    }
 }
 
 struct Drain {
@@ -289,6 +310,10 @@ fn distant_repeats_match_singleton_io_and_the_offscreen_control_reads_no_body() 
             assert_eq!(cold.submissions, 0);
         }
 
+        // Retirement can leave a cold retry wake pending after the hub's
+        // job and delivery counts reach zero.
+        fence_worker(&fixture.hub);
+        let setup_wakes = fixture.wakes.load(Ordering::Relaxed);
         fixture.scene.set_camera(camera(0.01, 16.0));
         let frame = fixture.encode();
         // Discarding this command buffer is intentional. CPU coverage can use the
@@ -301,6 +326,12 @@ fn distant_repeats_match_singleton_io_and_the_offscreen_control_reads_no_body() 
         );
         drop(frame);
         fixture.uploads.discard();
+        // Encoding can post one wake for the new CPU coverage sweep.
+        // Finish that notification before timing the warm service calls.
+        fence_worker(&fixture.hub);
+        let setup_posts = fixture.wakes.load(Ordering::Relaxed) - setup_wakes;
+        assert!(setup_posts <= 1);
+        println!("placement setup {name} posts={setup_posts}");
         let mut warm = Drain::new(&fixture);
         warm.settle(&mut fixture);
         let (mips, warm_stats) = warm.finish(&fixture, &format!("{name}-warm"));
@@ -312,8 +343,6 @@ fn distant_repeats_match_singleton_io_and_the_offscreen_control_reads_no_body() 
             (count + plain).div_ceil(budget as usize) + 2
         );
         assert_eq!((warm.allocations, warm.allocated), (0, 0));
-        let reads = fixture.reads.snapshot().len();
-        let wakes = fixture.wakes.load(Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(10));
         for _ in 0..4 {
             let report = fixture
@@ -321,8 +350,11 @@ fn distant_repeats_match_singleton_io_and_the_offscreen_control_reads_no_body() 
                 .service_streaming(&fixture.scene, 8, CEILING);
             assert!(!report.more && !report.changed);
         }
-        assert_eq!(fixture.reads.snapshot().len(), reads);
-        assert_eq!(fixture.wakes.load(Ordering::Relaxed), wakes);
+        // Keep this fence outside the service timings and count any warm
+        // wake even if the worker dispatches it after the last service call.
+        fence_worker(&fixture.hub);
+        assert_eq!(fixture.wakes.load(Ordering::Relaxed), warm.wakes);
+        assert_eq!(fixture.reads.snapshot().len(), warm.reads_before);
     }
 }
 

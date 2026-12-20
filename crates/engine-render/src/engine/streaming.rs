@@ -2,18 +2,22 @@
 
 use std::time::Duration;
 
-use super::{Engine, observe_completion};
+use crate::visibility::{FramePlan, VisibilityMode, VisibilityStats};
+
+use super::{Engine, cluster::DesktopFeedback, observe_completion};
 use crate::context::GpuContext;
 use crate::error::RenderError;
-use crate::handle::{BufferHandle, Scoped, TextureHandle};
+use crate::handle::{BufferHandle, MeshHandle, Scoped, TextureHandle};
 use crate::renderer::{Renderer, StreamFrameReceipt};
 use crate::scene::Scene;
 use crate::streaming::{
     Budget, ResourceKey, SourceId,
+    cluster::{ClusterCapabilities, ClusterFeedback, ClusterMode, ClusterOptions, ClusterStats},
+    geometry::{GeometryInfo, GeometryStats},
     manifest::AssetKey,
     session::{
-        CompletionSource, OwnerId, Retirement, ServiceReport, SessionError, SessionStats,
-        StreamSession, SubmittedFrame,
+        ClusterServiceWake, CompletionSource, OwnerId, Retirement, ServiceReport, SessionError,
+        SessionStats, StreamSession, SubmittedFrame,
     },
     texture::{
         AssetTicket, CookedAsset, CookedError, CookedInstance, ResidentInfo, TextureLimits,
@@ -38,10 +42,41 @@ pub(super) struct StreamHost {
     install_bytes: u64,
     presenting: bool,
     deferred_publication: Option<SubmittedFrame>,
+    cluster: Option<Box<DesktopFeedback>>,
+    cluster_options: ClusterOptions,
+    cluster_wake: ClusterServiceWake,
     pub(super) error: Option<RenderError>,
 }
 
 impl StreamHost {
+    pub(super) fn prepare_cluster_frame(&mut self, renderer: &mut Renderer) {
+        if let Some(cluster) = &mut self.cluster {
+            renderer.set_feedback_permit(cluster.permit());
+        }
+    }
+
+    pub(super) fn cancel_cluster_feedback(&mut self) {
+        if let Some(cluster) = &mut self.cluster {
+            cluster.cancel();
+        }
+    }
+
+    fn configure_cluster(&mut self, renderer: &mut Renderer, options: ClusterOptions) {
+        let enabled = options.feedback() == ClusterFeedback::Desktop
+            && matches!(options.mode(), ClusterMode::Indirect | ClusterMode::Auto);
+        renderer.set_desktop_feedback(enabled);
+        if options != self.cluster_options {
+            self.cancel_cluster_feedback();
+        }
+        self.cluster_options = options;
+        if enabled {
+            self.cluster
+                .get_or_insert_with(|| Box::new(DesktopFeedback::new()));
+        } else {
+            self.cluster = None;
+        }
+    }
+
     fn watch_generation(&self, context: &GpuContext, generation: u64) {
         context
             .errors()
@@ -59,14 +94,32 @@ impl StreamHost {
         let token = id.completion(CompletionSource::WGPU, id.serial);
         match receipt.mark_submitted(&[token]) {
             Ok(submitted) => {
-                observe_completion(context.queue(), context.errors(), &self.retirement, token);
+                if let Some(cluster) = &mut self.cluster
+                    && let Some(ticket) = renderer.take_cluster_ticket(&submitted)
+                {
+                    cluster.submitted(ticket, &submitted, &self.cluster_wake);
+                }
+                let observation = renderer.frame_observer(id);
+                if let Some(frame) = &observation {
+                    frame.observe_submission(&submitted, super::frame_nanos());
+                }
+                observe_completion(
+                    context.queue(),
+                    context.errors(),
+                    &self.retirement,
+                    token,
+                    observation,
+                );
                 if self.presenting {
                     self.deferred_publication = Some(submitted);
                 } else {
                     self.publish(renderer, scene, submitted);
                 }
             }
-            Err(error) => self.error = Some(stream_render_error(error)),
+            Err(error) => {
+                renderer.discard_cluster_feedback(id);
+                self.error = Some(stream_render_error(error));
+            }
         }
     }
 
@@ -81,16 +134,39 @@ impl StreamHost {
         scene: &Scene,
     ) {
         self.presenting = false;
-        if let Some(frame) = self.deferred_publication.take()
-            && accepted
-        {
-            self.publish(renderer, scene, frame);
+        if let Some(frame) = self.deferred_publication.take() {
+            if accepted {
+                self.publish(renderer, scene, frame);
+            } else {
+                if let Some(cluster) = &mut self.cluster {
+                    cluster.accepted(frame.id(), false);
+                }
+                renderer.discard_cluster_feedback(frame.id());
+                renderer.reject_visibility_submission(&frame);
+            }
         }
     }
 
     fn publish(&mut self, renderer: &mut Renderer, scene: &Scene, mut submitted: SubmittedFrame) {
-        match renderer.publish_stream_frame(scene, &mut submitted) {
+        let id = submitted.id();
+        #[cfg(test)]
+        let arguments = renderer.take_cluster_arguments(&submitted);
+        let published = renderer.publish_stream_frame(scene, &mut submitted);
+        if let Some(cluster) = &mut self.cluster {
+            cluster.accepted(id, published.is_ok());
+        }
+        match published {
             Ok(count) => {
+                #[cfg(test)]
+                if let Some(arguments) = arguments {
+                    super::cluster::arguments::observe(arguments);
+                }
+                #[cfg(test)]
+                if let Some(lease) = renderer.take_visibility_capture(&submitted)
+                    && let Some(plan) = renderer.frame_plan()
+                {
+                    super::visibility::observe(plan, lease);
+                }
                 // Publication may unblock detail, or leave other work ready after this frame.
                 // Give the dispatcher one bounded pass even if completion already arrived.
                 self.coverage_retry = false;
@@ -101,7 +177,10 @@ impl StreamHost {
                             .streaming_stats()
                             .is_some_and(|stats| stats.ready_buffers != 0));
             }
-            Err(error) => self.error = Some(stream_render_error(error)),
+            Err(error) => {
+                renderer.reject_visibility_submission(&submitted);
+                self.error = Some(stream_render_error(error));
+            }
         }
     }
 
@@ -128,7 +207,59 @@ pub(super) fn native_submission_evidence(context: &GpuContext) -> bool {
     !cfg!(target_arch = "wasm32") || context.adapter_info().backend != wgpu::Backend::BrowserWebGpu
 }
 
+fn cluster_capabilities(
+    context: &GpuContext,
+    options: ClusterOptions,
+) -> Option<ClusterCapabilities> {
+    (!matches!(options.mode(), ClusterMode::Direct | ClusterMode::CpuOracle))
+        .then(|| ClusterCapabilities::query(context.adapter(), context.device()))
+}
+
 impl Engine {
+    /// Selects the optional visibility or forward-reference path for this native renderer.
+    pub fn set_visibility_mode(&mut self, mode: VisibilityMode) -> Result<(), SessionError> {
+        if self.context.is_device_lost() {
+            return Err(SessionError::WrongDevice);
+        }
+        if self.renderer.visibility_mode() != mode {
+            self.change_visibility_mode(mode)?;
+            self.scheduler.request_frame();
+        }
+        Ok(())
+    }
+
+    fn change_visibility_mode(&mut self, mode: VisibilityMode) -> Result<(), SessionError> {
+        let caps = (mode == VisibilityMode::Visibility)
+            .then(|| ClusterCapabilities::query(self.context.adapter(), self.context.device()));
+        self.renderer.set_visibility_mode(mode, caps)
+    }
+
+    pub(super) fn restore_visibility_mode(&mut self) -> Result<(), SessionError> {
+        let mode = self.renderer.visibility_mode();
+        if mode != VisibilityMode::Disabled {
+            self.change_visibility_mode(mode)?;
+        }
+        Ok(())
+    }
+
+    /// Submitted visibility work from the latest accepted frame.
+    pub fn visibility_stats(&self) -> Option<VisibilityStats> {
+        self.renderer.visibility_stats()
+    }
+
+    /// Latest accepted frame plan and exact-frame timing observations.
+    pub fn frame_plan(&self) -> Option<FramePlan> {
+        self.renderer.frame_plan()
+    }
+
+    /// Break temporal continuity with the previous accepted frame.
+    pub fn reset_frame_history(&mut self) {
+        self.renderer.reset_frame_history();
+        if self.renderer.visibility_mode() != VisibilityMode::Disabled {
+            self.scheduler.request_frame();
+        }
+    }
+
     /// Attaches streaming and claims this session's exclusive submission- and completion-observer
     /// authority. Native queue submission evidence is required. A rejected attachment leaves the
     /// engine on its ordinary Scene path.
@@ -145,10 +276,11 @@ impl Engine {
             return Err(SessionError::WrongDevice);
         }
         let owner = session.owner();
+        let cluster_wake = session.cluster_service_wake();
         let retirement = self.renderer.attach_streaming(session)?;
         self.renderer
             .set_host_stream_upload_allowance(Some(SERVICE_BYTES));
-        let host = StreamHost {
+        let mut host = StreamHost {
             retirement,
             owner,
             more_service: true,
@@ -160,17 +292,77 @@ impl Engine {
             install_bytes: 0,
             presenting: false,
             deferred_publication: None,
+            cluster: None,
+            cluster_options: ClusterOptions::default(),
+            cluster_wake,
             error: None,
         };
         host.watch_generation(&self.context, self.renderer.device_generation());
+        let options = self.renderer.cluster_options();
+        if options != ClusterOptions::default() {
+            host.configure_cluster(&mut self.renderer, options);
+        }
         self.stream_host = Some(Box::new(host));
         Ok(())
+    }
+
+    /// Selects optional clusters for this native renderer and enables feedback on the
+    /// attached streaming host when requested.
+    pub fn set_cluster_options(&mut self, options: ClusterOptions) -> Result<(), SessionError> {
+        if self.context.is_device_lost() {
+            return Err(SessionError::WrongDevice);
+        }
+        if self.renderer.cluster_options() == options {
+            self.renderer.check_cluster_options_change()?;
+            if let Some(host) = &mut self.stream_host
+                && host.cluster_options != options
+            {
+                host.configure_cluster(&mut self.renderer, options);
+            }
+            return Ok(());
+        }
+        self.renderer
+            .set_cluster_options(options, cluster_capabilities(&self.context, options))?;
+        if let Some(host) = &mut self.stream_host {
+            host.configure_cluster(&mut self.renderer, options);
+        }
+        self.scheduler.request_frame();
+        Ok(())
+    }
+
+    pub(super) fn restore_unattached_clusters(&mut self) -> Result<(), SessionError> {
+        let options = self.renderer.cluster_options();
+        if self.stream_host.is_none() && options != ClusterOptions::default() {
+            self.renderer
+                .set_cluster_options(options, cluster_capabilities(&self.context, options))?;
+        }
+        Ok(())
+    }
+
+    /// Most recent accepted cluster frame and bounded native feedback counters.
+    pub fn cluster_stats(&self) -> Option<ClusterStats> {
+        let mut stats = self.renderer.cluster_stats()?;
+        if let Some(cluster) = self
+            .stream_host
+            .as_ref()
+            .and_then(|host| host.cluster.as_ref())
+        {
+            let native = cluster.stats();
+            stats.feedback.copies = stats.feedback.copies.max(native.copies);
+            stats.feedback.copy_bytes = stats.feedback.copy_bytes.max(native.copy_bytes);
+            stats.feedback.busy = stats.feedback.busy.max(native.busy);
+            stats.feedback.failed = stats.feedback.failed.saturating_add(native.failed);
+            stats.feedback.overflow = stats.feedback.overflow.saturating_add(native.overflow);
+            stats.feedback.canceled = stats.feedback.canceled.saturating_add(native.canceled);
+            stats.feedback.stale = stats.feedback.stale.saturating_add(native.stale);
+        }
+        Some(stats)
     }
 
     /// Changes the permanent cooked page and upload ceiling for an attached host.
     ///
     /// Set this before enabling cooked streaming when a profile needs more than 16 MiB.
-    /// Reducing the ceiling cancels over-limit pending texture work. The buffer cap is unchanged.
+    /// Reducing the ceiling cancels over-limit pending cooked pages. The buffer cap is unchanged.
     pub fn set_cooked_ceiling(&mut self, bytes: u64) -> Result<(), CookedError> {
         let host = self
             .stream_host
@@ -280,7 +472,7 @@ impl Engine {
             .ok_or(SessionError::WrongDevice)?
             .max_upload_bytes;
         if bytes > ceiling {
-            return Err(CookedError::TooLarge("geometry upload"));
+            return Err(CookedError::TooLarge("scene install upload"));
         }
         if bytes > ceiling.saturating_sub(host.install_bytes) {
             host.ready_installs.push((ticket, asset));
@@ -341,6 +533,22 @@ impl Engine {
         self.renderer.texture_stats()
     }
 
+    /// Reports the current published geometry cut and pending work for a paged mesh.
+    pub fn geometry_info(&self, mesh: Scoped<MeshHandle>) -> Option<GeometryInfo> {
+        if self.context.is_device_lost() {
+            return None;
+        }
+        self.renderer.geometry_info(&self.scene, mesh)
+    }
+
+    /// Current-generation geometry residency and streaming diagnostics.
+    pub fn geometry_stats(&self) -> Option<GeometryStats> {
+        if self.context.is_device_lost() {
+            return None;
+        }
+        self.renderer.geometry_stats()
+    }
+
     /// Binds an exact scoped storage buffer to a whole `Bytes` page from an attached stream.
     ///
     /// The padded buffer can be at most 16 MiB, subject to the source, device and session limits.
@@ -391,12 +599,20 @@ impl Engine {
             return ServiceReport::default();
         };
         if self.context.is_device_lost() {
+            host.cancel_cluster_feedback();
             host.more_service = false;
             return ServiceReport::default();
+        }
+        if hidden {
+            host.cancel_cluster_feedback();
         }
         if host
             .retirement
             .has_in_flight_for(self.renderer.device_generation())
+            || host
+                .cluster
+                .as_ref()
+                .is_some_and(|cluster| cluster.pending())
         {
             let _ = super::poll_once(self.context.device());
         }
@@ -413,6 +629,9 @@ impl Engine {
         self.renderer.set_host_stream_upload_allowance(Some(
             host.upload_ceiling().saturating_sub(host.install_bytes),
         ));
+        if !hidden && let Some(cluster) = &mut host.cluster {
+            cluster.service(&mut self.renderer, &self.scene, max_events, max_bytes);
+        }
         let (report, coverage_only) =
             self.renderer
                 .service_streaming_work(&self.scene, max_events, max_bytes);
@@ -433,12 +652,14 @@ impl Engine {
     }
 
     pub(super) fn service_streaming_for_render(&mut self) {
-        if self.stream_host.is_some() {
+        if let Some(host) = &self.stream_host {
             let page_ceiling = self
                 .renderer
                 .texture_stats()
                 .map_or(0, |stats| stats.max_page_bytes);
-            self.service_streaming(SERVICE_EVENTS, SERVICE_BYTES.max(page_ceiling));
+            // The geometry ceiling is independent of the texture page limit.
+            let service_bytes = host.upload_ceiling().max(page_ceiling);
+            self.service_streaming(SERVICE_EVENTS, service_bytes);
         }
     }
 
@@ -458,9 +679,14 @@ impl Engine {
                 Duration::ZERO
             })
         } else {
-            host.retirement
+            (host
+                .retirement
                 .has_in_flight_for(self.renderer.device_generation())
-                .then_some(COMPLETION_RETRY)
+                || host
+                    .cluster
+                    .as_ref()
+                    .is_some_and(|cluster| cluster.pending()))
+            .then_some(COMPLETION_RETRY)
         }
     }
 
@@ -500,6 +726,13 @@ impl Engine {
             return Err(SessionError::WrongDevice);
         }
         self.renderer.replace_streaming_device(budget)?;
+        host.cancel_cluster_feedback();
+        let options = self.renderer.cluster_options();
+        if options != ClusterOptions::default() {
+            self.renderer
+                .set_cluster_options(options, cluster_capabilities(&self.context, options))?;
+            host.configure_cluster(&mut self.renderer, options);
+        }
         host.watch_generation(&self.context, self.renderer.device_generation());
         host.ready_installs.clear();
         host.install_bytes = 0;
@@ -539,6 +772,7 @@ mod tests {
     use super::*;
     use crate::streaming::{
         Cost, Key, MemorySource, PackLimits, PackWriter, PageSpec, StreamHub, StreamLimits,
+        geometry::{GeometryCompiler, GeometryLimits, GeometryState},
         manifest::{AssetManifest, Geometry, Limits},
         session::SessionLimits,
     };
@@ -562,6 +796,65 @@ mod tests {
             }
             Err(error) => panic!("failed to create native test engine: {error}"),
         }
+    }
+
+    #[test]
+    fn cluster_options_survive_preattach_and_device_replacement() {
+        let Some(mut engine) = headless_engine() else {
+            return;
+        };
+        let options =
+            ClusterOptions::new(ClusterMode::Indirect).with_feedback(ClusterFeedback::Desktop);
+        engine.set_cluster_options(options).unwrap();
+        assert_eq!(engine.renderer.cluster_options(), options);
+        assert!(engine.stream_host.is_none());
+
+        engine.recover_device().unwrap();
+        assert_eq!(engine.renderer.cluster_options(), options);
+
+        let cost = Cost {
+            cpu: 1 << 20,
+            staging: 1 << 10,
+            gpu: 1 << 10,
+            slots: 32,
+        };
+        let hub = StreamHub::new(
+            Budget::new(cost),
+            StreamLimits {
+                max_root_bytes: 64,
+                ..StreamLimits::default()
+            },
+        )
+        .unwrap();
+        let consumer = hub.subscribe(Arc::new(|| {})).unwrap();
+        engine
+            .attach_streaming(
+                StreamSession::new(consumer, Budget::new(cost), SessionLimits::default()).unwrap(),
+            )
+            .unwrap();
+        let host = engine.stream_host.as_mut().unwrap();
+        assert_eq!(host.cluster_options, options);
+        let issued = host.cluster.as_mut().unwrap().permit().unwrap();
+        engine.set_cluster_options(options).unwrap();
+        let host = engine.stream_host.as_mut().unwrap();
+        assert!(host.cluster.as_mut().unwrap().permit().unwrap().generation > issued.generation);
+
+        let first_generation = engine.renderer.device_generation();
+        engine.recover_device().unwrap();
+        engine.replace_streaming_device(Budget::new(cost)).unwrap();
+        assert!(engine.renderer.device_generation() > first_generation);
+        assert_eq!(engine.renderer.cluster_options(), options);
+        let host = engine.stream_host.as_mut().unwrap();
+        assert_eq!(host.cluster_options, options);
+        assert!(
+            host.cluster
+                .as_ref()
+                .is_some_and(|cluster| !cluster.pending())
+        );
+        engine
+            .set_cluster_options(ClusterOptions::default())
+            .unwrap();
+        assert!(engine.stream_host.as_ref().unwrap().cluster.is_none());
     }
 
     #[test]
@@ -712,6 +1005,172 @@ mod tests {
         assert_eq!(resident(&engine), 3);
         assert_eq!(tick(&mut engine), FrameOutcome::Skipped(SkipReason::Idle));
         assert_eq!(engine.submissions(), 4);
+    }
+
+    #[test]
+    fn rejected_present_keeps_geometry_unpublished_until_an_offscreen_submission() {
+        let Some(mut engine) = headless_engine() else {
+            return;
+        };
+        let cap = Cost {
+            cpu: 32 << 20,
+            staging: 2 << 20,
+            gpu: 4 << 20,
+            slots: 128,
+        };
+        let hub = StreamHub::new(Budget::new(cap), StreamLimits::default()).unwrap();
+        let thread = std::thread::current();
+        let consumer = hub.subscribe(Arc::new(move || thread.unpark())).unwrap();
+        engine
+            .attach_streaming(
+                StreamSession::new(consumer, Budget::new(cap), SessionLimits::default()).unwrap(),
+            )
+            .unwrap();
+        engine.enable_cooked(TextureLimits::default()).unwrap();
+        assert!(engine.geometry_stats().is_none());
+
+        let key = AssetKey {
+            asset: 5,
+            revision: 1,
+        };
+        let model = ModelData {
+            primitives: vec![ModelPrimitive::new(primitives::plane(Vec2::ONE, 1))],
+            ..ModelData::default()
+        };
+        let limits = GeometryLimits::default();
+        let geometry = GeometryCompiler::compile(key, &model, &[], limits).unwrap();
+        let manifest = AssetManifest {
+            key,
+            geometry: Some(geometry.reference()),
+            materials: vec![],
+            textures: vec![],
+        }
+        .encode_page(limits.manifest)
+        .unwrap();
+        let pack_limits = PackLimits {
+            max_directory_bytes: 4096,
+            max_entries: 32,
+            ..PackLimits::default()
+        };
+        let mut writer = PackWriter::new(pack_limits);
+        manifest.push_to(&mut writer).unwrap();
+        geometry.append_to(&mut writer).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("w3d-rejected-geometry-{}.pack", std::process::id()));
+        writer.finish(&path).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let source = SourceId {
+            namespace: 0x7438,
+            version: 1,
+        };
+        hub.open(
+            Arc::new(MemorySource::new(source, data.into())),
+            pack_limits,
+        )
+        .unwrap();
+
+        let ticket = engine.request_cooked(source, key).unwrap();
+        let start = Instant::now();
+        let installed = loop {
+            engine.service_streaming_for_render();
+            if let Some(instance) = engine.install_cooked(ticket).unwrap() {
+                break instance;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "install timed out"
+            );
+            std::thread::park_timeout(Duration::from_millis(2));
+        };
+        let mesh = installed.meshes()[0];
+        assert_eq!(
+            engine.geometry_info(mesh).unwrap().state,
+            GeometryState::PendingRoots
+        );
+        let target = crate::OffscreenTarget::new(
+            engine.context.device(),
+            32,
+            32,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+        .unwrap();
+        while !engine
+            .geometry_stats()
+            .is_some_and(|stats| stats.candidate_pages != 0)
+        {
+            engine.service_streaming_for_render();
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "root page timed out"
+            );
+            std::thread::park_timeout(Duration::from_millis(2));
+        }
+
+        engine.stream_host.as_mut().unwrap().begin_present();
+        engine.render_to(&target).unwrap();
+        assert!(
+            engine
+                .stream_host
+                .as_ref()
+                .unwrap()
+                .deferred_publication
+                .is_some()
+        );
+        assert_eq!(engine.geometry_stats().unwrap().published_pages, 0);
+        engine.stream_host.as_mut().unwrap().finish_present(
+            false,
+            &mut engine.renderer,
+            &engine.scene,
+        );
+        assert_eq!(engine.geometry_info(mesh).unwrap().active_pages, 0);
+        assert_eq!(engine.geometry_stats().unwrap().published_pages, 0);
+
+        while engine.geometry_info(mesh).unwrap().active_pages == 0 {
+            engine.service_streaming_for_render();
+            if engine.renderer.cooked_frame_ready() {
+                engine.render_to(&target).unwrap();
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "offscreen publication timed out"
+            );
+            std::thread::park_timeout(Duration::from_millis(2));
+        }
+        assert_eq!(
+            engine.geometry_info(mesh).unwrap().state,
+            GeometryState::Resident
+        );
+        let stats = engine.geometry_stats().unwrap();
+        assert_eq!(stats.published_pages, 1);
+        assert!(stats.submitted_pages >= 2);
+
+        // Apple can service the active session after a deferred batch reset before its
+        // next encode has re-enabled cooked streaming on the same physical device.
+        let recovered = Budget::new(cap);
+        engine.renderer.invalidate_device();
+        engine.renderer.replace_streaming_device(recovered).unwrap();
+        assert!(engine.geometry_stats().is_none());
+        engine.service_streaming_for_render();
+        assert!(
+            engine.renderer.take_errors().is_empty(),
+            "service before cooked activation must leave the install pending for rebind"
+        );
+        engine
+            .renderer
+            .enable_cooked_for_device(
+                engine.context.device(),
+                engine.context.texture_capabilities(),
+                TextureLimits::default(),
+            )
+            .unwrap();
+        engine.service_streaming_for_render();
+        assert_eq!(
+            engine.geometry_info(mesh).unwrap().state,
+            GeometryState::PendingRoots
+        );
+        engine.remove_cooked(&installed).unwrap();
+        assert!(engine.geometry_info(mesh).is_none());
     }
 
     #[test]

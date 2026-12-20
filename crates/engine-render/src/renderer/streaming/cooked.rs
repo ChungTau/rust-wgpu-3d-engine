@@ -15,8 +15,11 @@ use crate::handle::{MaterialHandle, Scoped, TextureHandle};
 use crate::scene::{Scene, cooked::CookedMaterialKind};
 use crate::streaming::SourceId;
 use crate::streaming::codec::{NativeEncoding, TextureCapabilities};
+use crate::streaming::geometry::GeometryRuntime;
 use crate::streaming::manifest::{AssetKey, Sampler};
-use crate::streaming::session::{AllocationId, ResidentLease, SessionError, TextureIntent};
+use crate::streaming::session::{
+    AllocationId, ResidentLease, SessionError, StreamSession, TextureIntent,
+};
 use crate::streaming::texture::{
     AssetTicket, CookedAsset, CookedError, CookedInstance, ResidentInfo, TextureLimits,
     TextureRuntime, TextureStats,
@@ -46,6 +49,11 @@ pub(in crate::renderer) struct CookedSlots<'a> {
 
 pub(super) struct Cooked {
     pub(super) runtime: Option<TextureRuntime>,
+    pub(super) geometry: Option<Box<GeometryRuntime>>,
+    pub(super) geometry_next: bool,
+    pub(super) geometry_work: [[u64; 2]; 4],
+    pub(super) geometry_views: Option<super::geometry::GeometryViews>,
+    pub(super) limits: TextureLimits,
     pub(super) uploads: Arc<UploadTotals>,
     device: Option<wgpu::Device>,
     pub(super) generation: u64,
@@ -65,18 +73,90 @@ impl Cooked {
         self.device.as_ref() == Some(device) && self.generation == generation
     }
 
-    pub(super) fn suspend(&mut self) {
+    pub(super) fn suspend(&mut self, session: &StreamSession) {
         self.device = None;
         self.scene_id = None;
         if let Some(runtime) = &mut self.runtime {
             self.view_epoch_floor = runtime.carry_view_epoch(self.view_epoch_floor);
         }
         self.runtime = None;
+        if let Some(mut geometry) = self.geometry.take() {
+            geometry.invalidate(session);
+        }
+        self.geometry_next = false;
+        self.geometry_work = [[0; 2]; 4];
+        self.geometry_views = None;
         self.selection.clear();
         self.proposals.clear();
         self.recorded_revision = 0;
         self.views.release();
         self.needs_rebind = true;
+    }
+
+    pub(super) fn bind_instance(
+        &mut self,
+        session: &StreamSession,
+        scene: &Scene,
+        instance: &CookedInstance,
+        already_bound: bool,
+    ) -> Result<bool, CookedError> {
+        let paged = scene.cooked_install(instance)?.is_paged();
+        let has_textures = !instance.textures().is_empty();
+        let runtime = self.runtime.as_mut().ok_or(SessionError::WrongDevice)?;
+        if has_textures {
+            self.views.allocate(runtime, session)?;
+        }
+        let result = (|| {
+            runtime.bind_cooked(session, scene, instance)?;
+            if let Some(geometry) = self.geometry.as_mut() {
+                geometry.set_shared_obligations(
+                    runtime.geometry_obligations(session.texture_consumer()),
+                    session.logical_buffer_cost(),
+                );
+                if paged {
+                    geometry.bind(session, scene, instance)?;
+                } else if has_textures {
+                    geometry.check_shared_roots(session)?;
+                }
+            } else if paged {
+                let device_limits = self
+                    .device
+                    .as_ref()
+                    .ok_or(SessionError::WrongDevice)?
+                    .limits();
+                let mut geometry = GeometryRuntime::new(
+                    session,
+                    &self.limits,
+                    self.service_ceiling,
+                    runtime.retained_budget(),
+                )?;
+                geometry.set_buffer_limits(
+                    device_limits.max_buffer_size,
+                    device_limits.max_storage_buffer_binding_size,
+                );
+                geometry.set_shared_obligations(
+                    runtime.geometry_obligations(session.texture_consumer()),
+                    session.logical_buffer_cost(),
+                );
+                let views =
+                    super::geometry::GeometryViews::new(runtime, session, self.limits.max_views)?;
+                geometry.bind(session, scene, instance)?;
+                self.geometry_views = Some(views);
+                self.geometry = Some(Box::new(geometry));
+            }
+            Ok(paged || has_textures)
+        })();
+        if result.is_err() && !already_bound {
+            runtime.unbind_cooked(session, scene, instance);
+            if !self
+                .installs
+                .iter()
+                .any(|bound| !bound.textures().is_empty())
+            {
+                self.views.release();
+            }
+        }
+        result
     }
 }
 
@@ -86,6 +166,14 @@ impl Cooked {
 pub(super) struct UploadTotals {
     pub(super) flushed: AtomicU64,
     pub(super) submitted: AtomicU64,
+    pub(super) geometry_flushed: GeometryUploadTotals,
+    pub(super) geometry_submitted: GeometryUploadTotals,
+}
+
+#[derive(Default)]
+pub(super) struct GeometryUploadTotals {
+    pub(super) pages: AtomicU64,
+    pub(super) bytes: AtomicU64,
 }
 
 impl UploadTotals {
@@ -116,8 +204,10 @@ impl Renderer {
         self.streaming.as_ref().is_some_and(|streaming| {
             streaming.texture_runtime().is_some()
                 && (streaming.has_deferred_uploads()
-                    || streaming.has_ready_textures()
-                    || streaming.texture_needs_paint())
+                    | streaming.has_ready_textures()
+                    | streaming.has_ready_geometry()
+                    | streaming.texture_needs_paint()
+                    | streaming.geometry_needs_paint())
         })
     }
 
@@ -179,7 +269,7 @@ impl Renderer {
             self.device_generation,
             streaming.session.texture_ledgers(),
             caps,
-            limits,
+            limits.clone(),
             ceiling,
         )?;
         let (installs, view_epoch_floor) = streaming.cooked.take().map_or_else(
@@ -190,6 +280,11 @@ impl Renderer {
         let needs_rebind = !installs.is_empty();
         streaming.cooked = Some(Box::new(Cooked {
             runtime: Some(runtime),
+            geometry: None,
+            geometry_next: false,
+            geometry_work: [[0; 2]; 4],
+            geometry_views: None,
+            limits,
             uploads: Arc::new(UploadTotals::default()),
             device: Some(device.clone()),
             generation: self.device_generation,
@@ -219,6 +314,10 @@ impl Renderer {
             .cooked
             .as_mut()
             .ok_or(SessionError::HostNotAttached)?;
+        cooked.limits.clone().checked(bytes)?;
+        if let Some(geometry) = &mut cooked.geometry {
+            geometry.set_service_ceiling(&streaming.session, bytes)?;
+        }
         if let Some(runtime) = &mut cooked.runtime {
             runtime.set_service_ceiling(&streaming.session, bytes)?;
         }
@@ -284,25 +383,19 @@ impl Renderer {
             .ok_or(SessionError::HostNotAttached)?;
         active_runtime(&mut streaming.cooked, &streaming.session)?;
         let cooked = streaming.cooked.as_mut().ok_or(SessionError::WrongDevice)?;
-        let runtime = cooked.runtime.as_mut().ok_or(SessionError::WrongDevice)?;
-        if !instance.textures().is_empty() {
-            cooked.views.allocate(runtime, &streaming.session)?;
-        }
-        if let Err(error) = runtime.bind_cooked(&streaming.session, scene, instance) {
-            if cooked.installs.is_empty() {
-                cooked.views.release();
-            }
-            return Err(error);
-        }
-        if !instance.textures().is_empty()
-            && !cooked
-                .installs
-                .iter()
-                .any(|bound| Arc::ptr_eq(&bound.0, &instance.0))
+        let already_bound = cooked
+            .installs
+            .iter()
+            .any(|bound| Arc::ptr_eq(&bound.0, &instance.0));
+        if cooked.bind_instance(&streaming.session, scene, instance, already_bound)?
+            && !already_bound
         {
             cooked.installs.push(instance.clone());
+            streaming.geometry_binding_revision =
+                streaming.geometry_binding_revision.saturating_add(1);
+            streaming.clear_capacity_block();
+            self.forget_cluster_view();
         }
-        streaming.capacity_block = None;
         Ok(())
     }
 
@@ -325,15 +418,26 @@ impl Renderer {
             .runtime
             .as_mut()
             .is_some_and(|runtime| runtime.unbind_cooked(&streaming.session, scene, instance))
-            || before != cooked.installs.len();
+            | cooked
+                .geometry
+                .as_mut()
+                .is_some_and(|runtime| runtime.unbind(&streaming.session, scene, instance))
+            | (before != cooked.installs.len());
         if changed {
-            streaming.capacity_block = None;
-            if cooked.installs.is_empty() {
+            streaming.geometry_binding_revision =
+                streaming.geometry_binding_revision.saturating_add(1);
+            if !cooked
+                .installs
+                .iter()
+                .any(|instance| !instance.textures().is_empty())
+            {
                 cooked.views.release();
             }
+            streaming.clear_capacity_block();
             streaming.cancel_stale_uploads();
             streaming.prune_texture_selections();
             self.prune_stream_materials();
+            self.forget_cluster_view();
         }
         changed
     }

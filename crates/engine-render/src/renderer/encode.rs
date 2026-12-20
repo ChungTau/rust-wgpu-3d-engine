@@ -6,6 +6,7 @@ use std::time::Instant;
 use engine_core::color::linear_to_srgb;
 use engine_core::{Color, Frustum};
 
+use crate::streaming::geometry::ResidentCut;
 use crate::streaming::session::{FrameUses, ResidentLease, SessionError};
 
 use super::features::{self, FeatureInputs, FeatureStatus};
@@ -15,6 +16,7 @@ use super::oit;
 use super::pipeline_cache::{DrawStage, PipelineEntry, Pipelines};
 use super::samples::SampleKey;
 use super::shared::{InstanceUpload, InstanceUploadKey, create_buffer, instance_capacity};
+use super::streaming::geometry::{DrawMesh, ShadowProjections};
 use super::streaming::{DrawPass, DrawReads, PassPins, ReceiptView, Streaming, stream_error};
 use super::tone_map::BloomInput;
 use super::{FeatureNeeds, RenderStats, Renderer, ToneMapping};
@@ -160,6 +162,11 @@ fn bind_material(
     Ok(())
 }
 
+type PreparedShadows = (
+    Option<(shadows::Cascades, u32)>,
+    Option<super::local_shadows::LocalShadowPlan>,
+);
+
 #[derive(Clone, Copy)]
 enum BatchPass {
     Depth,
@@ -170,13 +177,14 @@ struct DrawableBatch<'a> {
     entry: &'a PipelineEntry,
     pipeline: &'a wgpu::RenderPipeline,
     material: &'a MaterialGpu,
-    mesh: &'a MeshMirror,
+    mesh: DrawMesh<'a>,
 }
 
 /// The same check guards the admission estimate and the real material bind.
 fn drawable_batch<'a>(
     mirrors: &'a Mirrors,
     pipelines: &'a Pipelines,
+    cut: Option<&'a ResidentCut>,
     batch: &draw_list::Batch,
     pass: BatchPass,
 ) -> Option<DrawableBatch<'a>> {
@@ -197,7 +205,7 @@ fn drawable_batch<'a>(
         .as_ref()?
         .gpu
         .as_ref()?;
-    let mesh = mirrors.meshes.get(batch.mesh as usize)?.as_ref()?;
+    let mesh = DrawMesh::resolve(mirrors, cut, batch.mesh)?;
     Some(DrawableBatch {
         entry,
         pipeline,
@@ -219,6 +227,40 @@ fn draw_mesh(
         (Some((buffer, offset)), false) => pass.draw_indirect(buffer, offset),
         (None, true) => pass.draw_indexed(0..mesh.element_count, 0, instances),
         (None, false) => pass.draw(0..mesh.element_count, instances),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_mesh(
+    pass: &mut wgpu::RenderPass<'_>,
+    mesh: DrawMesh<'_>,
+    mesh_index: u32,
+    current_mesh: &mut u32,
+    instances: std::ops::Range<u32>,
+    indirect: Option<(&wgpu::Buffer, u64)>,
+    pins: &mut PassPins,
+    color: bool,
+) -> Result<(u32, u64), RenderError> {
+    match mesh {
+        DrawMesh::Ordinary(mesh) => {
+            if mesh_index != *current_mesh {
+                pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                if let Some((buffer, format)) = &mesh.index {
+                    pass.set_index_buffer(buffer.slice(..), *format);
+                }
+                *current_mesh = mesh_index;
+            }
+            let count = u64::from(instances.end - instances.start);
+            draw_mesh(pass, mesh, instances, indirect);
+            Ok((1, mesh.triangles.saturating_mul(count)))
+        }
+        DrawMesh::Paged(paged) => {
+            *current_mesh = u32::MAX;
+            if indirect.is_some() {
+                return Err(stream_error(SessionError::InvalidUse));
+            }
+            paged.encode(pass, instances, pins, color)
+        }
     }
 }
 
@@ -434,6 +476,8 @@ impl Renderer {
         scene: &Scene,
         view: ReceiptView,
         culling: bool,
+        cut: Option<&ResidentCut>,
+        active_shadows: [bool; 2],
     ) -> DrawReads {
         let limits = device.limits();
         let supports_emissive = crate::pipeline::supports_cooked_emissive(&limits);
@@ -457,8 +501,15 @@ impl Renderer {
                     .sum::<u64>() as u32,
                 batches.iter().filter(|batch| cullable(batch)).count(),
             );
-        let draw_main =
-            |batch| drawable_batch(&self.mirrors, &self.pipelines, batch, BatchPass::Main(None));
+        let draw_main = |batch| {
+            drawable_batch(
+                &self.mirrors,
+                &self.pipelines,
+                cut,
+                batch,
+                BatchPass::Main(None),
+            )
+        };
         let environment_reads = scene
             .environment()
             .filter(|_| {
@@ -473,6 +524,8 @@ impl Renderer {
             });
         let mut reads = DrawReads::new(environment_reads, view.readback);
         for batch in batches {
+            let mut main = None;
+            let mut depth = None;
             let mut note = |pass, gpu| {
                 if let Some(generation) = scene.materials.live_generation(batch.material) {
                     self.plan_stream_material_reads(
@@ -485,15 +538,34 @@ impl Renderer {
                     );
                 }
             };
-            if let Some(DrawableBatch { material, .. }) = draw_main(batch) {
+            if let Some(DrawableBatch { material, mesh, .. }) = draw_main(batch) {
                 note(DrawPass::Main, material);
+                main = mesh.geometry_read();
             }
-            if let Some(DrawableBatch { material, .. }) =
-                drawable_batch(&self.mirrors, &self.pipelines, batch, BatchPass::Depth)
+            if let Some(DrawableBatch { material, mesh, .. }) =
+                drawable_batch(&self.mirrors, &self.pipelines, cut, batch, BatchPass::Depth)
             {
                 note(DrawPass::DepthFirst, material);
                 if second_depth && cullable(batch) {
                     note(DrawPass::DepthSecond, material);
+                }
+                depth = mesh.geometry_read();
+            }
+            if let Some(main) = main {
+                reads.note_geometry(DrawPass::Main, main);
+            }
+            if let Some(depth) = depth {
+                reads.note_geometry(DrawPass::DepthFirst, depth);
+            }
+        }
+        if let Some(cut) = cut {
+            for (domain, (active, map)) in active_shadows
+                .into_iter()
+                .zip([&self.shadow_map, &self.local_shadow_map])
+                .enumerate()
+            {
+                if active && let Some(map) = map {
+                    map.plan_geometry_reads(cut, &self.mirrors, domain == 1, &mut reads);
                 }
             }
         }
@@ -566,8 +638,10 @@ impl Renderer {
             intermediate: hook_intermediate,
             readback: readback.is_some(),
         };
+        self.release_cluster_cache_for_pressure();
         let readback =
             self.begin_stream_recording(scene, device, uploads, readback, receipt_view)?;
+        let mut geometry = self.geometry_cut();
         self.ensure_core(device, uploads);
         self.sync_resources(device, scene, uploads);
 
@@ -705,51 +779,238 @@ impl Renderer {
         // while the draws are built.
         self.invalidate_cooked_draw_snapshot();
         let before_draws = stats;
-        let build_draws = |renderer: &mut Renderer, scene: &Scene, stats: &mut RenderStats| {
+        let build_draws = |renderer: &mut Renderer,
+                           scene: &Scene,
+                           cut: Option<&ResidentCut>,
+                           stats: &mut RenderStats| {
             renderer.with_feature_passes(device, needs, |renderer| {
-                renderer.build_draws(device, scene, target_key, aspect, prepass_on, stats);
+                renderer.build_draws(device, scene, target_key, aspect, prepass_on, cut, stats);
                 draw_list::sort(&mut renderer.draws, &mut renderer.sort_scratch);
             })
         };
-        build_draws(self, scene, &mut stats)?;
+        build_draws(self, scene, geometry.as_deref(), &mut stats)?;
         draw_list::collect_batches(&self.draws, &mut self.draw_batches);
-        if self.needs_stream_read_plan() {
-            let mut reads = self.plan_stream_reads(device, scene, receipt_view, culling);
+        let prepare_shadows = |renderer: &mut Renderer,
+                               scene: &Scene,
+                               cut: Option<&ResidentCut>,
+                               stats: &mut RenderStats| {
+            let shadow = renderer.prepare_shadows(device, scene, aspect, cut, stats);
+            let camera = scene.camera();
+            let frustum = renderer
+                .settings
+                .frustum_culling
+                .then(|| Frustum::from_view_projection(&camera.view_projection(aspect)));
+            renderer.light_selection.select(
+                &scene.lights,
+                frustum.as_ref(),
+                camera.position(),
+                if tiled {
+                    MAX_TILED_LIGHTS
+                } else {
+                    MAX_LOCAL_LIGHTS
+                },
+            );
+            stats.local_lights = renderer.light_selection.records.len() as u32;
+            stats.local_lights_dropped = renderer.light_selection.dropped;
+            let local_shadow = renderer.prepare_local_shadows(device, scene, cut, stats);
+            (shadow, local_shadow)
+        };
+        let needs_plan = self.needs_stream_read_plan();
+        let mut shadow_plan = (needs_plan && geometry.as_ref().is_some_and(|cut| !cut.is_empty()))
+            .then(|| prepare_shadows(self, scene, geometry.as_deref(), &mut stats));
+        if needs_plan {
+            let active_shadows = |plan: &Option<PreparedShadows>| {
+                plan.as_ref().map_or([false; 2], |(directional, local)| {
+                    [directional.is_some(), local.is_some()]
+                })
+            };
+            let mut reads = self.plan_stream_reads(
+                device,
+                scene,
+                receipt_view,
+                culling,
+                geometry.as_deref(),
+                active_shadows(&shadow_plan),
+            );
+            if self.geometry_receipt_overflow(&reads)
+                && reads.geometry_contributors().next().is_some()
+            {
+                let mut previous = reads.geometry_progress();
+                let rebuild_limit = previous.1.saturating_add(1);
+                for step in 0..rebuild_limit {
+                    let Some(cut) = geometry.as_deref() else {
+                        break;
+                    };
+                    if !self.relieve_geometry_receipt(cut, &reads, receipt_view, step == 0)? {
+                        break;
+                    }
+                    geometry = self.geometry_cut();
+                    stats = RenderStats {
+                        pipelines_created: stats.pipelines_created,
+                        ..before_draws
+                    };
+                    build_draws(self, scene, geometry.as_deref(), &mut stats)?;
+                    draw_list::collect_batches(&self.draws, &mut self.draw_batches);
+                    shadow_plan = Some(prepare_shadows(
+                        self,
+                        scene,
+                        geometry.as_deref(),
+                        &mut stats,
+                    ));
+                    reads = self.plan_stream_reads(
+                        device,
+                        scene,
+                        receipt_view,
+                        culling,
+                        geometry.as_deref(),
+                        active_shadows(&shadow_plan),
+                    );
+                    let remaining = reads.geometry_progress();
+                    if remaining.0 >= previous.0 && remaining.1 >= previous.1 {
+                        return Err(stream_error(SessionError::Capacity));
+                    }
+                    previous = remaining;
+                }
+                if self.geometry_receipt_overflow(&reads) {
+                    return Err(stream_error(SessionError::Capacity));
+                }
+            }
+            let cut = geometry.as_deref();
             if self.admit_stream_uploads(device, uploads, &mut reads, receipt_view)? {
                 self.sync_resources(device, scene, uploads);
                 stats = RenderStats {
                     pipelines_created: stats.pipelines_created,
                     ..before_draws
                 };
-                build_draws(self, scene, &mut stats)?;
+                build_draws(self, scene, cut, &mut stats)?;
                 draw_list::collect_batches(&self.draws, &mut self.draw_batches);
-                reads = self.plan_stream_reads(device, scene, receipt_view, culling);
+                if shadow_plan.is_some() {
+                    shadow_plan = Some(prepare_shadows(self, scene, cut, &mut stats));
+                }
+                reads = self.plan_stream_reads(
+                    device,
+                    scene,
+                    receipt_view,
+                    culling,
+                    cut,
+                    active_shadows(&shadow_plan),
+                );
             }
-            self.verify_stream_read_plan(&reads, receipt_view)?;
+            self.verify_stream_read_plan(&reads)?;
         }
+        let cut = geometry.as_deref();
+        let (shadow, local_shadow) =
+            shadow_plan.unwrap_or_else(|| prepare_shadows(self, scene, cut, &mut stats));
         self.observe_cooked_draws(scene, device, [target.width, target.height], target.format);
 
-        let shadow = self.prepare_shadows(device, scene, aspect, &mut stats);
-        let camera = scene.camera();
-        let frustum = self
-            .settings
-            .frustum_culling
-            .then(|| Frustum::from_view_projection(&camera.view_projection(aspect)));
-        self.light_selection.select(
-            &scene.lights,
-            frustum.as_ref(),
-            camera.position(),
-            if tiled {
-                MAX_TILED_LIGHTS
-            } else {
-                MAX_LOCAL_LIGHTS
-            },
-        );
-        stats.local_lights = self.light_selection.records.len() as u32;
-        stats.local_lights_dropped = self.light_selection.dropped;
-        let local_shadow = self.prepare_local_shadows(device, scene, &mut stats);
         let bake =
             self.prepare_environment(device, scene, uploads, &mut stats, readback.is_some())?;
+        let (cluster_plan, visibility_passes) =
+            if self.cluster.is_some() || self.visibility.is_some() {
+                let hooks_type: &dyn std::any::Any = &*hooks;
+                let camera = scene.camera();
+                let view = camera.view_matrix();
+                let projection = camera.projection_matrix(aspect);
+                let near = match camera.projection {
+                    engine_core::Projection::Perspective { near, .. }
+                    | engine_core::Projection::Orthographic { near, .. } => near,
+                };
+                let environment_reads = 2 * usize::from(
+                    self.environment
+                        .as_ref()
+                        .is_some_and(|environment| environment.is_cooked())
+                        && scene.environment().is_some(),
+                );
+                let input = super::cluster::Input {
+                    scene,
+                    cut,
+                    output: ReceiptView {
+                        intermediate,
+                        ..receipt_view
+                    },
+                    view: super::cluster::gpu::GpuView {
+                        vp: projection * view,
+                        view,
+                        projection,
+                        extent: receipt_view.size,
+                        perspective: matches!(
+                            camera.projection,
+                            engine_core::Projection::Perspective { .. }
+                        ),
+                        near,
+                        bias: scene.lod_bias(),
+                    },
+                    samples: stats.sample_count,
+                    compatible: bake.is_none()
+                        && !culling
+                        && !transparency
+                        && !draw_list::reference()
+                        && hooks_type.is::<crate::hooks::NoHooks>(),
+                    environment_reads,
+                };
+                let kind = |renderer: &Renderer, batch: &draw_list::Batch| {
+                    let drawable = drawable_batch(
+                        &renderer.mirrors,
+                        &renderer.pipelines,
+                        cut,
+                        batch,
+                        BatchPass::Main(None),
+                    )?;
+                    Some(
+                        matches!(drawable.mesh, DrawMesh::Paged(_))
+                            && drawable.material.prepass
+                            && drawable.material.shader.is_builtin()
+                            && drawable.material.state.color_write
+                            && drawable.entry.immediate_size == 0,
+                    )
+                };
+                let clusters = if self.cluster.is_some() {
+                    self.prepare_clusters(device, uploads, input, kind)?
+                } else {
+                    None
+                };
+                let visibility = if self.visibility.is_some() {
+                    let cut_epoch = cut.map_or(0, ResidentCut::epoch);
+                    let frame = self.begin_visibility_frame(
+                        scene,
+                        input.output,
+                        input.view.vp,
+                        input.samples,
+                        cut_epoch,
+                    );
+                    if let Some(frame) = frame {
+                        let compatible = input.compatible
+                            && !prepass_on
+                            && occlusion.is_none()
+                            && !tiled
+                            && shadow.is_none()
+                            && local_shadow.is_none()
+                            && self.light_selection.records.is_empty()
+                            && scene.environment().is_none()
+                            && tone_mapping == ToneMapping::None
+                            && scene_bloom.is_none();
+                        self.prepare_visibility(
+                            device,
+                            uploads,
+                            &input,
+                            super::cluster::visibility::Target {
+                                frame,
+                                color: target.color_view,
+                                compatible,
+                            },
+                            clusters.as_ref(),
+                            kind,
+                        )?
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (clusters, visibility)
+            } else {
+                (None, None)
+            };
         let lights = &self.light_selection;
         let provisional = self
             .cooked_environment
@@ -946,6 +1207,10 @@ impl Renderer {
         let mut staged_commands = stage_buffers(stages);
         // The environment bake, if any, comes first in the frame's encoder.
         let mut encoder = bake.unwrap_or_else(|| new_encoder("engine frame"));
+        if let Some(plan) = &cluster_plan {
+            plan.encode_compute(&mut encoder);
+            plan.encode_copy(&mut encoder);
+        }
         let scene_color = self
             .attachments
             .intermediate
@@ -1008,6 +1273,17 @@ impl Renderer {
         with_context!(&mut encoder, |ctx| hooks.before_main_pass(&mut ctx));
         stage!(FrameStage::BeforeMainPass);
 
+        let mut geometry_work = [[0_u64; 2]; 4];
+        let mut history_textures_complete = true;
+        let mut record_shadow_geometry = |kind: usize, pins: &PassPins| {
+            for (total, count) in geometry_work[kind].iter_mut().zip(pins.geometry_work) {
+                *total = total.saturating_add(count);
+            }
+            self.streaming
+                .as_deref_mut()
+                .ok_or_else(|| stream_error(SessionError::HostNotAttached))?
+                .record_pass_pins(pins, false, None)
+        };
         let shadow_map = match (&shadow, &self.shadow_map) {
             (Some((cascades, _)), Some(map)) => {
                 let view_proj = cascades.fits.map(|fit| fit.view_proj);
@@ -1018,6 +1294,8 @@ impl Renderer {
                     &self.mirrors,
                     &core.instances,
                     main_instance_bytes..shadow_instance_bytes,
+                    cut,
+                    |pins| record_shadow_geometry(2, pins),
                 )?;
                 Some(map)
             }
@@ -1032,6 +1310,8 @@ impl Renderer {
                     &self.mirrors,
                     &core.instances,
                     shadow_instance_bytes..instance_bytes,
+                    cut,
+                    |pins| record_shadow_geometry(3, pins),
                 )?;
                 Some(map)
             }
@@ -1167,7 +1447,13 @@ impl Renderer {
                         pipeline,
                         material,
                         mesh,
-                    }) = drawable_batch(&self.mirrors, &self.pipelines, batch, BatchPass::Depth)
+                    }) = drawable_batch(
+                        &self.mirrors,
+                        &self.pipelines,
+                        cut,
+                        batch,
+                        BatchPass::Depth,
+                    )
                     else {
                         continue;
                     };
@@ -1190,13 +1476,6 @@ impl Renderer {
                         )?;
                         current_material = batch.material;
                     }
-                    if batch.mesh != current_mesh {
-                        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-                        if let Some((buffer, format)) = &mesh.index {
-                            pass.set_index_buffer(buffer.slice(..), *format);
-                        }
-                        current_mesh = batch.mesh;
-                    }
                     let indirect = match culled {
                         Some((plan, slot)) => {
                             pass.set_vertex_buffer(1, plan.instances(phase, batch.first_instance));
@@ -1216,8 +1495,20 @@ impl Renderer {
                     };
                     let instances =
                         batch.first_instance..batch.first_instance + batch.instance_count;
-                    draw_mesh(&mut pass, mesh, instances, indirect);
-                    stats.prepass_draw_calls += 1;
+                    let (calls, _) = encode_mesh(
+                        &mut pass,
+                        mesh,
+                        batch.mesh,
+                        &mut current_mesh,
+                        instances,
+                        indirect,
+                        &mut streamed_pins,
+                        false,
+                    )?;
+                    stats.prepass_draw_calls = stats.prepass_draw_calls.saturating_add(calls);
+                }
+                for (total, count) in geometry_work[1].iter_mut().zip(streamed_pins.geometry_work) {
+                    *total = total.saturating_add(count);
                 }
                 if let Some(streaming) = &mut self.streaming {
                     streaming.record_pass_pins(&streamed_pins, false, None)?;
@@ -1244,7 +1535,19 @@ impl Renderer {
             stats.ambient_occlusion_passes = 2;
         }
 
-        {
+        if let Some(visibility) = &visibility_passes {
+            visibility.encode(
+                &mut encoder,
+                &core.frame_group,
+                clear_color(scene.clear_color(), encode_srgb),
+                timestamp_destination.as_ref(),
+            )?;
+            let (calls, triangles, instances) = visibility.work();
+            geometry_work[0] = [u64::from(calls), triangles];
+            stats.draw_calls = stats.draw_calls.saturating_add(calls + 1);
+            stats.instances = stats.instances.saturating_add(instances);
+            stats.triangles = stats.triangles.saturating_add(triangles);
+        } else {
             let (view, resolve_target, store) = match &self.attachments.msaa {
                 Some(msaa) => (msaa, Some(scene_color), wgpu::StoreOp::Discard),
                 None => (scene_color, None, wgpu::StoreOp::Store),
@@ -1357,6 +1660,7 @@ impl Renderer {
                     }) = drawable_batch(
                         &self.mirrors,
                         &self.pipelines,
+                        cut,
                         batch,
                         BatchPass::Main(stage),
                     )
@@ -1405,12 +1709,26 @@ impl Renderer {
                         )?;
                         current_material = batch.material;
                     }
-                    if batch.mesh != current_mesh {
-                        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-                        if let Some((buffer, format)) = &mesh.index {
-                            pass.set_index_buffer(buffer.slice(..), *format);
-                        }
-                        current_mesh = batch.mesh;
+                    if let Some(batch_plan) =
+                        cluster_plan.as_ref().and_then(|plan| plan.batch(position))
+                    {
+                        let DrawMesh::Paged(paged) = mesh else {
+                            return Err(stream_error(SessionError::StaleTarget));
+                        };
+                        batch_plan.validate_material(scene, batch, material)?;
+                        let (calls, triangles) = paged.encode_clusters(
+                            batch_plan,
+                            &mut pass,
+                            &core.instances,
+                            &mut streamed_pins,
+                            material.state.color_write,
+                        )?;
+                        direct_bound = false;
+                        current_mesh = u32::MAX;
+                        stats.draw_calls = stats.draw_calls.saturating_add(calls);
+                        stats.instances += batch.instance_count;
+                        stats.triangles = stats.triangles.saturating_add(triangles);
+                        continue;
                     }
                     let culled = cull_plan
                         .as_ref()
@@ -1437,15 +1755,26 @@ impl Renderer {
                     };
                     let instances =
                         batch.first_instance..batch.first_instance + batch.instance_count;
-                    draw_mesh(&mut pass, mesh, instances, indirect);
-                    stats.draw_calls += 1;
+                    let (calls, triangles) = encode_mesh(
+                        &mut pass,
+                        mesh,
+                        batch.mesh,
+                        &mut current_mesh,
+                        instances,
+                        indirect,
+                        &mut streamed_pins,
+                        material.state.color_write,
+                    )?;
+                    stats.draw_calls = stats.draw_calls.saturating_add(calls);
                     if stage == Some(DrawStage::Accumulate) {
-                        stats.transparency_draw_calls += 1;
+                        stats.transparency_draw_calls =
+                            stats.transparency_draw_calls.saturating_add(calls);
                     }
                     stats.instances += batch.instance_count;
-                    stats.triangles += mesh.triangles * u64::from(batch.instance_count);
+                    stats.triangles = stats.triangles.saturating_add(triangles);
                 }
             }
+            geometry_work[0] = streamed_pins.geometry_work;
             if let Some(streaming) = &mut self.streaming {
                 let environment = environment.and_then(|(_, baked)| {
                     let cubes = baked.cubes.as_deref()?;
@@ -1458,6 +1787,11 @@ impl Renderer {
                         specular,
                     })
                 });
+                if self.visibility.is_some() && environment.is_some() {
+                    // These passes read the baked cubes. Their leases and the
+                    // transient bake-input read are outside material history.
+                    history_textures_complete = false;
+                }
                 streaming.record_pass_pins(&streamed_pins, true, environment)?;
             }
         }
@@ -1524,7 +1858,16 @@ impl Renderer {
             None => FrameCommands::Single(finish(device, encoder)?),
         };
 
-        self.finish_stream_recording(readback)?;
+        if let Some(cut) = cut.filter(|cut| !cut.is_empty()) {
+            self.record_geometry_paint(
+                scene,
+                cut,
+                geometry_work,
+                [target.width, target.height],
+                ShadowProjections::new(shadow.as_ref(), local_shadow.as_ref()),
+            )?;
+        }
+        self.finish_stream_recording(readback, history_textures_complete)?;
         stats.upload_bytes = uploads.pending_bytes().saturating_sub(staged_before);
         let capacities = (
             self.draws.capacity(),

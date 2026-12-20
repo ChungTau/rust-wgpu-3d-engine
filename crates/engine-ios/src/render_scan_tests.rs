@@ -14,7 +14,7 @@ use crate::scan_tests::{IN_THE_QUEUE_MODULE, NOWHERE, rust_files, tests_begin};
 /// `surface.rs` own a device and a queue of their own, and the host never calls them.) Each is
 /// either one file, `name.rs`, or a directory module, `name/`, of which every file is scanned.
 /// `ext` is the restricted extension API that frame hooks and painters call on this thread.
-const RENDER_THREAD_MODULES: [&str; 18] = [
+const RENDER_THREAD_MODULES: [&str; 19] = [
     "renderer",
     "ext",
     "pipeline",
@@ -33,6 +33,7 @@ const RENDER_THREAD_MODULES: [&str; 18] = [
     "scope",
     "error",
     "streaming",
+    "visibility",
 ];
 
 /// Where the renderer's queue writes live: the body of `UploadQueue::flush`, which a painter
@@ -313,6 +314,34 @@ fn the_renderer_follows_the_rules_on_the_render_thread() {
     // Every module that these modules use is one of them (or is above the queue: engine_core).
     for (name, text) in render_thread_sources() {
         assert_eq!(unscanned_uses(&name, &text), [""; 0]);
+    }
+}
+
+#[test]
+fn scene_painter_services_streaming_without_blocking_or_raw_gpu_calls() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = rust_files(&root, &root.join("scene_painter")).unwrap();
+    files.push((
+        "scene_painter.rs".into(),
+        include_str!("scene_painter.rs").into(),
+    ));
+    for (name, text) in files {
+        assert_eq!(render_thread_faults(&name, &text), [""; 0]);
+        let lines: Vec<_> = text.lines().collect();
+        for (index, line) in lines[..tests_begin(&lines)].iter().enumerate() {
+            let code = line.split("//").next().unwrap_or_default();
+            for call in [
+                "std::fs",
+                "read_exact_at(",
+                ".recv(",
+                ".recv_timeout(",
+                ".lock(",
+                "set_desktop_feedback(",
+                "set_feedback_permit(",
+            ] {
+                assert!(!code.contains(call), "{name}:{}: {call}", index + 1);
+            }
+        }
     }
 }
 

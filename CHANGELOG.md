@@ -10,6 +10,12 @@ Rust frame hooks and painters are now restricted by default, a breaking change c
 
 ### Performance
 
+- Bind only the parameters, base texture and sampler for the built-in Unlit shader when no extra binding group is present. Keep all four public texture slots for custom shaders.
+- Overlap up to four geometry reads and ready pages within the existing budgets. Update the selection once per submitted batch and project only the hierarchy of the mesh being evaluated.
+- Batch up to four ready geometry pages in one frame and let buffers, textures and geometry take turns under a shared upload allowance.
+- Find page bindings by their slot in the frozen selection. Keep independent range records for each pass and visit submitted draws without allocating a second list.
+- Reuse `SceneClient` diagnostic storage and refresh geometry rows when residency, selection, projected error or failure state changes.
+- Limit checks for read hazards to the part of each live frame up to its last possible write. A read-only geometry pass with 1,024 pages skips 2,095,104 comparisons while recording the same vertex and index ranges.
 - Keep ordinary material bind groups inline and store streaming state on attachment. The material table returns to 192 bytes per slot on the measured Apple Silicon build while retaining parameter reuse.
 - Record each streamed buffer use once per render pass, at the first draw that binds it.
 - Skip directional, point and spot shadow filtering on fragments where the light has no direct contribution because N·L is zero or negative.
@@ -41,6 +47,22 @@ The B1, B3, B4 and B5 performance work used an Apple M5 Pro and iPhone 18 Pro, w
 
 ### Added
 
+- Add an opt-in [visibility buffer](docs/visibility-buffer.md) for supported paged opaque PBR scenes, using original geometry and resident texture bindings with direct, CPU reference or GPU indirect drawing.
+- Reserve visibility attachments and uploads against the streaming budgets and retain bounded position data from validated geometry for projection checks.
+- Expose accepted frame dimensions, product descriptions, history resets and timing observations through the Rust engine and Apple scene painter.
+- Invalidate incompatible frame history across recording retries, view or surface changes and device recovery.
+- Add a standalone visibility-streaming example with a generated PBR pack, required-mode checks and accepted frame diagnostics.
+
+- Add opt-in [CPU reference and GPU indirect draws](docs/gpu-driven-rendering.md) for streamed geometry. Preserve material and page order and fall back to direct draws when device or frame limits prevent optional work.
+- Track placement identity across atomic keyed instance edits and validate page residency against packed asset revisions.
+- Add asynchronous desktop GPU feedback for paged geometry and cooked texture requests through the existing streaming worker.
+- Support standard and tangent vertex layouts in cluster drawing. The [desktop example](README.md#try-gpu-driven-drawing) verifies the accepted mode and reports image, geometry and feedback counters.
+- Add opt-in cluster culling and indexed indirect drawing to the Rust `ScenePainter`, with accepted-frame statistics and CPU refinement on Apple hosts.
+- Add opt-in [paged geometry compilation and inspection](docs/geometry-streaming.md) for static glTF and GLB scenes, with lossless meshlets, source remaps and checked correspondence between authored detail levels.
+- Add metadata-only installation of paged meshes and independent geometry wait slots to the shared streaming service.
+- Expose paged geometry diagnostics through `Engine`, `ScenePainter` and `SceneClient`. The host shares its upload budget across buffers, textures and mesh pages.
+- Draw the same complete geometry selection in color, depth and shadow passes. Keep a drawable parent while its children load and retire the old buffers after submitted work completes.
+- Add a [headless geometry example](README.md#try-geometry-streaming) with deterministic camera playback, file, memory and custom sources, per-submission uploads, idle counters and optional GPU timing.
 - Separate renderer and streaming test modules while preserving their names. The Metal host tests now wait until the render thread has armed the upload checks before requesting a frame.
 - Check queue access, panic shortcuts and restricted renderer APIs after inline test declarations. Inconsistent pipeline worker results produce render validation errors and stay out of the permanent pipeline cache.
 - Split the Unity iOS benchmark deployment code into installation, ledger, launch, collection and capture modules. The CLI and Python entry points are unchanged. CI exercises deployment with a fake runner alongside pairing, fixed-scene and energy tests.
@@ -270,6 +292,21 @@ The B1, B3, B4 and B5 performance work used an Apple M5 Pro and iPhone 18 Pro, w
 
 ### Fixed
 
+- Reset history on the first accepted frame that samples a new texture view or draws a new geometry selection.
+- Release optional projection data under shared CPU budget pressure, including when the owning renderer is idle. Keep positions in use charged until the projection check finishes.
+- Fall back to forward shading when perspective interpolation cannot stay above the visibility resolve’s reciprocal-w cutoff.
+- Match conservative CPU cluster clipping to Metal for stable behind-camera bounds and uncertain near-plane points.
+- Release cached cluster resources when cooked asset bindings are removed or invalidated.
+- Synchronize the placement test with the streaming worker before measuring warm service. Count camera changes separately and check for unexpected reads and notifications through the final idle calls.
+- Apply the geometry submission limit only to assets used by the affected passes. Reuse resident roots when the view or render settings free enough capacity.
+- Report `GeometryFailure::ReceiptCapacity` when a complete parent uses every available read slot. Keep ready children while there is no competing request.
+- Let another model load its starting geometry when blocked detail pages fill the four available slots. Recheck capacity after unloading a model so its neighbours can regain detail without a camera change.
+- Refine flat authored geometry splits when their projected footprint can reveal appearance detail.
+- Preserve pending cooked asset bindings during device suspension and restore them when the runtime becomes active.
+- Retry geometry requests when an earlier abandoned upload releases GPU memory. Keep the last complete selection drawable during the wait.
+- Restrict geometry fallback to assets that contribute to an overfull frame. Reconsider the selection when the view or render settings change.
+- Report blocked geometry writes as a capacity limit and count an installation-wide failure once across its meshes.
+- Allow the offline texture compiler to find Xcode TextureConverter on a cold lookup while keeping subprocess limits.
 - Bound glTF JSON allocations before typed decoding in finite-budget imports and offline discovery. Reserve the admitted document charge in the texture compiler separately from encoded input and GLB BIN.
 - Charge retained texture alternatives against compiler work budgets and preflight every encoder level before generating a chain.
 - Preserve texture resolution under tighter mip-tail budgets by selecting the first legal coarser tail.

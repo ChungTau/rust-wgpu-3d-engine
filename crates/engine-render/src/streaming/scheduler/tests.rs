@@ -5,7 +5,7 @@ mod cases {
     use std::sync::mpsc;
     use std::thread;
 
-    use super::super::super::{Key, MemorySource, PackWriter, PageSpec};
+    use super::super::super::{Key, MemorySource, PackWriter, PageSpec, Reservation};
     use super::super::*;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -148,6 +148,217 @@ mod cases {
             consumer.drain(8, 64, |_| panic!("unexpected delivery")),
             DrainReport::default()
         );
+    }
+
+    struct OptionalProbe {
+        retained: Mutex<Option<Reservation>>,
+        attempted: mpsc::Sender<()>,
+    }
+
+    impl crate::streaming::budget::OptionalCpuRetention for OptionalProbe {
+        fn detach(&self) -> bool {
+            let _ = self.attempted.send(());
+            let charge = self.retained.lock().unwrap().take();
+            charge.is_some()
+        }
+    }
+
+    #[test]
+    fn optional_cpu_publication_rechecks_a_parked_aliased_budget_wait() {
+        let hub = hub();
+        let (consumer, wake) = listen(&hub);
+        let budget = &consumer.budget();
+        let (attempted, attempt) = mpsc::channel();
+        let probe = Arc::new(OptionalProbe {
+            retained: Mutex::new(None),
+            attempted,
+        });
+        let erasure: Arc<dyn crate::streaming::budget::OptionalCpuRetention> = probe.clone();
+        let retained = budget
+            .reserve(Cost {
+                cpu: 512,
+                ..Cost::default()
+            })
+            .unwrap();
+        assert!(budget.register_optional_cpu(&erasure));
+        let free = budget.cap().cpu - budget.used().cpu;
+        let first = Cost {
+            cpu: free / 2,
+            ..Cost::default()
+        };
+        let second = Cost {
+            cpu: free - first.cpu + 1,
+            ..Cost::default()
+        };
+        consumer
+            .wake_on_budget_available(first, budget, second)
+            .unwrap();
+        attempt.recv_timeout(TIMEOUT).unwrap();
+        assert!(wake.try_recv().is_err());
+
+        *probe.retained.lock().unwrap() = Some(retained);
+        budget.notify_optional_cpu_published();
+        wake.recv_timeout(TIMEOUT).unwrap();
+        let actual = budget.reserve(first.checked_add(second).unwrap()).unwrap();
+        assert!(probe.retained.lock().unwrap().is_none());
+        budget.unregister_optional_cpu(erasure.as_ref());
+        drop(actual);
+        no_wake(&wake);
+    }
+
+    #[test]
+    fn cooked_read_waits_only_for_recoverable_optional_cpu() {
+        for optional in [false, true] {
+            let hub = hub();
+            let (consumer, wake) = listen(&hub);
+            let budget = consumer.budget();
+            let source = source_id(94);
+            hub.open(Arc::new(MemorySource::new(source, fixture())), limits())
+                .unwrap();
+            wake.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(
+                consumer
+                    .drain(1, 0, |event| {
+                        assert!(matches!(event, Event::Open { result: Ok(()), .. }));
+                    })
+                    .count,
+                1
+            );
+
+            let cost = |cpu| Cost {
+                cpu,
+                ..Cost::default()
+            };
+            let read = 16
+                + super::super::state::PAGE_OVERHEAD
+                + consumer.capture_headroom(0, false).unwrap().cpu;
+            let regular = budget.cap().cpu - budget.used().cpu - read;
+            let filler = budget
+                .reserve(cost(regular + u64::from(!optional)))
+                .unwrap();
+            let key = ResourceKey {
+                source,
+                key: Key {
+                    asset: 1,
+                    revision: 1,
+                    variant: 0,
+                    kind: 1,
+                    part: 0,
+                },
+            };
+            let target = TargetStamp {
+                scene_id: 1,
+                slot: 1,
+                generation: 1,
+                logical_revision: 1,
+                device_generation: 1,
+                request_epoch: 1,
+            };
+
+            let (attempted, attempt) = mpsc::channel();
+            let probe: Arc<dyn crate::streaming::budget::OptionalCpuRetention> =
+                Arc::new(OptionalProbe {
+                    retained: Mutex::new(None),
+                    attempted,
+                });
+            let pin = optional.then(|| {
+                let charge = budget.reserve_optional_cpu(1).unwrap();
+                assert!(budget.register_optional_cpu(&probe));
+                charge
+            });
+            let request = consumer
+                .request_cooked(key, target, Priority::DETAIL)
+                .unwrap();
+            if let Some(pin) = pin {
+                attempt.recv_timeout(TIMEOUT).unwrap();
+                assert!(wake.try_recv().is_err());
+                budget.unregister_optional_cpu(probe.as_ref());
+                assert_eq!(budget.room_and_optional_cpu().1, 1);
+                assert_eq!(budget.room_and_optional_cpu().0.cpu + 1, read);
+                no_wake(&wake);
+                drop(pin);
+            }
+            wake.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(
+                consumer
+                    .drain(1, 16, |event| {
+                        let Event::Page {
+                            request: actual,
+                            result,
+                            ..
+                        } = event
+                        else {
+                            panic!("expected cooked page result");
+                        };
+                        assert_eq!(actual, request);
+                        if optional {
+                            assert_eq!(result.unwrap().bytes(), &[7; 16]);
+                        } else {
+                            assert!(matches!(result, Err(StreamError::Backpressure)));
+                        }
+                    })
+                    .count,
+                1
+            );
+            drop(filler);
+            no_wake(&wake);
+        }
+    }
+
+    #[test]
+    fn mandatory_capture_and_open_reclaim_cpu_before_returning_capacity() {
+        let hub = hub();
+        let (consumer, wake) = listen(&hub);
+        let budget = &consumer.budget();
+        let (attempted, attempt) = mpsc::channel();
+        let probe = Arc::new(OptionalProbe {
+            retained: Mutex::new(None),
+            attempted,
+        });
+        let erasure: Arc<dyn crate::streaming::budget::OptionalCpuRetention> = probe.clone();
+        assert!(budget.register_optional_cpu(&erasure));
+
+        let retained = Cost {
+            cpu: 512,
+            ..Cost::default()
+        };
+        *probe.retained.lock().unwrap() = Some(budget.reserve(retained).unwrap());
+        let capture_headroom = consumer.capture_headroom(0, false).unwrap();
+        let cap = budget.cap().cpu;
+        let capture_bytes = cap - budget.used().cpu - capture_headroom.cpu + 1;
+        let actual = consumer.reserve_capture(capture_bytes, 0, false).unwrap();
+        attempt.try_recv().unwrap();
+        assert!(probe.retained.lock().unwrap().is_none());
+        drop(actual);
+
+        *probe.retained.lock().unwrap() = Some(budget.reserve(retained).unwrap());
+        let source = source_id(98);
+        let pack_limits = limits();
+        let peak = pack_limits.open_peak_bytes().unwrap()
+            + super::super::state::Index::failure_bytes(pack_limits.max_entries as u64).unwrap();
+        let filler = Cost {
+            cpu: cap - budget.used().cpu - capture_headroom.cpu - peak + 1,
+            ..Cost::default()
+        };
+        let filler = budget.reserve(filler).unwrap();
+        hub.open(Arc::new(MemorySource::new(source, fixture())), pack_limits)
+            .unwrap();
+        attempt.try_recv().unwrap();
+        assert!(probe.retained.lock().unwrap().is_none());
+        wake.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(
+            consumer
+                .drain(1, 0, |event| {
+                    assert!(
+                        matches!(event, Event::Open { source: id, result: Ok(()) } if id == source)
+                    )
+                })
+                .count,
+            1
+        );
+        drop(filler);
+        budget.unregister_optional_cpu(erasure.as_ref());
+        no_wake(&wake);
     }
 
     #[test]

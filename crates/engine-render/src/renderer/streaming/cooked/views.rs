@@ -22,7 +22,7 @@ use crate::streaming::{Reservation, StreamError};
 const STABLE_STEPS: u8 = 3;
 
 pub(in crate::renderer::streaming) struct CookedViews {
-    selected: u32,
+    pub(in crate::renderer::streaming) selected: u32,
     available: Option<u32>,
     fresh_frame: bool,
     wake_queued: bool,
@@ -290,15 +290,35 @@ fn projected_pixels(bounds: Aabb, transform: Mat4, half_extent: Vec2) -> Option<
 impl Renderer {
     /// Selects a bounded viewport slot for subsequent cooked texture demand.
     pub fn set_cooked_view(&mut self, view: u32) -> Result<(), CookedError> {
-        let cooked = self
+        let streaming = self
             .streaming
             .as_mut()
-            .and_then(|streaming| streaming.cooked.as_mut())
+            .ok_or(SessionError::HostNotAttached)?;
+        let cooked = streaming
+            .cooked
+            .as_ref()
             .ok_or(SessionError::HostNotAttached)?;
         if view >= cooked.views.max_views {
             return Err(CookedError::InvalidLimits);
         }
-        cooked.views.selected = view;
+        let changed = cooked.views.selected != view;
+        let rearm = cooked.geometry.is_some() && changed;
+        if rearm {
+            streaming.reset_geometry_receipt()?;
+            streaming.clear_capacity_block();
+        }
+        streaming
+            .cooked
+            .as_mut()
+            .ok_or(SessionError::HostNotAttached)?
+            .views
+            .selected = view;
+        if rearm && (streaming.geometry_needs_paint() || streaming.has_ready_uploads()) {
+            streaming.session.notify_service();
+        }
+        if changed {
+            self.forget_cluster_view();
+        }
         Ok(())
     }
 
@@ -324,12 +344,46 @@ impl Renderer {
             .runtime
             .as_mut()
             .is_some_and(|runtime| runtime.clear_view(&streaming.session, view));
-        if demand {
+        let geometry_cursor = cooked
+            .geometry_views
+            .as_mut()
+            .is_some_and(|views| views.clear(view));
+        let geometry = cooked
+            .geometry
+            .as_mut()
+            .is_some_and(|runtime| runtime.clear_view(&streaming.session, view));
+        let invalidate_cluster = cooked.views.selected == view;
+        let cleared = local || demand || geometry || geometry_cursor;
+        let reset = if cleared
+            && streaming
+                .geometry_receipt_view
+                .is_some_and(|stamp| stamp.selected_view == view)
+        {
+            streaming.reset_geometry_receipt()
+        } else {
+            Ok(false)
+        };
+        if geometry || geometry_cursor {
+            streaming.clear_capacity_block();
+        }
+        if demand || geometry {
             streaming.cancel_stale_uploads();
             streaming.prune_texture_selections();
             self.prune_stream_materials();
         }
-        local || demand
+        match reset {
+            Ok(true) => {
+                if let Some(streaming) = &self.streaming {
+                    streaming.session.notify_service();
+                }
+            }
+            Err(error) => self.record(super::super::stream_error(error)),
+            Ok(false) => {}
+        }
+        if invalidate_cluster {
+            self.forget_cluster_view();
+        }
+        cleared
     }
 
     pub(in crate::renderer) fn invalidate_cooked_draw_snapshot(&mut self) {
@@ -339,6 +393,9 @@ impl Renderer {
             .and_then(|streaming| streaming.cooked.as_mut())
         {
             cooked.views.available = None;
+            if let Some(geometry) = &mut cooked.geometry_views {
+                geometry.invalidate_draws();
+            }
         }
     }
 

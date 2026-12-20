@@ -46,6 +46,7 @@ pub(crate) struct Wgpu {
     parked: Vec<ManuallyDrop<Device>>,
     format: Option<wgpu::TextureFormat>,
     stamp: u64,
+    surface_generation: u64,
     texture: Option<wgpu::SurfaceTexture>,
     /// The frame's command buffers, in submission order.
     commands: Vec<wgpu::CommandBuffer>,
@@ -149,6 +150,10 @@ impl Gpu for Wgpu {
             self.format = Some(config.format);
             self.stamp += 1;
         }
+        self.surface_generation = self
+            .surface_generation
+            .checked_add(1)
+            .ok_or("surface generation exhausted")?;
         self.surface = Some((surface, config));
         Ok(())
     }
@@ -187,7 +192,7 @@ impl Gpu for Wgpu {
 
     fn device_lost(&mut self, painter: &mut Self::Painter) {
         if let Some(device) = &mut self.device {
-            device.clear_texture_capabilities();
+            device.clear_capabilities();
         }
         painter.device_lost();
     }
@@ -212,8 +217,8 @@ impl Gpu for Wgpu {
     }
 
     fn encode(&mut self, painter: &mut Self::Painter, scale: f32, time: Nanos) -> bool {
-        let (Some(device), Some(texture), Some((_, config))) =
-            (&self.device, &self.texture, &self.surface)
+        let (Some(device), Some(texture), Some((_, config)), Some(adapter)) =
+            (&self.device, &self.texture, &self.surface, &self.adapter)
         else {
             return false;
         };
@@ -229,7 +234,8 @@ impl Gpu for Wgpu {
             time,
             &mut self.commands,
         );
-        frame.set_texture_capabilities(device);
+        frame.set_capabilities(device, adapter);
+        frame.surface_generation = self.surface_generation;
         match painter.encode(&mut frame) {
             Ok(()) => !self.commands.is_empty(),
             Err(_) => {
@@ -249,9 +255,14 @@ impl Gpu for Wgpu {
 
     fn submit_frame(&mut self, section: &Section<'_>) -> bool {
         let commands = std::mem::take(&mut self.commands);
-        self.device
+        let submitted = self
+            .device
             .as_ref()
-            .is_some_and(|device| !commands.is_empty() && device.submit_frame(section, commands))
+            .is_some_and(|device| !commands.is_empty() && device.submit_frame(section, commands));
+        if submitted {
+            self.stream_uploads.note_submission();
+        }
+        submitted
     }
 
     fn frame_section_ended(
@@ -270,8 +281,9 @@ impl Gpu for Wgpu {
         );
     }
 
-    fn section_finished(&mut self, section: SectionId, ledger: &impl Ledger) {
-        self.stream_retirements.section_finished(section, ledger);
+    fn section_finished(&mut self, section: SectionId, completed: Nanos, ledger: &impl Ledger) {
+        self.stream_retirements
+            .section_finished(section, completed, ledger);
     }
 
     fn present_frame(&mut self, section: &Section<'_>) {
@@ -298,6 +310,9 @@ impl Gpu for Wgpu {
 
     fn drop_surface(&mut self) {
         in_transaction(|| self.surface = None);
+        if let Some(device) = &mut self.device {
+            device.clear_cluster_capabilities();
+        }
     }
 
     fn poll_once(&mut self) {
@@ -309,14 +324,14 @@ impl Gpu for Wgpu {
     fn lose(&mut self) {
         if let Some(device) = &mut self.device {
             device.lose();
-            device.clear_texture_capabilities();
+            device.clear_capabilities();
         }
     }
 
     fn park_device(&mut self) {
         if let Some(mut device) = self.device.take() {
             // There may have been no ready painter to notify when the loss was observed.
-            device.clear_texture_capabilities();
+            device.clear_capabilities();
             self.parked.push(device);
         }
     }
@@ -494,6 +509,17 @@ mod texture_capability_tests {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let mut commands = Vec::new();
         let caps = current.texture_capabilities().expect("current snapshot");
+        let adapter = backend.adapter.as_ref().unwrap();
+        let cluster = current.cluster_capabilities(adapter).unwrap();
+        assert!(cluster.matches_device(current.device()));
+        assert!(!cluster.matches_device(previous.device()));
+        assert_eq!(cluster.features(), current.device().features());
+        assert_eq!(cluster.limits(), &current.device().limits());
+        assert_eq!(
+            cluster.downlevel_flags(),
+            adapter.get_downlevel_capabilities().flags
+        );
+        assert!(previous.cluster_capabilities(adapter).is_none());
         for (device, generation, matches) in [
             (current.device(), current.generation(), true),
             (current.device(), previous.generation(), false),
@@ -510,11 +536,14 @@ mod texture_capability_tests {
                 &mut commands,
             );
             assert!(frame.texture_capabilities().is_none());
-            frame.set_texture_capabilities(current);
+            assert!(frame.cluster_capabilities().is_none());
+            frame.set_capabilities(current, adapter);
             if matches {
                 assert!(std::ptr::eq(frame.texture_capabilities().unwrap(), caps));
+                assert!(std::ptr::eq(frame.cluster_capabilities().unwrap(), cluster));
             } else {
                 assert!(frame.texture_capabilities().is_none());
+                assert!(frame.cluster_capabilities().is_none());
             }
         }
     }
@@ -584,3 +613,7 @@ mod texture_capability_tests {
         verify_observer(observer, 2);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/metal_stream_cluster/pixels.rs"]
+mod cluster_pixel_tests;

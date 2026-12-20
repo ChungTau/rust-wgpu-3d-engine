@@ -10,6 +10,7 @@ use engine_core::{AmbientLight, Camera, Color, DirectionalLight, ImageData, Loca
 use engine_render::shader::{MATERIAL_BUFFER_SLOTS, MAX_IMMEDIATE_SIZE, ValidatedShader};
 use engine_render::streaming::{
     SourceId,
+    geometry::{GeometryInfo, GeometryStats},
     manifest::AssetKey,
     texture::{ResidentInfo, TextureStats},
 };
@@ -925,6 +926,23 @@ impl SceneClient {
     /// Cooked feature, residency and accounting diagnostics last published by the painter.
     pub fn texture_stats(&self) -> Option<TextureStats> {
         self.shared.texture_stats()
+    }
+
+    /// Looks up a paged mesh in the painter's latest diagnostics snapshot.
+    ///
+    /// The snapshot covers at most 4,096 meshes in source, asset, revision, and mesh order.
+    pub fn cooked_geometry_info(
+        &self,
+        source: SourceId,
+        key: AssetKey,
+        mesh: u32,
+    ) -> Option<GeometryInfo> {
+        self.shared.cooked_geometry_info(source, key, mesh)
+    }
+
+    /// Current-generation geometry diagnostics last published by the painter.
+    pub fn geometry_stats(&self) -> Option<GeometryStats> {
+        self.shared.geometry_stats()
     }
 
     /// Starts recording queued envelopes and retained bytes once the queue is empty.

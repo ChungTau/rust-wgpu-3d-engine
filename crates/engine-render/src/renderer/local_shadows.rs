@@ -40,11 +40,16 @@ const FACES: [(Vec3, Vec3); 6] = [
 pub(super) struct LocalShadowPlan {
     pub globals: LocalShadowGlobals,
     layers: usize,
+    size: u32,
     /// Lights that got layers.
     pub lights: u32,
 }
 
 impl LocalShadowPlan {
+    pub(super) fn size(&self) -> u32 {
+        self.size
+    }
+
     /// Clip-from-world of each layer in use.
     pub(super) fn view_proj(&self) -> &[Mat4] {
         &self.globals.view_proj[..self.layers]
@@ -142,6 +147,7 @@ pub(super) fn plan(
     Some(LocalShadowPlan {
         globals,
         layers: used_layers,
+        size,
         lights: shadowed,
     })
 }
@@ -156,6 +162,7 @@ impl super::Renderer {
         &mut self,
         device: &wgpu::Device,
         scene: &Scene,
+        cut: Option<&crate::streaming::geometry::ResidentCut>,
         stats: &mut super::RenderStats,
     ) -> Option<LocalShadowPlan> {
         self.local_shadow_draws.clear();
@@ -209,6 +216,7 @@ impl super::Renderer {
             &self.mirrors,
             &self.pipelines,
             &self.lod_levels,
+            cut,
             map,
             &self.local_shadow_frusta,
             &mut self.local_shadow_draws,

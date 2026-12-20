@@ -4,8 +4,10 @@ mod streaming;
 
 use std::sync::atomic::Ordering;
 
+use engine_render::streaming::cluster::{ClusterMode, ClusterOptions, ClusterStats};
 use engine_render::streaming::session::{SessionError, SessionLimits, SessionStats};
 use engine_render::streaming::{Budget, Cost, ResourceKey, StreamHub};
+use engine_render::visibility::{FramePlan, VisibilityMode, VisibilityStats};
 use engine_render::{
     FrameHooks, FrameTarget, NoHooks, RenderError, RenderSettings, Renderer, ResourceRetention,
     UploadQueue,
@@ -128,6 +130,10 @@ pub struct ScenePainter {
     streaming: Option<Streaming>,
     cooked_rebuild_budget: Option<Cost>,
     cooked_physical_device: Option<u64>,
+    cluster_options: ClusterOptions,
+    cluster_generation: Option<(u64, u64)>,
+    visibility_mode: VisibilityMode,
+    visibility_generation: Option<(u64, u64)>,
 }
 
 impl ScenePainter {
@@ -156,6 +162,10 @@ impl ScenePainter {
             streaming: None,
             cooked_rebuild_budget: None,
             cooked_physical_device: None,
+            cluster_options: ClusterOptions::default(),
+            cluster_generation: None,
+            visibility_mode: VisibilityMode::Disabled,
+            visibility_generation: None,
         };
         (painter, client)
     }
@@ -168,6 +178,68 @@ impl ScenePainter {
     /// The renderer, once a frame was encoded.
     pub fn renderer(&self) -> Option<&Renderer> {
         self.renderer.as_ref()
+    }
+
+    /// Selects an optional cluster draw strategy for cooked geometry.
+    ///
+    /// The choice survives device loss. This host supplies refinement demand on the CPU.
+    pub fn set_cluster_options(&mut self, options: ClusterOptions) -> Result<(), SessionError> {
+        if self.encoded.is_some() {
+            return Err(SessionError::FrameState);
+        }
+        if self.cluster_options != options {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_cluster_options(options, None)?;
+            }
+            self.cluster_options = options;
+            self.cluster_generation = None;
+            self.redraw = true;
+            crate::streaming::note_change();
+        }
+        Ok(())
+    }
+
+    /// Selects the optional visibility or forward-reference path for this painter.
+    pub fn set_visibility_mode(&mut self, mode: VisibilityMode) -> Result<(), SessionError> {
+        if self.encoded.is_some() {
+            return Err(SessionError::FrameState);
+        }
+        if self.visibility_mode != mode {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_visibility_mode(mode, None)?;
+            }
+            self.visibility_mode = mode;
+            self.visibility_generation = None;
+            self.redraw = true;
+            crate::streaming::note_change();
+        }
+        Ok(())
+    }
+
+    /// Visibility work from the latest accepted presentation.
+    pub fn visibility_stats(&self) -> Option<VisibilityStats> {
+        self.renderer.as_ref()?.visibility_stats()
+    }
+
+    /// Latest accepted view state and its native host timing observations.
+    pub fn frame_plan(&self) -> Option<FramePlan> {
+        self.renderer.as_ref()?.frame_plan()
+    }
+
+    /// Break temporal continuity before the next accepted view.
+    pub fn reset_frame_history(&mut self) {
+        if let Some(renderer) = &mut self.renderer
+            && self.visibility_mode != VisibilityMode::Disabled
+        {
+            renderer.reset_frame_history();
+            self.redraw = true;
+            crate::streaming::note_change();
+        }
+    }
+
+    /// Cluster statistics for the latest accepted cluster frame.
+    pub fn cluster_stats(&self) -> Option<ClusterStats> {
+        self.renderer.as_ref()?.cluster_stats()
     }
 
     /// Bytes of dropped frames kept for later at most, [`MAX_DEFERRED_BYTES`] unless set.
@@ -507,6 +579,8 @@ impl Painter for ScenePainter {
 
     fn device_lost(&mut self) {
         self.device_ready = false;
+        self.cluster_generation = None;
+        self.visibility_generation = None;
         if let Some(streaming) = &mut self.streaming {
             streaming.invalidate(&self.inbox);
         }
@@ -581,11 +655,39 @@ impl Painter for ScenePainter {
     fn encode(&mut self, frame: &mut PaintFrame<'_>) -> Result<(), PaintError> {
         let target = frame.target;
         let physical_generation = frame.gpu.generation();
+        let surface_generation = frame.surface_generation;
         let caps = self
             .streaming
             .as_ref()
             .and_then(|streaming| streaming.cooked.as_ref())
             .and_then(|_| frame.texture_capabilities().cloned());
+        let cluster_caps = if matches!(
+            self.cluster_options.mode(),
+            ClusterMode::Indirect | ClusterMode::Auto
+        ) && self
+            .streaming
+            .as_ref()
+            .is_some_and(|streaming| streaming.cooked.is_some())
+            && !self.renderer.as_ref().is_some_and(|renderer| {
+                self.cluster_generation == Some((physical_generation, renderer.device_generation()))
+            }) {
+            frame.cluster_capabilities().cloned()
+        } else {
+            None
+        };
+        let visibility_caps = if self.visibility_mode == VisibilityMode::Visibility
+            && self
+                .streaming
+                .as_ref()
+                .is_some_and(|streaming| streaming.cooked.is_some())
+            && !self.renderer.as_ref().is_some_and(|renderer| {
+                self.visibility_generation
+                    == Some((physical_generation, renderer.device_generation()))
+            }) {
+            frame.cluster_capabilities().cloned()
+        } else {
+            None
+        };
         // SAFETY: the standard painter is host code of the trusted tier: it needs the device for
         // `Renderer::encode_commands`. It keeps the contract of `PaintFrame::trusted`: the renderer
         // only creates and drops resources and records command buffers, which are pushed to the
@@ -647,6 +749,25 @@ impl Painter for ScenePainter {
                     self.upload_budget.unwrap_or(COOKED_BYTES),
                 );
                 self.cooked_physical_device = Some(physical_generation);
+                let generation = (physical_generation, renderer.device_generation());
+                if cooked.active
+                    && self.cluster_options.mode() != ClusterMode::Direct
+                    && self.cluster_generation != Some(generation)
+                {
+                    renderer
+                        .set_cluster_options(self.cluster_options, cluster_caps)
+                        .map_err(|error| PaintError(format!("enabling clusters: {error}")))?;
+                    self.cluster_generation = Some(generation);
+                }
+                if cooked.active
+                    && self.visibility_mode != VisibilityMode::Disabled
+                    && self.visibility_generation != Some(generation)
+                {
+                    renderer
+                        .set_visibility_mode(self.visibility_mode, visibility_caps)
+                        .map_err(|error| PaintError(format!("enabling visibility: {error}")))?;
+                    self.visibility_generation = Some(generation);
+                }
             }
         }
         self.service_streaming();
@@ -655,6 +776,9 @@ impl Painter for ScenePainter {
             return Ok(());
         }
         renderer.set_time(target.time.since(start) as f64 / 1e9);
+        if self.visibility_mode != VisibilityMode::Disabled {
+            renderer.note_apple_frame(surface_generation, target.time.0);
+        }
         let frame = FrameTarget {
             color_view: view,
             format: target.format,

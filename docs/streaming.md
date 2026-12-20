@@ -4,6 +4,8 @@ Use `engine_render::streaming` to prepare assets offline and fetch pages as need
 
 For a glTF, GLB or standalone texture, start with the [offline texture compiler](texture-streaming.md). It writes the same pack format with a scene manifest, geometry when present, and independently readable native mip levels.
 
+For independently readable meshlets and authored levels of detail, use [paged geometry](geometry-streaming.md). The compiler writes an index that can be checked before reading any mesh bodies.
+
 ## Write a pack
 
 Keep the source assets and write a separate output file. `PackWriter::push_blob` borrows one byte slice and a list of ranges in it. A page has a key, a byte range, a payload description, an optional parent and dependency keys. Use `PageSpec::whole` for a single byte page. Multiple disjoint ranges can share a backing blob so the pack can expose headers and individual levels without duplicating them.

@@ -8,6 +8,7 @@ use std::{
 use engine_render::streaming::{
     FileSource, Pack, PackError, PackLimits, PackWriter, PageSpec, Source, SourceId,
     codec::EncodingError,
+    geometry::{CompiledGeometry, GeometryIndex, INDEX_PAYLOAD},
     ktx2::{self, PackedTexture},
     manifest::{AssetKey, AssetManifest, Geometry, Limits, MANIFEST_KIND, TextureVariant},
 };
@@ -216,19 +217,36 @@ pub(crate) fn pack_limits() -> PackLimits {
     }
 }
 
+pub(crate) enum PackGeometry {
+    Legacy(Geometry),
+    Paged {
+        compiled: CompiledGeometry,
+        source: crate::compile::PagedSource,
+    },
+}
+
 pub(crate) fn write_pack(
     pending: &Pending,
     manifest: &mut AssetManifest,
-    geometry: Option<Geometry>,
+    geometry: Option<PackGeometry>,
     blobs: Blobs,
     limits: Limits,
     report: &mut Report,
 ) -> Outcome<()> {
-    let geometry = geometry
-        .map(|geometry| geometry.encode_page(manifest.key, limits))
-        .transpose()
-        .map_err(|err| fail(Fault::Verify, err))?;
-    manifest.geometry = geometry.as_ref().map(|(reference, _)| *reference);
+    let (legacy, paged) = match geometry {
+        Some(PackGeometry::Legacy(geometry)) => {
+            let page = geometry
+                .encode_page(manifest.key, limits)
+                .map_err(|err| fail(Fault::Verify, err))?;
+            (Some(page), None)
+        }
+        Some(PackGeometry::Paged { compiled, source }) => (None, Some((compiled, source))),
+        None => (None, None),
+    };
+    manifest.geometry = legacy
+        .as_ref()
+        .map(|(reference, _)| *reference)
+        .or_else(|| paged.as_ref().map(|(compiled, _)| compiled.reference()));
     let manifest_page = manifest
         .encode_page(limits)
         .map_err(|err| fail(Fault::Verify, err))?;
@@ -236,8 +254,13 @@ pub(crate) fn write_pack(
     manifest_page
         .push_to(&mut writer)
         .map_err(|err| fail(Fault::Verify, err))?;
-    if let Some((_, page)) = &geometry {
+    if let Some((_, page)) = &legacy {
         page.push_to(&mut writer)
+            .map_err(|err| fail(Fault::Verify, err))?;
+    }
+    if let Some((compiled, _)) = &paged {
+        compiled
+            .append_to(&mut writer)
             .map_err(|err| fail(Fault::Verify, err))?;
     }
     for (bytes, pages) in &blobs {
@@ -247,7 +270,8 @@ pub(crate) fn write_pack(
     }
     let path = pending.path().join("asset.pack");
     writer.finish(&path).map_err(|err| fail(Fault::Io, err))?;
-    drop((blobs, geometry, manifest_page));
+    drop((blobs, legacy, manifest_page));
+    let paged_model = paged.map(|(_, model)| model);
 
     let checked = CheckedPack::open(&path, limits)?;
     if checked.manifest != *manifest {
@@ -256,7 +280,15 @@ pub(crate) fn write_pack(
             "manifest content changed during pack round trip",
         ));
     }
-    let stats = checked.verify()?;
+    let stats = checked.verify_with_source(paged_model.as_ref())?;
+    if let Some(fields) = checked.paged_amounts() {
+        report.record(
+            "geometry_paged",
+            &fields
+                .each_ref()
+                .map(|(name, value)| (*name, value.as_str())),
+        )?;
+    }
     for entry in checked.pack.entries() {
         report.record(
             "page",
@@ -286,6 +318,7 @@ pub(crate) struct CheckedPack {
     source_len: u64,
     pub manifest: AssetManifest,
     limits: Limits,
+    geometry: Option<GeometryIndex>,
 }
 
 #[derive(Debug)]
@@ -332,12 +365,41 @@ impl CheckedPack {
         manifest
             .preflight(limits, |key| pack.entry(key).copied())
             .map_err(|err| fail(Fault::Verify, err))?;
+        let geometry = manifest
+            .geometry
+            .filter(|reference| {
+                pack.entry(reference.page_key(key))
+                    .is_some_and(|entry| entry.payload == INDEX_PAYLOAD)
+            })
+            .map(|reference| {
+                GeometryIndex::read(
+                    &pack,
+                    key,
+                    reference,
+                    crate::compile::geometry_limits(limits),
+                )
+            })
+            .transpose()
+            .map_err(|err| fail(Fault::Verify, err))?;
+        if geometry.as_ref().is_some_and(|index| {
+            index.primitives().iter().any(|placement| {
+                placement
+                    .material
+                    .is_some_and(|id| id as usize >= manifest.materials.len())
+            })
+        }) {
+            return Err(fail(
+                Fault::Verify,
+                "paged geometry placement references a missing material",
+            ));
+        }
         let checked = Self {
             pack,
             source,
             source_len,
             manifest,
             limits,
+            geometry,
         };
         checked.check_source()?;
         Ok(checked)
@@ -440,7 +502,33 @@ impl CheckedPack {
     }
 
     pub fn verify(&self) -> Outcome<Verified> {
-        let primitives = if let Some(reference) = self.manifest.geometry {
+        self.verify_with_source(None)
+    }
+
+    fn verify_with_source(
+        &self,
+        source: Option<&crate::compile::PagedSource>,
+    ) -> Outcome<Verified> {
+        if source.is_some() && self.geometry.is_none() {
+            return Err(fail(
+                Fault::Verify,
+                "published geometry is missing its paged index",
+            ));
+        }
+        let primitives = if let Some(index) = &self.geometry {
+            if let Some(source) = source {
+                index.verify_against(
+                    &self.pack,
+                    &source.model,
+                    &source.levels()?,
+                    crate::compile::geometry_limits(self.limits),
+                )
+            } else {
+                index.verify(&self.pack)
+            }
+            .map_err(|err| fail(Fault::Verify, err))?;
+            index.primitives().len()
+        } else if let Some(reference) = self.manifest.geometry {
             let geometry = reference
                 .read(&self.pack, self.manifest.key, self.limits)
                 .map_err(|err| fail(Fault::Verify, err))?;
@@ -485,6 +573,58 @@ impl CheckedPack {
         })
     }
 
+    fn paged_amounts(&self) -> Option<[(&'static str, String); 13]> {
+        let index = self.geometry.as_ref()?;
+        let index_bytes = self.manifest.geometry?.bytes;
+        let (stored, upload, remap) =
+            index
+                .pages()
+                .iter()
+                .fold((0, 0, 0), |(stored, upload, remap), page| {
+                    // The typed index checked each part's node, mesh, stride and lengths.
+                    let mesh = index.nodes()[page.node as usize].mesh;
+                    let stride = u64::from(index.meshes()[mesh as usize].info.layout.stride);
+                    let indices = u64::from(page.index_count);
+                    let vertices = page.vertex_bytes / stride;
+                    (
+                        stored + page.stored,
+                        upload + page.vertex_bytes + indices * 4,
+                        remap + (vertices + indices / 3) * 4,
+                    )
+                });
+        let compressed_texture_bytes = self
+            .manifest
+            .textures
+            .iter()
+            .flat_map(|texture| texture.candidates())
+            .filter(|variant| {
+                variant
+                    .encoding
+                    .validate_native()
+                    .is_ok_and(|codec| codec.format.is_compressed())
+            })
+            .map(|variant| variant.blob_len)
+            .sum::<u64>();
+        Some([
+            ("levels", index.levels().to_string()),
+            ("meshes", index.meshes().len().to_string()),
+            ("placements", index.primitives().len().to_string()),
+            ("nodes", index.nodes().len().to_string()),
+            ("parts", index.pages().len().to_string()),
+            ("pack_bytes", self.source_len.to_string()),
+            ("geometry_disk_bytes", (index_bytes + stored).to_string()),
+            ("index_bytes", index_bytes.to_string()),
+            ("content_bytes", stored.to_string()),
+            ("upload_bytes", upload.to_string()),
+            ("source_remap_bytes", remap.to_string()),
+            ("page_metadata_bytes", (stored - upload - remap).to_string()),
+            (
+                "compressed_texture_ktx2_bytes",
+                compressed_texture_bytes.to_string(),
+            ),
+        ])
+    }
+
     pub fn print(&self, mut out: impl Write, verify: bool) -> Outcome<()> {
         let key = self.manifest.key;
         output(writeln!(
@@ -507,6 +647,13 @@ impl CheckedPack {
                 "geometry offset={} bytes={}",
                 entry.offset, entry.stored
             ))?;
+        }
+        if let Some(fields) = self.paged_amounts() {
+            output(write!(out, "geometry_format=paged"))?;
+            for (name, value) in fields {
+                output(write!(out, " {name}={value}"))?;
+            }
+            output(writeln!(out))?;
         }
         for (index, texture) in self.manifest.textures.iter().enumerate() {
             output(writeln!(

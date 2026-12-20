@@ -2,6 +2,7 @@ use engine_render::Renderer;
 use engine_render::streaming::{
     Cost, SourceId,
     codec::TextureCapabilities,
+    geometry::{GeometryInfo, GeometryStats},
     manifest::AssetKey,
     session::SessionError,
     texture::{
@@ -14,16 +15,20 @@ use super::ScenePainter;
 use crate::scene_client::SceneInbox;
 
 pub(super) const COOKED_BYTES: u64 = 16 << 20;
+const GEOMETRY_DIAGNOSTIC_MESHES: usize = 4096;
 
 #[derive(Debug)]
 pub(super) struct Cooked {
     limits: TextureLimits,
     entries: Vec<Entry>,
     attempt: Option<(u64, u64)>,
-    active: bool,
+    pub(super) active: bool,
     ceiling: u64,
     dirty: bool,
+    pending_texture_rows: bool,
     published_stats: Option<TextureStats>,
+    published_geometry: Option<GeometryStats>,
+    published_geometry_revision: Option<(u64, u64)>,
 }
 
 #[derive(Debug)]
@@ -38,7 +43,10 @@ enum Load {
     Queued,
     Loading(AssetTicket),
     Ready(CookedAsset),
-    Installed(CookedInstance),
+    Installed {
+        instance: CookedInstance,
+        paged: bool,
+    },
 }
 
 impl ScenePainter {
@@ -64,7 +72,10 @@ impl ScenePainter {
             active: false,
             ceiling: self.upload_budget.unwrap_or(COOKED_BYTES),
             dirty: true,
+            pending_texture_rows: false,
             published_stats: None,
+            published_geometry: None,
+            published_geometry_revision: None,
         });
         self.redraw = true;
         Ok(())
@@ -121,7 +132,7 @@ impl ScenePainter {
             return false;
         };
         match cooked.entries.swap_remove(index).state {
-            Load::Installed(instance) => {
+            Load::Installed { instance, .. } => {
                 let _ = self.inbox.scene_mut().remove_cooked(&instance);
                 if let Some(renderer) = &mut self.renderer {
                     renderer.unbind_cooked(self.inbox.scene(), &instance);
@@ -154,13 +165,42 @@ impl ScenePainter {
             .entries
             .iter()
             .find(|entry| entry.source == source && entry.key == key)?;
-        let Load::Installed(instance) = &entry.state else {
+        let Load::Installed { instance, .. } = &entry.state else {
             return None;
         };
         self.renderer.as_ref()?.resident_info(
             self.inbox.scene(),
             *instance.textures().get(index as usize)?,
         )
+    }
+
+    /// Reports the current paged geometry cut and pending work for an installed mesh.
+    pub fn cooked_geometry_info(
+        &self,
+        source: SourceId,
+        key: AssetKey,
+        mesh: u32,
+    ) -> Option<GeometryInfo> {
+        let cooked = self.streaming.as_ref()?.cooked.as_ref()?;
+        let entry = cooked
+            .entries
+            .iter()
+            .find(|entry| entry.source == source && entry.key == key)?;
+        let Load::Installed {
+            instance,
+            paged: true,
+        } = &entry.state
+        else {
+            return None;
+        };
+        self.renderer
+            .as_ref()?
+            .geometry_info(self.inbox.scene(), *instance.meshes().get(mesh as usize)?)
+    }
+
+    /// Current-generation geometry residency and streaming diagnostics.
+    pub fn geometry_stats(&self) -> Option<GeometryStats> {
+        self.renderer.as_ref()?.geometry_stats()
     }
 
     /// Effective cooked feature, residency and accounting diagnostics.
@@ -254,7 +294,7 @@ impl Cooked {
         self.active = false;
         self.attempt = None;
         for entry in &mut self.entries {
-            if !matches!(entry.state, Load::Installed(_)) {
+            if !matches!(entry.state, Load::Installed { .. }) {
                 entry.state = Load::Queued;
             }
         }
@@ -270,38 +310,78 @@ impl Cooked {
         changed: bool,
     ) {
         let stats = renderer.and_then(Renderer::texture_stats);
-        self.dirty |= changed || stats != self.published_stats;
-        if !self.dirty {
+        let geometry = renderer.and_then(Renderer::geometry_stats);
+        let geometry_revision = renderer.and_then(Renderer::geometry_diagnostics_revision);
+        let texture_rows_dirty =
+            self.dirty || self.pending_texture_rows || changed || stats != self.published_stats;
+        let geometry_rows_dirty =
+            self.dirty || geometry_revision != self.published_geometry_revision;
+        if !texture_rows_dirty && !geometry_rows_dirty && geometry == self.published_geometry {
             return;
         }
-        let done = inbox.shared().publish_cooked_diagnostics(|| {
-            let renderer = renderer?;
-            let stats = stats.clone()?;
-            let mut textures = Vec::new();
-            for entry in &self.entries {
-                if let Load::Installed(instance) = &entry.state {
-                    textures.extend(
-                        instance
-                            .textures()
-                            .iter()
-                            .filter_map(|texture| renderer.resident_info(inbox.scene(), *texture)),
-                    );
+        let scene = inbox.scene();
+        let entries = &self.entries;
+        let textures = renderer.filter(|_| texture_rows_dirty).map(|renderer| {
+            move |textures: &mut Vec<ResidentInfo>| {
+                for entry in entries {
+                    if let Load::Installed { instance, .. } = &entry.state {
+                        textures.extend(
+                            instance
+                                .textures()
+                                .iter()
+                                .filter_map(|texture| renderer.resident_info(scene, *texture)),
+                        );
+                    }
                 }
+                textures.sort_unstable_by_key(|info| {
+                    (
+                        info.source,
+                        info.asset.asset,
+                        info.asset.revision,
+                        info.logical_index,
+                    )
+                });
             }
-            textures.sort_unstable_by_key(|info| {
-                (
-                    info.source,
-                    info.asset.asset,
-                    info.asset.revision,
-                    info.logical_index,
-                )
-            });
-            Some((stats, textures))
         });
+        let geometry_rows = renderer.filter(|_| geometry_rows_dirty).map(|renderer| {
+            move |rows: &mut Vec<GeometryInfo>| {
+                let mut paged = entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let Load::Installed {
+                            instance,
+                            paged: true,
+                        } = &entry.state
+                        else {
+                            return None;
+                        };
+                        Some((entry.source, entry.key, instance))
+                    })
+                    .collect::<Vec<_>>();
+                paged.sort_unstable_by_key(|(source, key, _)| (*source, key.asset, key.revision));
+                rows.extend(
+                    paged
+                        .into_iter()
+                        .flat_map(|(_, _, instance)| instance.meshes())
+                        .take(GEOMETRY_DIAGNOSTIC_MESHES)
+                        .filter_map(|mesh| renderer.geometry_info(scene, *mesh)),
+                );
+            }
+        });
+        let done = inbox.shared().publish_cooked_diagnostics(
+            stats.clone(),
+            geometry.clone(),
+            textures,
+            geometry_rows,
+        );
         if done {
             self.published_stats = stats;
-            self.dirty = false;
+            self.published_geometry = geometry;
+            self.published_geometry_revision = geometry_revision;
         }
+        // If a reader owns the slot, preserve a pending row refresh for its retry.
+        self.dirty &= !done;
+        self.pending_texture_rows = !done && texture_rows_dirty;
     }
 }
 
@@ -329,7 +409,7 @@ impl Entry {
         };
         let bytes = asset.geometry_upload_bytes();
         if bytes > ceiling {
-            return Err(CookedError::TooLarge("geometry upload"));
+            return Err(CookedError::TooLarge("scene install upload"));
         }
         if bytes > allowance.saturating_sub(installed.bytes) {
             return Ok(());
@@ -345,7 +425,10 @@ impl Entry {
         }
         installed.bytes = bytes;
         installed.changed = true;
-        self.state = Load::Installed(instance);
+        self.state = Load::Installed {
+            instance,
+            paged: asset.is_paged(),
+        };
         Ok(())
     }
 }
@@ -414,6 +497,9 @@ mod tests {
         assert_eq!(painter.cooked_rebuild_budget, Some(cap));
         painter.device_lost();
         assert!(client.texture_stats().is_none());
+        assert!(client.geometry_stats().is_none());
+        assert!(client.cooked_geometry_info(source, first, 0).is_none());
+        assert!(painter.geometry_stats().is_none());
         assert!(painter.cooked_texture_info(source, first, 0).is_none());
         assert!(
             painter.unload_cooked(source, first),

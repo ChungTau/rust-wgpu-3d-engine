@@ -1,7 +1,9 @@
 //! Bounded random-access asset packs and the interfaces used to stream them.
 
 pub mod budget;
+pub mod cluster;
 pub mod codec;
+pub mod geometry;
 pub mod ktx2;
 pub mod manifest;
 mod pack;

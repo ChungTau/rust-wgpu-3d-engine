@@ -929,3 +929,54 @@ fn bounded_validation_preserves_parse_errors_and_quoted_labels() {
         );
     }
 }
+
+#[test]
+fn static_geometry_admission_preserves_legacy_loading_and_rejects_discarded_source_data() {
+    let input =
+        String::from_utf8(external_document(r#"[{"uri":"color.png"}]"#, SOURCE_PBR)).unwrap();
+    let discover = |input: &str| {
+        let document = GltfLoader
+            .discover(
+                input.as_bytes(),
+                &GltfDiscoveryLimits::default(),
+                load_local,
+            )
+            .unwrap();
+        assert_eq!(
+            document
+                .load_geometry(&GltfLimits::DEFAULT)
+                .unwrap()
+                .primitives
+                .len(),
+            2
+        );
+        document.validate_static_geometry()
+    };
+    discover(&input).unwrap();
+    for (candidate, expected) in [
+        (
+            input.replace(r#""mesh":0"#, r#""mesh":0,"skin":0"#)
+                .replace(r#""scene":0"#, r#""skins":[{"joints":[0]}],"scene":0"#),
+            "skinned",
+        ),
+        (
+            input.replace(r#""scene":0"#, r#""animations":[{"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":2,"output":0}]}],"scene":0"#)
+                .replace(r#""bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}"#, r#""bufferView":1,"componentType":5126,"count":3,"type":"VEC2"},{"bufferView":1,"componentType":5126,"count":3,"type":"SCALAR"}"#),
+            "animated",
+        ),
+        (
+            input.replace(r#""material":0}"#, r#""material":0,"mode":6}"#),
+            "triangle lists",
+        ),
+        (
+            input.replace(r#""material":0}"#, r#""material":0,"targets":[{"POSITION":0}]}"#),
+            "morph targets",
+        ),
+        (
+            input.replace(r#""TEXCOORD_0":1}"#, r#""TEXCOORD_0":1,"TEXCOORD_1":1}"#),
+            "vertex attribute",
+        ),
+    ] {
+        assert!(matches!(discover(&candidate), Err(AssetError::Unsupported(message)) if message.contains(expected)), "{expected}");
+    }
+}

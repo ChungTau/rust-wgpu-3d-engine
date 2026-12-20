@@ -253,12 +253,14 @@ impl Scene {
         }
 
         let manifest = asset.manifest();
-        let geometry = asset.geometry();
-        let (meshes, nodes) = geometry.map_or((0, 0), |g| (g.meshes().len(), g.primitives().len()));
+        let meshes = cooked_mesh_count(asset);
+        let primitives = asset.primitives();
+        let nodes = primitives.len();
         let textures = manifest.textures.len();
         let materials = manifest.materials.len();
-        let needs_default =
-            geometry.is_some_and(|g| g.primitives().iter().any(|p| p.material.is_none()));
+        let needs_default = primitives
+            .iter()
+            .any(|primitive| primitive.material.is_none());
         let all_materials = materials + usize::from(needs_default);
 
         // Account the cold metadata, temporary install lists and produced CPU
@@ -389,14 +391,15 @@ impl Scene {
             for mesh in geometry.meshes() {
                 Self::validate_mesh(mesh)?;
             }
-            for primitive in geometry.primitives() {
-                if primitive.mesh as usize >= geometry.meshes().len()
-                    || primitive
-                        .material
-                        .is_some_and(|index| index as usize >= manifest.materials.len())
-                {
-                    return Err(CookedError::StaleTarget);
-                }
+        }
+        let mesh_count = cooked_mesh_count(asset);
+        for primitive in asset.primitives() {
+            if primitive.mesh as usize >= mesh_count
+                || primitive
+                    .material
+                    .is_some_and(|index| index as usize >= manifest.materials.len())
+            {
+                return Err(CookedError::StaleTarget);
             }
         }
         Ok(())
@@ -461,26 +464,30 @@ impl Scene {
         } else {
             None
         };
-        if let Some(geometry) = asset.geometry() {
-            for mesh in geometry.meshes() {
-                let handle = self.add_shared_mesh(mesh.clone())?;
-                handles.meshes.push(self.scoped(handle));
-                owned.meshes.push(Some(Owned {
-                    handle,
-                    revision: self.resource_revision,
-                }));
-            }
-            for primitive in geometry.primitives() {
-                let mesh = handles.meshes[primitive.mesh as usize].handle();
-                let material = match primitive.material {
-                    Some(index) => handles.materials[index as usize].handle(),
-                    None => default_material.ok_or(CookedError::StaleTarget)?,
-                };
-                let node =
-                    self.add_node(Node::new(mesh, material).with_transform(primitive.transform));
-                handles.nodes.push(self.scoped(node));
-                owned.nodes.push(Some(node));
-            }
+        let paged = asset.geometry_index();
+        let legacy = asset.geometry();
+        for index in 0..cooked_mesh_count(asset) {
+            let handle = if let Some(geometry) = paged {
+                self.insert_paged_mesh(geometry.meshes()[index].info.clone())?
+            } else {
+                let geometry = legacy.ok_or(CookedError::StaleTarget)?;
+                self.add_shared_mesh(geometry.meshes()[index].clone())?
+            };
+            handles.meshes.push(self.scoped(handle));
+            owned.meshes.push(Some(Owned {
+                handle,
+                revision: self.resource_revision,
+            }));
+        }
+        for primitive in asset.primitives() {
+            let mesh = handles.meshes[primitive.mesh as usize].handle();
+            let material = match primitive.material {
+                Some(index) => handles.materials[index as usize].handle(),
+                None => default_material.ok_or(CookedError::StaleTarget)?,
+            };
+            let node = self.add_node(Node::new(mesh, material).with_transform(primitive.transform));
+            handles.nodes.push(self.scoped(node));
+            owned.nodes.push(Some(node));
         }
         Ok(())
     }
@@ -525,7 +532,9 @@ impl Scene {
             .cooked_texture(handle)
             .ok_or(CookedError::StaleTarget)?;
         let asset = binding.asset;
-        if asset.geometry().is_some() || self.retention() != ResourceRetention::KeepCpuCopies {
+        if asset.manifest().geometry.is_some()
+            || self.retention() != ResourceRetention::KeepCpuCopies
+        {
             return Err(CookedError::StaleTarget);
         }
         if let Some(preview) = &self
@@ -664,14 +673,41 @@ impl Scene {
         })
     }
 
+    pub(crate) fn paged_mesh(&self, handle: MeshHandle) -> Option<(&CookedAsset, u32)> {
+        let current = self.meshes.get(handle.index(), handle.generation())?;
+        if current.data.is_some() {
+            return None;
+        }
+        self.cooked.as_ref()?.installs.iter().find_map(|install| {
+            if install.instance.0.scene != self.id() {
+                return None;
+            }
+            let Member::Original(index) = install.lookup.meshes.find(handle)? else {
+                return None;
+            };
+            let owned = install.owned.meshes.get(index)?.as_ref()?;
+            install.asset.geometry_index()?.meshes().get(index)?;
+            (owned.handle == handle && owned.revision == current.revision)
+                .then_some((&install.asset, index as u32))
+        })
+    }
+
     /// Conservative UV0 axis spans for validated static cooked geometry.
     pub(crate) fn cooked_uv_spans(&self, mesh: MeshHandle) -> Option<[f32; 2]> {
-        self.cooked.as_ref()?.installs.iter().find_map(|install| {
-            match install.lookup.meshes.find(mesh)? {
-                Member::Original(index) => install.asset.mesh_uv_spans(index),
+        let ledger = self.cooked.as_ref()?;
+        if let Some((asset, index)) = self.paged_mesh(mesh) {
+            return asset.mesh_uv_spans(index as usize);
+        }
+        ledger
+            .installs
+            .iter()
+            .find_map(|install| match install.lookup.meshes.find(mesh)? {
+                Member::Original(index) if !install.asset.is_paged() => {
+                    install.asset.mesh_uv_spans(index)
+                }
+                Member::Original(_) => None,
                 Member::Preview(_) => Some([1.0; 2]),
-            }
-        })
+            })
     }
 
     fn remove_owned_material(&mut self, owned: OwnedMaterial) {
@@ -751,6 +787,16 @@ impl Scene {
         if ledger.installs.is_empty() {
             self.cooked = None;
         }
+    }
+}
+
+fn cooked_mesh_count(asset: &CookedAsset) -> usize {
+    if let Some(index) = asset.geometry_index() {
+        index.meshes().len()
+    } else {
+        asset
+            .geometry()
+            .map_or(0, |geometry| geometry.meshes().len())
     }
 }
 

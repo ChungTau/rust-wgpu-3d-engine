@@ -16,10 +16,14 @@ use engine_core::{Aabb, Camera, Frustum, Projection};
 
 use super::mirrors::Mirrors;
 use super::shared::create_buffer;
+use super::streaming::geometry::DrawMesh;
+use super::streaming::{DrawReads, PassPins};
 use crate::draw_list::{self, SortScratch, sort_stable_by_key};
+use crate::error::RenderError;
 use crate::material::{CullMode, FrontFace, RenderState};
 use crate::pipeline::{self, MeshLayoutKey};
 use crate::scene::{MeshUsage, Scene, ShadowSettings};
+use crate::streaming::geometry::ResidentCut;
 use crate::uniforms::{INSTANCE_ATTRIBUTES, MAX_SHADOW_CASCADES, ShadowGlobals};
 use crate::upload::UploadQueue;
 
@@ -553,10 +557,33 @@ impl ShadowMap {
         Some(id)
     }
 
+    pub(super) fn plan_geometry_reads(
+        &self,
+        cut: &ResidentCut,
+        mirrors: &Mirrors,
+        local: bool,
+        reads: &mut DrawReads,
+    ) {
+        for run in &self.runs {
+            let Some(paged) = mirrors.paged_meshes.get(&run.mesh) else {
+                continue;
+            };
+            if reads.has_geometry_shadow(paged.handle, run.layer, local) {
+                continue;
+            }
+            if let Some(read) = DrawMesh::resolve(mirrors, Some(cut), run.mesh)
+                .and_then(|mesh| mesh.geometry_read())
+            {
+                reads.note_geometry_shadow(run.layer, local, read);
+            }
+        }
+    }
+
     /// Records one shadow pass per layer in use (one per matrix of
     /// `view_proj`): clears the layer and draws its runs of the frame
     /// ([`collect_casters`]), whose instances are counted from the start of
     /// `instance_bytes` in `instances`. Returns the number of draw calls.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -565,9 +592,11 @@ impl ShadowMap {
         mirrors: &Mirrors,
         instances: &wgpu::Buffer,
         instance_bytes: std::ops::Range<u64>,
-    ) -> Result<u32, crate::error::RenderError> {
+        cut: Option<&ResidentCut>,
+        mut record_geometry: impl FnMut(&PassPins) -> Result<(), RenderError>,
+    ) -> Result<u32, RenderError> {
         let runs = &self.runs;
-        let mut calls = 0;
+        let mut calls = 0_u32;
         let mut i = 0;
         for (index, (layer, matrix)) in self.layers.iter().zip(view_proj).enumerate() {
             uploads.stage_buffer(
@@ -598,29 +627,43 @@ impl ShadowMap {
             pass.set_vertex_buffer(1, instances.slice(instance_bytes.clone()));
             // The pipeline and mesh bound last in this pass.
             let mut bound = None;
+            let mut pins = PassPins::default();
             while let Some(run) = runs.get(i).filter(|r| r.layer == index) {
                 i += 1;
-                let (Some(p), Some(Some(m))) = (
+                let (Some(pipeline), Some(mesh)) = (
                     self.pipelines.get(run.pipeline as usize),
-                    mirrors.meshes.get(run.mesh as usize),
+                    DrawMesh::resolve(mirrors, cut, run.mesh),
                 ) else {
                     continue;
                 };
-                if bound != Some((run.pipeline, run.mesh)) {
-                    pass.set_pipeline(p);
-                    pass.set_vertex_buffer(0, m.vertex.slice(..));
-                    if let Some((buffer, format)) = &m.index {
-                        pass.set_index_buffer(buffer.slice(..), *format);
-                    }
-                    bound = Some((run.pipeline, run.mesh));
-                }
                 let range = run.first_instance..run.first_instance + run.instance_count;
-                if m.index.is_some() {
-                    pass.draw_indexed(0..m.element_count, 0, range);
-                } else {
-                    pass.draw(0..m.element_count, range);
+                match mesh {
+                    DrawMesh::Ordinary(mesh) => {
+                        if bound != Some((run.pipeline, run.mesh)) {
+                            pass.set_pipeline(pipeline);
+                            pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                            if let Some((buffer, format)) = &mesh.index {
+                                pass.set_index_buffer(buffer.slice(..), *format);
+                            }
+                            bound = Some((run.pipeline, run.mesh));
+                        }
+                        if mesh.index.is_some() {
+                            pass.draw_indexed(0..mesh.element_count, 0, range);
+                        } else {
+                            pass.draw(0..mesh.element_count, range);
+                        }
+                        calls = calls.saturating_add(1);
+                    }
+                    DrawMesh::Paged(paged) => {
+                        pass.set_pipeline(pipeline);
+                        bound = None;
+                        let (draws, _) = paged.encode(&mut pass, range, &mut pins, false)?;
+                        calls = calls.saturating_add(draws);
+                    }
                 }
-                calls += 1;
+            }
+            if !pins.geometry.is_empty() {
+                record_geometry(&pins)?;
             }
         }
         Ok(calls)
@@ -841,6 +884,7 @@ pub(super) fn collect_casters(
     mirrors: &Mirrors,
     pipelines: &super::pipeline_cache::Pipelines,
     lods: &super::lod::LodLevels,
+    cut: Option<&ResidentCut>,
     map: &mut ShadowMap,
     frusta: &[Frustum],
     draws: &mut Vec<ShadowDraw>,
@@ -873,21 +917,29 @@ pub(super) fn collect_casters(
         let Some((mesh_handle, _)) = super::lod::node_mesh(lods, index, node) else {
             continue;
         };
-        let Some(mesh) = super::mirrors::lookup(
-            &mirrors.meshes,
-            mesh_handle.index(),
-            mesh_handle.generation(),
-            |m| m.generation,
-        ) else {
-            continue;
+        let index_in_meshes = mesh_handle.index();
+        let mesh_layout = match DrawMesh::resolve(mirrors, cut, index_in_meshes) {
+            Some(DrawMesh::Ordinary(mesh)) if mesh.generation == mesh_handle.generation() => {
+                mesh.mesh_layout
+            }
+            Some(DrawMesh::Paged(_)) => {
+                let Some(paged) = mirrors.paged_meshes.get(&index_in_meshes) else {
+                    continue;
+                };
+                if paged.handle != mesh_handle {
+                    continue;
+                }
+                paged.layout
+            }
+            _ => continue,
         };
-        let Some(layout) = pipelines.mesh_layout(mesh.mesh_layout) else {
+        let Some(layout) = pipelines.mesh_layout(mesh_layout) else {
             continue;
         };
         if !layout.topology.is_triangles() {
             continue;
         }
-        let Some(pipeline) = map.pipeline(device, mesh.mesh_layout, layout, &gpu.state) else {
+        let Some(pipeline) = map.pipeline(device, mesh_layout, layout, &gpu.state) else {
             continue;
         };
         let bounds = node_bounds(scene, node, mesh_handle);
@@ -924,6 +976,7 @@ impl super::Renderer {
         device: &wgpu::Device,
         scene: &Scene,
         aspect: f32,
+        cut: Option<&ResidentCut>,
         stats: &mut super::RenderStats,
     ) -> Option<(Cascades, u32)> {
         self.shadow_draws.clear();
@@ -973,6 +1026,7 @@ impl super::Renderer {
             &self.mirrors,
             &self.pipelines,
             &self.lod_levels,
+            cut,
             map,
             &frusta,
             &mut self.shadow_draws,
