@@ -28,6 +28,9 @@ use crate::{
 #[path = "compile/bindings.rs"]
 mod bindings;
 
+#[path = "compile/city.rs"]
+mod city;
+
 #[path = "compile/paged.rs"]
 mod paged;
 
@@ -65,6 +68,7 @@ fn run_with_document_limit(command: Compile, document_limit: u64) -> Outcome<()>
         next_variant: 1,
         retained: 0,
         paged_model: None,
+        city: command.city_geometry,
         other_memory: MISC_RESERVE,
         limits,
     };
@@ -113,22 +117,51 @@ fn run_with_document_limit(command: Compile, document_limit: u64) -> Outcome<()>
     )?;
     let limits = cooker.limits;
     let geometry = match (geometry, cooker.paged_model.take()) {
-        (None, Some(source)) => {
+        (None, Some(mut source)) => {
             let mut geometry_limits = geometry_limits(limits);
             geometry_limits.max_compile_bytes =
                 geometry_limits.max_compile_bytes.min(cooker.work(0)?);
-            let compiled =
+            let compiled = if command.automatic_lod {
+                GeometryCompiler::compile_automatic(key, &source.model, geometry_limits).map(
+                    |(compiled, levels)| {
+                        source.authored = levels;
+                        compiled
+                    },
+                )
+            } else {
                 GeometryCompiler::compile(key, &source.model, &source.levels()?, geometry_limits)
-                    .map_err(|err| match err {
-                    engine_render::streaming::manifest::Error::Limit(_) => fail(Fault::Limit, err),
-                    _ => fail(
-                        Fault::Source,
-                        format!("{err}. Omit --geometry paged to compile legacy geometry"),
-                    ),
-                })?;
+            }
+            .map_err(|err| match err {
+                engine_render::streaming::manifest::Error::Limit(_) => fail(Fault::Limit, err),
+                _ => fail(
+                    Fault::Source,
+                    format!("{err}. Omit --geometry paged to compile legacy geometry"),
+                ),
+            })?;
+            if command.automatic_lod {
+                report.record(
+                    "geometry_inference",
+                    &[("coarse_levels", &source.authored.len().to_string())],
+                )?;
+            }
             Some(PackGeometry::Paged { compiled, source })
         }
-        (legacy, _) => legacy.map(PackGeometry::Legacy),
+        (legacy, _) => {
+            if let Some(geometry) = &legacy
+                && cooker.city
+            {
+                city::publish(
+                    &pending,
+                    geometry,
+                    &materials,
+                    key,
+                    limits,
+                    cooker.work(0)?,
+                    &mut report,
+                )?;
+            }
+            legacy.map(PackGeometry::Legacy)
+        }
     };
     let (textures, blobs) = cooker.finish(key, &mut report)?;
     report.set_texture(None);
@@ -160,6 +193,7 @@ struct Cooker {
     other_memory: u64,
     limits: Limits,
     paged_model: Option<PagedSource>,
+    city: bool,
 }
 
 impl Cooker {
@@ -221,6 +255,13 @@ impl Cooker {
             );
         if authored.is_some() {
             paged::validate_static_geometry(&source)?;
+        }
+        if self.city && source.validate_static_geometry().is_err() {
+            self.city = false;
+            report.record(
+                "city_geometry",
+                &[("status", "source_requires_original_scene")],
+            )?;
         }
         let model = source
             .load_geometry(&geometry_limits)
@@ -600,6 +641,14 @@ fn settings(command: &Compile, report: &mut Report) -> Outcome<()> {
         report.digest.field(key.as_bytes(), value.as_bytes());
     }
     report.record("settings", &fields)?;
+    if command.city_geometry {
+        report.record("geometry_settings", &[("sidecar", "w3d-city-v1")])?;
+    }
+    if command.automatic_lod {
+        report
+            .digest
+            .field(b"geometry-inference", b"ordered-full-record-fans-v1");
+    }
     if command.paged_geometry {
         let limits = geometry_limits(Limits::default());
         let caps = format!(
@@ -796,6 +845,7 @@ mod tests {
             next_variant: 1,
             retained: 0,
             paged_model: None,
+            city: false,
             other_memory: 0,
             limits: Limits::default(),
         };

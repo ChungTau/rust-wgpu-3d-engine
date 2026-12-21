@@ -43,6 +43,7 @@ use std::time::Duration;
 
 use crate::acquire::{Acquired, NoDrawable, NoDrawablePolicy, SurfaceState};
 use crate::barrier::{Barrier, BarrierConfig, Halt, LOOK_AGAIN_NS, Release};
+use crate::cadence::{Count, Cue};
 use crate::frame_times::FrameSamples;
 use crate::gate::{Phase, Section, Word};
 use crate::host::{Mailbox, State};
@@ -192,6 +193,10 @@ pub(crate) struct Owner<G: Gpu, L> {
     /// No frame starts before this; `u64::MAX` waits for the next epoch.
     blocked_until: Nanos,
     frame: u64,
+    /// Latest timed request observed waiting for the lead barrier.
+    blocked_cadence: u64,
+    /// Only positively submitted frame sections, for completion counts.
+    submitted_frames: [Option<SectionId>; crate::barrier::MAX_FRAMES_IN_FLIGHT],
     /// CPU and GPU times of the presented frames.
     times: FrameSamples,
     /// A frame was presented in this pass.
@@ -221,6 +226,8 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
             no_drawable: NoDrawablePolicy::default(),
             blocked_until: Nanos::UNSET,
             frame: 0,
+            blocked_cadence: 0,
+            submitted_frames: [None; crate::barrier::MAX_FRAMES_IN_FLIGHT],
             times: FrameSamples::default(),
             presented: false,
         }
@@ -250,11 +257,17 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         // A completed stream receipt can free the last session slot. Service sees that capacity
         // before this pass decides whether an idle Continuous painter needs another frame.
         let gpu = &mut self.gpu;
+        let submitted = &mut self.submitted_frames;
+        let cadence = &self.mail.cadence;
         self.barrier.finish_with(
             gpu.now(),
             phase,
             &mut self.ledger,
             |id, completed, ledger| {
+                if let Some(slot) = submitted.iter_mut().find(|slot| **slot == Some(id)) {
+                    *slot = None;
+                    cadence.count(Count::Completed);
+                }
                 gpu.section_finished(id, completed, ledger);
             },
         );
@@ -397,6 +410,11 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
     fn end(&mut self, section: Section<'_>, kind: SectionKind, present: Present) -> Swept {
         let end = self.gpu.now();
         let swept = self.ledger.section_end(present);
+        if kind == SectionKind::Frame && swept.committed != 0 {
+            self.mail
+                .cadence
+                .add(Count::ObservedFrameCommit, swept.committed);
+        }
         drop(section);
         self.barrier.section_ended(kind, end, swept);
         swept
@@ -473,16 +491,37 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
             self.no_drawable = NoDrawablePolicy::default();
             self.blocked_until = Nanos::UNSET;
         }
-        // The request stays while frames are in flight; finishing ones are looked at soon.
-        if !self.barrier.has_room_for_frame() || !self.ready(painter) {
+        let now = if self.mail.cadence.mode().is_some() {
+            self.gpu.now()
+        } else {
+            now
+        };
+        let pending = self.pending_cadence(now);
+        // Mandatory requests stay while frames are in flight.
+        if !self.barrier.has_room_for_frame() {
+            return self.cadence_blocked(pending, now);
+        }
+        if !self.ready(painter) {
             return Pause::UntilWoken;
         }
         self.due |= self.mail.take_request();
         let mut pause = Pause::UntilWoken;
+        let mut scheduled = None;
         let wanted = if self.due {
+            if let Some(cue) = pending {
+                self.mail.cadence.claim(cue);
+            }
+            true
+        } else if let Some(cue) = pending.filter(|cue| self.barrier.frames_in_flight() < cue.lead)
+            && self.mail.cadence.claim(cue)
+        {
+            scheduled = Some(cue);
             true
         } else {
-            match self.mail.render_mode() {
+            if pending.is_some_and(|cue| self.barrier.frames_in_flight() >= cue.lead) {
+                pause = self.cadence_blocked(pending, now);
+            }
+            match self.mail.frame_mode() {
                 RenderMode::OnDemand => {
                     self.change = false;
                     self.wants_frame(painter)
@@ -493,7 +532,11 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
                     // past it, as on demand.
                     let deadline = self.mail.next_tick();
                     if now < deadline {
-                        pause = Pause::For(Duration::from_nanos(deadline.since(now)));
+                        let wait = Duration::from_nanos(deadline.since(now));
+                        pause = match pause {
+                            Pause::UntilWoken => Pause::For(wait),
+                            Pause::For(other) => Pause::For(wait.min(other)),
+                        };
                         false
                     } else {
                         let wanted = self.wants_frame(painter);
@@ -504,11 +547,51 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
                 RenderMode::Continuous => false,
             }
         };
-        if wanted && self.draw(painter) {
+        if wanted && self.draw(painter, scheduled) {
             // Whatever was applied before it, it drew.
             (self.due, self.change) = (false, false);
         }
         pause
+    }
+
+    fn pending_cadence(&self, now: Nanos) -> Option<Cue> {
+        let cue = self.mail.cadence.pending(self.epoch, self.id)?;
+        if now >= cue.target {
+            if self.mail.cadence.claim(cue) {
+                self.mail.cadence.count(Count::Late);
+            }
+            None
+        } else {
+            Some(cue)
+        }
+    }
+
+    fn cadence_blocked(&mut self, pending: Option<Cue>, now: Nanos) -> Pause {
+        let Some(cue) = pending else {
+            return Pause::UntilWoken;
+        };
+        if self.blocked_cadence != cue.sequence {
+            self.blocked_cadence = cue.sequence;
+            self.mail.cadence.count(Count::LeadBlocked);
+        }
+        Pause::For(Duration::from_nanos(cue.target.since(now)).min(LOOK_AGAIN))
+    }
+
+    /// Check immediately before an ordinary frame can begin work. The
+    /// epoch admission independently protects mandatory and cadence frames.
+    fn cadence_is_fresh(&self, cadence: Option<Cue>, now: Nanos) -> bool {
+        let Some(cue) = cadence else {
+            return true;
+        };
+        if !self.mail.cadence.is_current(cue) {
+            self.mail.cadence.count(Count::Superseded);
+            return false;
+        }
+        if now >= cue.target {
+            self.mail.cadence.count(Count::Late);
+            return false;
+        }
+        true
     }
 
     /// Whether the painter wants a frame (asked on demand, and in continuous mode for a change
@@ -659,12 +742,12 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
     }
 
     /// One frame, or none of it. True if it was presented.
-    fn draw(&mut self, painter: PainterId) -> bool {
+    fn draw(&mut self, painter: PainterId, cadence: Option<Cue>) -> bool {
         self.frame += 1;
         self.ledger.frame_begin(self.frame, self.epoch, self.id);
         let mut encoded = false;
         let result = G::pool(|| {
-            let result = self.run_frame(painter, &mut encoded);
+            let result = self.run_frame(painter, cadence, &mut encoded);
             if result == FrameOutcome::Unadmitted {
                 self.gpu.drop_commands();
                 self.gpu.drop_texture();
@@ -687,14 +770,25 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
     }
 
     /// The word is read before and after acquiring and after encoding; `admit` decides.
-    fn run_frame(&mut self, painter: PainterId, encoded: &mut bool) -> FrameOutcome {
-        if !self.is_open() || !self.is_sound() || !self.acquire() {
-            return FrameOutcome::Unadmitted;
-        }
+    fn run_frame(
+        &mut self,
+        painter: PainterId,
+        cadence: Option<Cue>,
+        encoded: &mut bool,
+    ) -> FrameOutcome {
         if !self.is_open() || !self.is_sound() {
             return FrameOutcome::Unadmitted;
         }
+        if cadence.is_some() && !self.cadence_is_fresh(cadence, self.gpu.now()) {
+            return FrameOutcome::Unadmitted;
+        }
+        if !self.acquire() || !self.is_open() || !self.is_sound() {
+            return FrameOutcome::Unadmitted;
+        }
         let (scale, time) = (self.mail.scale(), self.gpu.now());
+        if !self.cadence_is_fresh(cadence, time) {
+            return FrameOutcome::Unadmitted;
+        }
         let Self { painters, gpu, .. } = self;
         let Some(slot) = painters.get_mut(painter) else {
             return FrameOutcome::Unadmitted;
@@ -704,11 +798,13 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         let made = gpu.encode(&mut slot.painter, scale, time);
         // The frame's CPU time begins with the encode: acquiring the drawable is not counted.
         let encode_ns = self.gpu.now().since(time);
-        if made && self.is_sound() && self.is_open() {
-            self.submit_and_present(painter, encode_ns)
-        } else {
-            FrameOutcome::Unadmitted
+        if !made || !self.is_sound() || !self.is_open() {
+            return FrameOutcome::Unadmitted;
         }
+        if cadence.is_some() && !self.cadence_is_fresh(cadence, self.gpu.now()) {
+            return FrameOutcome::Unadmitted;
+        }
+        self.submit_and_present(painter, encode_ns)
     }
 
     fn acquire(&mut self) -> bool {
@@ -751,6 +847,7 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         let Some(section) = self.admit() else {
             return FrameOutcome::Unadmitted;
         };
+        self.mail.cadence.count(Count::Admitted);
         let begun = self.gpu.now();
         self.ledger
             .section_begin(SectionKind::Frame, self.epoch, self.id);
@@ -774,7 +871,11 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
             self.gpu.drop_commands();
             false
         };
+        if submitted {
+            self.mail.cadence.count(Count::Submitted);
+        }
         let sound = if submitted && self.gpu.reported().is_none() {
+            self.mail.cadence.count(Count::PresentCall);
             self.gpu.present_frame(&section);
             Present::Ok
         } else {
@@ -783,6 +884,12 @@ impl<G: Gpu, L: Ledger> Owner<G, L> {
         };
         let present = self.outcome(sound);
         let swept = self.end(section, SectionKind::Frame, present);
+        if submitted
+            && swept.committed != 0
+            && let Some(slot) = self.submitted_frames.iter_mut().find(|slot| slot.is_none())
+        {
+            *slot = Some(swept.section);
+        }
         self.gpu
             .frame_section_ended(swept, submitted, present, &self.ledger);
         if self.is_sound() && submitted {

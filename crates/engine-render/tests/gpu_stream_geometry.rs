@@ -10,6 +10,7 @@ mod playback;
 mod trace;
 
 use std::io;
+use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -129,7 +130,7 @@ type Gate = Arc<(Mutex<GateState>, Condvar)>;
 
 struct GatedSource {
     memory: MemorySource,
-    offset: u64,
+    range: Range<u64>,
     gate: Gate,
 }
 
@@ -145,7 +146,14 @@ impl Source for GatedSource {
     }
 
     fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-        if offset == self.offset {
+        let end = offset.saturating_add(dst.len() as u64);
+        if offset < self.range.end && end > self.range.start {
+            if (offset..end) != self.range {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "gated page must be read separately",
+                ));
+            }
             let (lock, wait) = &*self.gate;
             let mut state = lock.lock().unwrap();
             state.entered = true;
@@ -219,17 +227,43 @@ fn exact_image(actual: &ImageData, expected: &ImageData) {
 }
 
 fn content_reads(log: &ReadLog, ranges: &[(u64, u64)]) -> Vec<usize> {
-    let mut content = Vec::new();
+    let windows = content_read_windows(log, ranges);
+    assert!(
+        windows.iter().all(|window| window.len() == 1),
+        "{windows:?}"
+    );
+    windows.into_iter().flatten().collect()
+}
+
+fn content_read_windows(log: &ReadLog, ranges: &[(u64, u64)]) -> Vec<Vec<usize>> {
+    let mut windows = Vec::new();
     for read in log.snapshot() {
-        for (i, &(offset, bytes)) in ranges.iter().enumerate() {
-            if read.range.end > offset && offset + bytes > read.range.start {
-                assert_eq!(read.range, offset..offset + bytes);
-                assert!(read.result.is_ok());
-                content.push(i);
-            }
+        let mut overlaps = ranges
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, (offset, bytes))| {
+                read.range.end > offset && offset + bytes > read.range.start
+            });
+        let Some(first) = overlaps.next() else {
+            continue;
+        };
+        let mut end = (first.1).0;
+        assert_eq!(read.range.start, end);
+        assert!(read.result.is_ok());
+        let mut window = Vec::new();
+        for (i, (offset, bytes)) in std::iter::once(first).chain(overlaps) {
+            // The cooker packs these fixture pages in key order. Include
+            // only the padding needed to reach the next page's alignment.
+            assert_eq!(offset, end.next_multiple_of(16));
+            end = offset + bytes;
+            assert!(end <= read.range.end);
+            window.push(i);
         }
+        assert_eq!(read.range.end, end);
+        windows.push(window);
     }
-    content
+    windows
 }
 
 #[test]
@@ -240,9 +274,10 @@ fn gated_siblings_publish_one_complete_switch_and_match_ordinary_source_pixels()
     let release = ReleaseGate(gate.clone());
     let source = GatedSource {
         memory: MemorySource::new(SOURCE, std::fs::read(&cooked.pack).unwrap().into()),
-        offset: ranges[3].0,
+        range: ranges[3].0..ranges[3].0 + ranges[3].1,
         gate: gate.clone(),
     };
+    assert!(!source.supports_read_ahead());
     let Some((mut player, log)) = player(source, &Limits::default()) else {
         return;
     };
@@ -405,11 +440,11 @@ fn destroyed_device_cannot_publish_a_gated_old_generation_child() {
     let release = ReleaseGate(gate.clone());
     let source = GatedSource {
         memory: MemorySource::new(SOURCE, std::fs::read(&cooked.pack).unwrap().into()),
-        offset: ranges[3].0,
+        range: ranges[3].0..ranges[3].0 + ranges[3].1,
         gate: gate.clone(),
     };
     let limits = Limits::default();
-    let Some((mut player, _)) = player(source, &limits) else {
+    let Some((mut player, log)) = player(source, &limits) else {
         return;
     };
     player.set_camera(camera(2.5));
@@ -422,6 +457,7 @@ fn destroyed_device_cannot_publish_a_gated_old_generation_child() {
         }
         std::thread::park_timeout(Duration::from_millis(2));
     }
+    assert_eq!(content_reads(&log, &ranges), [0, 1, 2]);
     let mesh = player.instance.meshes()[0];
     let generation = player.engine.device_generation();
     let device = player.engine.device().clone();

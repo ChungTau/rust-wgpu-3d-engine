@@ -226,8 +226,9 @@ impl Renderer {
 use std::sync::Arc;
 
 use crate::error::RenderError;
+use crate::renderer::cluster::compact;
 use crate::renderer::cluster::gpu::{self, GpuView};
-use crate::renderer::cluster::resources::{Resources, TableBuffer, Write};
+use crate::renderer::cluster::resources::{Resources, Staged, TableBuffer, Write};
 use crate::streaming::cluster::FrameStamp;
 use crate::streaming::geometry::GeometryRuntime;
 use crate::streaming::session::{
@@ -244,6 +245,14 @@ use super::{ReceiptView, Streaming, stream_error};
 pub(in crate::renderer) struct ArgumentRead {
     pub(in crate::renderer) compute: PassId,
     pub(in crate::renderer) lease: ResidentLease,
+    pub(super) compact: Option<CompactRead>,
+}
+
+pub(super) struct CompactRead {
+    pub(super) compute: PassId,
+    pub(super) scratch: ResidentLease,
+    pub(super) argument_bytes: u64,
+    pub(super) legacy: bool,
 }
 
 impl Streaming {
@@ -322,12 +331,17 @@ impl Streaming {
         &mut self.session
     }
 
+    pub(in crate::renderer) fn cluster_slabs_enabled(&self) -> bool {
+        self.session.geometry_slab_batching()
+    }
+
     pub(in crate::renderer) fn cluster_fits(
         &self,
         layout: gpu::Layout,
         environment_reads: usize,
         cached: bool,
         diagnostic: bool,
+        compact: Option<&compact::Plan>,
     ) -> bool {
         let Some(recording) = &self.recording else {
             return false;
@@ -339,10 +353,18 @@ impl Streaming {
         let passes = usize::from(recording.upload_pass.is_none())
             + 1
             + feedback * 2
-            + usize::from(diagnostic);
-        let uses = 1 + usize::from(!cached) + 4 + 1 + feedback * 3 + 2 * usize::from(diagnostic);
+            + usize::from(diagnostic)
+            + usize::from(compact.is_some());
+        let uses = 1
+            + usize::from(!cached)
+            + 4
+            + 1
+            + feedback * 3
+            + 2 * usize::from(diagnostic)
+            + compact.map_or(0, compact::Plan::additional_uses);
         let input_bytes = if cached { 0 } else { layout.table_bytes() };
-        recording.upload_remaining >= input_bytes + gpu::PARAM_BYTES
+        recording.upload_remaining
+            >= input_bytes + gpu::PARAM_BYTES + compact.map_or(0, |plan| plan.config_bytes)
             && reads
                 .with_environment(environment_reads)
                 .check(&recording.frame, passes, uses)
@@ -355,15 +377,7 @@ impl Streaming {
         batch: &Arc<Batch>,
         resources: Resources,
         diagnostic: bool,
-    ) -> Result<
-        (
-            crate::renderer::cluster::resources::Execution,
-            ResidentLease,
-            ResidentLease,
-            Option<ResidentLease>,
-        ),
-        RenderError,
-    > {
+    ) -> Result<Staged, RenderError> {
         let recording = self
             .recording
             .as_mut()
@@ -374,7 +388,8 @@ impl Streaming {
             arguments,
             feedback,
             readback,
-            execution,
+            mut execution,
+            compact,
         } = resources;
         let upload = match recording.upload_pass {
             Some(pass) => pass,
@@ -438,9 +453,50 @@ impl Streaming {
                 )
                 .map_err(stream_error)?;
         }
+        let (compact_draw, compact_read) = if let Some(compact) = compact {
+            let config = recording
+                .stage_cluster_write(uploads, batch, upload, compact.config)
+                .map_err(stream_error)?;
+            let draw = compact.draw;
+            let compact_pass = recording
+                .frame
+                .add_pass(Phase::Compute, ExecutionLane::WGPU, &[compute])
+                .map_err(stream_error)?;
+            for (lease, access) in [
+                (&arguments, Access::Read),
+                (&config, Access::Read),
+                (&draw.scratch, Access::Write),
+            ] {
+                recording
+                    .frame
+                    .record_use(
+                        compact_pass,
+                        lease,
+                        ResourceUse::buffer(0, lease.bytes(), Usage::STORAGE, access),
+                    )
+                    .map_err(stream_error)?;
+            }
+            for source in draw.sources() {
+                recording
+                    .frame
+                    .record_slab_index_storage(compact_pass, source)
+                    .map_err(stream_error)?;
+            }
+            let read = CompactRead {
+                compute: compact_pass,
+                scratch: draw.scratch.clone(),
+                argument_bytes: draw.argument_bytes(),
+                legacy: draw.uses_legacy_arguments(),
+            };
+            execution.compact = Some(compact.command);
+            (Some(draw), Some(read))
+        } else {
+            (None, None)
+        };
         recording.cluster_draw = Some(ArgumentRead {
             compute,
             lease: arguments.clone(),
+            compact: compact_read,
         });
         if let Some(readback) = &readback {
             let source = if diagnostic { &arguments } else { &feedback };
@@ -465,7 +521,13 @@ impl Streaming {
                 )
                 .map_err(stream_error)?;
         }
-        Ok((execution, input, arguments, readback))
+        Ok(Staged {
+            execution,
+            input,
+            arguments,
+            readback,
+            compact: compact_draw,
+        })
     }
 }
 

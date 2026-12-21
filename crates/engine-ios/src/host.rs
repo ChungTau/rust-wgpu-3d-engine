@@ -27,6 +27,7 @@ use std::thread::Thread;
 use crate::barrier::{
     Diagnostics, Halt, OpenConditions, Refusal, SURFACE_RETRIES, SurfaceRetries, View, may_open,
 };
+use crate::cadence::{CadenceMail, CadenceStatus, CadenceTick, CadenceUi, Count};
 use crate::frame_times::{FrameTimes, pack, unpack};
 use crate::gate::{AppPhase, CloseReason, DEFAULT_SETTLE_NS, Gate, Phase, Settle};
 use crate::painter::{PainterId, RenderMode};
@@ -241,6 +242,7 @@ pub struct Ticked {
 #[derive(Debug)]
 pub(crate) struct Mailbox {
     pub(crate) gate: Arc<Gate>,
+    pub(crate) cadence: CadenceMail,
     pub(crate) app: AppPhase,
     // From the UI thread.
     /// Something of the UI thread's panicked: sticky.
@@ -296,6 +298,7 @@ impl Mailbox {
     pub(crate) fn new() -> Self {
         Self {
             gate: Arc::new(Gate::new()),
+            cadence: CadenceMail::default(),
             app: AppPhase::new(),
             panicked: AtomicBool::new(false),
             left_active: AtomicBool::new(false),
@@ -376,6 +379,11 @@ impl Mailbox {
 
     pub(crate) fn request_frame(&self) {
         self.requested.store(true, Ordering::Release);
+        self.cadence.count(Count::Mandatory);
+    }
+
+    pub(crate) fn frame_mode(&self) -> RenderMode {
+        self.cadence.mode().unwrap_or_else(|| self.render_mode())
     }
 
     /// Takes the pending request. However many were posted, there is at most one.
@@ -555,6 +563,7 @@ impl Mailbox {
 /// as one from the active phase.
 pub(crate) fn close(mail: &Mailbox, reason: CloseReason, now: impl Fn() -> Nanos) {
     mail.gate.close(reason, &now);
+    mail.cadence.invalidate();
     let active = mail.app.phase() == Phase::Active;
     let phase = match reason {
         CloseReason::Resign if active => Phase::Inactive,
@@ -646,8 +655,17 @@ pub(crate) struct Ui<R> {
     last_tick: Nanos,
     /// The interval before it, in nanoseconds; 0 for none.
     tick_interval: u64,
+    cadence: CadenceUi,
     /// Retired entries, released by the caller once it no longer borrows this.
     retired: Vec<Entry<R>>,
+}
+
+pub(crate) struct TickInput {
+    pub(crate) candidate: Option<(*mut c_void, View)>,
+    pub(crate) scale: f32,
+    pub(crate) painter: PainterId,
+    pub(crate) now: Nanos,
+    pub(crate) cadence: Option<CadenceTick>,
 }
 
 impl<R: Layer> Ui<R> {
@@ -669,6 +687,7 @@ impl<R: Layer> Ui<R> {
             retries: SurfaceRetries::default(),
             last_tick: Nanos::UNSET,
             tick_interval: 0,
+            cadence: CadenceUi::default(),
             retired: Vec::new(),
         }
     }
@@ -721,6 +740,9 @@ impl<R: Layer> Ui<R> {
             Phase::Inactive => close(self.mail, CloseReason::Resign, || now),
             Phase::Active => {}
         }
+        if phase != self.mail.app.phase() || phase != Phase::Active {
+            self.cadence.reset_timing(&self.mail.cadence);
+        }
         if phase == Phase::Active && self.mail.app.phase() != Phase::Active {
             // `close` may have published the resignation before this phase call.
             if self.mail.left_active.load(Ordering::Relaxed) {
@@ -738,6 +760,7 @@ impl<R: Layer> Ui<R> {
             return;
         };
         close(self.mail, CloseReason::Detach, || now);
+        self.cadence.reset_timing(&self.mail.cadence);
         if !self.detaching {
             self.detaching = true;
             self.mail.request_detach(entry.generation, now);
@@ -779,6 +802,41 @@ impl<R: Layer> Ui<R> {
         retain: impl FnOnce() -> Option<R>,
         spawn: impl FnOnce() -> Option<Thread>,
     ) -> Ticked {
+        self.tick_input(
+            TickInput {
+                candidate,
+                scale,
+                painter,
+                now,
+                cadence: None,
+            },
+            retain,
+            spawn,
+        )
+    }
+
+    pub(crate) fn tick_input(
+        &mut self,
+        input: TickInput,
+        retain: impl FnOnce() -> Option<R>,
+        spawn: impl FnOnce() -> Option<Thread>,
+    ) -> Ticked {
+        self.tick_input_with_mode(input, retain, spawn).0
+    }
+
+    pub(crate) fn tick_input_with_mode(
+        &mut self,
+        input: TickInput,
+        retain: impl FnOnce() -> Option<R>,
+        spawn: impl FnOnce() -> Option<Thread>,
+    ) -> (Ticked, Option<RenderMode>) {
+        let TickInput {
+            candidate,
+            scale,
+            painter,
+            now,
+            cadence,
+        } = input;
         let state = self.mail.state();
         // A surface lost more often than it may be recreated in this activation stays so, for
         // the host application to see, until the app is activated again.
@@ -819,14 +877,12 @@ impl<R: Layer> Ui<R> {
         if opened.is_ok() {
             self.first_opened.get_or_insert(now);
         }
-        if !foreign {
-            self.post_geometry(candidate, scale);
-            let open = self.mail.gate.word().is_open();
-            if open && self.mail.render_mode() == RenderMode::Continuous {
-                self.expect_tick(now);
-                self.mail.request_frame();
-            }
-        }
+        let timed_mode = if foreign {
+            None
+        } else {
+            let geometry_changed = self.post_geometry(candidate, scale);
+            self.post_tick(cadence, geometry_changed, now)
+        };
         self.wake();
         let refusal = opened.err();
         let active = self.mail.app.phase() == Phase::Active;
@@ -835,13 +891,70 @@ impl<R: Layer> Ui<R> {
             Some(Refusal::Unsettled) => active,
             _ => false,
         };
-        Ticked {
-            opened: opened.unwrap_or(0),
-            refusal,
+        (
+            Ticked {
+                opened: opened.unwrap_or(0),
+                refusal,
+                handle: self.handle(),
+                state: self.mail.state(),
+                halt: self.halt(),
+                wants_tick: self.live() || waits,
+            },
+            timed_mode,
+        )
+    }
+
+    fn post_tick(
+        &mut self,
+        cadence: Option<CadenceTick>,
+        geometry_changed: bool,
+        now: Nanos,
+    ) -> Option<RenderMode> {
+        let word = self.mail.gate.word();
+        let Some(cadence) = cadence else {
+            if self.cadence.effective.is_some() {
+                self.cadence.disable(&self.mail.cadence);
+                self.last_tick = Nanos::UNSET;
+                self.tick_interval = 0;
+            }
+            if word.is_open() && self.mail.render_mode() == RenderMode::Continuous {
+                self.expect_tick(now);
+                self.mail.request_frame();
+            }
+            return None;
+        };
+        let size = self.mail.geometry();
+        if !word.is_open()
+            || self.detaching
+            || size.0 == 0
+            || size.1 == 0
+            || self.mail.app.phase() != Phase::Active
+            || self.handle() == 0
+        {
+            return None;
+        }
+        if geometry_changed {
+            self.mail.request_frame();
+        }
+        if let Some(next) = self.cadence.tick(
+            &self.mail.cadence,
+            cadence,
+            now,
+            word.epoch(),
+            self.handle(),
+        ) {
+            self.mail.expect_tick_by(next);
+        }
+        self.cadence
+            .effective
+            .map(|cadence| cadence.profile.render_mode())
+    }
+
+    pub(crate) fn cadence_status(&self) -> CadenceStatus {
+        CadenceStatus {
             handle: self.handle(),
-            state: self.mail.state(),
-            halt: self.halt(),
-            wants_tick: self.live() || waits,
+            effective: self.cadence.effective,
+            counts: self.mail.cadence.counts(),
         }
     }
 
@@ -907,7 +1020,7 @@ impl<R: Layer> Ui<R> {
 
     /// The size of this generation's view, or zero: nothing is acquired for a hidden one, or
     /// while it is detaching. Only the owner's tick (or one with no generation) posts.
-    fn post_geometry(&self, candidate: Option<(*mut c_void, View)>, scale: f32) {
+    fn post_geometry(&mut self, candidate: Option<(*mut c_void, View)>, scale: f32) -> bool {
         let attached = self.entry.is_some() && !self.detaching;
         let size = match candidate {
             Some((_, view)) if attached && view.shows() => view.size,
@@ -918,7 +1031,13 @@ impl<R: Layer> Ui<R> {
         } else {
             1.0
         };
+        let changed = self.mail.geometry() != size || self.mail.scale() != scale;
+        if changed && self.cadence.effective.is_some() {
+            self.cadence.reset_timing(&self.mail.cadence);
+            self.mail.expect_tick_by(Nanos::UNSET);
+        }
         self.mail.set_geometry(size, scale);
+        changed
     }
 
     fn live(&self) -> bool {
@@ -971,6 +1090,7 @@ impl<R: Layer> Ui<R> {
         }
         self.detaching = false;
         self.self_detached = false;
+        self.cadence.disable(&self.mail.cadence);
         let destroyed = match state {
             State::DroppedWithError => Destroyed::RetiredWithError,
             _ => Destroyed::Retired,
@@ -1010,7 +1130,7 @@ impl<R: Layer> Ui<R> {
     /// and faster), the render thread draws the change itself, if the attached painter wants it
     /// (a change of a painter that is not attached draws nothing), as on demand.
     pub(crate) fn changed(&self) {
-        if self.mail.render_mode() == RenderMode::Continuous {
+        if self.mail.frame_mode() == RenderMode::Continuous {
             self.mail.note_change();
         }
         self.wake();

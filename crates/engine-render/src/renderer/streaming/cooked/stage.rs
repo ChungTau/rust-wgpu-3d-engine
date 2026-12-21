@@ -39,6 +39,10 @@ impl PhysicalTexture {
             height,
             depth_or_array_layers: 1,
         };
+        let mut usages = USAGES;
+        if intent.copy_src() {
+            usages |= wgpu::TextureUsages::COPY_SRC;
+        }
         let (resource, error) = crate::scope::capture(device, || {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("cooked physical mip chain"),
@@ -47,7 +51,7 @@ impl PhysicalTexture {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: USAGES,
+                usage: usages,
                 view_formats: &[],
                 texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
             });
@@ -65,7 +69,7 @@ impl PhysicalTexture {
             && texture.dimension() == wgpu::TextureDimension::D2
             && texture.sample_count() == 1
             && texture.mip_level_count() == intent.mips()
-            && texture.usage() == USAGES)
+            && texture.usage() == usages)
             .then_some(resource)
     }
 }

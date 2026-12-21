@@ -1047,3 +1047,51 @@ fn destroyed_device_keeps_deferred_upload_staging() {
 fn destroyed_device_keeps_armed_upload_staging_until_actual_release() {
     destroyed_device_keeps_owned_staging(UploadState::Armed);
 }
+
+#[test]
+fn resource_budget_limits_new_stream_payload_and_reports_overlapping_ledgers() {
+    let Some(mut f) = Fixture::new() else { return };
+    let peer = make_session(&f.hub, Budget::new(cap()), SessionLimits::default());
+    // A normal scoped GPU budget leaves the separate stream ledgers in charge.
+    let settings = engine_render::ResourceBudget {
+        renderer_gpu_bytes: Some(2 * 1024 * 1024),
+        stream_upload_bytes_per_frame: Some(BYTES - 1),
+        ..engine_render::ResourceBudget::default()
+    };
+    f.renderer.set_resource_budget(settings);
+    f.renderer.set_stream_upload_allowance(Some(BYTES));
+    f.bind(0, 0);
+    f.ready(1);
+    f.draw(RED);
+    assert_eq!(f.renderer.streaming_stats().unwrap().device.gpu, 0);
+
+    f.renderer
+        .set_resource_budget(engine_render::ResourceBudget {
+            stream_upload_bytes_per_frame: Some(BYTES * 2),
+            ..settings
+        });
+    f.renderer.set_stream_upload_allowance(Some(BYTES - 1));
+    f.draw(RED);
+    assert_eq!(f.renderer.streaming_stats().unwrap().device.gpu, 0);
+
+    f.renderer.set_stream_upload_allowance(Some(BYTES));
+    let frame = f.encode();
+    let snapshot = f.renderer.sample_resource_inventory(&f.scene, &f.uploads);
+    let accounting = snapshot.streaming.unwrap();
+    assert_eq!(snapshot.uploads.pending_streamed_bytes, BYTES);
+    assert_eq!(accounting.device.used.gpu, BYTES);
+    assert_eq!(accounting.device.used.staging, 2 * BYTES);
+    assert_eq!(accounting.global.used.gpu, BYTES);
+    assert_eq!(peer.accounting().global.used, accounting.global.used);
+    assert_eq!(peer.accounting().device.used.gpu, 0);
+    assert_eq!(accounting.held_frames, 1);
+    let submitted = f.submit(frame);
+    assert_eq!(submitted.published, 1);
+    f.complete(submitted);
+    let settled = f.renderer.sample_resource_inventory(&f.scene, &f.uploads);
+    let accounting = settled.streaming.unwrap();
+    assert_eq!(accounting.device.used.staging, 0);
+    assert_eq!(accounting.device.peak.staging, 2 * BYTES);
+    assert_eq!(settled.uploads.pending_streamed_bytes, 0);
+    f.pixel(BLUE);
+}

@@ -16,7 +16,12 @@ use super::{
 use crate::scene::{MeshInfo, MeshUsage};
 
 mod authored;
+mod automatic;
+mod city;
 mod meshlets;
+
+pub use automatic::InferredLevels;
+pub use city::{CityGroup, CityInstall, CityOptions, CityPlacement, CityPlan};
 
 use meshlets::MeshPager;
 

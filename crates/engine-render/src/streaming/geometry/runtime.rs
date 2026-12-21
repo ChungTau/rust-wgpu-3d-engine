@@ -1,15 +1,16 @@
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use super::selection::{DemandNode, GeometrySample, MissingPart, Projection, has_split_below};
 use super::{
-    GeometryFailure, GeometryInfo, GeometryState, GeometryStats, GeometryWitness,
-    MAX_GEOMETRY_BATCH, Meshlet,
+    GeometryFailure, GeometryInfo, GeometrySchedulingStatus, GeometryState, GeometryStats,
+    GeometryWitness, MAX_GEOMETRY_BATCH, Meshlet,
 };
 use crate::streaming::cluster::{GeometryHint, feedback::HintLane};
 use crate::streaming::session::{
     AllocationId, FrameId, GeometryCandidate, GeometryIntent, GeometryProposalWitness,
-    GeometryRetirementObserver, OwnerId, SessionError, StreamSession, TextureWait,
+    GeometryRetirementObserver, GeometryScheduling, GeometrySlab, OwnerId, SessionError,
+    StreamSession, TextureWait,
 };
 use crate::streaming::texture::{
     AssetCharge, CookedAsset, CookedError, CookedInstance, TextureLimits,
@@ -20,6 +21,7 @@ use crate::{MeshHandle, Scene};
 mod capacity;
 mod frontier;
 mod pages;
+mod slabs;
 mod views;
 
 #[cfg(test)]
@@ -176,6 +178,7 @@ impl PageState {
 
 struct Page {
     state: PageState,
+    slab: Weak<GeometrySlab>,
     wait: Option<PageWait>,
     retries: u8,
     active: bool,
@@ -185,6 +188,7 @@ impl Default for Page {
     fn default() -> Self {
         Self {
             state: PageState::Missing,
+            slab: Weak::new(),
             wait: None,
             retries: 0,
             active: false,
@@ -328,6 +332,7 @@ impl Install {
         for (part, page) in index.pages().iter().zip(&mut self.pages) {
             if index.nodes()[part.node as usize].mesh as usize == mesh {
                 page.revoke();
+                page.slab = Weak::new();
                 page.wait = None;
             }
         }
@@ -366,8 +371,8 @@ pub(crate) struct GeometryRuntime {
     views: Vec<View>,
     window_limit: usize,
     window_wake: bool,
-    captures: [Option<Capture>; MAX_GEOMETRY_BATCH],
-    ready_ids: [Option<PageId>; MAX_GEOMETRY_BATCH],
+    captures: Vec<Option<Capture>>,
+    ready_ids: Vec<Option<PageId>>,
     cursor: Option<PageId>,
     next_binding: u64,
     next_request: u64,
@@ -407,17 +412,64 @@ impl GeometryRuntime {
         let consumer = session.texture_consumer();
         let installs = policy.max_assets as usize;
         let views = policy.max_views as usize;
-        let controls = sum([
-            bytes::<Install>(installs)?,
-            bytes::<View>(views)?,
-            bytes::<[Option<Capture>; MAX_GEOMETRY_BATCH]>(1)?,
-            bytes::<[Option<PageId>; MAX_GEOMETRY_BATCH]>(1)?,
-            bytes::<PressureCohort>(1)?,
-            128,
-        ])?;
-        let controls = AssetCharge::capture(consumer, &retained, controls, 0, true)?;
+        let limits = consumer.limits();
+        let hub_limit = limits
+            .max_deliveries_per_consumer
+            .min(limits.max_subscriptions_per_consumer)
+            .min(limits.max_deliveries)
+            .min(limits.max_subscriptions)
+            .min(limits.max_jobs) as usize;
+        let window_limit = MAX_GEOMETRY_BATCH.min(hub_limit);
+        let capacity = match session.geometry_scheduling() {
+            GeometryScheduling::Standard => window_limit,
+            GeometryScheduling::DenseFile => {
+                use crate::streaming::scheduler::GEOMETRY_READ_AHEAD_PAGES;
+                // Leave one per-consumer permit for other page families and at
+                // least half the hub delivery slots for other consumers.
+                GEOMETRY_READ_AHEAD_PAGES
+                    .min(hub_limit.saturating_sub(1))
+                    .min(limits.max_deliveries as usize / 2)
+                    .max(window_limit)
+            }
+        };
+        let reserve_controls = |capacity| -> Result<AssetCharge, CookedError> {
+            let bytes = sum([
+                bytes::<Install>(installs)?,
+                bytes::<View>(views)?,
+                bytes::<Option<Capture>>(capacity)?,
+                bytes::<Option<PageId>>(capacity)?,
+                bytes::<PressureCohort>(1)?,
+                128,
+            ])?;
+            Ok(AssetCharge::capture(consumer, &retained, bytes, 0, true)?)
+        };
+        let (capacity, controls, scheduling_status) = match reserve_controls(capacity) {
+            Err(CookedError::Scheduler(StreamError::Backpressure | StreamError::TooLarge))
+                if capacity > window_limit =>
+            {
+                (
+                    window_limit,
+                    reserve_controls(window_limit)?,
+                    GeometrySchedulingStatus::ControlBudget,
+                )
+            }
+            result => {
+                let status = match session.geometry_scheduling() {
+                    GeometryScheduling::Standard => GeometrySchedulingStatus::Standard,
+                    GeometryScheduling::DenseFile if capacity > window_limit => {
+                        GeometrySchedulingStatus::DenseFile
+                    }
+                    GeometryScheduling::DenseFile => GeometrySchedulingStatus::HubCapacity,
+                };
+                (capacity, result?, status)
+            }
+        };
         let mut view_rows = reserved(views)?;
         view_rows.resize_with(views, View::default);
+        let mut captures = reserved(capacity)?;
+        captures.resize_with(capacity, || None);
+        let mut ready_ids = reserved(capacity)?;
+        ready_ids.resize(capacity, None);
         Ok(Self {
             owner: session.owner(),
             listener: consumer.id(),
@@ -440,15 +492,10 @@ impl GeometryRuntime {
             buffer_cost: Cost::default(),
             installs: reserved(installs)?,
             views: view_rows,
-            window_limit: MAX_GEOMETRY_BATCH
-                .min(consumer.limits().max_deliveries_per_consumer as usize)
-                .min(consumer.limits().max_subscriptions_per_consumer as usize)
-                .min(consumer.limits().max_deliveries as usize)
-                .min(consumer.limits().max_subscriptions as usize)
-                .min(consumer.limits().max_jobs as usize),
+            window_limit,
             window_wake: false,
-            captures: std::array::from_fn(|_| None),
-            ready_ids: [None; MAX_GEOMETRY_BATCH],
+            captures,
+            ready_ids,
             cursor: None,
             next_binding: 0,
             next_request: 0,
@@ -464,9 +511,25 @@ impl GeometryRuntime {
             feedback: None,
             #[cfg(test)]
             cluster_cpu_exclusion: None,
-            stats: GeometryStats::default(),
+            stats: GeometryStats {
+                scheduling_status,
+                scheduling_window_limit: capacity as u32,
+                ..GeometryStats::default()
+            },
             _controls: controls,
         })
+    }
+
+    pub(crate) fn upload_page_limit(&self, carried: usize) -> usize {
+        use super::MAX_DENSE_GEOMETRY_UPLOADS;
+
+        let limit = self.captures.len().min(MAX_DENSE_GEOMETRY_UPLOADS);
+        if limit <= MAX_GEOMETRY_BATCH {
+            return MAX_GEOMETRY_BATCH;
+        }
+        carried
+            .saturating_add(self.ready().take(limit).count())
+            .clamp(MAX_GEOMETRY_BATCH, limit)
     }
 
     pub(crate) fn set_buffer_limits(
@@ -753,15 +816,12 @@ impl GeometryRuntime {
     }
 
     pub(crate) fn logical_bytes(&self) -> u64 {
-        self.installs
-            .iter()
-            .flat_map(|install| &install.pages)
-            .filter_map(|page| {
-                page.state
-                    .resident()
-                    .map(|resident| resident.page.candidate.intent().bytes())
-            })
-            .fold(0, u64::saturating_add)
+        slabs::physical_bytes(
+            self.installs
+                .iter()
+                .flat_map(|install| &install.pages)
+                .filter_map(|page| Some(&page.state.resident()?.page.candidate)),
+        )
     }
 
     fn changed(&mut self) {

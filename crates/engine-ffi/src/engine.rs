@@ -99,6 +99,7 @@ pub unsafe extern "C" fn w3d_engine_create(
             orbit,
             view: None,
             render,
+            retention: painter_config.retention,
         };
         engine.send_camera(camera)?;
         let handle = new_engine_handle();
@@ -207,38 +208,73 @@ pub unsafe extern "C" fn w3d_engine_tick(
     view: *const W3DViewState,
     out_tick: *mut W3DTick,
 ) -> W3DStatus {
-    guard(|| {
-        if engine == 0 {
-            return Err(bad_handle("engine"));
-        }
-        out_ptr(out_tick, "out_tick")?;
-        // SAFETY: null or a W3DViewState by the caller's contract.
-        let view = unsafe { value(view, "view") }?;
-        if !view.scale.is_finite() || view.scale <= 0.0 {
-            return Err(invalid(format!(
-                "view scale {}: finite and above 0",
-                view.scale
-            )));
-        }
-        ui_thread()?;
-        #[cfg(target_vendor = "apple")]
-        {
-            // SAFETY: forwarded.
-            let tick = unsafe { tick(engine, layer, &view) }?;
-            // SAFETY: checked non-null; writable by the caller's contract.
-            unsafe { write(out_tick, tick) };
-            Ok(())
-        }
-        #[cfg(not(target_vendor = "apple"))]
-        {
-            let _ = layer;
-            with_engine(engine, |_| Ok(()))?;
-            Err(fail(
-                W3D_STATUS_UNSUPPORTED,
-                "there is no host on this platform (it needs CAMetalLayer)",
-            ))
-        }
-    })
+    // SAFETY: forwarded from the entry point's contract.
+    guard(|| unsafe { checked_tick(engine, layer, view, None, out_tick) })
+}
+
+/// Drives the same owner path with an optional host-clock cadence request.
+///
+/// # Safety
+///
+/// The legacy tick pointers obey the contract of `w3d_engine_tick`. The
+/// cadence input obeys the versioned input contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w3d_engine_tick_timed(
+    engine: W3DEngine,
+    layer: *mut std::ffi::c_void,
+    view: *const W3DViewState,
+    cadence: *const W3DCadenceTick,
+    out_tick: *mut W3DTick,
+) -> W3DStatus {
+    // SAFETY: forwarded from the entry point's contract.
+    guard(|| unsafe { checked_tick(engine, layer, view, Some(cadence), out_tick) })
+}
+
+/// Both entry points use the same pointer, view, thread and ownership checks.
+unsafe fn checked_tick(
+    engine: W3DEngine,
+    layer: *mut std::ffi::c_void,
+    view: *const W3DViewState,
+    cadence: Option<*const W3DCadenceTick>,
+    out_tick: *mut W3DTick,
+) -> Outcome {
+    if engine == 0 {
+        return Err(bad_handle("engine"));
+    }
+    out_ptr(out_tick, "out_tick")?;
+    // SAFETY: null or a W3DViewState by the caller's contract.
+    let view = unsafe { value(view, "view") }?;
+    if !view.scale.is_finite() || view.scale <= 0.0 {
+        return Err(invalid(format!(
+            "view scale {}: finite and above 0",
+            view.scale
+        )));
+    }
+    ui_thread()?;
+    let cadence = cadence
+        .map(|input| {
+            // SAFETY: forwarded; the new typed input is size/version checked.
+            let request = unsafe { crate::read::mobile_value(input, "cadence") }?;
+            crate::mobile::cadence_from_c(request)
+        })
+        .transpose()?;
+    #[cfg(target_vendor = "apple")]
+    {
+        // SAFETY: forwarded.
+        let tick = unsafe { tick(engine, layer, &view, cadence) }?;
+        // SAFETY: checked non-null; writable by the caller's contract.
+        unsafe { write(out_tick, tick) };
+        Ok(())
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = (layer, cadence);
+        with_engine(engine, |_| Ok(()))?;
+        Err(fail(
+            W3D_STATUS_UNSUPPORTED,
+            "there is no host on this platform (it needs CAMetalLayer)",
+        ))
+    }
 }
 
 /// The tick itself.
@@ -251,6 +287,7 @@ unsafe fn tick(
     engine: W3DEngine,
     layer: *mut std::ffi::c_void,
     view: &W3DViewState,
+    cadence: Option<engine_ios::CadenceTick>,
 ) -> Outcome<W3DTick> {
     let (painter, mode, configure) = with_registry(|registry| {
         let painter = registry
@@ -278,15 +315,30 @@ unsafe fn tick(
     };
     // Outside the registry's borrow: releasing a layer may call back into the library.
     // SAFETY: `layer` is null or live across the call by the caller's contract.
-    let ticked =
-        unsafe { engine_ios::tick(layer, host_view, view.scale, painter, engine_ios::now()) };
+    let (ticked, timed_mode) = unsafe {
+        match cadence {
+            Some(cadence) => {
+                engine_ios::tick_timed_with_mode(layer, host_view, view.scale, painter, cadence)
+            }
+            None => (
+                engine_ios::tick(layer, host_view, view.scale, painter, engine_ios::now()),
+                None,
+            ),
+        }
+    };
     with_registry(|registry| {
         let opened = ticked.handle != 0 && ticked.handle != before;
         if opened {
             registry.surfaces.insert(ticked.handle, engine);
         }
         let ours = ticked.handle != 0 && registry.surfaces.get(&ticked.handle) == Some(&engine);
-        let mode = registry.render_mode;
+        // A timed tick can filter idle only once the host applies its owner mode. A foreign
+        // layer can share the engine handle, but cannot apply or use the owner's cadence here.
+        let mode = if cadence.is_some() {
+            timed_mode
+        } else {
+            Some(registry.render_mode)
+        };
         let entry = registry
             .engines
             .get_mut(&engine)
@@ -301,7 +353,8 @@ unsafe fn tick(
             state: crate::host::state_code(surface, ticked.state),
             halt: crate::host::halt_code(ticked.halt),
             refusal: refusal_code(ticked.refusal),
-            wants_tick: ticked.wants_tick && !idle(mode, ours, &ticked, entry),
+            wants_tick: ticked.wants_tick
+                && !mode.is_some_and(|mode| idle(mode, ours, &ticked, entry)),
             reserved: [0; 3],
         })
     })

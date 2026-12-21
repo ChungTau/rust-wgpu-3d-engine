@@ -16,6 +16,9 @@
 //! passthrough MSL stage, and so the experimental-metal feature, Metal and a
 //! GPU with framebuffer fetch (Apple GPUs; not the iOS simulator).
 
+#[cfg(feature = "experimental-metal")]
+use crate::renderer::precache::metrics::PipelineDevice;
+
 use std::collections::HashMap;
 
 use crate::pipeline::TargetKey;
@@ -178,7 +181,7 @@ fn create(
         false,
     );
     Some(
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        device.create_feature_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("engine transparency composite"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
@@ -218,6 +221,13 @@ fn create(
     _encode_srgb: bool,
 ) -> Option<wgpu::RenderPipeline> {
     None
+}
+
+impl Composite {
+    pub(super) fn inventory(&self, collector: &mut super::budget::Collector) {
+        let installed = self.pipelines.values().flatten().count();
+        collector.pipelines(installed, self.pipelines.len() - installed, 0, 0);
+    }
 }
 
 #[cfg(test)]

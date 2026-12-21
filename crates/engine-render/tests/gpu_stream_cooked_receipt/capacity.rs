@@ -460,3 +460,131 @@ fn readback_counts_its_copy_alongside_the_upload_and_draw() {
     assert!(sampled.visible_use);
     assert!(engine.context().errors().take().is_empty());
 }
+
+#[test]
+fn deferred_mask_upload_then_two_shadow_layers_under_two_use_capacity() {
+    use engine_core::glam::Vec2;
+    use engine_core::{Color, DirectionalLight, LocalLight, primitives};
+    use engine_render::{Node, ShadowSettings};
+
+    let Some(context) = context(wgpu::Features::empty()) else {
+        return;
+    };
+    let mut f = Fixture::with_receipt_limits(context, 4096, 2);
+    // The fixture's masked PBR material also binds the cooked emissive
+    // variant. Only the base texture should be pinned by its shadow pass.
+    f.request(3, 2);
+    f.until_ready(3, false);
+    let warmup = f.encode();
+    assert_eq!(publish(&mut f, warmup), 1);
+
+    f.renderer.set_settings(RenderSettings {
+        sample_count: 1,
+        shadow_map_size: 256,
+        local_shadow_map_size: 256,
+        ..RenderSettings::default()
+    });
+    f.scene.set_shadows(ShadowSettings {
+        distance: 12.0,
+        cascades: 1,
+        ..ShadowSettings::default()
+    });
+    f.scene
+        .set_camera(Camera::orthographic(2.4, 0.1, 30.0).looking_at(
+            Vec3::Y * 6.0,
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+        ));
+    f.scene.set_directional(DirectionalLight::new(
+        Vec3::new(1.0, -1.0, 0.0),
+        Color::WHITE,
+        1.0,
+    ));
+    let spot = Vec3::new(-4.0, 4.0, 0.0);
+    f.scene.add_light(
+        LocalLight::spot(spot, -spot, Color::WHITE, 20.0, 0.5, 0.7)
+            .with_range(12.0)
+            .with_shadows(true),
+    );
+    let mesh = f
+        .scene
+        .add_mesh(primitives::plane(Vec2::splat(1.2), 1))
+        .unwrap();
+    f.scene.add_node(
+        Node::new(mesh, f.instance.materials()[1].handle())
+            .with_transform(Mat4::from_translation(Vec3::new(-2.0, 2.0, 0.0))),
+    );
+
+    f.request(4, 2);
+    f.until_ready(4, false);
+    let before = f.renderer.texture_stats().unwrap();
+    let first = f.encode();
+    assert_eq!(
+        (
+            first.stats.draw_calls,
+            first.stats.shadow_draw_calls,
+            first.stats.local_shadow_draw_calls
+        ),
+        (0, 1, 1)
+    );
+    drop(first);
+    f.renderer.frame_dropped();
+    f.uploads.defer_into(&mut f.deferred);
+    f.renderer.set_stream_upload_allowance(Some(0));
+    f.renderer.service_streaming(&f.scene, 1, CEILING);
+
+    // The fallback mask still draws into both layers during the carried
+    // upload. Sampling the new texture twice would exceed capacity.
+    let carried = f.encode();
+    assert_eq!(
+        (
+            carried.stats.draw_calls,
+            carried.stats.shadow_draw_calls,
+            carried.stats.local_shadow_draw_calls
+        ),
+        (0, 1, 1)
+    );
+    let (mut submitted, token, writes) = f.submit(carried);
+    assert_eq!(writes.texture_writes, 6);
+    assert_eq!(
+        f.renderer
+            .publish_stream_frame(&f.scene, &mut submitted)
+            .unwrap(),
+        1
+    );
+    let mask = f.info(4).image.unwrap();
+    assert!(!mask.visible_use);
+    assert!(f.retirement.complete(token));
+
+    // No writes in the next frame. Its two shadow reads must retain the
+    // same allocation until the queue retires.
+    let resident = f.encode();
+    assert_eq!(
+        (
+            resident.stats.draw_calls,
+            resident.stats.shadow_draw_calls,
+            resident.stats.local_shadow_draw_calls
+        ),
+        (0, 1, 1)
+    );
+    let (mut submitted, token, writes) = f.submit(resident);
+    assert_eq!(writes.texture_writes, 0);
+    assert_eq!(
+        f.renderer
+            .publish_stream_frame(&f.scene, &mut submitted)
+            .unwrap(),
+        0
+    );
+    let after = f.renderer.texture_stats().unwrap();
+    assert_eq!(after.staged_bytes - before.staged_bytes, CHAIN_BYTES);
+    assert_eq!(after.submitted_bytes - before.submitted_bytes, CHAIN_BYTES);
+    assert_eq!(
+        f.renderer.trim_streaming(0),
+        CHAIN_BYTES,
+        "the unused emissive allocation can retire"
+    );
+    assert_eq!(f.info(4).image.unwrap().allocation, mask.allocation);
+    assert!(f.retirement.complete(token));
+    assert_eq!(f.renderer.trim_streaming(0), CHAIN_BYTES);
+    assert!(f.info(4).image.is_none());
+}

@@ -1952,3 +1952,267 @@ fn a_presented_frame_publishes_the_gpu_time_of_its_buffers_once_they_finish() {
     assert_eq!((times.gpu_p50_us, times.gpu_p95_us), (3_500, 3_500));
     assert_eq!(times.cpu_p50_us, 2_000);
 }
+
+impl Rig {
+    fn timed_tick(&mut self, ms: f64, period_ns: u64, profile: crate::CadenceProfile) -> Ticked {
+        use crate::host::TickInput;
+        self.set(ms);
+        let layer = self.layer.clone();
+        let view = View {
+            size: self.size,
+            ..VIEW
+        };
+        self.ui.tick_input(
+            TickInput {
+                candidate: Some((layer.pointer(), view)),
+                scale: 2.0,
+                painter: self.painter,
+                now: at(ms),
+                cadence: Some(crate::CadenceTick {
+                    policy: crate::CadencePolicy {
+                        profile,
+                        ..crate::CadencePolicy::default()
+                    },
+                    power: crate::CadencePower::default(),
+                    timing: crate::DisplayLinkTiming {
+                        host_sample: at(ms),
+                        timestamp_offset_ns: -500_000,
+                        target_offset_ns: period_ns as i64 - 500_000,
+                        period_ns,
+                    },
+                }),
+            },
+            || Some(layer),
+            || Some(thread::current()),
+        )
+    }
+}
+
+#[test]
+fn timed_frames_decimate_120_hz_and_preserve_60_and_30_hz() {
+    use crate::CadenceProfile::{Balanced60, Quality60, Saver30};
+
+    for (profile, link_hz, expected) in [
+        (Quality60, 120, 60),
+        (Balanced60, 60, 60),
+        (Saver30, 120, 30),
+        (Saver30, 30, 30),
+    ] {
+        let mut rig = Rig::new();
+        let period = 1_000_000_000 / link_hz;
+        for frame in 0..link_hz {
+            let tick_ms = (frame * period) as f64 / MS as f64;
+            rig.finish(tick_ms);
+            rig.timed_tick(tick_ms, period, profile);
+            rig.turn(tick_ms + 0.25);
+        }
+        rig.finish(1000.0);
+        rig.turn(1000.0);
+        let counts = rig.ui.cadence_status().counts;
+        assert_eq!(counts.timed_ticks, link_hz);
+        assert_eq!(counts.cadence_requests, expected, "{profile:?} {link_hz}");
+        assert_eq!(counts.rate_limited, link_hz - expected);
+        assert_eq!(
+            (
+                counts.admitted,
+                counts.submitted,
+                counts.completed,
+                counts.present_calls
+            ),
+            (expected, expected, expected, expected)
+        );
+        assert!(counts.observed_frame_commits > counts.submitted);
+        assert_eq!(counts.actual_presentation, None);
+        assert_eq!(rig.presented(), expected);
+    }
+}
+
+#[test]
+fn jitter_and_a_paused_display_link_do_not_start_catch_up_frames() {
+    let mut rig = Rig::new();
+    let period = 1_000_000_000 / 120;
+    let render = |rig: &mut Rig, ms| {
+        rig.finish(ms);
+        rig.timed_tick(ms, period, crate::CadenceProfile::Quality60);
+        rig.turn(ms + 0.3);
+    };
+    for ms in [0.0, 8.6, 16.2, 24.8, 33.2, 41.9] {
+        render(&mut rig, ms);
+    }
+    assert_eq!(rig.presented(), 3);
+    rig.finish(1500.0);
+    rig.turn(1500.0);
+    assert_eq!(rig.presented(), 3);
+
+    for ms in [1600.0, 1608.7, 1616.3, 1625.0, 1633.1, 1641.8] {
+        render(&mut rig, ms);
+    }
+    let counts = rig.ui.cadence_status().counts;
+    assert_eq!((counts.timed_ticks, counts.cadence_requests), (12, 6));
+    assert_eq!((counts.rate_limited, counts.submitted), (6, 6));
+}
+
+#[test]
+fn two_in_flight_keep_the_latest_request_and_balanced_does_not_hold_mandatory_work() {
+    use crate::CadenceProfile::{Balanced60, Quality60};
+    let period = 16_666_667;
+    let mut rig = Rig::new();
+    for ms in [0.0, 17.0] {
+        rig.timed_tick(ms, period, Quality60);
+        rig.turn(ms + 0.25);
+    }
+    assert_eq!(rig.owner.barrier.frames_in_flight(), 2);
+    rig.timed_tick(34.0, period, Quality60);
+    rig.turn(34.25);
+    rig.turn(35.0);
+    assert_eq!(rig.ui.cadence_status().counts.lead_blocked, 1);
+    rig.timed_tick(51.0, period, Quality60);
+    rig.finish(51.25);
+    rig.turn(51.25);
+    let counts = rig.ui.cadence_status().counts;
+    assert_eq!(
+        (
+            counts.cadence_requests,
+            counts.coalesced,
+            counts.submitted,
+            counts.completed
+        ),
+        (4, 1, 3, 2)
+    );
+
+    let mut balanced = Rig::new();
+    balanced.timed_tick(0.0, period, Balanced60);
+    balanced.turn(0.25);
+    balanced.timed_tick(17.0, period, Balanced60);
+    balanced.turn(17.25);
+    assert_eq!(balanced.owner.barrier.frames_in_flight(), 1);
+    assert_eq!(balanced.ui.cadence_status().counts.lead_blocked, 1);
+    balanced.ui.request_frame();
+    balanced.turn(18.0);
+    assert_eq!(balanced.owner.barrier.frames_in_flight(), 2);
+    assert_eq!(balanced.ui.cadence_status().counts.submitted, 2);
+}
+
+#[test]
+fn a_newer_tick_during_acquire_discards_the_old_drawable_before_encoding() {
+    let mut rig = Rig::running();
+    let period = 16_666_667;
+    let opener = rig.timed_tick(20.0, period, crate::CadenceProfile::Quality60);
+    let epoch = rig.mail.gate.word().epoch();
+    let mail = rig.mail;
+    rig.before("acquire", move || {
+        mail.cadence.publish(epoch, opener.handle, at(40.0), 2)
+    });
+    rig.turn(20.25);
+    let calls = rig.calls();
+    assert!(calls.contains(&"acquire"));
+    assert!(!calls.contains(&"encode"));
+    assert!(!calls.contains(&"submit"));
+    assert_eq!(rig.ui.cadence_status().counts.superseded, 1);
+    rig.turn(21.0);
+    assert!(rig.calls().contains(&"submit"));
+}
+
+#[test]
+fn expired_timed_draws_never_acquire_but_on_demand_and_dirty_wakes_still_render() {
+    let mut rig = Rig::running();
+    let period = 16_666_667;
+    rig.timed_tick(20.0, period, crate::CadenceProfile::Quality60);
+    rig.turn(40.0);
+    assert!(!rig.calls().contains(&"acquire"));
+    assert_eq!(rig.ui.cadence_status().counts.late, 1);
+
+    rig.timed_tick(42.0, period, crate::CadenceProfile::Quality60);
+    let mail = rig.mail;
+    rig.before("encode", move || mail.note_change());
+    rig.turn(42.25);
+    assert!(rig.calls().contains(&"submit"));
+    rig.finish(42.5);
+    rig.brush.borrow_mut().wants = true;
+    rig.turn(50.0);
+    assert!(!rig.calls().contains(&"acquire"));
+    rig.turn(100.0);
+    assert!(rig.calls().contains(&"submit"));
+
+    rig.finish(101.0);
+    rig.brush.borrow_mut().wants = false;
+    let requested = rig.ui.cadence_status().counts.cadence_requests;
+    assert!(
+        rig.timed_tick(102.0, period, crate::CadenceProfile::OnDemand)
+            .wants_tick
+    );
+    rig.turn(102.25);
+    assert!(!rig.calls().contains(&"acquire"));
+    assert_eq!(rig.ui.cadence_status().counts.cadence_requests, requested);
+    rig.brush.borrow_mut().wants = true;
+    rig.ui.changed();
+    rig.turn(103.0);
+    assert!(rig.calls().contains(&"submit"));
+}
+
+#[test]
+fn background_and_device_loss_do_not_apply_an_old_timed_request_to_a_new_epoch() {
+    let mut rig = Rig::running();
+    let period = 16_666_667;
+    let owner = rig.timed_tick(20.0, period, crate::CadenceProfile::Quality60);
+    let epoch = rig.mail.gate.word().epoch();
+    rig.phase(Phase::Background, 21.0);
+    rig.turn(22.0);
+    assert!(!rig.calls().contains(&"acquire"));
+    assert!(rig.mail.cadence.pending(epoch, owner.handle).is_none());
+
+    rig.phase(Phase::Active, 30.0);
+    rig.timed_tick(3000.0, period, crate::CadenceProfile::Quality60);
+    assert_ne!(rig.mail.gate.word().epoch(), epoch);
+    rig.report_in("encode", Reported::Lost);
+    rig.turn(3000.1);
+    assert_eq!(rig.state(), State::DeviceLost);
+    assert!(!rig.calls().contains(&"submit"));
+    rig.timed_tick(3020.0, period, crate::CadenceProfile::Quality60);
+    let lost_epoch = rig.mail.gate.word().epoch();
+    assert!(rig.mail.cadence.pending(lost_epoch, owner.handle).is_none());
+    assert_eq!(rig.ui.cadence_status().counts.submitted, 1);
+}
+
+#[test]
+fn a_newer_tick_during_encode_discards_the_ordinary_frame_without_losing_a_dirty_wake() {
+    let mut rig = Rig::running();
+    let period = 16_666_667;
+    let opener = rig.timed_tick(20.0, period, crate::CadenceProfile::Quality60);
+    let epoch = rig.mail.gate.word().epoch();
+    let mail = rig.mail;
+    rig.before("encode", move || {
+        mail.note_change();
+        mail.cadence.publish(epoch, opener.handle, at(40.0), 2);
+    });
+    rig.turn(20.25);
+    assert!(rig.events().contains(&"frame_dropped"));
+    let calls = rig.calls();
+    assert!(calls.contains(&"encode"));
+    assert!(!calls.contains(&"submit"));
+    assert_eq!(rig.ui.cadence_status().counts.superseded, 1);
+    // The new deadline expires too. The painter change is still pending.
+    rig.brush.borrow_mut().wants = true;
+    rig.turn(72.0);
+    assert!(rig.calls().contains(&"submit"));
+    assert_eq!(rig.ui.cadence_status().counts.late, 1);
+}
+
+#[test]
+fn timed_resize_replaces_the_old_cue_and_does_not_wait_for_the_next_tick() {
+    let mut rig = Rig::running();
+    let period = 16_666_667;
+    let owner = rig.timed_tick(20.0, period, crate::CadenceProfile::Balanced60);
+    let epoch = rig.mail.gate.word().epoch();
+    let previous = rig.mail.cadence.pending(epoch, owner.handle).unwrap();
+    rig.size = (309, 247);
+    rig.timed_tick(30.0, period, crate::CadenceProfile::Balanced60);
+    let current = rig.mail.cadence.pending(epoch, owner.handle).unwrap();
+    assert_ne!(current.sequence, previous.sequence);
+    // After the timed request stale-drops, the geometry still forces a frame.
+    rig.turn(50.0);
+    let calls = rig.calls();
+    assert!(calls.contains(&"configure"));
+    assert!(calls.contains(&"submit"));
+    assert_eq!(rig.world.borrow().size, (309, 247));
+}

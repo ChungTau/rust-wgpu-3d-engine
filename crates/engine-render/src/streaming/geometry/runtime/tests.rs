@@ -46,7 +46,7 @@ impl Drop for TestPack {
     }
 }
 
-fn packed(geometry: &CompiledGeometry, damaged: Option<u32>) -> Arc<[u8]> {
+fn pack_file(geometry: &CompiledGeometry) -> TestPack {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = TestPack(std::env::temp_dir().join(format!(
         "w3d-r8-runtime-{}-{}.pack",
@@ -65,7 +65,11 @@ fn packed(geometry: &CompiledGeometry, damaged: Option<u32>) -> Arc<[u8]> {
     manifest.push_to(&mut writer).unwrap();
     geometry.append_to(&mut writer).unwrap();
     writer.finish(&path.0).unwrap();
+    path
+}
 
+fn packed(geometry: &CompiledGeometry, damaged: Option<u32>) -> Arc<[u8]> {
+    let path = pack_file(geometry);
     let mut bytes: Arc<[u8]> = std::fs::read(&path.0).unwrap().into();
     if let Some(part) = damaged {
         let pack = Pack::open(
@@ -131,6 +135,22 @@ struct Rig {
 
 impl Rig {
     fn new(bytes: Arc<[u8]>, device_gpu: u64, uses: usize) -> Option<Self> {
+        Self::with_source(
+            Arc::new(MemorySource::new(SOURCE, bytes)),
+            device_gpu,
+            uses,
+            GeometryScheduling::Standard,
+            StreamLimits::default().max_deliveries_per_consumer,
+        )
+    }
+
+    fn with_source(
+        source: Arc<dyn crate::streaming::Source>,
+        device_gpu: u64,
+        uses: usize,
+        scheduling: GeometryScheduling,
+        delivery_cap: u32,
+    ) -> Option<Self> {
         let gpu = desktop_gpu()?;
         let cap = Cost {
             cpu: 16 << 20,
@@ -147,6 +167,7 @@ impl Rig {
             global.clone(),
             StreamLimits {
                 max_cached_pages: 0,
+                max_deliveries_per_consumer: delivery_cap,
                 max_root_bytes: CEILING,
                 max_page_bytes: CEILING,
                 ..StreamLimits::default()
@@ -168,10 +189,10 @@ impl Rig {
             },
         )
         .unwrap();
+        session.set_geometry_scheduling(scheduling).unwrap();
         let retirement = session.attach_host().unwrap();
         session.activate_device(GENERATION).unwrap();
-        hub.open(Arc::new(MemorySource::new(SOURCE, bytes)), PACK_LIMITS)
-            .unwrap();
+        hub.open(source, PACK_LIMITS).unwrap();
         let policy = TextureLimits {
             max_view_samples: 4,
             ..TextureLimits::default()

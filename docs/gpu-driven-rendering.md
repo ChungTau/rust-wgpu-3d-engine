@@ -40,6 +40,8 @@ A page can be shared by several placements. Each candidate for drawing identifie
 
 Use `Scene::set_node_keyed_instances` with a vector of `(u64, InstanceTransform)` pairs when the application reorders instances. IDs must be unique within the node. Keeping an ID through a reorder preserves its identity even if another instance has the same transform. Removing an ID and adding it later starts a new lifetime. `Scene::placement_key` takes a node and its current ordinal and returns the placement identity. For ordinary instance lists, a population change can invalidate an ordinal.
 
+An eligible resident indirect table can be reused while the camera moves. Reuse requires matching ordered clustered draw identities, placements, materials, sampled textures and resident page ranges. The current view still drives the frustum compute pass and indirect arguments each frame. Direct entries remain live. This motion reuse is scoped to the CPU-demand indirect path without visibility rendering, diagnostics or slab compaction.
+
 ## Follow a request
 
 Distinguish the draw commands from the space reserved for arguments. In one [controlled run](verification.md#cluster-commands-and-rejection), the GPU processed 400 resident slots and 400 requests for missing data. The renderer allocated 800 records of 20 bytes each, then issued 400 indirect calls. The request records did not add draws.

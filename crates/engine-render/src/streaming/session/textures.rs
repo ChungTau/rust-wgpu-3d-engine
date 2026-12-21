@@ -33,6 +33,10 @@ pub(crate) struct TextureIntent {
     mips: u32,
     bytes: u64,
     staging_bytes: u64,
+    upload_bytes: u64,
+    upload_mips: u32,
+    padded_grant: bool,
+    copy_src: bool,
     active: AtomicBool,
     pinned: AtomicBool,
 }
@@ -94,13 +98,8 @@ impl TextureIntent {
                 .ok_or(SessionError::TooLarge)?;
 
             // wgpu's write_texture may use padded backend rows, including at small mips.
-            let alignment = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-            let padded_pitch = u64::from(layout.bytes_per_row).div_ceil(alignment) * alignment;
-            let padded_level = padded_pitch
-                .checked_mul(u64::from(layout.block_rows))
-                .ok_or(SessionError::TooLarge)?;
             staging_bytes = staging_bytes
-                .checked_add(padded_level)
+                .checked_add(padded_bytes(layout))
                 .ok_or(SessionError::TooLarge)?;
         }
         if bytes != tight_bytes {
@@ -116,6 +115,10 @@ impl TextureIntent {
             mips,
             bytes,
             staging_bytes,
+            upload_bytes: tight_bytes,
+            upload_mips: mips,
+            padded_grant: false,
+            copy_src: false,
             active: AtomicBool::new(true),
             pinned: AtomicBool::new(false),
         })
@@ -149,7 +152,80 @@ impl TextureIntent {
         self.bytes
     }
 
-    /// Conservative estimate of backend staging capacity for the whole upload.
+    /// Determine whether an immutable source is the exact suffix of this proposal.
+    pub(crate) fn suffix_offset(&self, source: &Self) -> Option<u32> {
+        let mut source_key = source.key;
+        source_key.key.part = self.key.key.part;
+        let offset = source.key.key.part.checked_sub(self.key.key.part)?;
+        (source.copy_src
+            && source_key == self.key
+            && source.target == self.target
+            && source.encoding == self.encoding
+            && offset > 0
+            && offset.checked_add(source.mips) == Some(self.mips)
+            && self
+                .dimensions
+                .map(|dimension| (dimension >> offset).max(1))
+                == source.dimensions)
+            .then_some(offset)
+    }
+
+    pub(crate) fn with_mip_reuse(
+        mut self,
+        copy_src: bool,
+        source: Option<&Self>,
+    ) -> Result<Self, SessionError> {
+        self.padded_grant = true;
+        self.copy_src = copy_src;
+        if let Some((source, offset)) =
+            source.and_then(|source| self.suffix_offset(source).map(|offset| (source, offset)))
+        {
+            self.upload_mips = offset;
+            self.upload_bytes = self
+                .bytes
+                .checked_sub(source.bytes)
+                .ok_or(SessionError::InvalidResource)?;
+            // Count the physical rows wgpu must stage for the finer prefix. A
+            // source may itself have been promoted, so its staging hold is not
+            // a measure of the full suffix.
+            let format = self
+                .encoding
+                .validate_native()
+                .map_err(|_| SessionError::InvalidResource)?
+                .format;
+            self.staging_bytes = (0..offset).try_fold(0_u64, |sum, level| {
+                let [width, height] = self.dimensions.map(|dimension| (dimension >> level).max(1));
+                let layout = format
+                    .block_layout(width, height)
+                    .ok_or(SessionError::TooLarge)?;
+                sum.checked_add(padded_bytes(layout))
+                    .ok_or(SessionError::TooLarge)
+            })?;
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn copy_src(&self) -> bool {
+        self.copy_src
+    }
+
+    pub(crate) fn upload_mips(&self) -> u32 {
+        self.upload_mips
+    }
+
+    pub(crate) fn upload_bytes(&self) -> u64 {
+        self.upload_bytes
+    }
+
+    pub(crate) fn frame_upload_bytes(&self) -> u64 {
+        if self.padded_grant {
+            self.staging_bytes
+        } else {
+            self.upload_bytes
+        }
+    }
+
+    /// Conservative padded backend staging capacity for CPU-authored levels.
     pub(crate) fn staging_bytes(&self) -> u64 {
         self.staging_bytes
     }
@@ -184,7 +260,11 @@ impl TextureIntent {
                 aspects: AspectMask::COLOR,
             },
             gpu_bytes: self.bytes(),
-            usages: Usage::COPY_DST | Usage::SAMPLED,
+            usages: if self.copy_src {
+                Usage::COPY_SRC | Usage::COPY_DST | Usage::SAMPLED
+            } else {
+                Usage::COPY_DST | Usage::SAMPLED
+            },
         }
     }
 
@@ -210,6 +290,13 @@ impl TextureIntent {
             ..Cost::default()
         }
     }
+}
+
+fn padded_bytes(layout: crate::streaming::codec::BlockLayout) -> u64 {
+    let alignment = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let padded_pitch = u64::from(layout.bytes_per_row).div_ceil(alignment) * alignment;
+    // Both factors originate as u32. The largest u32 pitch rounds to 2^32.
+    padded_pitch * u64::from(layout.block_rows)
 }
 
 /// Holds the proposal through recording, deferral, retirement and delayed publication.

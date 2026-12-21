@@ -177,6 +177,25 @@ final class DemoScene {
         try update(time: 0)
     }
 
+    /// Visible examples of typed PBR and an opaque alpha mask.
+    func makeProfileSamples() throws -> [Node] {
+        let polished = try engine.makePBRMaterial(
+            PBRMaterialDescriptor(baseColor: [0.12, 0.65, 0.8, 1], metallic: 0.8, roughness: 0.2))
+        let texture = try engine.makeTexture(
+            rgba8: Data([255, 255, 255, 255, 255, 255, 255, 0,
+                         255, 255, 255, 0, 255, 255, 255, 255]), width: 2, height: 2)
+        var mask = AlphaMaskMaterialDescriptor(baseColor: [0.65, 1, 0.4, 1], texture: texture)
+        mask.cull = .none
+        let cutout = try engine.makeMaskMaterial(mask)
+        let sphere = try engine.makeNode(mesh: engine.makeMesh(.sphere(radius: 0.48)),
+                                         material: polished, transform: .translation([-1.1, 1.05, -1.7]))
+        let panel = try engine.makeNode(mesh: engine.makeMesh(.quad(width: 1.5, height: 1.5)),
+                                        material: cutout, transform: .translation([1.2, 1.05, -1.7]))
+        try engine.setCastsShadows(true, of: sphere)
+        try engine.setCastsShadows(true, of: panel)
+        return [sphere, panel]
+    }
+
     private static func makeLens(_ engine: Engine) throws -> (node: Node, material: Material) {
         let lensShader = try engine.makeShader(wgsl: ShaderSource.prelude + lensShaderSource,
                                                mslFragment: lensFragmentSource, name: "lens")

@@ -36,8 +36,11 @@ use objc2_quartz_core::CAMetalLayer;
 use crate::Painter;
 use crate::backend::Wgpu;
 use crate::barrier::{BarrierConfig, Diagnostics, Halt, View};
+use crate::cadence::{CadenceStatus, CadenceTick};
 use crate::gate::{CloseReason, Phase};
-use crate::host::{self, Destroyed, HostConfig, Layer, Mailbox, Status, Ticked, Ui, contain};
+use crate::host::{
+    self, Destroyed, HostConfig, Layer, Mailbox, Status, TickInput, Ticked, Ui, contain,
+};
 use crate::observer::Observer;
 use crate::painter::{PainterId, PainterMail, Painters, RenderMode, settle};
 use crate::render::{Owner, Pause};
@@ -318,6 +321,56 @@ pub unsafe fn tick(
     painter: PainterId,
     now: Nanos,
 ) -> Ticked {
+    // SAFETY: the legacy entry point has the same layer lifetime contract.
+    unsafe { tick_common(layer, view, scale, painter, now, None) }.0
+}
+
+/// One owner display-link tick with opt-in cadence and relative clock input.
+/// Geometry, layer ownership and lifecycle follow [`tick`].
+///
+/// The host reads its own clock on entry. The paired sample in [`CadenceTick`]
+/// belongs to that clock. Invalid timing cannot request an ordinary frame.
+/// To switch back to legacy pacing, deliver the next owner tick with [`tick`].
+///
+/// # Safety
+///
+/// `layer` follows the same live-or-null contract as [`tick`].
+pub unsafe fn tick_timed(
+    layer: *mut c_void,
+    view: View,
+    scale: f32,
+    painter: PainterId,
+    cadence: CadenceTick,
+) -> Ticked {
+    // SAFETY: the caller supplied a layer valid for this call.
+    unsafe { tick_timed_with_mode(layer, view, scale, painter, cadence) }.0
+}
+
+/// A timed tick and the effective render mode when this tick actually applied pacing
+/// to the live owner. Callers can use this mode alongside their painter's idle state.
+///
+/// # Safety
+///
+/// `layer` follows the same live-or-null contract as [`tick`].
+pub unsafe fn tick_timed_with_mode(
+    layer: *mut c_void,
+    view: View,
+    scale: f32,
+    painter: PainterId,
+    cadence: CadenceTick,
+) -> (Ticked, Option<RenderMode>) {
+    // SAFETY: the caller supplied a layer valid for this call.
+    unsafe { tick_common(layer, view, scale, painter, sys::now(), Some(cadence)) }
+}
+
+unsafe fn tick_common(
+    layer: *mut c_void,
+    view: View,
+    scale: f32,
+    painter: PainterId,
+    now: Nanos,
+    cadence: Option<CadenceTick>,
+) -> (Ticked, Option<RenderMode>) {
     let refused = Ticked {
         opened: 0,
         refusal: Some(crate::Refusal::Halted),
@@ -326,14 +379,28 @@ pub unsafe fn tick(
         halt: Halt::Failed,
         wants_tick: false,
     };
-    let (ticked, retired) = with_ui((refused, Vec::new()), |ui| {
+    let (ticked, retired) = with_ui(((refused, None), Vec::new()), |ui| {
         // SAFETY: null, or live across the call by the caller's contract.
         let candidate = unsafe { metal_layer(layer) }.map(|layer| (layer, view));
         // SAFETY: as above; and it is a CAMetalLayer. The retain is the host's from here on.
         let retain = || unsafe { Retained::retain(layer.cast::<CAMetalLayer>()) };
         let config = ui.device_config();
         let start = || config.and_then(|(config, wanted)| spawn(mail(), config, wanted));
-        let ticked = ui.tick(candidate, scale, painter, now, retain, start);
+        let ticked = if cadence.is_some() {
+            ui.tick_input_with_mode(
+                TickInput {
+                    candidate,
+                    scale,
+                    painter,
+                    now,
+                    cadence,
+                },
+                retain,
+                start,
+            )
+        } else {
+            (ui.tick(candidate, scale, painter, now, retain, start), None)
+        };
         (ticked, ui.take_retired())
     });
     // Outside the borrow: releasing a layer may call back.
@@ -363,6 +430,12 @@ pub fn current_surface() -> Option<u64> {
     with_ui(None, |ui| {
         LAYER_RELEASE.with(|state| state.try_borrow().ok().map(|_| ui.handle()))
     })
+}
+
+/// Owner cadence and process counters. Returns no snapshot off the UI
+/// thread or if the UI state is already borrowed.
+pub fn cadence_status() -> Option<CadenceStatus> {
+    with_ui(None, |ui| Some(ui.cadence_status()))
 }
 
 /// The host's status. Off the UI thread, a failure.

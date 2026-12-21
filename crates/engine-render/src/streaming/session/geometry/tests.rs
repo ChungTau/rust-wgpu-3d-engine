@@ -659,21 +659,27 @@ fn geometry_device_and_recording_caps_distinguish_transient_pressure() {
     assert_eq!(pressured.device.used(), Cost::default());
 }
 
-#[test]
-fn geometry_gpu_guard_moves_charged_bytes_once_and_retires_separately() {
+fn geometry_gpu() -> Option<crate::GpuContext> {
     let mut config = crate::GpuConfig::default();
     if cfg!(target_os = "macos") {
         config.backends = wgpu::Backends::METAL;
     }
-    let context = match crate::GpuContext::new_headless(&config) {
-        Ok(context) => context,
+    match crate::GpuContext::new_headless(&config) {
+        Ok(context) => Some(context),
         Err(error @ (crate::GpuError::NoAdapter(_) | crate::GpuError::RequestDevice(_)))
             if std::env::var("W3D_REQUIRE_GPU").as_deref() != Ok("1") =>
         {
             eprintln!("SKIPPED (no GPU adapter): {error}");
-            return;
+            None
         }
         Err(error) => panic!("GPU test context creation failed: {error}"),
+    }
+}
+
+#[test]
+fn geometry_gpu_guard_moves_charged_bytes_once_and_retires_separately() {
+    let Some(context) = geometry_gpu() else {
+        return;
     };
     let mut rig = rig(4, 2, CAP);
     let base_cpu = rig.global.used().cpu;
@@ -750,4 +756,173 @@ fn geometry_gpu_guard_moves_charged_bytes_once_and_retires_separately() {
         drop(candidate);
         assert_eq!(rig.device.used(), Cost::default());
     }
+}
+
+#[test]
+fn geometry_slab_charges_cold_slots_and_keeps_ranges_exclusive_until_retirement() {
+    let Some(context) = geometry_gpu() else {
+        return;
+    };
+    let create = |size| {
+        context.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test geometry slab"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::INDEX,
+            mapped_at_creation: false,
+        })
+    };
+    let slab_bytes = 3 * BYTES;
+    let mut tight = rig(
+        8,
+        3,
+        Cost {
+            gpu: slab_bytes - 1,
+            ..CAP
+        },
+    );
+    let plan = || {
+        GeometrySlabPlan::new(
+            TARGET,
+            KEY,
+            STRIDE,
+            [(VERTEX_BYTES, INDICES); 3].into_iter(),
+        )
+        .unwrap()
+    };
+    assert!(tight.session.create_geometry_slab(plan(), create).is_none());
+    assert_eq!(tight.device.used(), Cost::default());
+    let (frame, _) = start(&mut tight.session);
+    assert!(
+        tight
+            .session
+            .prepare_geometry(intent(1, 1))
+            .unwrap()
+            .is_some()
+    );
+    drop(frame);
+    assert_eq!(tight.device.used(), Cost::default());
+
+    let mut rig = rig(
+        8,
+        3,
+        Cost {
+            gpu: slab_bytes,
+            ..CAP
+        },
+    );
+    let slab = rig.session.create_geometry_slab(plan(), create).unwrap();
+    let weak = Arc::downgrade(&slab);
+    let first = intent(1, 1);
+    let second = intent(2, 1);
+    let mut tokens = Vec::new();
+    for page in [&first, &second] {
+        let (mut frame, pass) = start(&mut rig.session);
+        let pending = rig
+            .session
+            .prepare_geometry_in_slab(page.clone(), &slab)
+            .unwrap()
+            .unwrap();
+        let hold = pending.staging_hold();
+        let view = pending.slab_binding().unwrap();
+        let slot = u64::from(page.key().key.part - 1);
+        assert_eq!(
+            view.vertices,
+            slot * VERTEX_BYTES..(slot + 1) * VERTEX_BYTES
+        );
+        assert_eq!(
+            view.page_indices,
+            3 * VERTEX_BYTES + slot * 24..3 * VERTEX_BYTES + (slot + 1) * 24
+        );
+        let candidate = frame.stage_geometry(pass, pending, ()).unwrap();
+        let binding = candidate.gpu_binding().unwrap();
+        let mut writes = crate::upload::UploadQueue::new();
+        let guard = writes.stage_slab_geometry(
+            binding.buffer,
+            vec![0; BYTES as usize],
+            binding.vertices,
+            binding.page_indices,
+            candidate.lease().clone(),
+            hold,
+        );
+        let deferred = frame.seal().unwrap().defer().unwrap();
+        let mut receipt = deferred.reopen().unwrap().seal().unwrap();
+        receipt.mark_flushed().unwrap();
+        guard.arm();
+        let stats = writes.flush(context.queue());
+        assert_eq!((stats.bytes, stats.buffer_writes), (BYTES, 2));
+        assert!(guard.consumed());
+        let submission = context.queue().submit([]).unwrap();
+        let token = receipt.id().completion(CompletionSource::WGPU, 1);
+        let mut proof = receipt.mark_submitted(&[token]).unwrap();
+        assert_eq!(proof.take_geometry(rig.session.owner()).unwrap().len(), 1);
+        tokens.push((submission, token));
+        assert_eq!(rig.device.used().gpu, slab_bytes);
+    }
+    assert_eq!(rig.device.used().staging, 2 * BYTES);
+    assert_eq!(rig.device.used().slots, 4);
+    assert!(slab.available(3), "the cold slot still costs GPU bytes");
+    first.revoke();
+    let retry = intent(1, 2);
+    let (mut frame, pass) = start(&mut rig.session);
+    assert!(
+        rig.session
+            .prepare_geometry_in_slab(retry.clone(), &slab)
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        rig.session.prepare_geometry(retry.clone()),
+        Err(SessionError::Budget(LimitError::Exceeded)),
+    ));
+
+    let (submission, done) = tokens.remove(0);
+    context
+        .device()
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(Duration::from_secs(10)),
+        })
+        .unwrap();
+    assert!(rig.retirement.complete(done));
+    assert!(slab.available(1));
+    let pending = rig
+        .session
+        .prepare_geometry_in_slab(retry.clone(), &slab)
+        .unwrap()
+        .unwrap();
+    drop(frame.stage_geometry(pass, pending, ()).unwrap());
+    let mut receipt = frame.seal().unwrap();
+    retry.revoke();
+    assert!(matches!(
+        receipt.mark_flushed(),
+        Err(SessionError::StaleTarget)
+    ));
+    assert!(receipt.discard());
+    assert!(slab.available(1));
+    drop(slab);
+    assert_eq!(rig.device.used().gpu, slab_bytes);
+    assert!(matches!(
+        rig.session.set_geometry_slab_batching(true),
+        Err(SessionError::HostAlreadyAttached),
+    ));
+    let rebuilt = Budget::new(CAP);
+    rig.session.replace_device(2, rebuilt.clone()).unwrap();
+    assert!(rig.session.create_geometry_slab(plan(), create).is_none());
+    assert_eq!(rig.device.used().gpu, slab_bytes);
+    assert_eq!(rebuilt.used(), Cost::default());
+
+    let (submission, done) = tokens.remove(0);
+    context
+        .device()
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(Duration::from_secs(10)),
+        })
+        .unwrap();
+    assert!(rig.retirement.complete(done));
+    assert!(weak.upgrade().is_none());
+    assert_eq!(rig.device.used(), Cost::default());
+    assert!(context.errors().take().is_empty());
 }

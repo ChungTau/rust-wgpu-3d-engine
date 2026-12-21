@@ -48,6 +48,7 @@ trait Work: Send + Sync {
 struct Batch<J, T, F> {
     jobs: Vec<J>,
     run: F,
+    measurement: Option<Arc<super::precache::metrics::Counters>>,
     next: AtomicUsize,
     /// By position in `jobs`.
     results: Mutex<Vec<Option<T>>>,
@@ -75,13 +76,18 @@ where
     F: Fn(&J) -> T + Send + Sync,
 {
     fn work(&self) {
-        loop {
+        let run = || loop {
             let i = self.next.fetch_add(1, Ordering::Relaxed);
             let Some(job) = self.jobs.get(i) else {
                 return;
             };
             let result = (self.run)(job);
             self.results.lock().unwrap_or_else(PoisonError::into_inner)[i] = Some(result);
+        };
+        if let Some(measurement) = &self.measurement {
+            super::precache::metrics::scoped(Some(Arc::clone(measurement)), run);
+        } else {
+            run();
         }
     }
 
@@ -304,6 +310,7 @@ where
     let batch = Arc::new(Batch {
         jobs,
         run,
+        measurement: super::precache::metrics::current(),
         next: AtomicUsize::new(0),
         results: Mutex::new((0..count).map(|_| None).collect()),
     });
@@ -400,6 +407,7 @@ mod tests {
         let batch = Arc::new(Batch {
             jobs: vec![1u32, 2, 3],
             run: |job: &u32| *job,
+            measurement: None,
             next: AtomicUsize::new(3),
             results: Mutex::new(vec![Some(1), None, Some(3)]),
         });
@@ -411,6 +419,7 @@ mod tests {
         let batch = Arc::new(Batch {
             jobs: vec![1u32],
             run: |job: &u32| *job,
+            measurement: None,
             next: AtomicUsize::new(1),
             results: Mutex::new(vec![Some(1)]),
         });

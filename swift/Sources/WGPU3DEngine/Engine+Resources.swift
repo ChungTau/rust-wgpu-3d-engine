@@ -49,6 +49,39 @@ extension Engine {
         return Mesh(rawValue: handle)
     }
 
+    /// Creates a static triangle-list mesh for the built-in Unlit shader and returns its
+    /// packed vertex stride in bytes (12, 20, 28 or 36).
+    ///
+    /// Pass fully initialized, native-endian float data with 48 bytes per vertex: position at
+    /// byte 0, normal at 12, UV at 24 and RGBA color at 32. All components must be finite.
+    /// The engine drops normals and omits UVs or colors when every vertex has the corresponding
+    /// default (positive zero UVs or RGBA of 1). Pass `nil` for non-indexed triangles or a
+    /// nonempty array of 32-bit indices. The input bytes can be released after the call.
+    ///
+    /// Nodes based on this mesh require built-in Unlit materials. This mesh can only be used as
+    /// a level of detail on a node based on a mesh created by this method. For vertex updates
+    /// or shaders that need normals, use the original vertex data with a regular mesh.
+    public func makeStaticUnlitMesh(
+        standardVertexData: Data, indices: [UInt32]? = nil
+    ) throws -> (mesh: Mesh, vertexStride: Int) {
+        guard indices?.isEmpty != true else {
+            throw EngineError(.invalidArgument, "static Unlit mesh indices must be nonempty when supplied")
+        }
+        let indexCount = try uint32(indices?.count ?? 0, "indices")
+        var handle: W3DMesh = 0
+        var stride: UInt32 = 0
+        try mutate {
+            standardVertexData.withUnsafeBytes { vertices in
+                withOptionalBuffer(indices) { indexPointer, _ in
+                    w3d_mesh_create_static_unlit(
+                        rawHandle, vertices.baseAddress, vertices.count, indexPointer, indexCount,
+                        &handle, &stride)
+                }
+            }
+        }
+        return (mesh: Mesh(rawValue: handle), vertexStride: Int(stride))
+    }
+
     /// Creates a mesh from interleaved vertices with an arbitrary layout.
     ///
     /// - Parameters:
@@ -604,4 +637,61 @@ func uint32(_ value: Int, _ what: String) throws -> UInt32 {
         throw EngineError(.invalidArgument, "\(value) \(what) do not fit in 32 bits")
     }
     return converted
+}
+
+extension Engine {
+    /// Creates a built-in metallic-roughness material.
+    public func makePBRMaterial(_ descriptor: PBRMaterialDescriptor) throws -> Material {
+        var value = W3DPbrMaterialDesc()
+        value.size = UInt32(MemoryLayout<W3DPbrMaterialDesc>.size)
+        value.version = W3D_MOBILE_STRUCT_VERSION
+        value.blend = descriptor.blend.rawValue
+        value.cull = descriptor.cull.rawValue
+        value.flags = typedMaterialFlags(depthTest: descriptor.depthTest, depthWrite: descriptor.depthWrite)
+        let base = descriptor.baseColor
+        let emissive = descriptor.emissive
+        value.base_color = (base.x, base.y, base.z, base.w)
+        value.emissive = (emissive.x, emissive.y, emissive.z)
+        value.metallic = descriptor.metallic
+        value.roughness = descriptor.roughness
+        value.normal_scale = descriptor.normalScale
+        value.occlusion_strength = descriptor.occlusionStrength
+        if let cutoff = descriptor.alphaCutoff {
+            value.flags |= W3D_TYPED_MATERIAL_ALPHA_MASK
+            value.alpha_cutoff = cutoff
+        }
+        value.textures = (descriptor.baseColorTexture?.rawValue ?? 0,
+                          descriptor.metallicRoughnessTexture?.rawValue ?? 0,
+                          descriptor.normalTexture?.rawValue ?? 0,
+                          descriptor.occlusionTexture?.rawValue ?? 0)
+        var handle: W3DMaterial = 0
+        try mutate { w3d_material_create_pbr(rawHandle, &value, &handle) }
+        return Material(rawValue: handle)
+    }
+
+    /// Creates an opaque, alpha-tested Standard material.
+    public func makeMaskMaterial(_ descriptor: AlphaMaskMaterialDescriptor) throws -> Material {
+        var value = W3DMaskMaterialDesc()
+        value.size = UInt32(MemoryLayout<W3DMaskMaterialDesc>.size)
+        value.version = W3D_MOBILE_STRUCT_VERSION
+        value.cull = descriptor.cull.rawValue
+        value.flags = typedMaterialFlags(depthTest: descriptor.depthTest, depthWrite: descriptor.depthWrite)
+        let base = descriptor.baseColor
+        value.base_color = (base.x, base.y, base.z, base.w)
+        value.alpha_cutoff = descriptor.alphaCutoff
+        value.texture = descriptor.texture?.rawValue ?? 0
+        var handle: W3DMaterial = 0
+        try mutate { w3d_material_create_mask(rawHandle, &value, &handle) }
+        return Material(rawValue: handle)
+    }
+
+    /// Sets whether this node casts directional and local shadows.
+    public func setCastsShadows(_ casts: Bool, of node: Node) throws {
+        try mutate { w3d_node_set_casts_shadows(rawHandle, node.rawValue, casts ? 1 : 0) }
+    }
+}
+
+private func typedMaterialFlags(depthTest: Bool, depthWrite: Bool) -> UInt32 {
+    (depthTest ? 0 : W3D_TYPED_MATERIAL_NO_DEPTH_TEST)
+        | (depthWrite ? 0 : W3D_TYPED_MATERIAL_NO_DEPTH_WRITE)
 }

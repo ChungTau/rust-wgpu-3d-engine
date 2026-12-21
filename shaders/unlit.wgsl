@@ -314,6 +314,22 @@ fn light_cell(world_position: vec3<f32>) -> vec2<u32> {
     return vec2<u32>(u | (v << 16u), slab);
 }
 
+// Built-in forward shaders additionally know the private view-cluster layout.
+fn fragment_light_cell(frag_position: vec4<f32>, world_position: vec3<f32>) -> vec2<u32> {
+    let tiles = frame.light_grid[0];
+    if tiles.x >= 0.0 {
+        return light_cell(world_position);
+    }
+    // For the supported perspective projection, fragment w is 1 / view depth.
+    if frag_position.w <= 0.0 || !(frag_position.w < 1e20) {
+        return vec2<u32>(0xffffffffu, 0u);
+    }
+    let tile = vec2<u32>(clamp(frag_position.xy / tiles.w, vec2<f32>(0.0), tiles.yz - 1.0));
+    let depth = frame.light_grid[1];
+    let slice = u32(clamp(-log2(frag_position.w) * depth.x + depth.y, 0.0, depth.z - 1.0));
+    return vec2<u32>(tile.x, slice * u32(tiles.z) + tile.y);
+}
+
 // Deprecated: lists every light (as `light_cell` without the grid), so
 // shaders written for the former screen tiles draw the same pixels without
 // culling. Use `light_cell(world_position)`.
@@ -356,6 +372,9 @@ fn light_texel(cell: vec2<u32>, t: u32) -> vec4<u32> {
         );
     }
     let texels = frame.local_light_count.w;
+    if frame.light_grid[0].x < 0.0 {
+        return textureLoad(light_tiles, vec2<u32>(cell.x * texels + t, cell.y), 0);
+    }
     let column = textureLoad(light_tiles, vec2<u32>((cell.x & 0xffffu) * texels + t, cell.x >> 16u), 0);
     let slab = textureLoad(light_tiles, vec2<u32>(cell.y * texels + t, frame.local_light_count.z), 0);
     return column & slab;

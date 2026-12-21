@@ -176,6 +176,83 @@ fn validates_variant_base_format_and_total_block_bytes() {
 }
 
 #[test]
+fn compressed_suffix_requires_exact_content_binding_and_extent() {
+    let encoding = TextureEncoding::native(
+        TextureFormat::Bc5RgUnorm,
+        Decode::Direct,
+        Sampling::Filtering,
+    );
+    let destination = TextureIntent::from_chain(TARGET, 2, KEY, encoding, [16, 8], 5, 208).unwrap();
+    let mut key = KEY;
+    key.key.part = 1;
+    let source = |target, key, encoding, dimensions, bytes| {
+        TextureIntent::from_chain(target, 1, key, encoding, dimensions, 4, bytes)
+            .unwrap()
+            .with_mip_reuse(true, None)
+            .unwrap()
+    };
+    let matching = source(TARGET, key, encoding, [16, 8], 80);
+    assert_eq!(destination.suffix_offset(&matching), Some(1));
+    let mut stale = key;
+    stale.source.version += 1;
+    let mut wrong_revision = key;
+    wrong_revision.key.revision += 1;
+    let mut variant = key;
+    variant.key.variant += 1;
+    for different_key in [stale, wrong_revision, variant] {
+        assert_eq!(
+            destination.suffix_offset(&source(TARGET, different_key, encoding, [16, 8], 80)),
+            None
+        );
+    }
+    for target in [
+        TextureTarget {
+            binding_epoch: 2,
+            ..TARGET
+        },
+        TextureTarget {
+            logical_revision: 2,
+            ..TARGET
+        },
+        TextureTarget {
+            device_generation: 2,
+            ..TARGET
+        },
+    ] {
+        assert_eq!(
+            destination.suffix_offset(&source(target, key, encoding, [16, 8], 80)),
+            None
+        );
+    }
+    let old_encoding = TextureEncoding::native(
+        TextureFormat::Bc5RgUnorm,
+        Decode::NormalXyUnorm,
+        Sampling::Filtering,
+    );
+    assert_eq!(
+        destination.suffix_offset(&source(TARGET, key, old_encoding, [16, 8], 80)),
+        None
+    );
+    assert_eq!(
+        destination.suffix_offset(&source(TARGET, key, encoding, [24, 8], 112)),
+        None
+    );
+    assert_eq!(
+        destination.suffix_offset(
+            &TextureIntent::from_chain(TARGET, 1, key, encoding, [16, 8], 4, 80).unwrap()
+        ),
+        None
+    );
+
+    let promotion = destination.with_mip_reuse(true, Some(&matching)).unwrap();
+    assert_eq!(promotion.bytes(), 208);
+    assert_eq!(promotion.upload_mips(), 1);
+    assert_eq!(promotion.upload_bytes(), 128);
+    assert_eq!(promotion.frame_upload_bytes(), 512);
+    assert_eq!(promotion.staging_bytes(), 512);
+}
+
+#[test]
 fn acquisition_and_recording_share_exact_texture_peak() {
     let setup = setup(1, CAP);
     let intent = intent(1);
@@ -1037,7 +1114,7 @@ fn guarded_stage(
     let lease = candidate.lease();
     let texture = lease.downcast_resource::<wgpu::Texture>().unwrap();
     let guard = uploads
-        .stage_stream_texture(texture, levels, lease.clone(), hold)
+        .stage_stream_texture(texture, levels, None, lease.clone(), hold)
         .unwrap();
     (candidate, guard)
 }
@@ -1199,6 +1276,7 @@ fn gpu_bad_second_member_and_revoked_deferred_member_require_atomic_discard() {
         uploads.stage_stream_texture(
             second_texture,
             incomplete,
+            None,
             second_candidate.lease().clone(),
             second_hold
         ),

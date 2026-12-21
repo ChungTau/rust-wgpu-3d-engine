@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io;
 use std::mem::size_of;
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::source::FileSourceChanged;
@@ -120,6 +121,13 @@ impl Entry {
     /// Kinds 1 through 5 are bytes, manifest, KTX2 prefix, mip and geometry.
     pub fn is_supported(&self) -> bool {
         self.payload.supported(self.key.kind)
+    }
+
+    pub(super) fn verify(&self, bytes: &[u8]) -> Result<(), PackError> {
+        if crc32(bytes) != self.crc {
+            return Err(PackError::PayloadChecksum(self.key));
+        }
+        Ok(())
     }
 }
 
@@ -328,13 +336,65 @@ impl Pack {
             });
         }
         self.read_range(entry.offset, dst)?;
-        if crc32(dst) != entry.crc {
-            return Err(PackError::PayloadChecksum(key));
+        entry.verify(dst)
+    }
+
+    pub(super) fn supports_read_ahead(&self) -> bool {
+        self.source.supports_read_ahead()
+    }
+
+    pub(super) fn validate_read_ahead(&self) -> Result<(), PackError> {
+        if self.source.id() != self.id || self.source.len() != self.len {
+            return Err(PackError::SourceChanged);
+        }
+        self.source.validate_read_ahead()?;
+        if self.source.id() != self.id || self.source.len() != self.len {
+            return Err(PackError::SourceChanged);
         }
         Ok(())
     }
 
-    fn read_range(&self, offset: u64, dst: &mut [u8]) -> Result<(), PackError> {
+    pub(super) fn read_ahead_range(
+        &self,
+        first: Entry,
+        last_part: u32,
+        max_bytes: u64,
+    ) -> Option<Range<u64>> {
+        use super::geometry::PAGE_PAYLOAD;
+        use super::manifest::GEOMETRY_KIND;
+        use super::scheduler::GEOMETRY_READ_AHEAD_PAGES;
+
+        if first.key.kind != GEOMETRY_KIND || first.payload != PAGE_PAYLOAD {
+            return None;
+        }
+        let start = self
+            .entries
+            .binary_search_by_key(&first.key, |row| row.key)
+            .ok()?;
+        let mut end = first.offset.checked_add(first.stored)?;
+        for (distance, next) in self.entries[start + 1..]
+            .iter()
+            .take(GEOMETRY_READ_AHEAD_PAGES - 1)
+            .enumerate()
+        {
+            let part = first.key.part.checked_add(distance as u32 + 1)?;
+            if part > last_part
+                || next.key != (Key { part, ..first.key })
+                || next.payload != first.payload
+                || next.offset.checked_sub(end).is_none_or(|gap| gap > 15)
+            {
+                break;
+            }
+            let next_end = next.offset.checked_add(next.stored)?;
+            if next_end - first.offset > max_bytes {
+                break;
+            }
+            end = next_end;
+        }
+        (end - first.offset > first.stored).then_some(first.offset..end)
+    }
+
+    pub(super) fn read_range(&self, offset: u64, dst: &mut [u8]) -> Result<(), PackError> {
         stable_read(&*self.source, self.id, self.len, offset, dst)
     }
 }

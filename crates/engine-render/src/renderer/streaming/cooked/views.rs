@@ -13,11 +13,14 @@ use super::Renderer;
 use crate::draw_list::DrawItem;
 use crate::error::RenderError;
 use crate::handle::MeshHandle;
+use crate::renderer::local_shadows::LocalShadowPlan;
 use crate::renderer::mirrors::MaterialMirror;
+use crate::renderer::shadows::{Cascades, ShadowDraw};
 use crate::scene::{MeshUsage, Scene, cooked::CookedMaterialKind};
 use crate::streaming::session::{SessionError, StreamSession};
 use crate::streaming::texture::{CookedError, Coverage, TextureRuntime};
 use crate::streaming::{Reservation, StreamError};
+use crate::uniforms::{MAX_LOCAL_SHADOW_LAYERS, MAX_SHADOW_CASCADES};
 
 const STABLE_STEPS: u8 = 3;
 
@@ -94,7 +97,30 @@ impl CookedViews {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq)]
+struct ShadowViews {
+    directional: ShadowView<MAX_SHADOW_CASCADES>,
+    local: ShadowView<MAX_LOCAL_SHADOW_LAYERS>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ShadowView<const LAYERS: usize> {
+    matrices: [Mat4; LAYERS],
+    size: u32,
+    draws: usize,
+}
+
+impl<const LAYERS: usize> Default for ShadowView<LAYERS> {
+    fn default() -> Self {
+        Self {
+            matrices: [Mat4::IDENTITY; LAYERS],
+            size: 0,
+            draws: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct Stamp {
     scene: u64,
     revision: u64,
@@ -103,6 +129,7 @@ struct Stamp {
     extent: [u32; 2],
     format: wgpu::TextureFormat,
     count: usize,
+    shadows: ShadowViews,
     emissive: bool,
 }
 
@@ -117,7 +144,10 @@ impl Sweep {
     fn new(stamp: Stamp, next_probe: Cursor) -> Self {
         Self {
             stamp,
-            traversal: Traversal::new(stamp.count, next_probe),
+            traversal: Traversal::new(
+                stamp.count + stamp.shadows.directional.draws + stamp.shadows.local.draws,
+                next_probe,
+            ),
             confirmations: 0,
             fresh: true,
         }
@@ -131,6 +161,7 @@ impl Sweep {
 struct CoverageInput<'a> {
     scene: &'a Scene,
     draws: &'a [DrawItem],
+    shadow_draws: [&'a [ShadowDraw]; 2],
     materials: &'a [Option<MaterialMirror>],
 }
 
@@ -153,14 +184,33 @@ impl CoverageInput<'_> {
             .view_projection(width as f32 / height as f32);
         let half_extent = Vec2::new(width as f32, height as f32) * 0.5;
         let complete = sweep.traversal.step(budget, |draw, placement| {
-            self.observe_placement(
-                runtime,
-                &self.draws[draw],
-                placement,
-                projection,
-                half_extent,
-                stamp.emissive,
-            )
+            if let Some(item) = self.draws.get(draw) {
+                return self.observe_placement(
+                    runtime,
+                    item,
+                    placement,
+                    projection,
+                    half_extent,
+                    stamp.emissive,
+                );
+            }
+            let shadow = draw - stamp.count;
+            let directional = &stamp.shadows.directional;
+            if shadow < directional.draws {
+                self.observe_shadow(
+                    runtime,
+                    &self.shadow_draws[0][shadow],
+                    placement,
+                    directional,
+                )
+            } else {
+                self.observe_shadow(
+                    runtime,
+                    &self.shadow_draws[1][shadow - directional.draws],
+                    placement,
+                    &stamp.shadows.local,
+                )
+            }
         });
         runtime.finish_view_step(session, complete);
         sweep.confirmations = u8::from(complete);
@@ -228,13 +278,82 @@ impl CoverageInput<'_> {
         draw.instances
     }
 
+    fn observe_shadow<const LAYERS: usize>(
+        &self,
+        runtime: &mut TextureRuntime,
+        draw: &ShadowDraw,
+        placement: Placement,
+        view: &ShadowView<LAYERS>,
+    ) -> u32 {
+        let Some(index) = placement.index(draw.instances) else {
+            return draw.instances;
+        };
+        let Some(node) = self
+            .scene
+            .nodes
+            .get_by_index(draw.node)
+            .filter(|_| draw.material.is_some())
+        else {
+            return 0;
+        };
+        let Some(material) = self.scene.cooked_material(node.material) else {
+            return 0;
+        };
+        let binding = match material.kind {
+            CookedMaterialKind::Pbr(bindings) => bindings[0],
+            CookedMaterialKind::Preview(binding) => Some(binding),
+        };
+        let Some(binding) = binding.filter(|b| runtime.has_coverage_binding(b.texture.handle()))
+        else {
+            return 0;
+        };
+        let transform = node
+            .instances
+            .as_ref()
+            .and_then(|instances| instances.get(index))
+            .map_or(node.transform, |instance| {
+                node.transform * instance.transform
+            });
+        let extent = Vec2::splat(view.size as f32 * 0.5);
+        let (bounds, uv) = self.mesh_coverage(draw.mesh);
+        let pixels = view
+            .matrices
+            .iter()
+            .enumerate()
+            .filter(|(layer, _)| draw.mask & (1 << layer) != 0)
+            .filter_map(|(_, matrix)| {
+                bounds.map_or(Some([0.0; 2]), |bounds| {
+                    projected_pixels(bounds, *matrix * transform, extent)
+                })
+            })
+            .reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])]);
+        if let Some(pixels) = pixels {
+            let mut samples = [None; 5];
+            samples[0] = Some(Coverage {
+                texture: binding.texture.handle(),
+                pixels,
+                uv,
+            });
+            runtime.observe_placement(samples);
+        }
+        draw.instances
+    }
+
     fn bounds_sample(
         &self,
         mesh: u32,
         transform: Mat4,
         half_extent: Vec2,
     ) -> ([f32; 2], Option<[f32; 2]>) {
-        let fallback = ([0.0; 2], Some([0.0; 2]));
+        let (bounds, uv) = self.mesh_coverage(mesh);
+        let pixels = bounds.map_or(Some([0.0; 2]), |bounds| {
+            projected_pixels(bounds, transform, half_extent)
+        });
+        (uv, pixels)
+    }
+
+    fn mesh_coverage(&self, mesh: u32) -> (Option<Aabb>, [f32; 2]) {
+        let fallback = (None, [0.0; 2]);
         let Some(generation) = self.scene.meshes.live_generation(mesh) else {
             return fallback;
         };
@@ -249,7 +368,7 @@ impl CoverageInput<'_> {
             .scene
             .cooked_uv_spans(MeshHandle::from_raw_parts(mesh, generation))
             .unwrap_or([0.0; 2]);
-        (uv, projected_pixels(bounds, transform, half_extent))
+        (Some(bounds), uv)
     }
 }
 
@@ -407,6 +526,8 @@ impl Renderer {
         device: &wgpu::Device,
         extent: [u32; 2],
         format: wgpu::TextureFormat,
+        directional: Option<&(Cascades, u32)>,
+        local: Option<&LocalShadowPlan>,
     ) {
         let stream_revision = self.stream_epoch();
         let Some(streaming) = &mut self.streaming else {
@@ -425,6 +546,25 @@ impl Renderer {
         let Some(coverage_revision) = runtime.coverage_revision() else {
             return;
         };
+        let mut shadows = ShadowViews::default();
+        let has_mask = |draws: &[ShadowDraw]| draws.iter().any(|draw| draw.material.is_some());
+        if let Some((cascades, size)) = directional
+            && has_mask(&self.shadow_draws)
+        {
+            shadows.directional = ShadowView {
+                matrices: cascades.fits.map(|fit| fit.view_proj),
+                size: *size,
+                draws: self.shadow_draws.len(),
+            };
+        }
+        if let Some(plan) = local
+            && has_mask(&self.local_shadow_draws)
+        {
+            let layers = plan.view_proj();
+            shadows.local.matrices[..layers.len()].copy_from_slice(layers);
+            shadows.local.size = plan.size();
+            shadows.local.draws = self.local_shadow_draws.len();
+        }
         let views = &mut cooked.views;
         let slot = views.selected;
         let stamp = Stamp {
@@ -435,6 +575,7 @@ impl Renderer {
             extent,
             format,
             count: self.draws.len(),
+            shadows,
             emissive: crate::pipeline::supports_cooked_emissive(&device.limits()),
         };
         let Some(sweep) = views.slots.get_mut(slot as usize) else {
@@ -481,6 +622,10 @@ impl Renderer {
             || stamp.revision != scene.revision()
             || stamp.stream_revision != stream_revision
             || stamp.count != self.draws.len()
+            || (stamp.shadows.directional.draws != 0
+                && stamp.shadows.directional.draws != self.shadow_draws.len())
+            || (stamp.shadows.local.draws != 0
+                && stamp.shadows.local.draws != self.local_shadow_draws.len())
         {
             views.available = None;
             runtime.mark_view_incomplete(&streaming.session, slot);
@@ -498,6 +643,7 @@ impl Renderer {
         let input = CoverageInput {
             scene,
             draws: &self.draws,
+            shadow_draws: [&self.shadow_draws, &self.local_shadow_draws],
             materials: &self.mirrors.materials,
         };
         let fresh_frame = std::mem::take(&mut views.fresh_frame);

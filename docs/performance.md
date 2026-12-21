@@ -4,6 +4,45 @@ This document covers renderer design and measurements on macOS, the iOS simulato
 
 For battery comparisons, [import paired whole-device Power Profiler captures](energy.md). Report energy separately from submission counts and frame timing.
 
+## Architectural rendering controls
+
+The optional [architectural rendering controls](mobile-rendering.md) were exercised with offscreen Metal fixtures on Apple M5 Pro. Each comparison below used the named control and workload. The numbers describe the measured operation in those builds.
+
+| Workload | Observed result | Limits |
+|---|---|---|
+| 100,000 static nodes, 10,000 visible, 96 × 96 | Setter + encode p95 median 985.417 → 162.542 µs with a fixed camera, and 977.020 → 167.729 µs with a moving camera. | Each workload used 10 same-build and 10 paired before/after comparisons with 192 warm-up and 128 measured frames per run. With 1% node edits the paired difference was +51.145 µs, below the 93.875 µs same-build p90 spread. |
+| 1,000 visible Unlit material edits per frame, 96 × 96 | The shared table changed setter + encode p95 median from 443.041 to 66.353 µs. Buffer writes were 1,002 → 3 and main draws 1,000 → 1. | Same 10 plus 10 pair and frame counts. With just 24 of 10,000 materials visible, the quieter sparse-edit repeat was within same-build spread despite a slower paired CPU median. |
+| Paged near view, 1,179,648 triangles | Slabs reduced direct draws from 2,048 to 64 with six byte-identical 640 × 480 checkpoints. | Both runs peaked at 47,278,784 logical GPU bytes in the global stream ledger. Staging peaks differed. Draw counts alone do not measure load time or footprint. |
+| Indirect near view with slabs on, 128 frames per arm, three pairs | Optional compaction reduced 6,144 indirect calls to 256, with 32 extra dispatches and matched images. | Median tracked device GPU peak grew from 48,114,216 to 55,968,576 B. Under the tested placement rejection load both paths kept 24,576 indirect calls. |
+| Two-level file-backed geometry | Read-ahead changed 792 physical reads to 72, with 5,760 extra bytes read. In a separate 768-page scheduling comparison, median time to full near detail over three pairs changed from 204.51 to 118.92 ms without slabs and 147.62 to 104.81 ms with slabs. | Time to detail includes loader service and offscreen submission. Tight CPU read pressure in a separate fixture increased read calls and bytes. A cold-start gain remains unverified. |
+| 95 × 63 SSAO, 128 × 128 bloom | Half-resolution SSAO used a 48 × 32 estimator and 95 × 63 result, reducing logical work textures from 47,880 to 30,084 B. Limiting bloom from five to two levels reduced 9 passes to 3. | Both quality controls can change pixels. These totals do not measure GPU time. |
+
+### Ordinary Unlit uniform allocation
+
+In a later Apple M5 Pro Metal snapshot, the shared Unlit path deferred individual uniform buffers until needed by a legacy draw. With 24 visible of 10,000 resident materials, 9,976 deferred buffers removed 2,553,856 B of live logical uniform storage and the fixture's pixels matched. The table and uniform inventory tracks renderer-owned capacity. It excludes retired buffers and physical GPU storage.
+
+Seven 96 × 96 allocation controls covered 35,840 warmed frames with 192 warm-up and 128 measured frames per process. Request counts and warmed renderer scratch growth stayed unchanged. Request bytes on the encoding thread, including wgpu, changed from 133,092 to 12,156 B per frame with 24 of 10,000 visible, both static and with 1% edits. With all 1,000 materials visible and edited each frame, bytes fell from 17,268 to 5,172 per frame.
+
+The timing controls used ten same-build pairs and ten before/after pairs per workload. At 96 × 96 the sparse-visible static and edited main-pass p95 paired deltas were +0.396 µs initially and +0.438 µs in the quieter repeat. In the isolated 1208 × 2624 controls, paired CPU setter + encode p95 deltas for static 24-visible, edited 24-visible and 1,000 all-edited were −4.646, −4.250 and −0.104 µs. Main-pass Metal GPU p95 paired deltas were +0.126, +0.063 and −0.021 µs. The larger-resolution static GPU samples varied considerably. These Mac measurements leave GPU equivalence and iPhone performance unresolved.
+
+### Lighting, shadows and warmup
+
+The CPU and GPU view-grid alternatives were compared across 8,192 Metal samples at 640 × 360, covering fixed and moving cameras, 16/64/256 lights, dense lights and both depth prepass settings. Current and next image hashes matched across the tested modes. In moving cases the GPU grid staged 8,208 B, versus 15,360 B at 16/64 or 30,720 B at 256 lights for CPU masks. Warm static cases staged no grid bytes. Dispatch cost and real mobile timing still need matched evidence.
+
+A static shadow fixture recorded three directional and seven local layers on its first frame and zero on the next unchanged frame with reuse on. Output bytes matched. The result depends on ordered Engine submission and a valid content snapshot. The Apple scene painter still redraws those layers. In a separate warmup fixture, the cold path created two material pipelines. Preparing the manifest created those two pipelines earlier and the first warmed frame created zero, with identical same-depth output. That observation measures when work occurred.
+
+Separate allocation instrumentation sampled 35,840 warm frames over seven ordinary workloads in an intermediate integration build. Engine scratch growth was zero after warmup. The encoding thread still made allocator requests, including wgpu. A fixed direct paged diagnostic with 128 sampled frames per arm saw requested bytes of 1,731,037 → 1,141,965 per frame after paged pin and receipt scratch changes. The reduction varied by workload and did not meet a 60% goal across all cases. This metric counts requested bytes. Measure live allocation size and process footprint separately. Independent build and trim changes can affect them.
+
+### Resident indirect table reuse during camera motion
+
+On an Apple M5 Pro with Metal, two before/after Release runs used a two-placement resident cut with 512 unique pages and 6,144 indirect slots. Each process warmed for 192 frames and measured 128. Table hits changed from 0/128 to 128/128 and cluster staging from 295,296 to 256 bytes per measured frame. Median heap request bytes fell about 21.1% in both comparisons. CPU render p95 changed from 1.551 to 1.277 ms and from 1.418 to 1.303 ms, with 0.133 ms of variation between the original runs. Four checkpoint PNGs matched byte for byte. The churn control had no hits. Its initial CPU p95 rose 2.4% and two alternating repeats changed by −0.2% and +0.7%. These are Mac allocation and encoding observations. Full GPU span and device throughput were outside the measurement.
+
+### Static Unlit on a physical iPhone
+
+The retained same-app IFC diagnostic used 23 meshes (2,414,066 vertices and 5,209,155 indices). The 48- to 12-byte stride reduced logical submitted geometry from 136,711,788 to 49,805,412 bytes (−63.57%), including the identical 32-bit index bytes. In three paired fresh launches on one iPhone, the median sampled process peak changed from 377.27 to 197.74 MiB. The median paired reduction was 179.53 MiB (47.59%) and the paired reductions ranged from 47.22% to 47.59%. This measures whole-process physical footprint on the all-resident, fixed 4× MSAA workload. The accounting cannot assign the difference to individual driver or GPU allocations. See the [retained IFC footprint measurements](../benchmarks/unreal-ios/README.md#retained-ifc-footprint-measurements) for the independent historical Rust/Unreal comparison and sampling controls.
+
+The [signed checkpoint evidence](../benchmarks/unreal-ios/README.md#device-checkpoint-results) includes passing IFC views and one lit U03/1x recook pose. Both full lit U03 gates failed. The post-hoc endpoint analysis left ten views unresolved. The [controlled trace workflow](../benchmarks/unreal-ios/README.md#verify-a-controlled-ifc-trace-offline) completed a matched physical iPhone diagnostic with private records. The verification covers the recorded replay window. Per-frame CPU timing, sustained performance, parity and energy remain outside its scope.
+
 ## Fixed-scene comparisons
 
 Build [the offscreen benchmark](../crates/engine-render/examples/fixed_scene_bench/main.rs) once per revision in a separate Cargo target directory. Keep each executable and its source fingerprint. With `CARGO_TARGET_DIR` already set to a checkout-specific directory, run the following from the repository root.
@@ -102,6 +141,20 @@ A separate image comparison of 12 frames with directional and local shadows at 1
 **[GPU-driven drawing](gpu-driven-rendering.md).** For supported paged geometry, a compute pass can reject individual meshlets before the main pass. A rejected meshlet still has an indirect command with zero instances. This can reduce vertex work while increasing command count. Check the cost of table uploads, compute and command recording against direct rendering before choosing a minimum slot count for `Auto`.
 
 **Paged geometry.** The [geometry streaming guide](geometry-streaming.md#how-the-renderer-chooses-detail) describes how to give a static mesh a coarse starting level and refine it after the parent has been drawn. Each page has its own vertex and index ranges in a GPU buffer. Placements can share those bytes. Each visible placement still issues draws for the selected pages in each eligible pass. At full detail the extra buffer bindings and draws can cost more than a single ordinary mesh. Keep a conventional pack for comparison.
+
+### Static mesh range culling
+
+`Renderer::set_static_range_draw_cap(Option<NonZeroUsize>)` is a Rust-only control, disabled by default. During upload, the renderer builds bounds for consecutive 256-triangle chunks in the original index buffer. In the direct main colour pass it can skip chunks whose bounds lie entirely outside the camera frustum. The remaining index ranges keep their original order. This can reduce the number of triangles submitted while adding draw calls.
+
+The cap reserves one draw for each unchanged batch in the sorted main-colour mesh list, before material-table batching. Eligible batches share the remaining slots. Adjacent visible chunks share a draw. If the plan would use too many slots, it draws across the smallest gaps first. If the cap cannot also fit one draw per eligible batch with visible chunks, the renderer uses the original draws, which may exceed the cap. Fullscreen draws and other passes are outside this budget.
+
+With at most 64 original mesh batches, the renderer can reuse one successful plan when the candidate batch positions and mesh bounds resources, view-projection matrix, frustum planes and cap match exactly. Above 64 original batches the renderer plans each frame. The batch threshold governs plan reuse and is independent of the configured draw cap.
+
+Eligible meshes have static usage and at least 1,024 indexed triangles in a triangle list. They use the standard vertex layout or, with the built-in Unlit shader, one of the compact layouts produced by `StaticUnlitMesh`. Those compact layouts have position alone or position with UV0, colour, or both, at strides of 12, 20, 28 and 36 bytes respectively. The node must have frustum culling enabled, an identity transform, and no instancing or LOD. Its batch must use a built-in public shader with colour writes enabled, with no blending, immediate parameters or Unlit table batching. The frame must have a camera frustum and use the direct path without a depth prepass, GPU occlusion culling, order-independent transparency, directional or local shadow passes, visibility-buffer passes or an attached streaming session.
+
+Enable the control before the first upload when using CPU resource release. Meshes whose CPU data was already released without chunk bounds use their original draws.
+
+In one offscreen Metal test on a Mac with M5 Pro at 1208 × 2624 with 4× MSAA, the standard-layout scene produced byte-identical images with culling off and with a cap of 128. At a fixed view the submitted triangles fell from 1,727,394 to 1,033,947 as draws rose from 21 to 128. Median GPU main-pass time fell from 793 to 574 µs while CPU encode time rose from 20 to 30 µs. On a moving camera path, GPU main-pass time fell from 786 to 569 µs and CPU encode rose from 20 to 84 µs. CPU frame wall time, including encoding and submission, rose from 37 to 46 µs in the fixed view and from 36 to 100 µs during motion. GPU timestamps cover the main pass only.
 
 ## Measured results
 

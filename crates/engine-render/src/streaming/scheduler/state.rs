@@ -2,6 +2,7 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use super::super::{Pack, Reservation, session::TextureWait};
+use super::read_ahead::ReadAhead;
 use super::*;
 
 const RETAINED_TEXTURE_WAIT: usize = 3;
@@ -23,6 +24,7 @@ pub(super) struct Shared {
     pub(super) budget: Budget,
     pub(super) limits: StreamLimits,
     pub(super) signal: Arc<Signal>,
+    pub(super) read_ahead: Arc<ReadAhead>,
     pub(super) trace: Arc<Mutex<IoStats>>,
     pub(super) state: Mutex<State>,
     pub(super) clock: Arc<AtomicU64>,
@@ -43,6 +45,7 @@ pub(super) struct State {
     pub(super) cached_bytes: u64,
     pub(super) dispatched: u8,
     pub(super) capacity_epoch: u64,
+    pub(super) read_epoch: u64,
     next_request: u64,
 }
 
@@ -79,6 +82,7 @@ impl OpenPhase {
 
 pub(super) struct Index {
     pub(super) pack: Pack,
+    pub(super) read_ahead: bool,
     pub(super) failures: Mutex<Vec<Option<StreamError>>>,
     pub(super) _metadata: Reservation,
 }
@@ -317,6 +321,7 @@ pub(super) struct Subscription {
     pub(super) priority: Priority,
     pub(super) pending: bool,
     pub(super) pressure_rejectable: bool,
+    pub(super) lookahead: Option<(u32, u64)>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -384,6 +389,7 @@ impl Page {
 
 #[derive(Default)]
 pub(super) struct IoStats {
+    pub(super) read_ahead: ReadAheadStats,
     pub(super) successful_reads: u64,
     pub(super) read_bytes: u64,
     pub(super) unknown_reads: u64,
@@ -431,6 +437,8 @@ impl Shared {
             (size_of::<Self>()
                 + size_of::<Owner>()
                 + size_of::<Signal>()
+                + size_of::<ReadAhead>()
+                + 2 * size_of::<usize>()
                 + size_of::<Mutex<IoStats>>()
                 + size_of::<DeliveryCounts>()
                 + size_of::<AtomicU64>()
@@ -487,6 +495,7 @@ impl Shared {
             signal,
             state: Mutex::new(state),
             trace: Arc::default(),
+            read_ahead: Arc::default(),
             clock: Arc::default(),
             deliveries: Arc::default(),
             fixed,
@@ -717,6 +726,7 @@ impl Shared {
             state.cache.retain(|page| page.key.source != id);
             state.cached_bytes -= bytes;
             state.capacity_changed();
+            self.invalidate_read_ahead(&mut state);
             state.sources.remove(index)
         };
         self.signal.notify();
@@ -983,6 +993,7 @@ impl Shared {
         target: TargetStamp,
         priority: Priority,
         pressure_rejectable: bool,
+        lookahead: Option<u32>,
     ) -> Result<RequestId, StreamError> {
         let mut state = lock(&self.state);
         if state.closed || state.consumer(consumer_id).is_none() {
@@ -1082,6 +1093,7 @@ impl Shared {
             .next_request
             .checked_add(1)
             .ok_or(StreamError::IdExhausted)?;
+        let lookahead = lookahead.map(|end| (end, state.read_epoch));
         state.subscriptions.push(Subscription {
             id,
             key,
@@ -1090,6 +1102,7 @@ impl Shared {
             priority,
             pending: true,
             pressure_rejectable,
+            lookahead,
         });
         if new_job {
             state.jobs.push(Job {
@@ -1113,7 +1126,10 @@ impl Shared {
         else {
             return false;
         };
-        state.subscriptions.swap_remove(index);
+        let sub = state.subscriptions.swap_remove(index);
+        if sub.lookahead.is_some() {
+            self.invalidate_read_ahead(&mut state);
+        }
         state.capacity_changed();
         state.events.retain(|delivery| {
             delivery.address != Address::Page(request) || delivery.event.is_none()
@@ -1126,6 +1142,7 @@ impl Shared {
     pub(super) fn unsubscribe(&self, consumer: ConsumerId) {
         let mut state = lock(&self.state);
         state.consumers.retain(|record| record.id != consumer);
+        self.invalidate_read_ahead(&mut state);
         let previous = state.subscriptions.len();
         state.subscriptions.retain(|sub| sub.consumer != consumer);
         if state.subscriptions.len() != previous {
@@ -1225,6 +1242,7 @@ impl Shared {
                     wake.active.store(false, Ordering::Release);
                 }
             }
+            self.invalidate_read_ahead(&mut state);
             std::mem::replace(
                 &mut *state,
                 State {
@@ -1324,8 +1342,15 @@ impl Shared {
         }
     }
 
+    pub(super) fn invalidate_read_ahead(&self, state: &mut State) {
+        state.read_epoch = state.read_epoch.saturating_add(1);
+        self.read_ahead.clear();
+    }
+
     pub(super) fn trim(&self, target_bytes: u64) -> u64 {
-        lock(&self.state).trim(target_bytes)
+        let mut state = lock(&self.state);
+        self.invalidate_read_ahead(&mut state);
+        state.trim(target_bytes)
     }
 }
 

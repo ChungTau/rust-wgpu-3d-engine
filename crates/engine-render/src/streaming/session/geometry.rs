@@ -14,6 +14,11 @@ use super::{
     ResourceUse, SessionError, StagingHold, StreamSession, TextureWait, Usage,
 };
 
+mod slabs;
+
+pub(crate) use slabs::{GEOMETRY_SLAB_PAGES, GeometrySlab, GeometrySlabPlan};
+use slabs::{GeometryBinding, GeometrySlabPage};
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct GeometryTarget {
     pub(crate) scene_id: u64,
@@ -142,9 +147,9 @@ impl GeometryIntent {
         ])
     }
 
-    fn charge(&self) -> Cost {
+    fn charge(&self, in_slab: bool) -> Cost {
         Cost {
-            gpu: self.bytes(),
+            gpu: if in_slab { 0 } else { self.bytes() },
             staging: self.bytes(),
             slots: 1,
             ..Cost::default()
@@ -157,7 +162,16 @@ impl GeometryIntent {
         consumer: &Consumer,
         needs_frame: bool,
     ) -> Option<(Cost, Cost)> {
-        let mut device = self.charge();
+        self.placement_peak(consumer, needs_frame, false)
+    }
+
+    fn placement_peak(
+        &self,
+        consumer: &Consumer,
+        needs_frame: bool,
+        in_slab: bool,
+    ) -> Option<(Cost, Cost)> {
+        let mut device = self.charge(in_slab);
         if needs_frame {
             device = device.checked_add(FRAME_SLOT)?;
         }
@@ -184,6 +198,10 @@ impl GeometryProposalWitness {
         self.0.upgrade().map(|proposal| proposal.state())
     }
 
+    pub(crate) fn slab(&self) -> Option<Arc<GeometrySlab>> {
+        self.0.upgrade()?.slab.upgrade()
+    }
+
     pub(crate) fn matches(&self, candidate: &GeometryCandidate) -> bool {
         candidate
             .publication
@@ -207,6 +225,7 @@ impl GeometryProposals {
         timeline: &Arc<Timeline>,
         intent: Arc<GeometryIntent>,
         allocation: AllocationId,
+        slab: Weak<GeometrySlab>,
     ) -> Result<Arc<GeometryProposal>, SessionError> {
         let mut proposals = lock(&self.0);
         if proposals
@@ -218,6 +237,7 @@ impl GeometryProposals {
         let proposal = Arc::new(GeometryProposal {
             intent,
             allocation,
+            slab,
             state: AtomicU8::new(GeometryProposalState::Recording as u8),
             timeline: Arc::downgrade(timeline),
         });
@@ -230,6 +250,7 @@ impl GeometryProposals {
 struct GeometryProposal {
     intent: Arc<GeometryIntent>,
     allocation: AllocationId,
+    slab: Weak<GeometrySlab>,
     state: AtomicU8,
     timeline: Weak<Timeline>,
 }
@@ -270,6 +291,7 @@ impl Drop for GeometryProposal {
 #[must_use]
 pub(crate) struct PendingGeometry {
     resource: PendingResource,
+    slab_page: Option<GeometrySlabPage>,
     staging: StagingHold,
     proposal: Arc<GeometryProposal>,
 }
@@ -277,6 +299,10 @@ pub(crate) struct PendingGeometry {
 impl PendingGeometry {
     pub(crate) fn staging_hold(&self) -> StagingHold {
         self.staging.clone()
+    }
+
+    pub(crate) fn slab_binding(&self) -> Option<GeometryBinding<'_>> {
+        Some(self.slab_page.as_ref()?.binding())
     }
 
     pub(crate) fn proposal_witness(&self) -> GeometryProposalWitness {
@@ -290,7 +316,11 @@ impl PendingGeometry {
         if !self.proposal.intent.current() {
             return Err(SessionError::StaleTarget);
         }
-        let lease = self.resource.retain_unstaged(resource)?;
+        let lease = if let Some(page) = self.slab_page {
+            self.resource.retain_unstaged(page)?
+        } else {
+            self.resource.retain_unstaged(resource)?
+        };
         Ok((
             GeometryCandidate {
                 lease,
@@ -317,6 +347,30 @@ impl GeometryCandidate {
 
     pub(crate) fn lease(&self) -> &ResidentLease {
         &self.lease
+    }
+
+    pub(crate) fn slab(&self) -> Option<&Arc<GeometrySlab>> {
+        Self::lease_slab(&self.lease)
+    }
+
+    pub(crate) fn lease_slab(lease: &ResidentLease) -> Option<&Arc<GeometrySlab>> {
+        Some(&lease.downcast_resource::<GeometrySlabPage>()?.slab)
+    }
+
+    pub(crate) fn gpu_binding(&self) -> Option<GeometryBinding<'_>> {
+        if let Some(page) = self.lease.downcast_resource::<GeometrySlabPage>() {
+            return Some(page.binding());
+        }
+        let (_, vertex_bytes, index_count) = self.intent.layout();
+        Some(GeometryBinding {
+            buffer: self.lease.downcast_resource()?,
+            slab: None,
+            vertices: 0..vertex_bytes,
+            slab_vertex_end: vertex_bytes,
+            page_indices: vertex_bytes..self.intent.bytes(),
+            slab_indices: 0..index_count,
+            vertex_prefix: 0,
+        })
     }
 
     pub(super) fn same_page(&self, intent: &GeometryIntent) -> bool {
@@ -397,6 +451,14 @@ impl StreamSession {
     }
 
     pub(crate) fn geometry_may_prepare(&self, intent: &GeometryIntent) -> bool {
+        self.geometry_placement_may_prepare(intent, false)
+    }
+
+    pub(crate) fn geometry_placement_may_prepare(
+        &self,
+        intent: &GeometryIntent,
+        in_slab: bool,
+    ) -> bool {
         if !intent.current()
             || !self.geometry_cost_fits(intent)
             || self.timeline.geometry_proposals.contains(intent)
@@ -407,7 +469,7 @@ impl StreamSession {
         {
             return false;
         }
-        let Some((global, device)) = intent.admission_peak(&self.consumer, true) else {
+        let Some((global, device)) = intent.placement_peak(&self.consumer, true, in_slab) else {
             return false;
         };
         if has_room(&self.global, global) && has_room(&self.device, device) {
@@ -421,6 +483,25 @@ impl StreamSession {
         &mut self,
         intent: Arc<GeometryIntent>,
     ) -> Result<Option<PendingGeometry>, SessionError> {
+        self.prepare_geometry_placement(intent, None)
+    }
+
+    pub(crate) fn prepare_geometry_in_slab(
+        &mut self,
+        intent: Arc<GeometryIntent>,
+        slab: &Arc<GeometrySlab>,
+    ) -> Result<Option<PendingGeometry>, SessionError> {
+        let Some(page) = slab.claim(&intent) else {
+            return Ok(None);
+        };
+        self.prepare_geometry_placement(intent, Some(page))
+    }
+
+    fn prepare_geometry_placement(
+        &mut self,
+        intent: Arc<GeometryIntent>,
+        slab_page: Option<GeometrySlabPage>,
+    ) -> Result<Option<PendingGeometry>, SessionError> {
         self.timeline
             .geometry_recording_available(intent.target().device_generation)?;
         if !intent.current() {
@@ -433,7 +514,8 @@ impl StreamSession {
             return Err(SessionError::TooLarge);
         }
 
-        let cost = intent.charge();
+        let in_slab = slab_page.is_some();
+        let cost = intent.charge(in_slab);
         let allocation = (|| -> Result<DualReservation, LimitError> {
             let global = self
                 .global
@@ -443,7 +525,7 @@ impl StreamSession {
         })();
         if matches!(allocation, Err(LimitError::Exceeded)) {
             let peak = intent
-                .admission_peak(&self.consumer, false)
+                .placement_peak(&self.consumer, false, in_slab)
                 .ok_or(SessionError::TooLarge)?;
             match self.texture_wait(TextureWait::GeometryUpload, Some(peak)) {
                 Err(SessionError::Scheduler(StreamError::TooLarge)) => {
@@ -454,21 +536,35 @@ impl StreamSession {
         }
         let allocation = allocation?;
         let id = self.allocation_id(intent.target().device_generation)?;
+        let mut descriptor = intent.descriptor();
+        if slab_page.as_ref().is_some_and(|page| {
+            page.binding()
+                .buffer
+                .usage()
+                .contains(wgpu::BufferUsages::STORAGE)
+        }) {
+            descriptor.usages = descriptor.usages | Usage::STORAGE;
+        }
         let mut resource = PendingResource::new(
             id,
             intent.key(),
             intent.target().logical_revision,
-            intent.descriptor(),
+            descriptor,
             allocation,
             cost.staging,
         )?;
         let staging = resource.take_staging().ok_or(SessionError::FrameState)?;
-        let proposal = self
-            .timeline
-            .geometry_proposals
-            .reserve(&self.timeline, intent, id)?;
+        let proposal = self.timeline.geometry_proposals.reserve(
+            &self.timeline,
+            intent,
+            id,
+            slab_page
+                .as_ref()
+                .map_or_else(Weak::new, |page| Arc::downgrade(&page.slab)),
+        )?;
         Ok(Some(PendingGeometry {
             resource,
+            slab_page,
             staging,
             proposal,
         }))

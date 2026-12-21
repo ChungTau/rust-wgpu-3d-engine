@@ -282,7 +282,7 @@ fn every_constant_is_listed_once() {
     let count = names.len();
     names.dedup();
     assert_eq!(names.len(), count);
-    assert_eq!(ALL_LAYOUTS.len(), 20);
+    assert_eq!(ALL_LAYOUTS.len(), 31);
 }
 
 /// The functions of a source file: `(name, is extern "C", body)`, the body running from the
@@ -326,11 +326,12 @@ fn first_call(body: &str, name: &str) -> Option<usize> {
 
 #[test]
 fn payloads_are_copied_only_after_the_thread_check() {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/scene");
     let mut checked = 0;
     let mut late = Vec::new();
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .expect("src/scene")
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files: Vec<_> = ["scene", "mobile"]
+        .into_iter()
+        .flat_map(|folder| std::fs::read_dir(root.join(folder)).expect("ABI source directory"))
         .map(|entry| entry.expect("entry").path())
         .filter(|path| path.extension().is_some_and(|e| e == "rs"))
         .collect();
@@ -339,7 +340,11 @@ fn payloads_are_copied_only_after_the_thread_check() {
         let source = std::fs::read_to_string(&path).expect("source");
         let functions = functions(&source);
         // Helpers that copy a payload, directly or through another such helper.
-        let mut copiers = vec!["bytes".to_owned(), "values".to_owned()];
+        let mut copiers = vec![
+            "bytes".to_owned(),
+            "values".to_owned(),
+            "mobile_value".to_owned(),
+        ];
         loop {
             let before = copiers.len();
             for (name, is_extern, body) in &functions {
@@ -374,4 +379,15 @@ fn payloads_are_copied_only_after_the_thread_check() {
         "only {checked} functions copy payloads: the scan is broken"
     );
     assert!(late.is_empty(), "copy before the thread check in {late:#?}");
+}
+
+#[test]
+fn the_shared_tick_checks_the_thread_before_copying_the_cadence_payload() {
+    let source = functions(include_str!("engine.rs"));
+    let (_, is_extern, body) = source
+        .iter()
+        .find(|(name, _, _)| name == "checked_tick")
+        .unwrap();
+    assert!(!is_extern);
+    assert!(first_call(body, "ui_thread").unwrap() < first_call(body, "mobile_value").unwrap());
 }

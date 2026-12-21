@@ -2,12 +2,14 @@
 //! change and remove materials.
 use std::ffi::c_void;
 
-use engine_ios::{BufferId, MaterialId, MaterialSpec, ShaderId, TextureId};
+use engine_ios::{
+    BufferId, MaskMaterialSpec, MaterialId, MaterialSpec, PbrMaterialSpec, ShaderId, TextureId,
+};
 use engine_render::{BlendMode, CullMode, RenderState};
 
 use super::{MAX_PARAMS, engine_handle, nonzero, rgba};
 use crate::guard::{Outcome, fail, guard, invalid, ui_thread};
-use crate::read::{bytes, flag, floats, out_ptr, value, write};
+use crate::read::{bytes, flag, floats, mobile_value, out_ptr, value, write};
 use crate::registry::with_engine;
 use crate::types::*;
 
@@ -27,26 +29,34 @@ unsafe fn params(params: *const c_void, len: usize) -> Outcome<Vec<u8>> {
     unsafe { bytes(params, len, "params") }
 }
 
-/// A material from its C description.
-///
-/// # Safety
-///
-/// `desc.params` is null or valid for `desc.params_len` bytes.
-unsafe fn material_from_desc(desc: &W3DMaterialDesc) -> Outcome<MaterialSpec> {
-    let blend = match desc.blend {
+fn blend_from_c(code: u32) -> Outcome<BlendMode> {
+    Ok(match code {
         W3D_BLEND_MODE_OPAQUE => BlendMode::Opaque,
         W3D_BLEND_MODE_ALPHA => BlendMode::AlphaBlend,
         W3D_BLEND_MODE_PREMULTIPLIED => BlendMode::Premultiplied,
         W3D_BLEND_MODE_ADDITIVE => BlendMode::Additive,
         W3D_BLEND_MODE_PROGRAMMABLE => BlendMode::Programmable,
         other => return Err(invalid(format!("{other} is not a W3DBlendMode"))),
-    };
-    let cull = match desc.cull {
+    })
+}
+
+fn cull_from_c(code: u32) -> Outcome<CullMode> {
+    Ok(match code {
         W3D_CULL_MODE_BACK => CullMode::Back,
         W3D_CULL_MODE_NONE => CullMode::None,
         W3D_CULL_MODE_FRONT => CullMode::Front,
         other => return Err(invalid(format!("{other} is not a W3DCullMode"))),
-    };
+    })
+}
+
+/// A material from its C description.
+///
+/// # Safety
+///
+/// `desc.params` is null or valid for `desc.params_len` bytes.
+unsafe fn material_from_desc(desc: &W3DMaterialDesc) -> Outcome<MaterialSpec> {
+    let blend = blend_from_c(desc.blend)?;
+    let cull = cull_from_c(desc.cull)?;
     if desc.buffer_count > 4 {
         return Err(invalid(format!(
             "buffer_count {} (at most 4)",
@@ -195,5 +205,120 @@ pub extern "C" fn w3d_material_destroy(engine: W3DEngine, material: W3DMaterial)
             engine.changed();
             Ok(())
         })
+    })
+}
+
+const TYPED_DEPTH_FLAGS: u32 = W3D_TYPED_MATERIAL_NO_DEPTH_TEST | W3D_TYPED_MATERIAL_NO_DEPTH_WRITE;
+
+fn typed_state(cull: u32, blend: BlendMode, flags: u32) -> Outcome<RenderState> {
+    Ok(RenderState {
+        cull: cull_from_c(cull)?,
+        blend,
+        depth_test: flags & W3D_TYPED_MATERIAL_NO_DEPTH_TEST == 0,
+        depth_write: flags & W3D_TYPED_MATERIAL_NO_DEPTH_WRITE == 0,
+        ..RenderState::default()
+    })
+}
+
+fn optional_texture(texture: W3DTexture) -> Option<TextureId> {
+    (texture != 0).then(|| TextureId::from_raw(texture))
+}
+
+fn pbr_from_c(desc: W3DPbrMaterialDesc) -> Outcome<PbrMaterialSpec> {
+    crate::mobile::flags(
+        desc.flags,
+        TYPED_DEPTH_FLAGS | W3D_TYPED_MATERIAL_ALPHA_MASK,
+        "flags",
+    )?;
+    if desc.reserved != 0 || desc.reserved_tail != [0; 2] {
+        return Err(invalid("PBR reserved fields must be zero"));
+    }
+    let alpha_cutoff = if desc.flags & W3D_TYPED_MATERIAL_ALPHA_MASK != 0 {
+        Some(desc.alpha_cutoff)
+    } else if desc.alpha_cutoff == 0.0 {
+        None
+    } else {
+        return Err(invalid("PBR alpha_cutoff requires the alpha mask flag"));
+    };
+    let [r, g, b] = desc.emissive;
+    Ok(PbrMaterialSpec {
+        base_color: rgba(desc.base_color),
+        metallic: desc.metallic,
+        roughness: desc.roughness,
+        emissive: rgba([r, g, b, 1.0]),
+        normal_scale: desc.normal_scale,
+        occlusion_strength: desc.occlusion_strength,
+        alpha_cutoff,
+        textures: desc.textures.map(optional_texture),
+        render_state: typed_state(desc.cull, blend_from_c(desc.blend)?, desc.flags)?,
+    })
+}
+
+fn mask_from_c(desc: W3DMaskMaterialDesc) -> Outcome<MaskMaterialSpec> {
+    crate::mobile::flags(desc.flags, TYPED_DEPTH_FLAGS, "flags")?;
+    if desc.reserved != 0 {
+        return Err(invalid("mask reserved field must be zero"));
+    }
+    Ok(MaskMaterialSpec {
+        base_color: rgba(desc.base_color),
+        alpha_cutoff: desc.alpha_cutoff,
+        texture: optional_texture(desc.texture),
+        render_state: typed_state(desc.cull, BlendMode::Opaque, desc.flags)?,
+    })
+}
+
+/// Creates a canonical built-in metallic-roughness material.
+///
+/// # Safety
+///
+/// `desc` meets the versioned input contract; `out_material` is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w3d_material_create_pbr(
+    engine: W3DEngine,
+    desc: *const W3DPbrMaterialDesc,
+    out_material: *mut W3DMaterial,
+) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        out_ptr(out_material, "out_material")?;
+        ui_thread()?;
+        let id = with_engine(engine, |engine| {
+            // SAFETY: the versioned material input is validated before reading its body.
+            let material = pbr_from_c(unsafe { mobile_value(desc, "desc") }?)?;
+            let id = engine.client.create_pbr_material(material)?;
+            engine.changed();
+            Ok(id)
+        })?;
+        // SAFETY: non-null and writable by contract.
+        unsafe { write(out_material, id.get()) };
+        Ok(())
+    })
+}
+
+/// Creates an opaque alpha-tested Standard material.
+///
+/// # Safety
+///
+/// `desc` meets the versioned input contract; `out_material` is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w3d_material_create_mask(
+    engine: W3DEngine,
+    desc: *const W3DMaskMaterialDesc,
+    out_material: *mut W3DMaterial,
+) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        out_ptr(out_material, "out_material")?;
+        ui_thread()?;
+        let id = with_engine(engine, |engine| {
+            // SAFETY: the versioned material input is validated before reading its body.
+            let material = mask_from_c(unsafe { mobile_value(desc, "desc") }?)?;
+            let id = engine.client.create_mask_material(material)?;
+            engine.changed();
+            Ok(id)
+        })?;
+        // SAFETY: non-null and writable by contract.
+        unsafe { write(out_material, id.get()) };
+        Ok(())
     })
 }

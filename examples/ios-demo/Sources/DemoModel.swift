@@ -34,9 +34,13 @@ final class DemoModel: ObservableObject {
     @Published private(set) var renderStats = RenderStats.zero
     @Published private(set) var setupError: String?
     @Published private(set) var selfTestLine: String?
+    @Published private(set) var cadencePolicy: CadencePolicy?
+    @Published private(set) var profileFigures: String?
+    private var profileSamples: [Node] = []
 
     /// Surfaces retired so far (by any path), for the self-test.
     private(set) var retiredSurfaces = 0
+    private(set) var displayLinkCallbacks: UInt64 = 0
     private var startTime: CFTimeInterval?
     private var refresh: Timer?
     private var periodic: AnyCancellable?
@@ -127,6 +131,7 @@ final class DemoModel: ObservableObject {
     // MARK: View callbacks
 
     func onFrame(_ frame: FrameInfo) {
+        displayLinkCallbacks &+= 1
         // A trailing refresh also reads the frame that made the view idle.
         if refresh == nil { scheduleFiguresRefresh() }
         guard animate, let scene else { return }
@@ -154,6 +159,47 @@ final class DemoModel: ObservableObject {
     }
 
     // MARK: Controls
+
+    @discardableResult
+    func setMobileProfile(_ enabled: Bool) throws -> UInt64? {
+        guard let engine, let scene else { return nil }
+        var profile = RendererProfile()
+        if options.uploadBudgetMiB > 0 {
+            profile.streaming.uploadBudget = UInt64(options.uploadBudgetMiB) * 1_024 * 1_024
+        }
+        if enabled {
+            profile.policy.sampleCount = 1
+            profile.policy.features = .depthPrepass
+            profile.policy.toneMapping = .reinhard
+            profile.lighting = .viewCPU
+            profile.shadows.directionalMapSize = 512
+            if profileSamples.isEmpty { profileSamples = try scene.makeProfileSamples() }
+        }
+        for sample in profileSamples { try engine.setVisible(enabled, of: sample) }
+        try scene.setLocalLights(enabled)
+        try engine.setAmbientOcclusion(enabled ? AmbientOcclusion() : nil)
+        let revision: UInt64
+        if enabled {
+            let post = PostProcessingSettings(ambientOcclusionResolution: .half, bloomMaxLevels: 2,
+                                              bloom: BloomSettings(intensity: 0.25), exposure: 0.75)
+            revision = try engine.setRendererProfile(profile, post: post)
+        } else {
+            revision = try engine.setRendererProfile(profile)
+        }
+        cadencePolicy = enabled ? CadencePolicy(.saver30) : nil
+        profileFigures = enabled ? "Profile \(revision) pending" : nil
+        scheduleFiguresRefresh()
+        return revision
+    }
+
+    func setCadenceForSelfTest(_ policy: CadencePolicy) {
+        cadencePolicy = policy
+    }
+
+    func toggleMobileProfile() {
+        do { try setMobileProfile(cadencePolicy == nil) }
+        catch { setupError = "profile: \(error)" }
+    }
 
     func setRenderMode(_ mode: RenderMode) {
         EngineHost.renderMode = mode
@@ -206,6 +252,39 @@ final class DemoModel: ObservableObject {
             if currentStats != stats { stats = currentStats }
             let currentRenderStats = engine.renderStats
             if currentRenderStats != renderStats { renderStats = currentRenderStats }
+            if cadencePolicy != nil, let post = engine.postDiagnostics {
+                let report = post.profile
+                var figures = "Profile \(report.requestedRevision)"
+                if let frame = report.frame {
+                    let stage = frame.stage.map { String(describing: $0) } ?? "stage \(frame.rawStage)"
+                    let lighting = frame.lighting?.effective.map { String(describing: $0) } ?? "unknown"
+                    let fallback: String
+                    if let report = frame.lighting {
+                        fallback = report.fallback.map { String(describing: $0) }
+                            ?? (report.rawFallback == 0 ? "none" : "code \(report.rawFallback)")
+                    } else {
+                        fallback = "unavailable"
+                    }
+                    figures += " \(stage) · \(frame.sampleCount)× · shadows \(frame.directionalShadow.drawCalls)"
+                    figures += "\nLights \(lighting) · fallback \(fallback)"
+                    if let work = post.frame {
+                        let ao = work.ambientOcclusion.map { "\($0.rawExtent.x)×\($0.rawExtent.y)" }
+                            ?? frame.features.map { String(describing: $0.ambientOcclusion) } ?? "unavailable"
+                        let bloom = work.bloom.map { String($0.levels) }
+                            ?? frame.features.map { String(describing: $0.bloom) } ?? "unavailable"
+                        figures += "\nAO \(ao) · bloom \(bloom) · exposure \(work.configuredExposure)"
+                    }
+                } else if report.rawRefusal != 0 {
+                    figures += " refused (\(report.rawRefusal))"
+                } else if report.isPending {
+                    figures += " pending"
+                }
+                if let pace = EngineHost.cadenceStatus, let effective = pace.effective,
+                   pace.surface == currentStatus.surface, let fps = effective.targetFramesPerSecond {
+                    figures += "\nTarget \(fps) Hz · admitted \(pace.admitted) · submitted \(pace.submitted)"
+                }
+                if profileFigures != figures { profileFigures = figures }
+            }
             if hasNewErrors {
                 for message in engine.drainErrors() {
                     log?.write("render-error", ["message": message])

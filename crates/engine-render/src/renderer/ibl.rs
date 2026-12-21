@@ -11,6 +11,8 @@
 mod cooked;
 pub(super) use cooked::CookedEnvironmentState;
 
+use crate::renderer::precache::metrics::PipelineDevice;
+
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -550,7 +552,7 @@ impl IblResources {
             immediate_size: 0,
         });
         let bake_pipeline = |entry: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_feature_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("engine environment bake"),
                 layout: Some(&bake_pipeline_layout),
                 vertex: wgpu::VertexState {
@@ -613,7 +615,7 @@ impl IblResources {
     /// The skybox pipeline for a main-pass target.
     fn sky_pipeline(&mut self, device: &wgpu::Device, target: &TargetKey) -> &wgpu::RenderPipeline {
         self.sky_pipelines.entry(*target).or_insert_with(|| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_feature_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("engine skybox"),
                 layout: Some(&self.sky_pipeline_layout),
                 vertex: wgpu::VertexState {
@@ -978,6 +980,49 @@ impl super::Renderer {
 }
 
 impl BakedEnvironment {
+    /// Each completed bake records all six faces of each allocated mip.
+    pub(super) fn record_passes(&self, diagnostics: &mut super::FrameDiagnostics) {
+        use super::{AttachmentLoad, FrameAttachment, FramePass, FrameResource, FrameWork};
+
+        let reads: &[FrameResource] = match self.source {
+            SourceKey::Gradient(_) => &[],
+            SourceKey::Texture { .. } | SourceKey::Cooked(_) => &[FrameResource::EnvironmentSource],
+        };
+        diagnostics.record(
+            FramePass::EnvironmentConvert,
+            6,
+            reads,
+            &[],
+            &[Some(FrameAttachment::stored(
+                FrameResource::EnvironmentSky,
+                AttachmentLoad::Clear,
+            ))],
+            FrameWork::fullscreen(6),
+        );
+        let [sky, specular] = &self._textures;
+        for (pass, count, output) in [
+            (
+                FramePass::EnvironmentDownsample,
+                6 * (sky.mip_level_count() - 1),
+                FrameResource::EnvironmentSky,
+            ),
+            (
+                FramePass::EnvironmentPrefilter,
+                6 * specular.mip_level_count(),
+                FrameResource::EnvironmentSpecular,
+            ),
+        ] {
+            diagnostics.record(
+                pass,
+                count,
+                &[FrameResource::EnvironmentSky],
+                &[],
+                &[Some(FrameAttachment::stored(output, AttachmentLoad::Clear))],
+                FrameWork::fullscreen(count),
+            );
+        }
+    }
+
     /// Whether this bake is still current for `environment`.
     pub(super) fn matches(&self, scene: &Scene, environment: &Environment) -> bool {
         if self.cube_size != environment.cube_size {
@@ -1008,6 +1053,27 @@ impl BakedEnvironment {
     pub(super) fn max_specular_lod(&self) -> f32 {
         let size = self.cube_size.min(SPECULAR_SIZE);
         (SPECULAR_MIPS.min(crate::texture::mip_level_count(size, size)) - 1) as f32
+    }
+}
+
+impl IblResources {
+    pub(super) fn inventory(&self, collector: &mut super::budget::Collector) {
+        use super::budget::TextureOwner;
+        for view in [&self.lut_view, &self.placeholder_2d, &self.placeholder_cube] {
+            collector.view(TextureOwner::Environment, view);
+        }
+        collector.pipelines(3 + self.sky_pipelines.len(), 0, 0, 3);
+    }
+}
+
+impl BakedEnvironment {
+    pub(super) fn inventory(&self, collector: &mut super::budget::Collector) {
+        // Cooked cubes are retained and charged by their device leases.
+        if !self.is_cooked() {
+            for texture in &self._textures {
+                collector.texture(super::budget::TextureOwner::Environment, texture);
+            }
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 //! Exact fixed-slot cluster drawing.
 
+pub(super) mod compact;
 mod draw;
 pub(super) mod gpu;
 mod oracle;
@@ -32,6 +33,7 @@ pub(super) struct State {
     pub(super) options: ClusterOptions,
     pub(super) capabilities: Option<ClusterCapabilities>,
     pub(super) pipeline: Option<Result<gpu::Pipeline, ClusterReason>>,
+    compact_pipeline: Option<Result<compact::Pipeline, ClusterReason>>,
     pub(super) desktop_feedback: bool,
     pub(super) permit: Option<FeedbackPermit>,
     pub(super) view_generation: Option<u64>,
@@ -70,6 +72,7 @@ impl State {
             options,
             capabilities,
             pipeline: None,
+            compact_pipeline: None,
             desktop_feedback: false,
             permit: None,
             view_generation: Some(1),
@@ -100,6 +103,7 @@ impl State {
         self.invalidate_view();
         self.capabilities = None;
         self.pipeline = None;
+        self.compact_pipeline = None;
         self.stats = None;
     }
 }
@@ -239,13 +243,13 @@ impl Renderer {
     }
 }
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::draw_list::Batch;
 use crate::error::RenderError;
 use crate::scene::Scene;
 use crate::streaming::cluster::ClusterFeedback;
-use crate::streaming::geometry::ResidentCut;
+use crate::streaming::geometry::{GeometryRuntime, ResidentCut};
 use crate::upload::UploadQueue;
 
 use super::streaming::ReceiptView;
@@ -301,6 +305,13 @@ impl Renderer {
                 requested: state.options.mode(),
                 feedback_requested: state.options.feedback(),
                 feedback_reason,
+                compact_reason: if !state.options.slab_compaction() {
+                    ClusterReason::Disabled
+                } else if streaming.cluster_slabs_enabled() {
+                    ClusterReason::IncompatibleFrame
+                } else {
+                    ClusterReason::NoEligibleBatches
+                },
                 ..ClusterStats::default()
             },
             ticket: None,
@@ -392,11 +403,21 @@ impl Renderer {
             }
             Some(caps.limits().clone())
         };
-        let cache = state
-            .cache
+        let allow_motion_reuse = options.mode() == ClusterMode::Indirect
+            && options.feedback() == ClusterFeedback::Cpu
+            && !state.desktop_feedback
+            && !diagnostic
+            && self.visibility.is_none()
+            && !options.slab_compaction();
+        let cache = self
+            .cluster
             .as_ref()
+            .and_then(|state| state.cache.as_ref())
             .filter(|cache| {
-                !sample && cache.matches(stamp, &self.draws, self.draw_batches.len(), input.scene)
+                !sample
+                    && (cache.matches(stamp, &self.draws, self.draw_batches.len(), input.scene)
+                        || (allow_motion_reuse
+                            && cache.matches_motion(self, &input, stamp, &batch_kind)))
             })
             .cloned();
         let table = if let Some(cache) = &cache {
@@ -408,7 +429,7 @@ impl Renderer {
                 stamp,
                 options,
                 sample,
-                batch_kind,
+                &batch_kind,
                 &mut pending.stats,
             ) {
                 Ok(table) => table,
@@ -422,6 +443,18 @@ impl Renderer {
             return Ok(Some(oracle_plan(table, input.view.vp, pending)));
         };
 
+        // Only a fresh freeze can attest to a cut. An exact cache hit keeps
+        // its original witness, even if its live frame stamp has advanced.
+        let motion = if let Some(cache) = &cache {
+            cache.motion.clone()
+        } else if allow_motion_reuse {
+            streaming.cluster_inputs().and_then(|(_, geometry, _)| {
+                MotionIdentity::capture(input.scene, cut, geometry, self.draws.len())
+            })
+        } else {
+            None
+        };
+        let compact_compatible = self.visibility.is_none();
         let Some(state) = &mut self.cluster else {
             return Ok(None);
         };
@@ -477,11 +510,12 @@ impl Renderer {
                 input.environment_reads,
                 cached.is_some(),
                 diagnostic,
+                None,
             ) {
                 failure = ClusterReason::ReceiptCapacity;
                 continue;
             }
-            let resources = match resources::allocate(
+            let mut resources = match resources::allocate(
                 device,
                 streaming.cluster_session(),
                 stamp.frame.device_generation,
@@ -500,14 +534,101 @@ impl Renderer {
                     continue;
                 }
             };
-            let (execution, input_lease, arguments, readback) =
-                streaming.stage_cluster(uploads, &batch.ticket, resources, diagnostic)?;
+            if options.slab_compaction() && compact_compatible && streaming.cluster_slabs_enabled()
+            {
+                let generation = stamp.frame.device_generation;
+                let ceiling = options.max_bytes() - additional;
+                let compact = (|| {
+                    if !cut.missing().is_empty() {
+                        return Err(ClusterReason::MissingGeometry);
+                    }
+                    if pending.stats.triangle_upper_bound.saturating_mul(12) > ceiling {
+                        return Err(ClusterReason::Limit);
+                    }
+                    let plan = compact::Plan::new(
+                        &table,
+                        cut,
+                        streaming.cluster_session(),
+                        generation,
+                        &limits,
+                        ceiling,
+                    )?;
+                    if !streaming.cluster_fits(
+                        layout,
+                        input.environment_reads,
+                        cached.is_some(),
+                        diagnostic,
+                        Some(&plan),
+                    ) {
+                        return Err(ClusterReason::ReceiptCapacity);
+                    }
+                    let compact_pipeline = state
+                        .compact_pipeline
+                        .get_or_insert_with(|| compact::Pipeline::new(device))
+                        .as_ref()
+                        .map_err(|reason| *reason)?;
+                    let session = streaming.cluster_session();
+                    let scratch = session
+                        .cluster_scratch(generation, plan.scratch_bytes())
+                        .map_err(|error| {
+                            if matches!(error, SessionError::Capacity) {
+                                ClusterReason::Budget
+                            } else {
+                                ClusterReason::ReceiptCapacity
+                            }
+                        })?;
+                    compact::allocate(
+                        device,
+                        session,
+                        generation,
+                        compact_pipeline,
+                        compact::AllocationInput {
+                            table: &table,
+                            frozen: &resources.arguments,
+                            plan,
+                            cached_scratch: scratch.as_ref(),
+                        },
+                    )
+                    .inspect(|_| pending.stats.compact_scratch_reused = scratch.is_some())
+                })();
+                match compact {
+                    Ok(compact) => {
+                        let plan = &compact.draw.plan;
+                        pending.stats.compact_reason = ClusterReason::None;
+                        pending.stats.compact_calls =
+                            plan.groups.len() as u32 * compact::CALLS_PER_GROUP;
+                        pending.stats.compact_dispatches = plan.dispatch_count();
+                        pending.stats.compact_config_bytes = plan.config_bytes;
+                        pending.stats.compact_index_bytes = plan.index_bytes();
+                        pending.stats.compact_argument_bytes = plan.argument_bytes();
+                        pending.stats.compact_cpu_bytes = plan.cpu_bytes;
+                        resources.compact = Some(compact);
+                    }
+                    Err(reason) => pending.stats.compact_reason = reason,
+                }
+            }
+            let staged = streaming.stage_cluster(uploads, &batch.ticket, resources, diagnostic)?;
+            let resources::Staged {
+                execution,
+                input: input_lease,
+                arguments,
+                readback,
+                compact,
+            } = staged;
+            if let Some(draw) = &compact {
+                streaming
+                    .cluster_session()
+                    .cache_cluster_scratch(&draw.scratch);
+            }
             pending.stamp = Some(stamp);
             pending.stats.effective = ClusterMode::Indirect;
             pending.stats.reason = ClusterReason::None;
-            pending.stats.workgroups = layout.groups();
+            pending.stats.workgroups =
+                layout.groups() + pending.stats.compact_calls / compact::CALLS_PER_GROUP;
             pending.stats.argument_records = layout.slots;
-            pending.stats.indirect_calls = layout.residents;
+            pending.stats.indirect_calls = compact.as_ref().map_or(layout.residents, |draw| {
+                draw.plan.legacy_calls + pending.stats.compact_calls
+            });
             pending.stats.argument_bytes = layout.argument_bytes();
             pending.stats.request_slots = layout.slots - layout.residents;
             pending.stats.table_bytes_uploaded = if cached.is_some() {
@@ -515,10 +636,15 @@ impl Renderer {
             } else {
                 layout.table_bytes()
             };
-            pending.stats.table_gpu_bytes = layout.table_bytes() + gpu::PARAM_BYTES;
-            pending.stats.output_gpu_bytes = layout.argument_bytes() + layout.feedback_bytes();
-            pending.stats.staging_high_water =
-                gpu::PARAM_BYTES + pending.stats.table_bytes_uploaded;
+            pending.stats.table_gpu_bytes =
+                layout.table_bytes() + gpu::PARAM_BYTES + pending.stats.compact_config_bytes;
+            pending.stats.output_gpu_bytes = layout.argument_bytes()
+                + layout.feedback_bytes()
+                + pending.stats.compact_index_bytes
+                + pending.stats.compact_argument_bytes;
+            pending.stats.staging_high_water = gpu::PARAM_BYTES
+                + pending.stats.table_bytes_uploaded
+                + pending.stats.compact_config_bytes;
             #[cfg(test)]
             let mut readback = readback;
             #[cfg(test)]
@@ -567,9 +693,12 @@ impl Renderer {
                     buffer: input_lease,
                     cpu_bytes,
                     stats: pending.stats,
+                    motion,
                 });
             }
-            return Ok(Some(ClusterPlan::indirect(table, execution, arguments)));
+            return Ok(Some(ClusterPlan::indirect(
+                table, execution, arguments, compact,
+            )));
         }
         pending.stats.reason = failure;
         Ok(None)
@@ -622,11 +751,10 @@ impl Renderer {
             geometry,
             textures,
             sampled: &|texture| stream.cluster_sampled(texture),
-            eligible: &eligible,
             stamp,
             feedback,
         };
-        let cost = table::count(&input, &options)?;
+        let cost = table::count(&input, &options, &eligible)?;
         if options.mode() == ClusterMode::Auto && cost.resident_slots < options.min_slots() {
             return Err(ClusterReason::BelowThreshold);
         }
@@ -636,7 +764,7 @@ impl Renderer {
         let charge = session
             .reserve_cluster_table(stamp.frame.device_generation, cost.cpu_bytes)
             .map_err(|_| ClusterReason::Budget)?;
-        let frozen = table::build(&input, cost, charge)?;
+        let frozen = table::build(&input, cost, charge, &eligible)?;
         stats.resident_slots = cost.resident_slots;
         stats.placements = frozen.placements.len() as u32;
         stats.page_reads = frozen.pages.len() as u32;
@@ -657,6 +785,49 @@ struct Cache {
     buffer: crate::streaming::session::ResidentLease,
     cpu_bytes: u64,
     stats: ClusterStats,
+    motion: Option<MotionIdentity>,
+}
+
+#[derive(Clone)]
+struct MotionIdentity {
+    resource_revision: u64,
+    instance_revision: u64,
+    cut: Weak<ResidentCut>,
+    draws: usize,
+}
+
+impl MotionIdentity {
+    fn capture(
+        scene: &Scene,
+        cut: &ResidentCut,
+        geometry: &GeometryRuntime,
+        draws: usize,
+    ) -> Option<Self> {
+        let resource_revision = scene.resource_revision;
+        let instance_revision = scene.instance_data_revision()?;
+        let active = geometry.cut_snapshot();
+        (resource_revision < u64::MAX && std::ptr::eq(cut, active.as_ref())).then(|| Self {
+            resource_revision,
+            instance_revision,
+            cut: Arc::downgrade(&active),
+            draws,
+        })
+    }
+
+    fn matches(
+        &self,
+        scene: &Scene,
+        cut: &ResidentCut,
+        geometry: &GeometryRuntime,
+        draws: usize,
+    ) -> bool {
+        self.resource_revision == scene.resource_revision
+            && Some(self.instance_revision) == scene.instance_data_revision()
+            && self.draws == draws
+            && self.cut.upgrade().is_some_and(|prior| {
+                std::ptr::eq(cut, prior.as_ref()) && std::ptr::eq(cut, geometry.cut())
+            })
+    }
 }
 
 impl Cache {
@@ -692,6 +863,44 @@ impl Cache {
             })
     }
 
+    fn matches_motion(
+        &self,
+        renderer: &Renderer,
+        frame: &Input<'_>,
+        stamp: FrameStamp,
+        kind: impl Fn(&Renderer, &Batch) -> Option<bool>,
+    ) -> bool {
+        let (Some(identity), Some(cut), Some(streaming)) =
+            (&self.motion, frame.cut, &renderer.streaming)
+        else {
+            return false;
+        };
+        let Some((_, geometry, textures)) = streaming.cluster_inputs() else {
+            return false;
+        };
+        if !matches_motion_stamp(self.stamp, stamp)
+            || !identity.matches(frame.scene, cut, geometry, renderer.draws.len())
+        {
+            return false;
+        }
+        let input = table::TableInput {
+            scene: frame.scene,
+            draws: &renderer.draws,
+            batches: &renderer.draw_batches,
+            mirrors: &renderer.mirrors,
+            levels: &renderer.lod_levels,
+            cut,
+            geometry,
+            textures,
+            sampled: &|texture| streaming.cluster_sampled(texture),
+            stamp,
+            feedback: false,
+        };
+        table::matches_resident(&input, &self.table, self.stats.direct_batches, |batch| {
+            kind(renderer, batch)
+        })
+    }
+
     fn populate(&self, stats: &mut ClusterStats) {
         stats.cluster_batches = self.stats.cluster_batches;
         stats.direct_batches = self.stats.direct_batches;
@@ -701,6 +910,16 @@ impl Cache {
         stats.triangle_upper_bound = self.stats.triangle_upper_bound;
         stats.table_cache_hit = true;
     }
+}
+
+fn matches_motion_stamp(prior: FrameStamp, mut live: FrameStamp) -> bool {
+    // These differences are local to the immutable resident table lookup.
+    // The submitted frame and all observations use the original live stamp.
+    live.frame.serial = prior.frame.serial;
+    live.attempt = prior.attempt;
+    live.revision = prior.revision;
+    live.view_projection_bits = prior.view_projection_bits;
+    prior == live
 }
 
 fn oracle_plan(

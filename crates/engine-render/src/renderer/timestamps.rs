@@ -11,8 +11,8 @@ pub(super) struct Destination {
 
 impl Destination {
     /// The timestamp writes of a pass that starts the timed span (`start`)
-    /// and/or ends it (`end`). With a depth prepass the span runs from the
-    /// prepass's start to the main pass's end.
+    /// and/or ends it (`end`). A compute pass or depth prepass can start
+    /// the span before the main draw pass.
     pub(super) fn pass_writes(
         &self,
         start: bool,

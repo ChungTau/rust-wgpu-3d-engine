@@ -644,3 +644,196 @@ fn the_state_numbers_are_stable() {
     assert_eq!(Destroyed::Refused as u32, 0);
     assert_eq!(Destroyed::RetiredWithError as u32, 2);
 }
+
+fn timed_at(ms: u64, profile: crate::CadenceProfile) -> CadenceTick {
+    CadenceTick {
+        policy: crate::CadencePolicy {
+            profile,
+            ..crate::CadencePolicy::default()
+        },
+        power: crate::CadencePower::default(),
+        timing: crate::DisplayLinkTiming {
+            host_sample: at(ms),
+            timestamp_offset_ns: -(MS as i64),
+            target_offset_ns: 15 * MS as i64,
+            period_ns: 16 * MS,
+        },
+    }
+}
+
+impl Rig {
+    fn timed_as(
+        &mut self,
+        ms: u64,
+        layer: &FakeLayer,
+        painter: PainterId,
+        view: View,
+        timed: CadenceTick,
+    ) -> Ticked {
+        let retained = layer.clone();
+        self.ui.tick_input(
+            TickInput {
+                candidate: Some((layer.pointer(), view)),
+                scale: 3.0,
+                painter,
+                now: at(ms),
+                cadence: Some(timed),
+            },
+            || Some(retained),
+            || Some(std::thread::current()),
+        )
+    }
+
+    fn timed(&mut self, ms: u64, timed: CadenceTick) -> Ticked {
+        let layer = self.layer.clone();
+        self.timed_as(ms, &layer, PainterId(1), VIEW, timed)
+    }
+}
+
+#[test]
+fn only_the_owning_layer_and_painter_can_set_timed_policy() {
+    use crate::CadenceProfile::*;
+    let mut rig = Rig::active();
+    let first = rig.timed(10, timed_at(10, Quality60));
+    let initial = rig.ui.cadence_status();
+    let pending = rig
+        .mail
+        .cadence
+        .pending(first.opened, first.handle)
+        .unwrap();
+    let foreign = FakeLayer::new();
+    assert_eq!(
+        rig.timed_as(20, &foreign, PainterId(1), VIEW, timed_at(20, Saver30))
+            .refusal,
+        Some(Refusal::Open)
+    );
+    let owner = rig.layer.clone();
+    assert_eq!(
+        rig.timed_as(21, &owner, PainterId(2), VIEW, timed_at(21, OnDemand))
+            .refusal,
+        Some(Refusal::Open)
+    );
+    assert_eq!(rig.ui.cadence_status(), initial);
+    assert_eq!(
+        rig.mail.cadence.pending(first.opened, first.handle),
+        Some(pending)
+    );
+
+    rig.timed(30, timed_at(30, OnDemand));
+    assert_eq!(rig.mail.frame_mode(), RenderMode::OnDemand);
+    assert!(
+        rig.mail
+            .cadence
+            .pending(first.opened, first.handle)
+            .is_none()
+    );
+    assert_eq!(rig.mail.render_mode(), RenderMode::Continuous);
+    rig.tick(40);
+    assert_eq!(rig.mail.frame_mode(), RenderMode::Continuous);
+    assert!(rig.ui.cadence_status().effective.is_none());
+}
+
+#[test]
+fn fixed_profiles_record_interference_and_adaptive_restores_only_after_stable_cool() {
+    use crate::{CadenceAdaptation, CadencePower, CadenceProfile, CadenceReason, CadenceThermal};
+    let mut rig = Rig::active();
+    let mut fixed = timed_at(10, CadenceProfile::Quality60);
+    fixed.power = CadencePower {
+        low_power: true,
+        thermal: CadenceThermal::Critical,
+    };
+    rig.timed(10, fixed);
+    let current = rig.ui.cadence_status().effective.unwrap();
+    assert_eq!(
+        (current.profile, current.reason),
+        (CadenceProfile::Quality60, CadenceReason::Requested)
+    );
+    assert!(current.power.interfered());
+
+    let mut adaptive = timed_at(30, CadenceProfile::Balanced60);
+    adaptive.policy.adaptation = CadenceAdaptation::Adaptive;
+    adaptive.power = CadencePower {
+        low_power: false,
+        thermal: CadenceThermal::Serious,
+    };
+    rig.timed(30, adaptive);
+    let effective = |rig: &Rig| rig.ui.cadence_status().effective.unwrap();
+    assert_eq!(
+        (effective(&rig).profile, effective(&rig).reason),
+        (CadenceProfile::Saver30, CadenceReason::Thermal)
+    );
+    for ms in (530..=5030).step_by(500) {
+        adaptive.timing = timed_at(ms, CadenceProfile::Balanced60).timing;
+        adaptive.power = CadencePower {
+            low_power: false,
+            thermal: CadenceThermal::Nominal,
+        };
+        rig.timed(ms, adaptive);
+        assert_eq!(effective(&rig).profile, CadenceProfile::Saver30);
+        assert_eq!(effective(&rig).reason, CadenceReason::Cooling);
+    }
+    adaptive.timing = timed_at(5530, CadenceProfile::Balanced60).timing;
+    rig.timed(5530, adaptive);
+    assert_eq!(effective(&rig).profile, CadenceProfile::Balanced60);
+    assert_eq!(effective(&rig).reason, CadenceReason::Requested);
+
+    adaptive.timing = timed_at(5550, CadenceProfile::Balanced60).timing;
+    adaptive.power.low_power = true;
+    rig.timed(5550, adaptive);
+    assert_eq!(effective(&rig).reason, CadenceReason::LowPower);
+    let mut saver = timed_at(5600, CadenceProfile::Saver30);
+    saver.policy.adaptation = CadenceAdaptation::Adaptive;
+    saver.power.thermal = CadenceThermal::Nominal;
+    rig.timed(5600, saver);
+    assert_eq!(effective(&rig).requested.profile, CadenceProfile::Saver30);
+    assert_eq!(
+        (effective(&rig).profile, effective(&rig).reason),
+        (CadenceProfile::Saver30, CadenceReason::Requested)
+    );
+}
+
+#[test]
+fn stale_ticks_never_post_cues_and_pause_clears_the_previous_epoch() {
+    use crate::CadenceProfile::Quality60;
+    let mut rig = Rig::active();
+    let opened = rig.timed(10, timed_at(10, Quality60));
+    let initial = rig
+        .mail
+        .cadence
+        .pending(opened.opened, opened.handle)
+        .unwrap();
+
+    let mut expired = timed_at(30, Quality60);
+    expired.timing.host_sample = at(12);
+    rig.timed(30, expired);
+    assert_eq!(rig.ui.cadence_status().counts.late, 1);
+    assert_eq!(
+        rig.mail.cadence.pending(opened.opened, opened.handle),
+        Some(initial)
+    );
+    let mut invalid = timed_at(31, Quality60);
+    invalid.timing.host_sample = at(1000);
+    rig.timed(31, invalid);
+    assert_eq!(rig.ui.cadence_status().counts.invalid_timing, 1);
+
+    rig.ui.phase(Phase::Background, at(35));
+    assert!(
+        rig.mail
+            .cadence
+            .pending(opened.opened, opened.handle)
+            .is_none()
+    );
+    rig.closed_out();
+    rig.ui.phase(Phase::Active, at(50));
+    let tick = rig.timed(3000, timed_at(3000, Quality60));
+    assert_ne!(tick.opened, 0);
+    assert_ne!(tick.opened, opened.opened);
+    assert_eq!(tick.handle, opened.handle);
+    assert!(
+        rig.mail
+            .cadence
+            .pending(opened.opened, opened.handle)
+            .is_none()
+    );
+    assert!(rig.mail.cadence.pending(tick.opened, tick.handle).is_some());
+}

@@ -26,10 +26,20 @@ pub(in crate::renderer) struct Resources {
     pub(in crate::renderer) feedback: ResidentLease,
     pub(in crate::renderer) readback: Option<ResidentLease>,
     pub(in crate::renderer) execution: Execution,
+    pub(in crate::renderer) compact: Option<super::compact::Resources>,
+}
+
+pub(in crate::renderer) struct Staged {
+    pub(in crate::renderer) execution: Execution,
+    pub(in crate::renderer) input: ResidentLease,
+    pub(in crate::renderer) arguments: ResidentLease,
+    pub(in crate::renderer) readback: Option<ResidentLease>,
+    pub(in crate::renderer) compact: Option<super::compact::Draw>,
 }
 
 pub(in crate::renderer) struct Execution {
     dispatch: gpu::Dispatch,
+    pub(in crate::renderer) compact: Option<super::compact::Command>,
     feedback: wgpu::Buffer,
     clear_feedback: bool,
     copy: Option<ReadbackCopy>,
@@ -48,11 +58,17 @@ impl Execution {
             encoder.clear_buffer(&self.feedback, 0, Some(self.feedback_bytes));
         }
         self.dispatch.encode(encoder);
+        if let Some(compact) = &self.compact {
+            compact.encode(encoder);
+        }
     }
 
-    pub(super) fn encode_copy(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub(super) fn encode_copy(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
         if let Some(copy) = &self.copy {
             encoder.copy_buffer_to_buffer(&copy.source, 0, &copy.target, 0, copy.bytes);
+            true
+        } else {
+            false
         }
     }
 }
@@ -234,8 +250,10 @@ pub(super) fn allocate(
             .retain_unstaged(report.clone())
             .map_err(allocation_reason)?,
         readback: readback_lease,
+        compact: None,
         execution: Execution {
             dispatch: pipeline.command(group, layout.groups()),
+            compact: None,
             feedback: report,
             clear_feedback: sampled,
             copy,

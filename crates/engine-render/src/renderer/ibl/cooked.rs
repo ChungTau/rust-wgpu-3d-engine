@@ -1,6 +1,8 @@
 //! Cooked HDR conversion uses the selected native allocation and the pack's
 //! versioned irradiance. Derived resources are published with frame evidence.
 
+use crate::renderer::precache::metrics::PipelineDevice;
+
 use engine_core::glam::Vec3;
 
 use super::{
@@ -211,7 +213,7 @@ fn load_converter(
             label,
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.create_feature_pipeline(&wgpu::RenderPipelineDescriptor {
             label,
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
@@ -571,6 +573,7 @@ impl Renderer {
             .prepared_conversion(input.key.encoding.sampling)
             .ok_or_else(|| unavailable("cooked HDR converter was not prepared"))?;
         let (baked, error) = crate::scope::capture(device, || {
+            streaming.encode_texture_copies(&mut encoder);
             ibl.encode_bake(
                 device,
                 &mut encoder,

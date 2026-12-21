@@ -19,6 +19,7 @@ public struct EngineView: UIViewRepresentable {
     private let engine: Engine
     private var cameraControlsEnabled = true
     private var frameRateRange: CAFrameRateRange = .default
+    private var cadence: CadencePolicy?
     private var frameHandler: ((FrameInfo) -> Void)?
     private var stateHandler: ((EngineUIView.State) -> Void)?
 
@@ -47,6 +48,7 @@ public struct EngineView: UIViewRepresentable {
     private func apply(to view: EngineUIView) {
         view.cameraControls = cameraControlsEnabled
         view.preferredFrameRateRange = frameRateRange
+        view.cadencePolicy = cadence
         view.onFrame = frameHandler
         view.onStateChange = stateHandler
     }
@@ -63,6 +65,13 @@ public struct EngineView: UIViewRepresentable {
     public func preferredFrameRateRange(_ range: CAFrameRateRange) -> EngineView {
         var copy = self
         copy.frameRateRange = range
+        return copy
+    }
+
+    /// Opts this view into the host's timed cadence. Nil uses the legacy frame rate range.
+    public func cadencePolicy(_ policy: CadencePolicy?) -> EngineView {
+        var copy = self
+        copy.cadence = policy
         return copy
     }
 

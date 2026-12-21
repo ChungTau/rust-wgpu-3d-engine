@@ -16,7 +16,7 @@ use crate::upload::UploadQueue;
 
 use super::shared::create_buffer;
 use super::tone_map::HDR_FORMAT;
-use super::{FeatureJobs, FeaturePass, FeatureResults, PassJob};
+use super::{BloomWork, FeatureJobs, FeaturePass, FeatureResults, PassJob};
 
 /// Most levels in the chain.
 pub const MAX_BLOOM_LEVELS: u32 = 7;
@@ -170,7 +170,7 @@ pub(crate) struct Bloomer {
 pub(crate) struct BloomOutput<'a> {
     pub view: &'a wgpu::TextureView,
     pub id: u64,
-    pub levels: u32,
+    pub work: BloomWork,
 }
 
 /// A [`Bloomer`] whose pipelines are being created
@@ -305,9 +305,12 @@ impl Bloomer {
 
     /// The chain for a scene colour of `size`, re-created when the size
     /// changes.
-    fn ensure_chain(&mut self, device: &wgpu::Device, size: (u32, u32)) {
-        if self.chain.as_ref().is_none_or(|c| c.size != size) {
-            let levels = levels(size.0, size.1);
+    fn ensure_chain(&mut self, device: &wgpu::Device, size: (u32, u32), levels: u32) {
+        if self
+            .chain
+            .as_ref()
+            .is_none_or(|c| c.size != size || c.levels != levels)
+        {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("engine bloom"),
                 size: wgpu::Extent3d {
@@ -362,7 +365,11 @@ impl Bloomer {
         size: (u32, u32),
         bloom: &Bloom,
         exposure: f32,
+        max_levels: u32,
     ) -> Result<Option<BloomOutput<'_>>, RenderError> {
+        let levels = levels(size.0, size.1).min(max_levels);
+        let texture_bytes = chain_bytes(size, levels)
+            .ok_or_else(|| RenderError::InvalidTarget("bloom mip chain is too large".to_owned()))?;
         let params = BloomParams {
             threshold: bloom.threshold,
             knee: bloom.knee,
@@ -377,7 +384,7 @@ impl Bloomer {
         {
             self.source_group = Some((generation, self.group(device, scene_hdr)));
         }
-        self.ensure_chain(device, size);
+        self.ensure_chain(device, size, levels);
         // Both were just set.
         let (Some((_, source)), Some(chain)) = (&self.source_group, &self.chain) else {
             return Ok(None);
@@ -413,7 +420,11 @@ impl Bloomer {
         Ok(Some(BloomOutput {
             view: &chain.mips[0],
             id: chain.id,
-            levels: chain.levels,
+            work: BloomWork {
+                base_extent: [chain._texture.width(), chain._texture.height()],
+                levels: chain.levels,
+                texture_bytes,
+            },
         }))
     }
 
@@ -422,6 +433,48 @@ impl Bloomer {
         self.chain = None;
         self.source_group = None;
     }
+}
+
+impl Bloomer {
+    pub(super) fn plan_gpu_growth(
+        existing: Option<&Self>,
+        size: (u32, u32),
+        max_levels: u32,
+    ) -> Option<u64> {
+        let params = if existing.is_none() {
+            size_of::<BloomParams>() as u64
+        } else {
+            0
+        };
+        let levels = levels(size.0, size.1).min(max_levels);
+        if existing
+            .and_then(|bloom| bloom.chain.as_ref())
+            .is_some_and(|chain| chain.size == size && chain.levels == levels)
+        {
+            return Some(params);
+        }
+        chain_bytes(size, levels)?.checked_add(params)
+    }
+
+    pub(super) fn inventory(&self, collector: &mut super::budget::Collector) {
+        if let Some(chain) = &self.chain {
+            collector.texture(super::budget::TextureOwner::PostProcessing, &chain._texture);
+            collector.vec(&chain.mips);
+            collector.vec(&chain.groups);
+        }
+        collector.buffer(&self.params);
+        collector.pipelines(3, 0, 0, 1);
+    }
+}
+
+fn chain_bytes(size: (u32, u32), levels: u32) -> Option<u64> {
+    super::budget::texture_2d_bytes(
+        (size.0 / 2).max(1),
+        (size.1 / 2).max(1),
+        levels,
+        1,
+        HDR_FORMAT,
+    )
 }
 
 #[cfg(test)]

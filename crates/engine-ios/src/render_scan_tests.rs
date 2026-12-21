@@ -2,8 +2,7 @@
 //! them: the bans of `scan_tests.rs` apply, and their only queue calls are the writes of
 //! `UploadQueue::flush`, which a painter calls with the upload sink's queue.
 //!
-//! A module is one file, `name.rs`, or a directory module, `name/`, of which every file is
-//! scanned. Files are named by their path relative to `engine-render/src/` (`renderer/frame.rs`);
+//! Both a module file and its child files are scanned, including explicit sibling paths. Files are named by their path relative to `engine-render/src/` (`renderer/frame.rs`);
 //! a rule that names a file names exactly that path.
 use std::path::Path;
 
@@ -12,9 +11,9 @@ use crate::scan_tests::{IN_THE_QUEUE_MODULE, NOWHERE, rust_files, tests_begin};
 /// The `engine-render` modules that a [`ScenePainter`](crate::ScenePainter) runs on the render
 /// thread: the renderer and everything it uses. (`engine.rs`, `offscreen.rs`, `context.rs` and
 /// `surface.rs` own a device and a queue of their own, and the host never calls them.) Each is
-/// either one file, `name.rs`, or a directory module, `name/`, of which every file is scanned.
+/// a module file, a module directory, or a module file with a directory of child modules.
 /// `ext` is the restricted extension API that frame hooks and painters call on this thread.
-const RENDER_THREAD_MODULES: [&str; 19] = [
+const RENDER_THREAD_MODULES: [&str; 20] = [
     "renderer",
     "ext",
     "pipeline",
@@ -34,7 +33,10 @@ const RENDER_THREAD_MODULES: [&str; 19] = [
     "error",
     "streaming",
     "visibility",
+    "baked",
 ];
+
+const TARGET_POOL_FILE: &str = "target_pool.rs";
 
 /// Where the renderer's queue writes live: the body of `UploadQueue::flush`, which a painter
 /// calls with the upload sink's queue inside the admitted section.
@@ -116,39 +118,48 @@ fn render_thread_faults(name: &str, text: &str) -> Vec<String> {
     faults
 }
 
-/// The files of the module `module` of the crate whose sources are in `root`: `module.rs`, or every
-/// `.rs` file under `module/` at any depth, each named by its path relative to `root`. An error if
-/// neither exists, if both do, or if the folder holds no `.rs` file.
+/// The module source and all child modules, named by path relative to `root`.
+/// A file module may have a directory of children, but two module roots are invalid.
 fn module_sources(root: &Path, module: &str) -> Result<Vec<(String, String)>, String> {
     let file = root.join(format!("{module}.rs"));
     let folder = root.join(module);
-    match (file.exists(), folder.exists()) {
-        (true, true) => Err(format!("{module}: both {module}.rs and {module}/ exist")),
-        (false, false) => Err(format!(
-            "{module}: neither {module}.rs nor {module}/ exists"
-        )),
-        (true, false) => {
-            let text = std::fs::read_to_string(&file)
-                .map_err(|error| format!("{}: {error}", file.display()))?;
-            Ok(vec![(format!("{module}.rs"), text)])
+    let mut sources = Vec::new();
+    if file.exists() {
+        if folder.join("mod.rs").exists() {
+            return Err(format!(
+                "{module}: both {module}.rs and {module}/mod.rs exist"
+            ));
         }
-        (false, true) => {
-            let files = rust_files(root, &folder)
-                .map_err(|error| format!("{}: {error}", folder.display()))?;
-            if files.is_empty() {
-                return Err(format!("{module}/ holds no .rs file"));
-            }
-            Ok(files)
-        }
+        let text = std::fs::read_to_string(&file)
+            .map_err(|error| format!("{}: {error}", file.display()))?;
+        sources.push((format!("{module}.rs"), text));
     }
+    if folder.exists() {
+        let files =
+            rust_files(root, &folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+        if files.is_empty() {
+            return Err(format!("{module}/ holds no .rs file"));
+        }
+        sources.extend(files);
+    }
+    if sources.is_empty() {
+        return Err(format!(
+            "{module}: neither {module}.rs nor {module}/ exists"
+        ));
+    }
+    Ok(sources)
 }
 
 fn render_thread_sources() -> Vec<(String, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine-render/src");
-    RENDER_THREAD_MODULES
+    let mut sources: Vec<_> = RENDER_THREAD_MODULES
         .iter()
         .flat_map(|module| module_sources(&root, module).unwrap_or_else(|error| panic!("{error}")))
-        .collect()
+        .collect();
+    // target.rs declares this sibling as target::pool using #[path].
+    let pool = std::fs::read_to_string(root.join(TARGET_POOL_FILE)).expect("target::pool source");
+    sources.push((TARGET_POOL_FILE.into(), pool));
+    sources
 }
 
 fn is_ident(c: char) -> bool {
@@ -158,6 +169,9 @@ fn is_ident(c: char) -> bool {
 /// The module path of the file `name` (`renderer/frame.rs` is `renderer::frame`, and
 /// `renderer/mod.rs` and `renderer.rs` are `renderer`).
 fn module_path(name: &str) -> Vec<String> {
+    if name == TARGET_POOL_FILE {
+        return vec!["target".to_owned(), "pool".to_owned()];
+    }
     let mut path: Vec<String> = name
         .trim_end_matches(".rs")
         .split('/')
@@ -469,7 +483,7 @@ fn names(files: &[(String, String)]) -> Vec<&str> {
 }
 
 #[test]
-fn a_module_is_one_file_or_every_file_of_its_folder() {
+fn all_files_of_directory_modules_and_file_modules_with_children_are_scanned() {
     let scratch = Scratch::new();
     let root = scratch.0.clone();
     scratch.write("renderer.rs", "fn f() {}\n");
@@ -496,6 +510,19 @@ fn a_module_is_one_file_or_every_file_of_its_folder() {
     );
     assert_eq!(folder[1].1, "mod frame;\nmod pass;\n");
 
+    scratch.write(
+        "baked.rs",
+        "mod asset;
+",
+    );
+    scratch.write("baked/asset.rs", "fn f() { device.poll(wait); }");
+    let baked = module_sources(&root, "baked").unwrap();
+    assert_eq!(names(&baked), ["baked.rs", "baked/asset.rs"]);
+    assert_eq!(
+        render_thread_faults(&baked[1].0, &baked[1].1),
+        ["baked/asset.rs:1: .poll("]
+    );
+
     scratch.write("upload.rs", "");
     scratch.write("upload/mod.rs", "");
     let both = module_sources(&root, "upload").unwrap_err();
@@ -508,6 +535,28 @@ fn a_module_is_one_file_or_every_file_of_its_folder() {
 
     drop(scratch);
     assert!(!root.exists(), "cleaned up");
+}
+
+#[test]
+fn target_pool_sibling_is_scanned_as_a_child_of_target() {
+    let sources = render_thread_sources();
+    let (_, target) = sources
+        .iter()
+        .find(|(name, _)| name == "target.rs")
+        .unwrap();
+    assert!(target.contains(r#"#[path = "target_pool.rs"]"#));
+    assert!(target.contains("mod pool;"));
+    assert!(sources.iter().any(|(name, _)| name == TARGET_POOL_FILE));
+    assert!(unscanned_uses(TARGET_POOL_FILE, "use super::Target;").is_empty());
+    assert_eq!(
+        unscanned_uses(TARGET_POOL_FILE, "use super::super::offscreen::Thing;").len(),
+        1
+    );
+    let forbidden = "fn f() { device.poll(wait); }";
+    assert_eq!(
+        render_thread_faults(TARGET_POOL_FILE, forbidden),
+        ["target_pool.rs:1: .poll("]
+    );
 }
 
 #[test]

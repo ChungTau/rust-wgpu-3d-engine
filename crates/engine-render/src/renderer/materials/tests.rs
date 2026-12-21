@@ -11,13 +11,13 @@ use crate::{
     RenderStats, ResourceRetention, SceneError, StandardParams, TextureOptions,
 };
 
-struct TestGpu {
-    gpu: GpuContext,
-    target: OffscreenTarget,
+pub(super) struct TestGpu {
+    pub(super) gpu: GpuContext,
+    pub(super) target: OffscreenTarget,
 }
 
 impl TestGpu {
-    fn new() -> Option<Self> {
+    pub(super) fn new() -> Option<Self> {
         Self::with_config(&GpuConfig::default())
     }
 
@@ -49,7 +49,7 @@ impl TestGpu {
         )
     }
 
-    fn encode(
+    pub(super) fn encode(
         &self,
         renderer: &mut Renderer,
         scene: &mut Scene,
@@ -89,7 +89,7 @@ impl TestGpu {
     }
 }
 
-fn quad_scene() -> (Scene, MeshHandle) {
+pub(super) fn quad_scene() -> (Scene, MeshHandle) {
     let mut scene = Scene::new();
     scene.set_retention(ResourceRetention::KeepCpuCopies);
     scene.set_clear_color(Color::BLACK);
@@ -864,6 +864,7 @@ fn mixed_texture_and_buffer_pins_use_one_box_and_prune_whole_sparse_material() {
             params_len: 0,
             deps: [0; 8],
             shader_present: false,
+            legacy_params_dirty: false,
             params: None,
             gpu: Some(gpu),
         });

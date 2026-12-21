@@ -53,6 +53,14 @@ impl<S: Source> Source for ObservedSource<S> {
         self.source.external_bytes()
     }
 
+    fn supports_read_ahead(&self) -> bool {
+        self.source.supports_read_ahead()
+    }
+
+    fn validate_read_ahead(&self) -> io::Result<()> {
+        self.source.validate_read_ahead()
+    }
+
     fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
         let result = self.source.read_exact_at(offset, dst);
         self.log.0.lock().unwrap().push(Read {

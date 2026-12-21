@@ -1,17 +1,18 @@
 //! Meshes: reading a `W3DMeshDesc` (layout, formats, indices) into a checked mesh, and the
 //! functions that create, update and remove meshes.
 use std::ffi::c_void;
+use std::ops::Range;
 
 use engine_core::{
     Indices, MeshData, PrimitiveTopology, VertexAttribute, VertexFormat, VertexLayout,
     VertexSemantic,
 };
-use engine_ios::MeshId;
+use engine_ios::{MeshId, StaticUnlitError, StaticUnlitMesh};
 use engine_render::MeshUsage;
 
 use super::{MAX_ATTRIBUTES, MAX_MESH_BYTES, engine_handle, nonzero};
 use crate::guard::{Outcome, fail, guard, invalid, ui_thread};
-use crate::read::{bytes, integers, non_null, out_ptr, value, values, write};
+use crate::read::{bytes, integers, non_null, out_ptr, value, values, with_bytes, write};
 use crate::registry::with_engine;
 use crate::types::*;
 
@@ -310,6 +311,119 @@ pub unsafe extern "C" fn w3d_mesh_create_standard(
         .map_err(|error| fail(W3D_STATUS_INVALID_DATA, error.to_string()))?;
         // SAFETY: checked non-null; writable by the caller's contract.
         unsafe { create_mesh(engine, mesh, usage, out_mesh) }
+    })
+}
+
+fn address_range<T>(ptr: *const T, len: usize, what: &str) -> Outcome<Range<usize>> {
+    let start = ptr.addr();
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| invalid(format!("`{what}` address range overflows")))?;
+    Ok(start..end)
+}
+
+fn overlaps(first: &Range<usize>, second: &Range<usize>) -> bool {
+    !first.is_empty() && !second.is_empty() && first.start < second.end && second.start < first.end
+}
+
+/// Creates a static triangle-list mesh restricted to the built-in Unlit shader.
+///
+/// # Safety
+///
+/// If the pointers and lengths pass structural validation, inputs must each be backed by
+/// one allocation of the stated size, fully initialized and unchanged throughout the call.
+/// Outputs must be writable for their value sizes. Overlap between an output and either input
+/// or the other output is rejected. No pointer alignment is required.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn w3d_mesh_create_static_unlit(
+    engine: W3DEngine,
+    standard_vertices: *const c_void,
+    vertex_bytes: usize,
+    indices: *const u32,
+    index_count: u32,
+    out_mesh: *mut W3DMesh,
+    out_stride: *mut u32,
+) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        out_ptr(out_mesh, "out_mesh")?;
+        out_ptr(out_stride, "out_stride")?;
+        non_null(standard_vertices, "standard_vertices")?;
+        let stride = size_of::<W3DStandardVertex>();
+        let max_bytes = MAX_MESH_BYTES.min(isize::MAX as usize);
+        if vertex_bytes == 0 || !vertex_bytes.is_multiple_of(stride) || vertex_bytes > max_bytes {
+            return Err(invalid(format!(
+                "vertex_bytes {vertex_bytes}: a nonzero multiple of {stride}, at most {max_bytes}"
+            )));
+        }
+        if indices.is_null() != (index_count == 0) {
+            return Err(invalid(
+                "`indices` must be null exactly when `index_count` is zero",
+            ));
+        }
+        let index_bytes = (index_count as usize)
+            .checked_mul(size_of::<u32>())
+            .filter(|len| *len <= max_bytes)
+            .ok_or_else(|| invalid(format!("{index_count} indices (at most {max_bytes} bytes)")))?;
+        let source_bytes = vertex_bytes
+            .checked_add(index_bytes)
+            .ok_or_else(|| invalid("mesh source size overflows"))?;
+        let mesh_output = address_range(out_mesh, size_of::<W3DMesh>(), "out_mesh")?;
+        let stride_output = address_range(out_stride, size_of::<u32>(), "out_stride")?;
+        if overlaps(&mesh_output, &stride_output) {
+            return Err(invalid("mesh and stride outputs overlap"));
+        }
+        for input in [
+            address_range(standard_vertices, vertex_bytes, "standard_vertices")?,
+            address_range(indices, index_bytes, "indices")?,
+        ] {
+            if overlaps(&input, &mesh_output) || overlaps(&input, &stride_output) {
+                return Err(invalid("mesh input and output overlap"));
+            }
+        }
+
+        // Preflight on the original size before borrowing or allocating any payload.
+        ui_thread()?;
+        with_engine(engine, |engine| Ok(engine.client.admits(source_bytes)?))?;
+        // SAFETY: the ranges were checked for size and overlap. The caller guarantees that
+        // the inputs are readable and initialized. Both are used only within this closure.
+        let mesh = unsafe {
+            with_bytes(
+                standard_vertices,
+                vertex_bytes,
+                "standard_vertices",
+                |source| {
+                    let indices = if index_count == 0 {
+                        None
+                    } else {
+                        Some(Indices::U32(integers(
+                            indices.cast(),
+                            index_count as usize,
+                            "indices",
+                        )?))
+                    };
+                    StaticUnlitMesh::from_standard_bytes(source, indices).map_err(|error| {
+                        let status = match error {
+                            StaticUnlitError::AllocationFailed { .. } => W3D_STATUS_REFUSED,
+                            _ => W3D_STATUS_INVALID_DATA,
+                        };
+                        fail(status, error.to_string())
+                    })
+                },
+            )
+        }?;
+        let stride = mesh.stride();
+        let id = with_engine(engine, |engine| {
+            let id = engine.client.create_static_unlit_mesh(mesh)?;
+            engine.changed();
+            Ok(id)
+        })?;
+        // SAFETY: checked non-null and non-overlapping, and writable by the caller's contract.
+        unsafe {
+            write(out_mesh, id.get());
+            write(out_stride, stride);
+        }
+        Ok(())
     })
 }
 

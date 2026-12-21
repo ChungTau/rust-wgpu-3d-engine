@@ -24,6 +24,7 @@ struct SceneManifest: Decodable, Sendable {
         let direction: [Float]
         let color: [Float]
         let intensity: Float
+        let casts_shadows: Bool?
     }
 
     struct AmbientLightSpec: Decodable, Sendable {
@@ -62,6 +63,23 @@ struct SceneManifest: Decodable, Sendable {
     }
 
     struct MaterialSpec: Decodable, Sendable {
+        enum Model: String { case unlit, lambert, pbr }
+        enum Blend: String { case opaque, mask, alpha, premultiplied, additive }
+        enum Cull: String { case none, back, front }
+
+        enum Shading {
+            case unlit
+            case lambert
+            case mask(cutoff: Float)
+            case pbr(metallic: Float, roughness: Float, cutoff: Float?)
+        }
+
+        struct State {
+            let shading: Shading
+            let blend: Blend
+            let cull: Cull
+        }
+
         let id: String
         let shader_model: String
         let base_color: [Float]
@@ -70,6 +88,43 @@ struct SceneManifest: Decodable, Sendable {
         let cull: String
         let depth_test: Bool
         let depth_write: Bool
+        let alpha_cutoff: Float?
+        let metallic: Float?
+        let roughness: Float?
+
+        func validatedState() throws -> State {
+            guard let model = Model(rawValue: shader_model), let blend = Blend(rawValue: self.blend),
+                  let cull = Cull(rawValue: self.cull), base_color.count == 4,
+                  base_color.allSatisfy({ $0.isFinite })
+            else { throw ManifestError.invalidMaterial(id, "unknown mode or invalid base colour") }
+
+            if blend == .mask {
+                guard model != .unlit, let alpha_cutoff, alpha_cutoff > 0, alpha_cutoff <= 1 else {
+                    throw ManifestError.invalidMaterial(id, "alpha mask requires Lambert or PBR and a cutoff in (0, 1]")
+                }
+            } else if alpha_cutoff != nil {
+                throw ManifestError.invalidMaterial(id, "alpha cutoff requires mask blending")
+            }
+
+            let shading: Shading
+            switch model {
+            case .pbr:
+                guard let metallic, let roughness, (0...1).contains(metallic), (0...1).contains(roughness) else {
+                    throw ManifestError.invalidMaterial(id, "PBR requires metallic and roughness in [0, 1]")
+                }
+                shading = .pbr(metallic: metallic, roughness: roughness, cutoff: alpha_cutoff)
+            case .unlit, .lambert:
+                guard metallic == nil, roughness == nil else {
+                    throw ManifestError.invalidMaterial(id, "metallic and roughness require PBR")
+                }
+                if let alpha_cutoff {
+                    shading = .mask(cutoff: alpha_cutoff)
+                } else {
+                    shading = model == .unlit ? .unlit : .lambert
+                }
+            }
+            return State(shading: shading, blend: blend, cull: cull)
+        }
     }
 
     struct MeshSpec: Decodable, Sendable {
@@ -91,6 +146,7 @@ struct SceneManifest: Decodable, Sendable {
         let visible: Bool
         let instance_group_id: String?
         let lod_group_id: String?
+        let casts_shadows: Bool?
     }
 
     struct InstanceGroupSpec: Decodable, Sendable {
@@ -161,16 +217,20 @@ struct SceneManifest: Decodable, Sendable {
     let asset_hashes: AssetHashes
 }
 
-enum ManifestError: Error, CustomStringConvertible {
+enum ManifestError: LocalizedError, CustomStringConvertible {
     case missingManifest(String)
     case hashMismatch(file: String, expected: String, actual: String)
     case invalidBinary(String)
+    case invalidMaterial(String, String)
+
+    var errorDescription: String? { description }
 
     var description: String {
         switch self {
         case let .missingManifest(msg): return "Missing manifest: \(msg)"
         case let .hashMismatch(file, exp, act): return "SHA-256 mismatch for \(file): \(act) != \(exp)"
         case let .invalidBinary(msg): return "Invalid binary payload: \(msg)"
+        case let .invalidMaterial(id, msg): return "Invalid material \(id): \(msg)"
         }
     }
 }

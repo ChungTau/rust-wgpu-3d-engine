@@ -1,3 +1,5 @@
+mod reuse;
+
 use super::*;
 use crate::NodeHandle;
 use crate::renderer::mirrors::MaterialBindings;
@@ -5,9 +7,12 @@ use crate::renderer::streaming::geometry::DrawMesh;
 use crate::scene::{PlacementSample, cooked::CookedMaterialKind};
 use crate::streaming::geometry::CutPage;
 
+pub(in crate::renderer::cluster) use reuse::matches_resident;
+
 pub(super) fn resident(
     input: &TableInput<'_>,
     cost: TableCost,
+    eligible: &[bool],
     charge: TableCharge,
 ) -> Result<ClusterTable, ClusterReason> {
     if input.batches.len() != cost.batches
@@ -29,155 +34,165 @@ pub(super) fn resident(
     table.batches.resize_with(cost.batches, || None);
     let mut page_map = vector(cost.page_map)?;
     page_map.resize(cost.page_map, usize::MAX);
-    walk(
-        input.draws,
-        input.batches,
-        input.eligible,
-        |at, batch, draws| {
-            let mesh = input
-                .mirrors
-                .paged_meshes
-                .get(&batch.mesh)
-                .ok_or(ClusterReason::StaleInput)?;
-            let (first, pages) = input
-                .cut
-                .draw_pages(mesh.handle)
-                .ok_or(ClusterReason::StaleInput)?;
-            let page_end = first.checked_add(pages.len()).ok_or(ClusterReason::Limit)?;
-            let page_indices = page_map
-                .get_mut(first..page_end)
-                .ok_or(ClusterReason::StaleInput)?;
-            if page_indices
-                .first()
-                .is_none_or(|mapped| *mapped == usize::MAX)
-            {
-                if !matches!(
-                    DrawMesh::resolve(input.mirrors, Some(input.cut), batch.mesh),
-                    Some(DrawMesh::Paged(_))
-                ) {
-                    return Err(ClusterReason::StaleInput);
-                }
-                for ((local, source), mapped) in
-                    pages.iter().enumerate().zip(page_indices.iter_mut())
-                {
-                    *mapped = table.pages.len();
-                    push(
-                        &mut table.pages,
-                        cost.pages,
-                        page(
-                            input,
-                            mesh.handle,
-                            mesh.asset_revision,
-                            first + local,
-                            source,
-                        )?,
-                    )?;
-                }
+    walk(input.draws, input.batches, |at, batch, draws| {
+        if !eligible[at] {
+            return Ok(());
+        }
+        let mesh = input
+            .mirrors
+            .paged_meshes
+            .get(&batch.mesh)
+            .ok_or(ClusterReason::StaleInput)?;
+        let (first, pages) = input
+            .cut
+            .draw_pages(mesh.handle)
+            .ok_or(ClusterReason::StaleInput)?;
+        let page_end = first.checked_add(pages.len()).ok_or(ClusterReason::Limit)?;
+        let page_indices = page_map
+            .get_mut(first..page_end)
+            .ok_or(ClusterReason::StaleInput)?;
+        if page_indices
+            .first()
+            .is_none_or(|mapped| *mapped == usize::MAX)
+        {
+            if !matches!(
+                DrawMesh::resolve(input.mirrors, Some(input.cut), batch.mesh),
+                Some(DrawMesh::Paged(_))
+            ) {
+                return Err(ClusterReason::StaleInput);
             }
-            let material_id = index(table.materials.len())?;
-            let material = material(input, batch)?;
-            let material_handle = material.handle;
-            push(&mut table.materials, cost.materials, material)?;
-            let run_start = index(table.runs.len())?;
-            let slot_start = index(table.slots.len())?;
-            let mut absolute_instance = batch.first_instance;
-            for draw_index in draws {
-                let draw = &input.draws[draw_index];
-                if draw.blended || draw.immediates {
-                    return Err(ClusterReason::IncompatibleFrame);
-                }
-                let generation = input
-                    .scene
-                    .nodes
-                    .live_generation(draw.node)
-                    .ok_or(ClusterReason::StaleInput)?;
-                let node_handle = NodeHandle::from_raw_parts(draw.node, generation);
-                let node = input
-                    .scene
-                    .node(node_handle)
-                    .ok_or(ClusterReason::StaleInput)?;
-                if !node.visible
-                    || node.material != material_handle
-                    || node.instance_count() != draw.instances as usize
-                    || crate::renderer::lod::node_mesh(input.levels, draw.node, node)
-                        .is_none_or(|(selected, _)| selected != mesh.handle)
-                {
-                    return Err(ClusterReason::StaleInput);
-                }
-                for ordinal in 0..draw.instances {
-                    let PlacementSample {
-                        key,
-                        population_revision,
-                        model,
-                        tint,
-                    } = input
-                        .scene
-                        .placement(node_handle, ordinal)
-                        .ok_or(ClusterReason::StaleInput)?;
-                    let placement = index(table.placements.len())?;
-                    push(
-                        &mut table.placements,
-                        cost.placements,
-                        TablePlacement {
-                            key: key.ok_or(ClusterReason::StaleInput)?,
-                            population_revision: population_revision
-                                .ok_or(ClusterReason::StaleInput)?,
-                            draw: index(draw_index)?,
-                            ordinal,
-                            absolute_instance,
-                            material: material_id,
-                            model,
-                            tint,
-                            cull: input.stamp.settings.frustum_culling && node.cull,
-                        },
-                    )?;
-                    for (&mapped, source) in page_indices.iter().zip(pages) {
-                        let run = index(table.runs.len())?;
-                        let start = index(table.slots.len())?;
-                        for &meshlet in source.meshlets.iter() {
-                            if meshlet
-                                .first_index
-                                .checked_add(meshlet.index_count)
-                                .is_none_or(|end| end > table.pages[mapped].range.index_count)
-                            {
-                                return Err(ClusterReason::StaleInput);
-                            }
-                            push(
-                                &mut table.slots,
-                                cost.resident_slots as usize,
-                                ResidentSlot { run, meshlet },
-                            )?;
+            for ((local, source), mapped) in pages.iter().enumerate().zip(page_indices.iter_mut()) {
+                *mapped = table.pages.len();
+                push(
+                    &mut table.pages,
+                    cost.pages,
+                    page(
+                        input,
+                        mesh.handle,
+                        mesh.asset_revision,
+                        first + local,
+                        source,
+                    )?,
+                )?;
+            }
+        }
+        let material_id = index(table.materials.len())?;
+        let material = material(input, batch)?;
+        let material_handle = material.handle;
+        push(&mut table.materials, cost.materials, material)?;
+        let run_start = index(table.runs.len())?;
+        let slot_start = index(table.slots.len())?;
+        placements(
+            input,
+            batch,
+            draws,
+            mesh.handle,
+            (material_handle, material_id),
+            |live| {
+                let placement = index(table.placements.len())?;
+                push(&mut table.placements, cost.placements, live)?;
+                for (&mapped, source) in page_indices.iter().zip(pages) {
+                    let run = index(table.runs.len())?;
+                    let start = index(table.slots.len())?;
+                    for &meshlet in source.meshlets.iter() {
+                        if meshlet
+                            .first_index
+                            .checked_add(meshlet.index_count)
+                            .is_none_or(|end| end > table.pages[mapped].range.index_count)
+                        {
+                            return Err(ClusterReason::StaleInput);
                         }
-                        let end = index(table.slots.len())?;
                         push(
-                            &mut table.runs,
-                            cost.runs,
-                            TableRun {
-                                placement,
-                                page: index(mapped)?,
-                                slots: start..end,
-                            },
+                            &mut table.slots,
+                            cost.resident_slots as usize,
+                            ResidentSlot { run, meshlet },
                         )?;
                     }
-                    absolute_instance = absolute_instance
-                        .checked_add(1)
-                        .ok_or(ClusterReason::Limit)?;
+                    let end = index(table.slots.len())?;
+                    push(
+                        &mut table.runs,
+                        cost.runs,
+                        TableRun {
+                            placement,
+                            page: index(mapped)?,
+                            slots: start..end,
+                        },
+                    )?;
                 }
-            }
-            table.batches[at] = Some(BatchRange {
-                slots: slot_start..index(table.slots.len())?,
-                runs: run_start..index(table.runs.len())?,
-                material: material_id,
-            });
-            Ok(())
-        },
-    )?;
+                Ok(())
+            },
+        )?;
+        table.batches[at] = Some(BatchRange {
+            slots: slot_start..index(table.slots.len())?,
+            runs: run_start..index(table.runs.len())?,
+            material: material_id,
+        });
+        Ok(())
+    })?;
     if table.slots.len() != cost.resident_slots as usize
         || table.placements.len() != cost.placements
     {
         return Err(ClusterReason::StaleInput);
     }
     Ok(table)
+}
+
+fn placements(
+    input: &TableInput<'_>,
+    batch: &Batch,
+    draws: Range<usize>,
+    mesh: MeshHandle,
+    (material, material_id): (MaterialHandle, u32),
+    mut visit: impl FnMut(TablePlacement) -> Result<(), ClusterReason>,
+) -> Result<(), ClusterReason> {
+    let mut absolute_instance = batch.first_instance;
+    for draw_index in draws {
+        let draw = &input.draws[draw_index];
+        if draw.blended || draw.immediates {
+            return Err(ClusterReason::IncompatibleFrame);
+        }
+        let generation = input
+            .scene
+            .nodes
+            .live_generation(draw.node)
+            .ok_or(ClusterReason::StaleInput)?;
+        let handle = NodeHandle::from_raw_parts(draw.node, generation);
+        let node = input.scene.node(handle).ok_or(ClusterReason::StaleInput)?;
+        if !node.visible
+            || node.material != material
+            || node.instance_count() != draw.instances as usize
+            || crate::renderer::lod::node_mesh(input.levels, draw.node, node)
+                .is_none_or(|(selected, _)| selected != mesh)
+        {
+            return Err(ClusterReason::StaleInput);
+        }
+        for ordinal in 0..draw.instances {
+            let PlacementSample {
+                key,
+                population_revision,
+                model,
+                tint,
+            } = input
+                .scene
+                .placement(handle, ordinal)
+                .ok_or(ClusterReason::StaleInput)?;
+            visit(TablePlacement {
+                key: key.ok_or(ClusterReason::StaleInput)?,
+                population_revision: population_revision.ok_or(ClusterReason::StaleInput)?,
+                draw: index(draw_index)?,
+                ordinal,
+                absolute_instance,
+                material: material_id,
+                model,
+                tint,
+                cull: input.stamp.settings.frustum_culling && node.cull,
+            })?;
+            absolute_instance = absolute_instance
+                .checked_add(1)
+                .ok_or(ClusterReason::Limit)?;
+        }
+    }
+    Ok(())
 }
 
 fn page(

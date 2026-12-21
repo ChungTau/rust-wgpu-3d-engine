@@ -46,6 +46,7 @@ pub enum ClusterFeedback {
 pub struct ClusterOptions {
     mode: ClusterMode,
     feedback: ClusterFeedback,
+    slab_compaction: bool,
     min_slots: u32,
     max_slots: u32,
     max_requests: u32,
@@ -64,6 +65,7 @@ impl ClusterOptions {
         Self {
             mode,
             feedback: ClusterFeedback::Cpu,
+            slab_compaction: false,
             min_slots: 256,
             max_slots: 65_536,
             max_requests: 4_096,
@@ -75,6 +77,19 @@ impl ClusterOptions {
     pub const fn with_feedback(mut self, feedback: ClusterFeedback) -> Self {
         self.feedback = feedback;
         self
+    }
+
+    /// Enables a compact indirect path for compatible slab-backed geometry.
+    ///
+    /// The attached streaming session must also opt in to geometry slabs.
+    pub const fn with_slab_compaction(mut self, enabled: bool) -> Self {
+        self.slab_compaction = enabled;
+        self
+    }
+
+    /// Whether compact indirect rendering was requested.
+    pub const fn slab_compaction(self) -> bool {
+        self.slab_compaction
     }
 
     /// Sets per-recording ceilings of at most 65,536 slots, 4,096 requests and
@@ -253,6 +268,8 @@ pub enum ClusterReason {
     FeedbackBusy,
     /// There is no new frontier to sample in this frame.
     NoFeedbackWork,
+    /// The requested geometry has not settled on a fully resident cut.
+    MissingGeometry,
 }
 
 /// Cluster work tied to an accepted presentation.
@@ -293,7 +310,23 @@ pub struct ClusterStats {
     pub argument_records: u32,
     /// Actual indirect draw calls encoded.
     pub indirect_calls: u32,
-    /// Bytes occupied by the submitted argument records.
+    /// Why the slab-backed indirect path declined work.
+    pub compact_reason: ClusterReason,
+    /// Physical indirect calls emitted for compacted ranges.
+    pub compact_calls: u32,
+    /// Compute dispatch commands issued for compacted slabs.
+    pub compact_dispatches: u32,
+    /// The compact output reused an ordered same-device GPU allocation.
+    pub compact_scratch_reused: bool,
+    /// Charged GPU range descriptors for the compaction pass.
+    pub compact_config_bytes: u64,
+    /// Charged compact index scratch, including capacity for rejected slots.
+    pub compact_index_bytes: u64,
+    /// Charged GPU indirect arguments for compacted ranges.
+    pub compact_argument_bytes: u64,
+    /// Charged host-side range planning capacity during recording.
+    pub compact_cpu_bytes: u64,
+    /// Bytes occupied by the frozen argument records.
     pub argument_bytes: u64,
     /// Triangle upper bound before GPU culling.
     pub triangle_upper_bound: u64,

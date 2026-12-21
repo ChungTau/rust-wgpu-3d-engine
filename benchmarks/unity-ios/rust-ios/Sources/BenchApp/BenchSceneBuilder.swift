@@ -10,14 +10,42 @@ final class BenchSceneController {
     /// The render features the manifest asks for. Main ignores a feature the build or device
     /// cannot run (L3); BenchRunner checks `engine.effectiveRenderFeatures` against this set.
     private(set) var requestedRenderFeatures: RenderFeatures = []
+    private(set) var registeredLocalLights = 0
+    private(set) var registeredMeshes = 0
+    private(set) var registeredMeshTriangles = 0
+    private(set) var registeredNodes = 0
 
-    init(engine: Engine, manifest: SceneManifest, assetDir: URL) throws {
-        self.engine = engine
-        self.manifest = manifest
-        try buildScene(assetDir: assetDir)
+    struct TypedMaterial {
+        let id: String
+        let textureID: String?
+        let metallic: Float?
+        let roughness: Float?
+        let cutoff: Float?
     }
 
-    private func buildScene(assetDir: URL) throws {
+    private(set) var typedMaterials: [TypedMaterial] = []
+    private(set) var textureSizes: [String: SIMD2<Int>] = [:]
+    private(set) var srgbTextures: Set<String> = []
+    private(set) var registeredMaskedInstances = 0
+    private(set) var registeredShadowCastingNodes = 0
+    private(set) var directionalProfile: RendererProfile?
+    private(set) var profileRevision: UInt64?
+    #if targetEnvironment(simulator)
+    private var pbrSamples: [(node: Node, material: Material)] = []
+    private var pbrReference: Material?
+    #endif
+
+    typealias MeshFactory = (
+        SceneManifest.MeshSpec, DecodedMeshPayload, UInt64, () throws -> Mesh
+    ) throws -> Mesh
+
+    init(engine: Engine, manifest: SceneManifest, assetDir: URL, meshFactory: MeshFactory? = nil) throws {
+        self.engine = engine
+        self.manifest = manifest
+        try buildScene(assetDir: assetDir, meshFactory: meshFactory)
+    }
+
+    private func buildScene(assetDir: URL, meshFactory: MeshFactory?) throws {
         let rc = manifest.render_config
         try engine.setClearColor(CameraReplay.vec4(rc.clear_color))
 
@@ -27,12 +55,25 @@ final class BenchSceneController {
         if rc.tiled_lighting == true { features.insert(.tiledLighting) }
         if rc.order_independent_transparency == true { features.insert(.orderIndependentTransparency) }
         requestedRenderFeatures = features
-        if !features.isEmpty {
+        let dir = manifest.lighting.directional
+        if dir.casts_shadows == true {
+            guard let samples = UInt32(exactly: engine.configuration.sampleCount) else {
+                throw ManifestError.invalidBinary("invalid engine sample count for directional shadows")
+            }
+            var profile = RendererProfile()
+            profile.policy.sampleCount = samples
+            profile.policy.depthFormat = engine.configuration.depthBuffer ? .depth32Float : .none
+            profile.policy.features = features
+            profile.shadows.directionalMapSize = 1024
+            profile.shadows.cascades = 1
+            profile.shadows.distance = 70
+            directionalProfile = profile
+            profileRevision = try engine.setRendererProfile(profile)
+        } else if !features.isEmpty {
             try engine.setRenderFeatures(features)
         }
 
         // Lighting
-        let dir = manifest.lighting.directional
         try engine.setDirectionalLight(
             direction: CameraReplay.vec3(dir.direction),
             color: CameraReplay.vec3(dir.color),
@@ -66,6 +107,7 @@ final class BenchSceneController {
                     .point(at: pos, color: color, intensity: light.intensity, range: light.range)
                 )
             }
+            registeredLocalLights += 1
         }
 
         // Camera
@@ -83,6 +125,10 @@ final class BenchSceneController {
         for texSpec in manifest.textures {
             let raw = try ManifestLoader.loadVerifiedData(from: assetDir, file: texSpec.binary_file, expectedSHA256: texSpec.sha256)
             let payload = try ManifestLoader.decodeTexture(data: raw)
+            guard payload.width == texSpec.width, payload.height == texSpec.height,
+                  payload.srgb == texSpec.srgb, textures[texSpec.id] == nil else {
+                throw ManifestError.invalidBinary("duplicate texture or inconsistent metadata for \(texSpec.id)")
+            }
             let filter: TextureFilter = texSpec.filter == "nearest" ? .nearest : .linear
             let addr: AddressMode = switch texSpec.address_mode {
             case "clamp": .clampToEdge
@@ -96,31 +142,66 @@ final class BenchSceneController {
                 height: payload.height,
                 options: opts
             )
+            textureSizes[texSpec.id] = SIMD2(payload.width, payload.height)
+            if payload.srgb { srgbTextures.insert(texSpec.id) }
         }
 
         // Materials
         var materials: [String: Material] = [:]
-        for matSpec in manifest.materials {
-            let color = CameraReplay.vec4(matSpec.base_color)
-            let tex = matSpec.texture_id.flatMap { textures[$0] }
-            var desc: MaterialDescriptor = switch matSpec.shader_model {
-            case "unlit": .unlit(color: color, texture: tex)
-            default: .lit(color: color, texture: tex)
+        var maskedMaterials: Set<String> = []
+        for spec in manifest.materials {
+            let state = try spec.validatedState()
+            guard materials[spec.id] == nil,
+                  spec.texture_id.map({ textures[$0] != nil }) ?? true else {
+                throw ManifestError.invalidMaterial(spec.id, "duplicate ID or unknown base texture")
             }
-            desc.blend = switch matSpec.blend {
-            case "alpha": .alpha
-            case "premultiplied": .premultiplied
-            case "additive": .additive
-            default: .opaque
+            let color = CameraReplay.vec4(spec.base_color)
+            let texture = spec.texture_id.flatMap { textures[$0] }
+            let cull: CullMode = switch state.cull {
+            case .none: .none
+            case .front: .front
+            case .back: .back
             }
-            desc.cull = switch matSpec.cull {
-            case "none": .none
-            case "front": .front
-            default: .back
+            let blend: BlendMode = switch state.blend {
+            case .opaque, .mask: .opaque
+            case .alpha: .alpha
+            case .premultiplied: .premultiplied
+            case .additive: .additive
             }
-            desc.depthTest = matSpec.depth_test
-            desc.depthWrite = matSpec.depth_write
-            materials[matSpec.id] = try engine.makeMaterial(desc)
+            let material: Material
+            switch state.shading {
+            case .unlit, .lambert:
+                var descriptor: MaterialDescriptor = spec.shader_model == "unlit"
+                    ? .unlit(color: color, texture: texture) : .lit(color: color, texture: texture)
+                descriptor.blend = blend
+                descriptor.cull = cull
+                descriptor.depthTest = spec.depth_test
+                descriptor.depthWrite = spec.depth_write
+                material = try engine.makeMaterial(descriptor)
+            case .mask(let cutoff):
+                var descriptor = AlphaMaskMaterialDescriptor(baseColor: color, alphaCutoff: cutoff, texture: texture)
+                descriptor.cull = cull
+                descriptor.depthTest = spec.depth_test
+                descriptor.depthWrite = spec.depth_write
+                material = try engine.makeMaskMaterial(descriptor)
+                maskedMaterials.insert(spec.id)
+                typedMaterials.append(TypedMaterial(id: spec.id, textureID: spec.texture_id,
+                                                    metallic: nil, roughness: nil, cutoff: descriptor.alphaCutoff))
+            case let .pbr(metallic, roughness, cutoff):
+                var descriptor = PBRMaterialDescriptor(baseColor: color, metallic: metallic, roughness: roughness)
+                descriptor.baseColorTexture = texture
+                descriptor.alphaCutoff = cutoff
+                descriptor.blend = blend
+                descriptor.cull = cull
+                descriptor.depthTest = spec.depth_test
+                descriptor.depthWrite = spec.depth_write
+                material = try engine.makePBRMaterial(descriptor)
+                if cutoff != nil { maskedMaterials.insert(spec.id) }
+                typedMaterials.append(TypedMaterial(id: spec.id, textureID: spec.texture_id,
+                                                    metallic: descriptor.metallic, roughness: descriptor.roughness,
+                                                    cutoff: descriptor.alphaCutoff))
+            }
+            materials[spec.id] = material
         }
 
         // Meshes (decoded directly as StandardVertex byte layout 48B)
@@ -132,17 +213,27 @@ final class BenchSceneController {
         ]
         var meshes: [String: Mesh] = [:]
         for meshSpec in manifest.meshes {
+            let loadStart = meshFactory.map { _ in DispatchTime.now().uptimeNanoseconds }
             let raw = try ManifestLoader.loadVerifiedData(from: assetDir, file: meshSpec.binary_file, expectedSHA256: meshSpec.sha256)
             let payload = try ManifestLoader.decodeMesh(data: raw)
-            let usage: MeshUsage = meshSpec.usage == "dynamic" ? .dynamic : .static
-            meshes[meshSpec.id] = try engine.makeMesh(
-                vertexData: payload.vertexBytes,
-                stride: 48,
-                attributes: standardAttrs,
-                indices: .uint32(payload.indices),
-                topology: .triangleList,
-                usage: usage
-            )
+            let loadElapsed = loadStart.map { DispatchTime.now().uptimeNanoseconds - $0 }
+            let makeStandard = {
+                try self.engine.makeMesh(
+                    vertexData: payload.vertexBytes,
+                    stride: 48,
+                    attributes: standardAttrs,
+                    indices: .uint32(payload.indices),
+                    topology: .triangleList,
+                    usage: meshSpec.usage == "dynamic" ? .dynamic : .static
+                )
+            }
+            if let meshFactory, let loadElapsed {
+                meshes[meshSpec.id] = try meshFactory(meshSpec, payload, loadElapsed, makeStandard)
+            } else {
+                meshes[meshSpec.id] = try makeStandard()
+            }
+            registeredMeshes += 1
+            registeredMeshTriangles += payload.indices.count / 3
         }
 
         // Instance payloads
@@ -167,7 +258,9 @@ final class BenchSceneController {
 
         // Nodes
         for nodeSpec in manifest.nodes {
-            guard let mesh = meshes[nodeSpec.mesh_id], let mat = materials[nodeSpec.material_id] else { continue }
+            guard let mesh = meshes[nodeSpec.mesh_id], let mat = materials[nodeSpec.material_id] else {
+                throw ManifestError.invalidBinary("unknown mesh or material for node \(nodeSpec.id)")
+            }
             let node = try engine.makeNode(
                 mesh: mesh,
                 material: mat,
@@ -179,8 +272,17 @@ final class BenchSceneController {
             if !nodeSpec.visible {
                 try engine.setVisible(false, of: node)
             }
-            if let igId = nodeSpec.instance_group_id, let ig = instancePayloads[igId] {
+            if let casts = nodeSpec.casts_shadows ?? dir.casts_shadows {
+                try engine.setCastsShadows(casts, of: node)
+                if casts { registeredShadowCastingNodes += 1 }
+            }
+            var instances = 1
+            if let igId = nodeSpec.instance_group_id {
+                guard let ig = instancePayloads[igId] else {
+                    throw ManifestError.invalidBinary("unknown instance group for node \(nodeSpec.id)")
+                }
                 try engine.setInstances(ig.instances, of: node)
+                instances = ig.instances.count
                 if ig.dynamic && ig.updateFraction > 0.0 {
                     let count = max(1, Int((Double(ig.instances.count) * ig.updateFraction).rounded()))
                     dynamicGroups.append((node: node, base: ig.instances, updateCount: min(count, ig.instances.count)))
@@ -198,8 +300,42 @@ final class BenchSceneController {
                     of: node
                 )
             }
+            registeredNodes += 1
+            #if targetEnvironment(simulator)
+            if manifest.scene_id == "U08" && nodeSpec.id.hasPrefix("sample_") {
+                pbrSamples.append((node, mat))
+                if nodeSpec.id == "sample_1_1" { pbrReference = mat }
+            }
+            #endif
+            if nodeSpec.visible && maskedMaterials.contains(nodeSpec.material_id) {
+                registeredMaskedInstances += instances
+            }
         }
     }
+
+    @discardableResult
+    func setDirectionalShadowsEnabled(_ enabled: Bool) throws -> UInt64 {
+        guard var profile = directionalProfile else {
+            throw ManifestError.invalidBinary("the workload has no directional shadow request")
+        }
+        if !enabled { profile.shadows.directionalMapSize = 0 }
+        let revision = try engine.setRendererProfile(profile)
+        profileRevision = revision
+        return revision
+    }
+
+    #if targetEnvironment(simulator)
+    /// Image-only control. Keep geometry and the floor while using one authored sample's
+    /// parameters for every sphere.
+    func setPBRControlEnabled(_ enabled: Bool) throws {
+        guard let pbrReference, pbrSamples.count == 12 else {
+            throw ManifestError.invalidBinary("the PBR image control requires 12 registered sample nodes")
+        }
+        for sample in pbrSamples {
+            try engine.setMaterial(enabled ? pbrReference : sample.material, of: sample.node)
+        }
+    }
+    #endif
 
     func update(elapsedSeconds: Double) throws {
         let pose = CameraReplay.evaluate(path: manifest.camera_path, timeSeconds: elapsedSeconds)

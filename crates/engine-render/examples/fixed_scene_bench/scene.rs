@@ -32,7 +32,12 @@ impl Workload {
     pub(crate) fn new(config: Config) -> BenchResult<Self> {
         let mut scene = Scene::new();
         let height = 10.0 * (config.height as f32 / config.width as f32).max(1.0);
-        let camera = Camera::orthographic(height, 0.1, 64.0);
+        let camera = if config.perspective_lights {
+            // Match the orthographic camera's height at the receiver plane.
+            Camera::perspective(2.0 * (height / 24.0).atan(), 0.1, 64.0)
+        } else {
+            Camera::orthographic(height, 0.1, 64.0)
+        };
         let cameras = [
             camera.looking_at(Vec3::new(-0.45, 0.0, 12.0), Vec3::ZERO, Vec3::Y),
             camera.looking_at(Vec3::new(0.45, 0.0, 12.0), Vec3::ZERO, Vec3::Y),

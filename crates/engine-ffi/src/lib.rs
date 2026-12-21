@@ -71,6 +71,7 @@ mod host;
 #[cfg(all(target_vendor = "apple", feature = "experimental-metal"))]
 mod lease;
 mod library;
+mod mobile;
 mod native;
 mod read;
 mod registry;
@@ -82,6 +83,11 @@ pub use camera::*;
 pub use engine::*;
 pub use host::*;
 pub use library::*;
+pub use mobile::{
+    w3d_engine_post_diagnostics, w3d_engine_render_diagnostics, w3d_engine_renderer_capabilities,
+    w3d_engine_set_renderer_profile, w3d_engine_set_renderer_profile_with_post,
+    w3d_host_cadence_status,
+};
 pub use native::*;
 pub use scene::*;
 pub use types::*;

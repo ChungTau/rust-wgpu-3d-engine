@@ -1,8 +1,8 @@
 use std::any::Any;
 use std::fmt;
 use std::ops::BitOr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use crate::streaming::{Cost, Key, ResourceKey, SourceId};
 
@@ -338,6 +338,9 @@ struct Resident {
 #[derive(Clone)]
 pub struct ResidentLease(Arc<Resident>);
 
+#[derive(Default)]
+pub(super) struct WeakResidentLease(Weak<Resident>);
+
 impl fmt::Debug for ResidentLease {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResidentLease")
@@ -506,6 +509,34 @@ pub(crate) struct ClusterReservation {
 }
 
 impl StreamSession {
+    /// Reuse only live scratch from the same device generation. The receipt,
+    /// not this weak cache, owns the charge and controls its retirement.
+    pub(crate) fn cluster_scratch(
+        &self,
+        generation: u64,
+        bytes: u64,
+    ) -> Result<Option<ResidentLease>, SessionError> {
+        let Some(scratch) = self.compact_scratch.0.upgrade().map(ResidentLease) else {
+            return Ok(None);
+        };
+        if scratch.id().device_generation != generation
+            || self.device_generation() != Some(generation)
+        {
+            return Ok(None);
+        }
+        if scratch.bytes() != bytes {
+            return Err(SessionError::Capacity);
+        }
+        if !self.timeline.reusable_wgpu_buffer(scratch.id()) {
+            return Err(SessionError::UnorderedUse);
+        }
+        Ok(Some(scratch))
+    }
+
+    pub(crate) fn cache_cluster_scratch(&mut self, lease: &ResidentLease) {
+        self.compact_scratch = WeakResidentLease(Arc::downgrade(&lease.0));
+    }
+
     pub(crate) fn reserve_cluster_table(
         &self,
         generation: u64,

@@ -42,3 +42,20 @@ extension EngineHost {
         LibraryCapabilities(rawValue: w3d_library_capabilities())
     }
 }
+
+/// Observations about a particular renderer device, separate from library build flags.
+public struct RendererCapabilities: Equatable, Sendable {
+    public let maxTextureDimension2D: UInt32
+    public let maxStorageBufferBindingSize: UInt64
+    public let timestampQueries: Bool
+    public let passthroughShaders: Bool
+    public let ordinaryGPURetirement: Bool
+
+    init(_ value: W3DRendererCapabilities) {
+        maxTextureDimension2D = value.max_texture_dimension_2d
+        maxStorageBufferBindingSize = value.max_storage_buffer_binding_size
+        timestampQueries = value.device_flags & W3D_PROFILE_DEVICE_TIMESTAMPS != 0
+        passthroughShaders = value.device_flags & W3D_PROFILE_DEVICE_PASSTHROUGH_SHADERS != 0
+        ordinaryGPURetirement = value.device_flags & W3D_PROFILE_DEVICE_GPU_RETIREMENT != 0
+    }
+}

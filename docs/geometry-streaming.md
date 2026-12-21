@@ -26,6 +26,17 @@ The tiny fixture has two meshes, four placements and three levels. Its geometry 
 
 For a larger example, repeat the commands in a fresh directory with `--size stress`. Each of the two adjoining meshes starts as a 128×128 grid. Each mesh has 32,768 triangles at the coarsest level, 98,304 at the middle level and 294,912 at full detail. The pack shares the meshes across four placements. To build just the first two levels, use `middle.gltf` as the main input and keep only the first `--coarse` and `--splits` pair.
 
+## Offline city geometry
+
+Use `--geometry city` to add the `city.w3dcity` sidecar for eligible planar static groups. Use `--geometry paged --automatic-lod` to infer a paged split only when the compiler can verify the planar fan and its attributes. Unproven meshes have no inferred refinement. Supply the authored levels above where the offline compiler cannot prove a correspondence.
+
+```sh
+"$tool" compile assets/district.glb --geometry city --target raw --out "$work/city"
+"$tool" compile assets/district.glb --geometry paged --automatic-lod --target raw --out "$work/auto"
+```
+
+For runtime installer requirements and the optional slab and dense-file settings, see [Rendering architectural scenes](mobile-rendering.md#choose-a-geometry-path).
+
 ## Play a pack
 
 With the `work` directory from the build example, run the following on a machine with a GPU. The renderer needs only `asset.pack`. The six views start far away, move close, try two distances near a switching threshold, then repeat the far and near views.

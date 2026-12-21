@@ -24,6 +24,7 @@ use crate::streaming::session::{FrameId, GeometryCandidate, SessionError, Stream
 use crate::streaming::texture::{CookedError, TextureRuntime};
 
 pub(in crate::renderer) struct GeometryDrawPin {
+    pub(super) slot: usize,
     pub(in crate::renderer) candidate: GeometryCandidate,
     pub(in crate::renderer) vertices: Range<u32>,
     pub(in crate::renderer) indices: Range<u32>,
@@ -615,6 +616,17 @@ impl PagedDraw<'_> {
         pins: &mut PassPins,
         color: bool,
     ) -> Result<(u32, u64), RenderError> {
+        self.encode_with_batching(pass, instances, pins, color, true)
+    }
+
+    pub(in crate::renderer) fn encode_with_batching(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        instances: Range<u32>,
+        pins: &mut PassPins,
+        color: bool,
+        allow_batches: bool,
+    ) -> Result<(u32, u64), RenderError> {
         if instances.is_empty() {
             return Ok((0, 0));
         }
@@ -646,35 +658,64 @@ impl PagedDraw<'_> {
             } else {
                 instances.clone()
             };
-            for page in self.pages {
-                let candidate = &page.candidate;
-                let buffer = candidate
-                    .lease()
-                    .downcast_resource::<wgpu::Buffer>()
+            let mut pages = self.pages.iter().peekable();
+            while let Some(page) = pages.next() {
+                let binding = page
+                    .candidate
+                    .gpu_binding()
                     .ok_or_else(|| stream_error(SessionError::InvalidResource))?;
-                let last = page
-                    .meshlets
-                    .last()
-                    .ok_or_else(|| stream_error(SessionError::InvalidResource))?;
-                let indices = last.first_index + last.index_count;
-                let index_offset = candidate.intent().bytes() - u64::from(indices) * 4;
-                pass.set_vertex_buffer(0, buffer.slice(..index_offset));
-                pass.set_index_buffer(buffer.slice(index_offset..), wgpu::IndexFormat::Uint32);
-                if reference {
-                    for meshlet in page.meshlets.iter() {
-                        pass.draw_indexed(
-                            meshlet.first_index..meshlet.first_index + meshlet.index_count,
-                            0,
-                            span.clone(),
+                let count = binding.slab_indices.end - binding.slab_indices.start;
+                let index_count =
+                    if let Some(slab) = binding.slab.filter(|_| allow_batches && !reference) {
+                        let mut range = binding.slab_indices;
+                        // Only combine adjacent ranges in cut order. A missing
+                        // sibling or different LOD remains its own draw boundary.
+                        while let Some(next) =
+                            pages.peek().and_then(|page| page.candidate.gpu_binding())
+                        {
+                            if next.slab.is_none_or(|next| !std::ptr::eq(slab, next))
+                                || range.end != next.slab_indices.start
+                            {
+                                break;
+                            }
+                            range.end = next.slab_indices.end;
+                            pages.next();
+                        }
+                        pass.set_vertex_buffer(0, binding.buffer.slice(..binding.slab_vertex_end));
+                        pass.set_index_buffer(
+                            binding.buffer.slice(binding.slab_vertex_end..),
+                            wgpu::IndexFormat::Uint32,
                         );
+                        let indices = range.end - range.start;
+                        pass.draw_indexed(range, 0, span.clone());
                         calls = calls.saturating_add(1);
-                    }
-                } else {
-                    pass.draw_indexed(0..indices, 0, span.clone());
-                    calls = calls.saturating_add(1);
-                }
+                        indices
+                    } else {
+                        // Preserve page-local vertex_index for material vertex
+                        // shaders and the meshlet reference path.
+                        pass.set_vertex_buffer(0, binding.buffer.slice(binding.vertices));
+                        pass.set_index_buffer(
+                            binding.buffer.slice(binding.page_indices),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        let base = -binding.vertex_prefix;
+                        if reference {
+                            for meshlet in page.meshlets.iter() {
+                                pass.draw_indexed(
+                                    meshlet.first_index..meshlet.first_index + meshlet.index_count,
+                                    base,
+                                    span.clone(),
+                                );
+                                calls = calls.saturating_add(1);
+                            }
+                        } else {
+                            pass.draw_indexed(0..count, base, span.clone());
+                            calls = calls.saturating_add(1);
+                        }
+                        count
+                    };
                 triangles = triangles
-                    .saturating_add(u64::from(indices / 3) * u64::from(span.end - span.start));
+                    .saturating_add(u64::from(index_count / 3) * u64::from(span.end - span.start));
             }
         }
         pins.geometry_work[0] = pins.geometry_work[0].saturating_add(u64::from(calls));
@@ -694,20 +735,17 @@ impl PagedDraw<'_> {
         if pins.geometry_cut.is_some_and(|prior| prior != self.epoch) {
             return Err(stream_error(SessionError::StaleTarget));
         }
-        pins.geometry_cut = Some(self.epoch);
-        let slots = match &mut pins.geometry_slots {
-            Some(slots) => slots,
-            storage @ None => {
-                // The frozen cut bounds the table independently of placements.
-                let mut slots = Vec::new();
-                slots
-                    .try_reserve_exact(self.cut_page_count)
-                    .map_err(|_| stream_error(SessionError::Capacity))?;
-                slots.resize(self.cut_page_count, usize::MAX);
-                storage.insert(slots.into_boxed_slice())
-            }
-        };
-        let index = slots
+        if pins.geometry_cut.is_none() {
+            // The frozen cut bounds the table independently of placements.
+            let slots = &mut pins.geometry_slots;
+            slots
+                .try_reserve_exact(self.cut_page_count.saturating_sub(slots.len()))
+                .map_err(|_| stream_error(SessionError::Capacity))?;
+            slots.resize(self.cut_page_count, usize::MAX);
+            pins.geometry_cut = Some(self.epoch);
+        }
+        let index = pins
+            .geometry_slots
             .get_mut(slot)
             .ok_or_else(|| stream_error(SessionError::InvalidUse))?;
         if *index != usize::MAX {
@@ -726,6 +764,7 @@ impl PagedDraw<'_> {
         } else {
             *index = pins.geometry.len();
             pins.geometry.push(GeometryDrawPin {
+                slot,
                 candidate: candidate.clone(),
                 vertices: 0..vertices,
                 indices: 0..indices,

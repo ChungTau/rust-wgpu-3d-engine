@@ -19,7 +19,8 @@ pub use buffers::{BufferCandidate, BufferStatus, BufferTarget, PendingBuffer, Se
 #[cfg(test)]
 pub(crate) use geometry::GeometryProposalState;
 pub(crate) use geometry::{
-    GeometryCandidate, GeometryIntent, GeometryProposalWitness, GeometryTarget, PendingGeometry,
+    GEOMETRY_SLAB_PAGES, GeometryCandidate, GeometryIntent, GeometryProposalWitness, GeometrySlab,
+    GeometrySlabPlan, GeometryTarget, PendingGeometry,
 };
 pub(crate) use pages::{PageClient, PagePair, TextureWait};
 pub use receipts::{
@@ -49,6 +50,21 @@ pub(crate) type GeometryRetirementObserver =
     dyn Fn(u64, &dyn Fn(&ResidentLease) -> bool) -> Option<u64> + Send + Sync;
 
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+
+/// CPU scheduling policy for paged geometry.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum GeometryScheduling {
+    /// Keep up to four geometry pages in the request and ready window.
+    #[default]
+    Standard,
+    /// Allow a wider window for adjacent, already wanted file-backed geometry.
+    ///
+    /// The window also depends on the hub's configured per-consumer and global
+    /// capacity. Sparse geometry and sources without read-ahead support keep
+    /// the standard window.
+    DenseFile,
+}
 
 /// Limits on renderer-owned streaming tables. Byte and shared slot caps are separate ledgers.
 #[derive(Clone, Copy, Debug)]
@@ -235,6 +251,22 @@ pub struct SessionStats {
     pub resident_epoch: u64,
 }
 
+/// Overlapping streaming ledger scopes and receipt counts for one session.
+///
+/// Global and device charges may refer to the same physical allocation. Read
+/// the scopes independently. Each ledger is sampled under its own lock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionAccounting {
+    /// Global consumer ledger, possibly used by more than one session.
+    pub global: super::LedgerAccounting,
+    /// Current device ledger, possibly shared by renderers.
+    pub device: super::LedgerAccounting,
+    /// All local slots still held, including quarantined work.
+    pub held_frames: usize,
+    /// A subset of held frames that lack submission proof.
+    pub quarantined_frames: usize,
+}
+
 /// One renderer's bounded CPU demand, physical allocation identity, and GPU lifetime state.
 ///
 /// The session itself never sees a device API. Its leases keep opaque backend resources alive
@@ -253,6 +285,9 @@ pub struct StreamSession {
     next_request: u64,
     recency: u64,
     host_attached: bool,
+    geometry_slab_batching: bool,
+    geometry_scheduling: GeometryScheduling,
+    compact_scratch: resources::WeakResidentLease,
 }
 
 impl StreamSession {
@@ -290,7 +325,45 @@ impl StreamSession {
             next_request: 0,
             recency: 0,
             host_attached: false,
+            geometry_slab_batching: false,
+            geometry_scheduling: GeometryScheduling::default(),
+            compact_scratch: resources::WeakResidentLease::default(),
         })
+    }
+
+    /// Enables optional shared GPU backing for compatible paged geometry.
+    ///
+    /// Disabled by default. Set this before attaching the session to a host.
+    /// This option persists across device replacement, where pages are loaded
+    /// again under the new device's limits. Logical cuts, page identifiers and
+    /// upload receipts remain page-local. Unsupported paths and insufficient
+    /// budget can still use standalone pages.
+    pub fn set_geometry_slab_batching(&mut self, enabled: bool) -> Result<(), SessionError> {
+        if self.host_attached {
+            return Err(SessionError::HostAlreadyAttached);
+        }
+        self.geometry_slab_batching = enabled;
+        Ok(())
+    }
+
+    pub(crate) fn geometry_slab_batching(&self) -> bool {
+        self.geometry_slab_batching
+    }
+
+    /// Selects the geometry scheduling policy before attaching this session.
+    pub fn set_geometry_scheduling(
+        &mut self,
+        policy: GeometryScheduling,
+    ) -> Result<(), SessionError> {
+        if self.host_attached {
+            return Err(SessionError::HostAlreadyAttached);
+        }
+        self.geometry_scheduling = policy;
+        Ok(())
+    }
+
+    pub(crate) fn geometry_scheduling(&self) -> GeometryScheduling {
+        self.geometry_scheduling
     }
 
     /// Claims this session's sole retirement capability at attachment.
@@ -379,6 +452,26 @@ impl StreamSession {
         Box::new(move |through, pending| {
             timeline.held_geometry_upload(generation, through, pending)
         })
+    }
+
+    pub(crate) fn trim_optional_cpu(&self) {
+        for budget in [&self.global, &self.device] {
+            budget.reclaim_optional_cpu(Cost {
+                cpu: budget.cap().cpu,
+                ..Cost::default()
+            });
+        }
+    }
+
+    /// Current and peak ledger usage, including resources held for completion.
+    pub fn accounting(&self) -> SessionAccounting {
+        let (held_frames, quarantined_frames) = self.timeline.counts();
+        SessionAccounting {
+            global: self.global.accounting(),
+            device: self.device.accounting(),
+            held_frames,
+            quarantined_frames,
+        }
     }
 
     /// Current renderer and ledger totals.

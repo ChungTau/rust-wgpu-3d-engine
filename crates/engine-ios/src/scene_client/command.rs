@@ -9,12 +9,12 @@ use engine_core::{
 use engine_render::shader::ValidatedShader;
 use engine_render::{
     AmbientOcclusion, FrameHooks, ImmediateData, InstanceTransform, MeshUsage, RenderSettings,
-    TextureOptions,
+    RendererProfile, TextureOptions,
 };
 
 use super::{
     BufferId, LightId, LodLevelSpec, LodSpec, MaterialId, MaterialSpec, MeshId, NodeId, ShaderId,
-    TextureId,
+    TextureId, TypedMaterialSpec,
 };
 #[cfg(doc)]
 use super::{SceneClient, SceneInbox};
@@ -88,6 +88,13 @@ pub enum SceneCommand {
         /// What it is.
         spec: MaterialSpec,
     },
+    /// Adds a built-in material with checked canonical parameters.
+    CreateTypedMaterial {
+        /// Its id.
+        id: MaterialId,
+        /// Typed material parameters and texture IDs.
+        spec: TypedMaterialSpec,
+    },
     /// Replaces the base colour of a built-in material.
     SetMaterialColor {
         /// The material.
@@ -135,6 +142,13 @@ pub enum SceneCommand {
         id: NodeId,
         /// Shown.
         visible: bool,
+    },
+    /// Enables or disables shadow casting for a node.
+    SetNodeCastsShadows {
+        /// The node.
+        id: NodeId,
+        /// Whether the node casts shadows.
+        casts: bool,
     },
     /// Changes a node's material.
     SetNodeMaterial {
@@ -196,6 +210,13 @@ pub enum SceneCommand {
     SetLodBias(f32),
     /// Replaces the settings of the renderer that draws the scene, from the next frame on.
     SetRenderSettings(RenderSettings),
+    /// Installs a renderer profile at an ordered command boundary.
+    SetRendererProfile {
+        /// Request revision assigned by the scene client.
+        revision: u64,
+        /// Validated application profile.
+        profile: Box<RendererProfile>,
+    },
     /// Sets or clears the painter's per-frame upload budget.
     SetUploadBudget(Option<u64>),
     /// Changes nothing; asks for one more frame.
@@ -219,7 +240,9 @@ impl SceneCommand {
             Self::CreateTexture { image, .. } => image.pixels.len(),
             Self::CreateShader { shader, .. } => shader_bytes(shader),
             Self::CreateMaterial { spec, .. } => material_bytes(spec),
+            Self::CreateTypedMaterial { spec, .. } => spec.parameter_bytes(),
             Self::SetMaterialParams { params, .. } => params.len(),
+            Self::SetRendererProfile { .. } => size_of::<RendererProfile>(),
             Self::SetNodeInstances { instances, .. } => instances
                 .as_ref()
                 .map_or(0, |all| instance_bytes(all.len())),
@@ -261,6 +284,7 @@ impl SceneCommand {
             }
             Self::CreateMaterial { spec, .. } => vec_bytes(&spec.params) + vec_bytes(&spec.buffers),
             Self::SetMaterialParams { params, .. } => vec_bytes(params),
+            Self::SetRendererProfile { .. } => size_of::<RendererProfile>(),
             Self::SetNodeInstances { instances, .. } => instances.as_ref().map_or(0, vec_bytes),
             Self::SetNodeImmediates { immediates, .. } => {
                 immediates.as_ref().map_or(0, ImmediateData::len)
@@ -271,12 +295,14 @@ impl SceneCommand {
             | Self::DestroyTexture(_)
             | Self::DestroyBuffer(_)
             | Self::DestroyShader(_)
+            | Self::CreateTypedMaterial { .. }
             | Self::SetMaterialColor { .. }
             | Self::DestroyMaterial(_)
             | Self::CreateNode { .. }
             | Self::SetNodeTransform { .. }
             | Self::SetNodeTint { .. }
             | Self::SetNodeVisible { .. }
+            | Self::SetNodeCastsShadows { .. }
             | Self::SetNodeMaterial { .. }
             | Self::DestroyNode(_)
             | Self::SetCamera(_)

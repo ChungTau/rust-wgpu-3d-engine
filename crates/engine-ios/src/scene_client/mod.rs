@@ -45,16 +45,23 @@ mod client;
 mod command;
 mod ids;
 mod inbox;
+mod materials;
+mod profile;
 mod shared;
 mod spec;
+mod unlit;
 mod validate;
 
 pub use client::{SceneClient, scene_channel};
 pub use command::{SceneCommand, SceneHooks};
 pub use ids::{BufferId, LightId, MaterialId, MeshId, NodeId, ShaderId, TextureId};
 pub use inbox::SceneInbox;
+pub use materials::{MaskMaterialSpec, PbrMaterialSpec, TypedMaterialSpec};
+#[cfg(target_vendor = "apple")]
+pub(crate) use profile::ProfileUpdate;
 pub use shared::{SceneQueuePressure, SceneStats};
 pub use spec::{LodLevelSpec, LodSpec, MaterialSpec, ScenePainterConfig};
+pub use unlit::{StaticUnlitError, StaticUnlitMesh};
 pub use validate::ClientError;
 
 #[cfg(doc)]

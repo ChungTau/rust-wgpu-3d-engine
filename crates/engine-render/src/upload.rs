@@ -206,8 +206,15 @@ struct StreamBufferWrite {
     // Release the physical owners before returning their respective charges.
     buffer: wgpu::Buffer,
     bytes: Vec<u8>,
+    split: Option<StreamBufferSplit>,
     _allocation: ResidentLease,
     _staging: StagingHold,
+}
+
+struct StreamBufferSplit {
+    vertex_offset: u64,
+    index_offset: u64,
+    vertex_bytes: usize,
 }
 
 struct StreamTextureWrite {
@@ -215,31 +222,99 @@ struct StreamTextureWrite {
     texture: wgpu::Texture,
     levels: Vec<Arc<MipBytes>>,
     layouts: Vec<BlockLayout>,
+    copy: Option<StreamMipCopy>,
     bytes: u64,
     _allocation: ResidentLease,
     _staging: StagingHold,
 }
 
+/// Physical copy description checked before any staged allocation is recorded.
+pub(crate) struct StreamMipCopy {
+    source: wgpu::Texture,
+    prefix: u32,
+}
+
+impl StreamMipCopy {
+    pub(crate) fn new(
+        source: &wgpu::Texture,
+        destination: &wgpu::Texture,
+        prefix: u32,
+    ) -> Option<Self> {
+        let dimension = wgpu::TextureDimension::D2;
+        (prefix > 0
+            && prefix.checked_add(source.mip_level_count()) == Some(destination.mip_level_count())
+            && source != destination
+            && source.format() == destination.format()
+            && source.format().is_compressed()
+            && source.dimension() == dimension
+            && destination.dimension() == dimension
+            && source.sample_count() == 1
+            && destination.sample_count() == 1
+            && source.depth_or_array_layers() == 1
+            && source.size() == destination.size().mip_level_size(prefix, dimension)
+            && source.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            && destination.usage().contains(wgpu::TextureUsages::COPY_DST))
+        .then(|| Self {
+            source: source.clone(),
+            prefix,
+        })
+    }
+
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder, destination: &wgpu::Texture) {
+        for mip_level in 0..self.source.mip_level_count() {
+            let size = self
+                .source
+                .size()
+                .mip_level_size(mip_level, wgpu::TextureDimension::D2)
+                .physical_size(self.source.format());
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.source,
+                    mip_level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: destination,
+                    mip_level: self.prefix + mip_level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                size,
+            );
+        }
+    }
+}
+
 impl StreamUpload {
+    pub(crate) fn encode_texture_copy(&self, encoder: &mut wgpu::CommandEncoder) {
+        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(StreamWrite::Texture(write)) = pending.as_ref()
+            && let Some(copy) = &write.copy
+        {
+            copy.encode(encoder, &write.texture);
+        }
+    }
+
     fn len(&self) -> u64 {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map_or(0, |write| match write {
-                StreamWrite::Buffer(write) => write.bytes.len() as u64,
-                StreamWrite::Texture(write) => write.bytes,
-            })
+        self.totals().0
     }
 
     fn write_count(&self) -> usize {
+        self.totals().1
+    }
+
+    fn totals(&self) -> (u64, usize) {
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map_or(0, |write| match write {
-                StreamWrite::Buffer(_) => 1,
-                StreamWrite::Texture(write) => write.levels.len(),
+            .map_or((0, 0), |write| match write {
+                StreamWrite::Buffer(write) => (
+                    write.bytes.len() as u64,
+                    1 + usize::from(write.split.is_some()),
+                ),
+                StreamWrite::Texture(write) => (write.bytes, write.levels.len()),
             })
     }
 
@@ -268,7 +343,8 @@ fn stream_texture_layouts(
     mips: u32,
     format: wgpu::TextureFormat,
     allocation: ResourceDescriptor,
-    lengths: impl ExactSizeIterator<Item = usize>,
+    copied_mips: u32,
+    mut lengths: impl ExactSizeIterator<Item = usize>,
 ) -> Result<Vec<BlockLayout>, SessionError> {
     let format = TextureFormat::from_wgpu(format).ok_or(SessionError::InvalidResource)?;
     let (mut width, mut height) = (size.width, size.height);
@@ -276,14 +352,16 @@ fn stream_texture_layouts(
     if size.depth_or_array_layers != 1
         || !format.can_be_gpu_base(width, height)
         || mips != full_mips
-        || lengths.len() != mips as usize
+        || lengths.len() == 0
+        || lengths.len().checked_add(copied_mips as usize) != Some(mips as usize)
         || allocation.shape
             != (ResourceShape::Texture {
                 mips,
                 layers: 1,
                 aspects: AspectMask::COLOR,
             })
-        || allocation.usages != (Usage::COPY_DST | Usage::SAMPLED)
+        || (allocation.usages != (Usage::COPY_DST | Usage::SAMPLED)
+            && allocation.usages != (Usage::COPY_SRC | Usage::COPY_DST | Usage::SAMPLED))
     {
         return Err(SessionError::InvalidResource);
     }
@@ -292,17 +370,19 @@ fn stream_texture_layouts(
         .try_reserve_exact(lengths.len())
         .map_err(|_| StreamError::Allocation)?;
     let mut total = 0u64;
-    for len in lengths {
+    for _ in 0..mips {
         let layout = format
             .block_layout(width, height)
             .ok_or(SessionError::TooLarge)?;
-        if u64::try_from(len).map_err(|_| SessionError::TooLarge)? != layout.bytes {
-            return Err(SessionError::InvalidResource);
+        if let Some(len) = lengths.next() {
+            if u64::try_from(len).map_err(|_| SessionError::TooLarge)? != layout.bytes {
+                return Err(SessionError::InvalidResource);
+            }
+            layouts.push(layout);
         }
         total = total
             .checked_add(layout.bytes)
             .ok_or(SessionError::TooLarge)?;
-        layouts.push(layout);
         width = (width / 2).max(1);
         height = (height / 2).max(1);
     }
@@ -333,9 +413,18 @@ pub struct TextureRegion {
     pub height: u32,
 }
 
+/// One complete, tightly packed layer in a private linear half-float texture.
+pub(crate) struct Rgba16Layer<'a> {
+    pub(crate) texture: &'a wgpu::Texture,
+    pub(crate) mip: u32,
+    pub(crate) layer: u32,
+    pub(crate) bytes: Vec<u8>,
+}
+
 struct TextureWrite {
     texture: wgpu::Texture,
     region: TextureRegion,
+    layer: u32,
     bytes_per_row: u32,
     bytes: Bytes,
 }
@@ -488,6 +577,8 @@ pub struct UploadQueue {
     stream_uploads: Vec<Weak<StreamUpload>>,
     texture_writes: Vec<TextureWrite>,
     pending_bytes: u64,
+    last_flush: UploadStats,
+    admission: Option<OrdinaryAdmission>,
     /// The ticket of the writes staged since the last flush, deferral or
     /// discard, once a renderer has asked for it.
     batch: Option<Arc<Batch>>,
@@ -541,6 +632,8 @@ impl UploadQueue {
             stream_uploads: Vec::new(),
             texture_writes: Vec::new(),
             pending_bytes: 0,
+            last_flush: UploadStats::default(),
+            admission: None,
             batch: None,
             carried: Vec::new(),
         }
@@ -599,6 +692,7 @@ impl UploadQueue {
         if len == 0 {
             return Ok(());
         }
+        self.admit_ordinary_write(len)?;
         let start = self.arena.len();
         self.arena.resize(start + len, 0);
         fill(&mut self.arena[start..start + len]);
@@ -616,6 +710,7 @@ impl UploadQueue {
     ) -> Result<(), RenderError> {
         check_aligned(offset, data.len() as u64)?;
         if !data.is_empty() {
+            self.admit_ordinary_write(data.len())?;
             self.push_buffer(buffer, offset, Bytes::Owned(data));
         }
         Ok(())
@@ -630,6 +725,9 @@ impl UploadQueue {
         bytes_per_row: u32,
         data: &[u8],
     ) {
+        if self.admit_ordinary_write(data.len()).is_err() {
+            return;
+        }
         let start = self.arena.len();
         self.arena.extend_from_slice(data);
         self.push_texture(
@@ -651,7 +749,9 @@ impl UploadQueue {
         bytes_per_row: u32,
         data: Vec<u8>,
     ) {
-        self.push_texture(texture, region, bytes_per_row, Bytes::Owned(data));
+        if self.admit_ordinary_write(data.len()).is_ok() {
+            self.push_texture(texture, region, bytes_per_row, Bytes::Owned(data));
+        }
     }
 
     pub(crate) fn stage_stream_buffer(
@@ -664,6 +764,29 @@ impl UploadQueue {
         self.stage_stream_write(StreamWrite::Buffer(StreamBufferWrite {
             buffer: buffer.clone(),
             bytes,
+            split: None,
+            _allocation: allocation,
+            _staging: staging,
+        }))
+    }
+
+    pub(crate) fn stage_slab_geometry(
+        &mut self,
+        buffer: &wgpu::Buffer,
+        bytes: Vec<u8>,
+        vertices: std::ops::Range<u64>,
+        indices: std::ops::Range<u64>,
+        allocation: ResidentLease,
+        staging: StagingHold,
+    ) -> Arc<StreamUpload> {
+        self.stage_stream_write(StreamWrite::Buffer(StreamBufferWrite {
+            buffer: buffer.clone(),
+            bytes,
+            split: Some(StreamBufferSplit {
+                vertex_offset: vertices.start,
+                index_offset: indices.start,
+                vertex_bytes: (vertices.end - vertices.start) as usize,
+            }),
             _allocation: allocation,
             _staging: staging,
         }))
@@ -673,6 +796,7 @@ impl UploadQueue {
         &mut self,
         texture: &wgpu::Texture,
         levels: Vec<Arc<MipBytes>>,
+        copy: Option<StreamMipCopy>,
         allocation: ResidentLease,
         staging: StagingHold,
     ) -> Result<Arc<StreamUpload>, SessionError> {
@@ -685,22 +809,34 @@ impl UploadQueue {
             return Err(SessionError::InvalidResource);
         }
         let descriptor = allocation.descriptor();
+        if texture.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            != descriptor.usages.contains(Usage::COPY_SRC)
+            || copy
+                .as_ref()
+                .is_some_and(|copy| copy.prefix as usize != levels.len())
+        {
+            return Err(SessionError::InvalidResource);
+        }
         let layouts = stream_texture_layouts(
             texture.size(),
             texture.mip_level_count(),
             texture.format(),
             descriptor,
+            copy.as_ref()
+                .map_or(0, |copy| copy.source.mip_level_count()),
             levels.iter().map(|level| level.bytes().len()),
         )?;
         self.stream_uploads
             .try_reserve(1)
             .map_err(|_| StreamError::Allocation)?;
+        let bytes = layouts.iter().map(|layout| layout.bytes).sum();
         Ok(
             self.stage_stream_write(StreamWrite::Texture(StreamTextureWrite {
                 texture: texture.clone(),
                 levels,
                 layouts,
-                bytes: descriptor.gpu_bytes,
+                bytes,
+                copy,
                 _allocation: allocation,
                 _staging: staging,
             })),
@@ -733,13 +869,76 @@ impl UploadQueue {
         bytes_per_row: u32,
         bytes: Bytes,
     ) {
+        self.push_texture_layer(texture, region, 0, bytes_per_row, bytes);
+    }
+
+    fn push_texture_layer(
+        &mut self,
+        texture: &wgpu::Texture,
+        region: TextureRegion,
+        layer: u32,
+        bytes_per_row: u32,
+        bytes: Bytes,
+    ) {
         self.pending_bytes += bytes.get(&self.arena).len() as u64;
         self.texture_writes.push(TextureWrite {
             texture: texture.clone(),
             region,
+            layer,
             bytes_per_row,
             bytes,
         });
+    }
+
+    /// Validate and admit the complete collection before staging any layer.
+    pub(crate) fn stage_rgba16_layers(
+        &mut self,
+        layers: Vec<Rgba16Layer<'_>>,
+    ) -> Result<(), RenderError> {
+        let failure =
+            || RenderError::ResourceUnavailable("invalid baked texture layer upload".into());
+        let validate = |input: &Rgba16Layer<'_>| {
+            let texture = input.texture;
+            if input.layer >= texture.depth_or_array_layers()
+                || input.mip >= texture.mip_level_count()
+                || texture.format() != wgpu::TextureFormat::Rgba16Float
+                || texture.dimension() != wgpu::TextureDimension::D2
+                || texture.sample_count() != 1
+                || !texture.usage().contains(wgpu::TextureUsages::COPY_DST)
+            {
+                return None;
+            }
+            let size = texture
+                .size()
+                .mip_level_size(input.mip, wgpu::TextureDimension::D2);
+            let row = size.width.checked_mul(8)?;
+            let bytes = usize::try_from(u64::from(row) * u64::from(size.height)).ok()?;
+            (input.bytes.len() == bytes).then_some((size, row))
+        };
+        let mut total = 0_usize;
+        let mut dimensions = Vec::with_capacity(layers.len());
+        for layer in &layers {
+            dimensions.push(validate(layer).ok_or_else(failure)?);
+            total = total.checked_add(layer.bytes.len()).ok_or_else(failure)?;
+        }
+        self.admit_ordinary_write(total)?;
+        for (source, (size, pitch)) in layers.into_iter().zip(dimensions) {
+            let region = TextureRegion {
+                mip_level: source.mip,
+                x: 0,
+                y: 0,
+                width: size.width,
+                height: size.height,
+            };
+            self.push_texture_layer(
+                source.texture,
+                region,
+                source.layer,
+                pitch,
+                Bytes::Owned(source.bytes),
+            );
+        }
+        Ok(())
     }
 
     /// Stages a range of a mesh's bytes without copying. A trailing
@@ -757,6 +956,9 @@ impl UploadQueue {
     ) {
         let aligned = len - len % 4;
         if aligned > 0 {
+            if self.admit_ordinary_write(aligned).is_err() {
+                return;
+            }
             let bytes = match &mesh.cooked {
                 Some(cooked) => Bytes::CookedMesh {
                     mesh: Arc::clone(cooked),
@@ -795,7 +997,7 @@ impl UploadQueue {
         start: usize,
         len: usize,
     ) {
-        if len > 0 {
+        if len > 0 && self.admit_ordinary_write(len).is_ok() {
             self.push_buffer(
                 buffer,
                 offset,
@@ -825,6 +1027,9 @@ impl UploadQueue {
             width: image.width,
             height: image.height,
         };
+        if self.admit_ordinary_write(image.pixels.len()).is_err() {
+            return;
+        }
         let bytes_per_row = image.bytes_per_row();
         self.push_texture(
             texture,
@@ -855,8 +1060,15 @@ impl UploadQueue {
             if let Some(write) = staged.take_armed() {
                 match &write {
                     StreamWrite::Buffer(write) => {
-                        queue.write_buffer(&write.buffer, 0, &write.bytes);
-                        stats.buffer_writes += 1;
+                        if let Some(split) = &write.split {
+                            let (vertices, indices) = write.bytes.split_at(split.vertex_bytes);
+                            queue.write_buffer(&write.buffer, split.vertex_offset, vertices);
+                            queue.write_buffer(&write.buffer, split.index_offset, indices);
+                            stats.buffer_writes += 2;
+                        } else {
+                            queue.write_buffer(&write.buffer, 0, &write.bytes);
+                            stats.buffer_writes += 1;
+                        }
                         stats.bytes += write.bytes.len() as u64;
                     }
                     StreamWrite::Texture(write) => {
@@ -905,7 +1117,7 @@ impl UploadQueue {
                     origin: wgpu::Origin3d {
                         x: r.x,
                         y: r.y,
-                        z: 0,
+                        z: write.layer,
                     },
                     aspect: wgpu::TextureAspect::All,
                 },
@@ -927,6 +1139,7 @@ impl UploadQueue {
         self.resolve(BatchState::Committed);
         self.clear();
         self.flushes += 1;
+        self.last_flush = stats;
         stats
     }
 
@@ -1041,6 +1254,23 @@ impl UploadQueue {
                 .sum::<usize>()
     }
 
+    /// Snapshot used by opt-in frame diagnostics. One visit per streamed write.
+    pub(crate) fn pending_totals(&self) -> (u64, usize) {
+        self.stream_uploads.iter().filter_map(Weak::upgrade).fold(
+            (
+                self.pending_bytes,
+                self.buffer_writes.len() + self.texture_writes.len(),
+            ),
+            |(bytes, count), write| {
+                let (write_bytes, writes) = write.totals();
+                (
+                    bytes.saturating_add(write_bytes),
+                    count.saturating_add(writes),
+                )
+            },
+        )
+    }
+
     /// Total bytes staged.
     pub fn pending_bytes(&self) -> u64 {
         self.stream_uploads
@@ -1063,6 +1293,123 @@ impl UploadQueue {
             self.buffer_writes.capacity(),
             self.texture_writes.capacity(),
         ]
+    }
+}
+
+impl Batch {
+    pub(crate) fn inventory(&self, collector: &mut crate::renderer::budget::Collector) {
+        let inner = self.lock();
+        for source in &inner.sources {
+            match source {
+                Source::Mesh { data, .. } => collector.mesh(data),
+                Source::Other(OtherSource::Texture { levels, .. }) => collector.levels(levels),
+                Source::Other(OtherSource::CookedMesh(_)) => {}
+            }
+        }
+    }
+}
+
+impl UploadQueue {
+    pub(crate) fn inventory(&self, collector: &mut crate::renderer::budget::Collector) {
+        let mut capacity = self.arena.capacity() as u64;
+        let writes = self
+            .buffer_writes
+            .iter()
+            .map(|write| &write.bytes)
+            .chain(self.texture_writes.iter().map(|write| &write.bytes));
+        for bytes in writes {
+            match bytes {
+                Bytes::Mesh { mesh, .. } => collector.mesh(mesh),
+                Bytes::Level { levels, .. } => collector.levels(levels),
+                Bytes::Shared { data, .. } => collector.shared_bytes(data),
+                Bytes::Owned(data) => capacity = capacity.saturating_add(data.capacity() as u64),
+                Bytes::Arena { .. } | Bytes::CookedMesh { .. } => {}
+            }
+        }
+        collector.vec(&self.buffer_writes);
+        collector.vec(&self.texture_writes);
+        collector.vec(&self.stream_uploads);
+        collector.vec(&self.carried);
+        for batch in self.batch.iter().chain(&self.carried) {
+            batch.inventory(collector);
+        }
+        collector.upload_stats(crate::UploadInventory {
+            owned_capacity_bytes: capacity,
+            pending_ordinary_bytes: self.pending_bytes,
+            pending_streamed_bytes: self.pending_bytes().saturating_sub(self.pending_bytes),
+            last_flush: self.last_flush,
+        });
+    }
+}
+
+struct OrdinaryAdmission {
+    cap: u64,
+    admitted: u64,
+    first_failure: Option<crate::BudgetViolation>,
+}
+
+impl UploadQueue {
+    pub(crate) fn begin_ordinary_admission(&mut self, cap: Option<u64>) {
+        self.admission = cap.map(|cap| OrdinaryAdmission {
+            cap,
+            admitted: 0,
+            first_failure: None,
+        });
+    }
+
+    pub(crate) fn end_ordinary_admission(&mut self) -> Option<crate::BudgetViolation> {
+        self.admission
+            .take()
+            .and_then(|admission| admission.first_failure)
+    }
+
+    pub(crate) fn can_admit_ordinary(&self, bytes: u64) -> bool {
+        self.admission.as_ref().is_none_or(|admission| {
+            admission.first_failure.is_none()
+                && admission
+                    .admitted
+                    .checked_add(bytes)
+                    .is_some_and(|total| total <= admission.cap)
+        })
+    }
+
+    fn admit_ordinary_write(&mut self, bytes: usize) -> Result<(), RenderError> {
+        let Some(admission) = &mut self.admission else {
+            return Ok(());
+        };
+        if let Some(failure) = admission.first_failure {
+            return Err(failure.error());
+        }
+        let required = admission.admitted.checked_add(bytes as u64);
+        match required {
+            Some(bytes) if bytes <= admission.cap => {
+                admission.admitted = bytes;
+                Ok(())
+            }
+            _ => {
+                let failure = crate::BudgetViolation {
+                    limit: crate::BudgetLimit::OrdinaryUpload,
+                    cap: Some(admission.cap),
+                    required,
+                    operation: "staging ordinary frame writes",
+                };
+                admission.first_failure = Some(failure);
+                Err(failure.error())
+            }
+        }
+    }
+
+    pub(crate) fn arena_capacity(&self) -> u64 {
+        self.arena.capacity() as u64
+    }
+
+    pub(crate) fn trim_idle_arena(&mut self, cap: u64) -> u64 {
+        let before = self.arena_capacity();
+        if self.arena.is_empty() && before > cap {
+            self.arena = Vec::new();
+            return before;
+        }
+        0
     }
 }
 
@@ -1098,6 +1445,7 @@ mod tests {
             5,
             TextureFormat::Astc6x6UnormSrgb.wgpu_format().unwrap(),
             texture_allocation(5, 400),
+            0,
             [240, 96, 32, 16, 16].into_iter(),
         )
         .unwrap();
@@ -1131,6 +1479,7 @@ mod tests {
             4,
             wgpu::TextureFormat::Bc4RUnorm,
             texture_allocation(4, 80),
+            0,
             [48, 16, 8, 8].into_iter(),
         )
         .unwrap();
@@ -1145,6 +1494,7 @@ mod tests {
                 3,
                 format,
                 texture_allocation(3, 18 * bytes_per_texel as u64),
+                0,
                 [15, 2, 1]
                     .into_iter()
                     .map(|texels| texels * bytes_per_texel),
@@ -1162,7 +1512,7 @@ mod tests {
         let format = TextureFormat::Astc6x6Unorm.wgpu_format().unwrap();
         let allocation = texture_allocation(5, 400);
         let plan = |size, mips, format, lengths: &[usize]| {
-            stream_texture_layouts(size, mips, format, allocation, lengths.iter().copied())
+            stream_texture_layouts(size, mips, format, allocation, 0, lengths.iter().copied())
         };
         for result in [
             plan(extent(15, 9), 5, format, &[240, 96, 32, 16, 16]),
@@ -1216,6 +1566,7 @@ mod tests {
                     3,
                     wgpu::TextureFormat::Rg8Unorm,
                     invalid,
+                    0,
                     [30, 4, 2].into_iter(),
                 ),
                 Err(SessionError::InvalidResource)
@@ -1231,6 +1582,7 @@ mod tests {
                 32,
                 wgpu::TextureFormat::R32Float,
                 texture_allocation(32, u64::MAX),
+                0,
                 [0; 32].into_iter(),
             ),
             Err(SessionError::TooLarge)
@@ -1250,6 +1602,7 @@ mod tests {
                 32,
                 wgpu::TextureFormat::R8Unorm,
                 texture_allocation(32, u64::MAX),
+                0,
                 lengths,
             ),
             Err(SessionError::TooLarge)

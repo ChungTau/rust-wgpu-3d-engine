@@ -112,7 +112,15 @@ fn every_stage_runs_once_in_frame_order() {
     let Some(mut engine) = engine_with_stages(FrameStages::ALL) else {
         return;
     };
+    engine.renderer_mut().set_frame_diagnostics_enabled(true);
     let image = render(&mut engine);
+    let diagnostics = engine.renderer().frame_diagnostics().unwrap();
+    assert!(diagnostics.has_custom_hooks);
+    assert_eq!(diagnostics.passes().len(), 1);
+    assert_eq!(
+        diagnostics.passes()[0].kind,
+        engine_render::FramePass::Forward
+    );
     // The last stage wins: it writes the output after everything else.
     assert_px(&image, 3, 3, clear_value(FrameStage::AfterFrame).1, 1);
     let hooks = engine.hooks::<Clears>().unwrap();

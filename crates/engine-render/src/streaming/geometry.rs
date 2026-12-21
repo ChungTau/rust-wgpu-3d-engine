@@ -21,7 +21,10 @@ mod stats;
 #[cfg(test)]
 mod proof_tests;
 
-pub use compile::{AuthoredLevel, CompiledGeometry, GeometryCompiler, MeshSplits};
+pub use compile::{
+    AuthoredLevel, CityGroup, CityInstall, CityOptions, CityPlacement, CityPlan, CompiledGeometry,
+    GeometryCompiler, InferredLevels, MeshSplits,
+};
 pub use index::GeometryIndex;
 pub use page::GeometryPage;
 pub(crate) use proof::GeometryWitness;
@@ -29,7 +32,9 @@ pub(crate) use runtime::{
     CutPage, GeometryRuntime, PageId, PageRange, ReceiptFallback, ResidentCut,
 };
 pub(crate) use selection::GeometrySample;
-pub use stats::{GeometryFailure, GeometryInfo, GeometryState, GeometryStats};
+pub use stats::{
+    GeometryFailure, GeometryInfo, GeometrySchedulingStatus, GeometryState, GeometryStats,
+};
 
 /// Directory payload of the independent geometry index at part zero.
 pub const INDEX_PAYLOAD: PayloadMeta = PayloadMeta {
@@ -154,6 +159,7 @@ pub struct Meshlet {
 }
 
 pub(crate) const MAX_GEOMETRY_BATCH: usize = 4;
+pub(crate) const MAX_DENSE_GEOMETRY_UPLOADS: usize = 8;
 
 const MAX_VERTICES: u32 = 64;
 const MAX_INDICES: u32 = 126 * 3;

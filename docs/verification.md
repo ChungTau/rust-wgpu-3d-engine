@@ -2,6 +2,52 @@
 
 The original record is dated 2026-12-15. Later checks are dated separately. Results apply to the listed hardware, toolchain and revision.
 
+## Architectural rendering verification, 2026-12-20
+
+**Integrated build.** Staged tree `c61ca345ba7737c354c937dcb25d9976d05a6e50` used Rust 1.100.1 and source fingerprint `e4c2088bacee9224866468df2735883cfab13de354944b1fe245afece3739d04`. On Apple M5 Pro with Metal required, 1,009 renderer tests passed in the default build and 1,030 with `experimental-metal`. The all-feature workspace passed 1,836 with three ignored. Formatting, strict Clippy in both configurations and without default features for the FFI, rustdoc with warnings denied, and the offline MSRV and shader checks passed. On this engine and benchmark snapshot, the 238 Python tests covered Unreal fixture and evidence tooling (16), UE packaging (6), the device harness (26), Unity benchmark tooling (173), shader sync (6), paired performance analysis (8), and the fixed-scene harness (3). Cargo manifests and the lockfile were unchanged. The desktop cluster idle test drains previous GPU completions and queued deliveries before asserting no further wake, read or submit. Two wake timeouts occurred during a separate 24-thread stress run on an earlier snapshot. Normal parallel verification passed. A 24-thread recheck of the same final engine passed three default runs of 496 renderer library tests and three `experimental-metal` runs of 502.
+
+**Apple.** Two fresh XCFramework checks verified ABI 1, 82 functions, 31 checked layouts and all 12 C, C++ and Swift link cells. Swift passed 71 macOS tests and 85 iOS simulator tests. The simulator demo passed its self-test with 24 recorded steps, including the OIT simulator skip, and two background cycles. The self-test and background report each recorded zero `commitsAfterClose`, `commitsOutsideSections` and `createdAfterClose`. The final demo had zero host frame drops. A timed OnDemand mutation produced one wake callback and one host present call before the display link paused again. A component run had one transient host drop. Host present calls do not measure display timing.
+
+The demo also observed upload admission at one sample, a fixed 30 Hz request and recorded directional shadow draws. A 603 × 1311 SSAO estimator reconstructed the 1206 × 2622 output. The same frame reported two bloom levels, configured exposure 0.75 and effective tone mapping. A plain profile restored exposure 1 and 4× MSAA. Focused Apple tests exercised capability refresh after simulated recovery on Mac Metal while the refusal stayed visible and no matching frame was published.
+
+**Benchmark packaging and simulator controls.** The demo and three Rust benchmark apps built as unsigned arm64 iPhoneOS Release bundles. Their native suite and aligned U03/1x and IFC packs contained three byte-identical indices, 17 manifests and 123 payloads. The final Rust simulator repeat passed all 15 standard workload entries, 24 material-schema cases and four expected refusals, including two unsupported features and two invalid inputs. It matched 42 checkpoint PNGs byte for byte against the preceding verified run, with the same profile, manifest and dimensions. The sweep covered both AA modes across native and aligned IFC at 60 Hz, aligned IFC at 30 Hz, and aligned U03/1x at 60 Hz. The Rust simulator captures and generic iPhoneOS packages provide functional and packaging evidence. For individual offscreen controls, see [architectural rendering measurements](performance.md#architectural-rendering-controls).
+
+### Repeat the integrated checks
+
+From the repository root with the toolchain and dependencies cached, run
+
+```sh
+export W3D_REQUIRE_GPU=1 CARGO_NET_OFFLINE=true
+cargo fmt --all -- --check
+cargo test -p engine-render --locked --offline
+cargo test -p engine-render --no-default-features --features experimental-metal --locked --offline
+cargo test --workspace --all-features --locked --offline
+cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+cargo test -p engine-ffi --test header_conformance --locked --offline
+```
+
+Rebuild the [XCFramework](swift-integration.md#building-the-xcframework) against the same sources. For Swift and the [demo](swift-integration.md#the-demo-app), set `SIMULATOR_UDID` to the identifier of the authorized simulator and retain the resulting smoke report.
+
+```sh
+tools/build/check-xcframework.sh
+swift test
+tools/ci/ios-sim-smoke.sh --device "$SIMULATOR_UDID" --background-cycles 2
+```
+
+**Signed iPhone images.** The later lit U03/1x Forward CP01 pair passed at 4× MSAA and a direct 1208 × 2624 output. Full-image SSIM was 0.996468, minimum tile SSIM was 0.996392, and foreground coverage differed by 0.0539 percentage points. The Rust PNG matched the earlier failed pairing byte for byte. The Unreal PNG came from a new signed cook. This verifies one lit pose at this setting. Six Central IFC geometry and unlit-colour pairs passed again at the same output size. Eleven of the twelve IFC PNGs matched the earlier session byte for byte. The changed UE Mobile Deferred CP01 PNG still passed with full-image SSIM 0.994340 and minimum tile SSIM 0.996125. The original Rust 1206 × 2622 reference remained separate. The signed image session captured 14 images across both workloads and collected no timing or energy measurements. The archived evidence is bound to staged tree `5a3ab4057c0e3ae8e8848eb4fbd4200527bdc8ac` and the signed executables recorded in its receipts. It predates the opt-in footprint code in the benchmark apps. See [device checkpoint results](../benchmarks/unreal-ios/README.md#device-checkpoint-results) for the earlier image evidence and its limits.
+
+### Later offline benchmark tools
+
+The later benchmark-only changes added workload-scoped decisions, signed Rust evidence packaging, the Instruments XML diagnostic and opt-in app process-footprint sampling. The engine source was unchanged. The offline evidence archiver verified signed Control and IFC archives against their original Rust install receipts. The XML parser was checked against fixtures and previously retained Rust/Unity traces. The new Rust Release and UE iOS Shipping apps were signed locally for the IFC Mobile Forward 4× comparison at a 60 Hz target. A fresh image gate is required before an opted-in device replay. The later Python tool checks passed 283 cases across benchmark fixtures, decisions, archive and trace validation (44), the device harness (43), UE packaging (6), Unity tooling (173), and shader sync, pair analysis and the fixed-scene harness (17). The C++ footprint schedule passed 10 desktop cases normally and with AddressSanitizer and UndefinedBehaviorSanitizer. Swift passed 15 footprint schedule, six replay window and 24 material cases. Simulator functional checks covered 15 standard scenes and four expected refusals. All 42 reference PNGs matched.
+
+### Follow-up controls
+
+The Apple ABI 1 header adds one function for 83 total exports, preserving the 31 checked structure layouts. The counts above apply to the earlier build. Packed static Unlit tests exercise all four strides, reference pixels, MSAA, batching, alpha-tested shadows, LOD restrictions and device upload recovery on Mac Metal. An exact-depth overlap fixture exposed a pipeline-order dependency. The offset-depth controls matched at 1× and 4×. Simulator IFC checkpoints matched all 18 PNGs across the two AA profiles. Separately, the same signed Rust Release app produced byte-identical PNGs at three physical-device views with each mesh layout. See [footprint sampling and controls](../benchmarks/unreal-ios/README.md#retained-ifc-footprint-measurements).
+
+The resident indirect Metal regression changes the camera with a stable resident table and compares GPU frustum results to a CPU reference and a fresh table. Tests also cover ordered draw and data changes that reject reuse. See [resident-table measurements](performance.md#resident-indirect-table-reuse-during-camera-motion).
+
+The [U03/1x verification history](../benchmarks/unreal-ios/README.md#full-lit-u031x-gate-history) retains the signed full v1 and v2 failures. The independently pinned endpoint verifier reproduced the archived A1 result with exit code 2. The two conditional passes leave the full set unavailable. None of these control paths grants replay eligibility. The controlled IFC trace workflow passed synthetic fixture checks and completed paired capture on a physical iPhone. Independent offline verification corroborated the diagnostic. The records remain private.
+
 ## Unlit material bindings on Metal, 2026-12-20
 
 The [binding change](performance.md#unlit-material-bindings-on-metal) and its regression tests produced source fingerprint `f14b4e340c70`. Rust 1.100.1 passed 878 default renderer tests and 896 with `experimental-metal`. The all-feature workspace run passed 1,673 tests with three ignored. Both strict Clippy configurations, formatting, rustdoc, shader and MSRV checks passed. All seven manifests, the lockfile and C ABI version 1 stayed unchanged.

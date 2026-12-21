@@ -1,6 +1,6 @@
 //! The UI thread's end of a scene: [`SceneClient`], which allocates ids, validates and sends,
 //! and [`scene_channel`], which makes a client and its inbox.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Sender, channel};
@@ -16,7 +16,8 @@ use engine_render::streaming::{
 };
 use engine_render::{
     AmbientOcclusion, EffectiveFeatures, FrameHooks, ImmediateData, InstanceTransform, Material,
-    MeshUsage, RenderSettings, ResourceRetention, Scene, SceneError, ShaderHandle, TextureOptions,
+    MeshUsage, RenderDiagnostics, RenderSettings, RendererProfile, ResourceRetention, Scene,
+    SceneError, ShaderHandle, TextureOptions,
 };
 
 use super::command::{instance_bytes, mesh_bytes, queued, shader_bytes};
@@ -25,8 +26,9 @@ use super::shared::{Queued, Shared};
 use super::validate::{argument, check_camera, check_light, data, finite_color, finite_matrix};
 use super::{
     BufferId, ClientError, DEFAULT_QUEUE_LIMIT, LightId, LodSpec, MAX_BUFFER_SIZE,
-    MAX_TEXTURE_SIZE, MaterialId, MaterialSpec, MeshId, NodeId, SceneCommand, SceneHooks,
-    SceneInbox, SceneQueuePressure, SceneStats, ShaderId, TextureId,
+    MAX_TEXTURE_SIZE, MaskMaterialSpec, MaterialId, MaterialSpec, MeshId, NodeId, PbrMaterialSpec,
+    SceneCommand, SceneHooks, SceneInbox, SceneQueuePressure, SceneStats, ShaderId,
+    StaticUnlitMesh, TextureId, TypedMaterialSpec,
 };
 
 /// What the client knows of a mesh.
@@ -35,6 +37,7 @@ pub(super) struct MeshMeta {
     stride: u32,
     vertex_count: u32,
     dynamic: bool,
+    unlit_only: bool,
 }
 
 /// What the client knows of a shader.
@@ -43,6 +46,14 @@ struct ShaderMeta {
     params_size: Option<u32>,
     uses_group2: bool,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct MaterialMeta {
+    shader: ShaderId,
+    typed: bool,
+}
+
+const STATIC_UNLIT_MATERIAL: &str = "a packed static Unlit mesh requires a built-in Unlit material";
 
 /// The UI thread's end of a scene: allocates ids, validates, and sends commands. `Send`, so it
 /// can be created anywhere and moved to the UI thread; its methods take `&mut self` and never
@@ -74,9 +85,12 @@ pub struct SceneClient {
     textures: HashMap<TextureId, ()>,
     buffers: HashMap<BufferId, usize>,
     shaders: HashMap<ShaderId, ShaderMeta>,
-    materials: HashMap<MaterialId, ShaderId>,
+    materials: HashMap<MaterialId, MaterialMeta>,
     pub(super) nodes: HashMap<NodeId, ()>,
+    // Store the restriction only for opt-in nodes so ordinary node buckets keep their size.
+    pub(super) unlit_nodes: HashSet<NodeId>,
     lights: HashMap<LightId, ()>,
+    profile_request: Option<(u64, RendererProfile)>,
 }
 
 /// A scene's two ends: the inbox for the thread that draws it, the client for the UI thread.
@@ -95,6 +109,7 @@ pub fn scene_channel(retention: ResourceRetention) -> (SceneInbox, SceneClient) 
     let shaders = HashMap::from([
         (ShaderId::UNLIT, builtin(ShaderHandle::UNLIT)),
         (ShaderId::STANDARD, builtin(ShaderHandle::STANDARD)),
+        (ShaderId::PBR, builtin(ShaderHandle::PBR)),
     ]);
     let client = SceneClient {
         sender,
@@ -106,7 +121,9 @@ pub fn scene_channel(retention: ResourceRetention) -> (SceneInbox, SceneClient) 
         shaders,
         materials: HashMap::new(),
         nodes: HashMap::new(),
+        unlit_nodes: HashSet::new(),
         lights: HashMap::new(),
+        profile_request: None,
     };
     let inbox = SceneInbox {
         scene,
@@ -118,6 +135,7 @@ pub fn scene_channel(retention: ResourceRetention) -> (SceneInbox, SceneClient) 
         shaders: HashMap::from([
             (ShaderId::UNLIT, ShaderHandle::UNLIT),
             (ShaderId::STANDARD, ShaderHandle::STANDARD),
+            (ShaderId::PBR, ShaderHandle::PBR),
         ]),
         materials: HashMap::new(),
         nodes: HashMap::new(),
@@ -128,6 +146,7 @@ pub fn scene_channel(retention: ResourceRetention) -> (SceneInbox, SceneClient) 
         hooks: None,
         settings: None,
         upload_budget: None,
+        profile: None,
     };
     (inbox, client)
 }
@@ -138,8 +157,19 @@ impl SceneClient {
     /// not counted as waiting. The count is undone when the command is taken out or dropped,
     /// whichever end drops it ([`Queued`]).
     pub(super) fn send(&mut self, command: SceneCommand) {
+        let invalidates_profile = matches!(
+            command,
+            SceneCommand::SetRendererProfile { .. }
+                | SceneCommand::SetFrameHooks(_)
+                | SceneCommand::SetAmbientOcclusion(_)
+                | SceneCommand::SetRenderSettings(_)
+                | SceneCommand::SetUploadBudget(_)
+        );
         let queued = Queued::new(command, &self.shared);
-        self.shared.requested.fetch_add(1, Ordering::AcqRel);
+        let previous = self.shared.requested.fetch_add(1, Ordering::AcqRel);
+        if invalidates_profile && let Some(channel) = self.shared.profile.get() {
+            channel.requested(previous.saturating_add(1));
+        }
         // A refused envelope is dropped here, which undoes its count.
         let _ = self.sender.send(queued);
     }
@@ -223,7 +253,7 @@ impl SceneClient {
             .ok_or(ClientError::InvalidHandle("shader"))
     }
 
-    fn material(&self, id: MaterialId) -> Result<ShaderId, ClientError> {
+    fn material(&self, id: MaterialId) -> Result<MaterialMeta, ClientError> {
         self.materials
             .get(&id)
             .copied()
@@ -235,6 +265,10 @@ impl SceneClient {
             .get(&id)
             .copied()
             .ok_or(ClientError::InvalidHandle("node"))
+    }
+
+    fn is_unlit_node(&self, id: NodeId) -> bool {
+        !self.unlit_nodes.is_empty() && self.unlit_nodes.contains(&id)
     }
 
     /// Whether `id` is a live mesh of this client.
@@ -274,6 +308,28 @@ impl SceneClient {
 
     /// Adds a mesh. Its layout and data are validated here.
     pub fn create_mesh(&mut self, mesh: MeshData, usage: MeshUsage) -> Result<MeshId, ClientError> {
+        self.enqueue_mesh(mesh, usage, false)
+    }
+
+    /// Adds packed static geometry for nodes managed by this client. Their material must use
+    /// built-in Unlit, vertex updates are refused, and a packed level of detail requires a packed
+    /// base mesh. The node keeps its material restriction until it is destroyed.
+    ///
+    /// Frame hooks and other scenes using these bytes directly must read the actual layout.
+    /// The packed data omits normals and can also omit UVs or colours.
+    pub fn create_static_unlit_mesh(
+        &mut self,
+        mesh: StaticUnlitMesh,
+    ) -> Result<MeshId, ClientError> {
+        self.enqueue_mesh(mesh.into_mesh(), MeshUsage::Static, true)
+    }
+
+    fn enqueue_mesh(
+        &mut self,
+        mesh: MeshData,
+        usage: MeshUsage,
+        unlit_only: bool,
+    ) -> Result<MeshId, ClientError> {
         Scene::validate_mesh(&mesh).map_err(data)?;
         self.room(mesh_bytes(&mesh))?;
         let id = MeshId(allocate(Kind::Mesh));
@@ -281,6 +337,7 @@ impl SceneClient {
             stride: mesh.layout.stride,
             vertex_count: mesh.vertex_count,
             dynamic: usage == MeshUsage::Dynamic,
+            unlit_only,
         };
         self.meshes.insert(id, meta);
         self.send(SceneCommand::CreateMesh { id, mesh, usage });
@@ -508,6 +565,11 @@ impl SceneClient {
     /// Adds a material: its resources must be live, its parameter block within the limits and
     /// large enough for its shader, and a shader that reads `@group(2)` needs buffers.
     pub fn create_material(&mut self, spec: MaterialSpec) -> Result<MaterialId, ClientError> {
+        if spec.shader == ShaderId::PBR {
+            return Err(argument(
+                "the built-in PBR shader requires typed material parameters",
+            ));
+        }
         let shader = self.shader(spec.shader)?;
         for texture in spec.textures.iter().flatten() {
             self.texture(*texture)?;
@@ -528,8 +590,51 @@ impl SceneClient {
             ));
         }
         let id = MaterialId(allocate(Kind::Material));
-        self.materials.insert(id, spec.shader);
+        self.materials.insert(
+            id,
+            MaterialMeta {
+                shader: spec.shader,
+                typed: false,
+            },
+        );
         self.send(SceneCommand::CreateMaterial { id, spec });
+        Ok(id)
+    }
+
+    /// Creates a metallic-roughness material with checked factors and texture IDs.
+    pub fn create_pbr_material(
+        &mut self,
+        spec: PbrMaterialSpec,
+    ) -> Result<MaterialId, ClientError> {
+        self.create_typed_material(TypedMaterialSpec::Pbr(spec))
+    }
+
+    /// Creates an opaque Standard material using the specified alpha cutoff.
+    pub fn create_mask_material(
+        &mut self,
+        spec: MaskMaterialSpec,
+    ) -> Result<MaterialId, ClientError> {
+        self.create_typed_material(TypedMaterialSpec::Mask(spec))
+    }
+
+    fn create_typed_material(
+        &mut self,
+        spec: TypedMaterialSpec,
+    ) -> Result<MaterialId, ClientError> {
+        spec.validate().map_err(argument)?;
+        for texture in spec.textures().into_iter().flatten() {
+            self.texture(texture)?;
+        }
+        self.room(spec.parameter_bytes())?;
+        let id = MaterialId(allocate(Kind::Material));
+        self.materials.insert(
+            id,
+            MaterialMeta {
+                shader: spec.shader(),
+                typed: true,
+            },
+        );
+        self.send(SceneCommand::CreateTypedMaterial { id, spec });
         Ok(id)
     }
 
@@ -550,11 +655,15 @@ impl SceneClient {
 
     /// Replaces the base colour of a built-in material.
     pub fn set_material_color(&mut self, id: MaterialId, color: Color) -> Result<(), ClientError> {
-        if !self.material(id)?.is_builtin() {
+        let meta = self.material(id)?;
+        if !meta.shader.is_builtin() {
             return Err(argument("only built-in materials have a base colour"));
         }
         if !finite_color(color) {
             return Err(argument("the colour is not finite"));
+        }
+        if meta.typed && !super::materials::valid_color(color) {
+            return Err(argument("the material colour is invalid"));
         }
         self.send(SceneCommand::SetMaterialColor { id, color });
         Ok(())
@@ -566,7 +675,7 @@ impl SceneClient {
         id: MaterialId,
         params: Vec<u8>,
     ) -> Result<(), ClientError> {
-        let shader = self.material(id)?;
+        let shader = self.material(id)?.shader;
         if shader.is_builtin() {
             return Err(argument("built-in materials take a colour, not parameters"));
         }
@@ -596,13 +705,19 @@ impl SceneClient {
         material: MaterialId,
         transform: Mat4,
     ) -> Result<NodeId, ClientError> {
-        self.mesh(mesh)?;
-        self.material(material)?;
+        let mesh_meta = self.mesh(mesh)?;
+        let material_meta = self.material(material)?;
+        if mesh_meta.unlit_only && material_meta.shader != ShaderId::UNLIT {
+            return Err(argument(STATIC_UNLIT_MATERIAL));
+        }
         if !finite_matrix(&transform) {
             return Err(argument("the transform is not finite"));
         }
         let id = NodeId(allocate(Kind::Node));
         self.nodes.insert(id, ());
+        if mesh_meta.unlit_only {
+            self.unlit_nodes.insert(id);
+        }
         self.send(SceneCommand::CreateNode {
             id,
             mesh,
@@ -639,14 +754,24 @@ impl SceneClient {
         Ok(())
     }
 
-    /// Changes a node's material.
+    /// Sets whether a node casts directional and local-light shadows.
+    pub fn set_node_casts_shadows(&mut self, id: NodeId, casts: bool) -> Result<(), ClientError> {
+        self.node(id)?;
+        self.send(SceneCommand::SetNodeCastsShadows { id, casts });
+        Ok(())
+    }
+
+    /// Changes the material drawn by a node.
     pub fn set_node_material(
         &mut self,
         id: NodeId,
         material: MaterialId,
     ) -> Result<(), ClientError> {
         self.node(id)?;
-        self.material(material)?;
+        let material_meta = self.material(material)?;
+        if material_meta.shader != ShaderId::UNLIT && self.is_unlit_node(id) {
+            return Err(argument(STATIC_UNLIT_MATERIAL));
+        }
         self.send(SceneCommand::SetNodeMaterial { id, material });
         Ok(())
     }
@@ -726,7 +851,11 @@ impl SceneClient {
         self.node(id)?;
         if let Some(lod) = &lod {
             for level in &lod.levels {
-                self.mesh(level.mesh)?;
+                if self.mesh(level.mesh)?.unlit_only && !self.is_unlit_node(id) {
+                    return Err(argument(
+                        "a packed static Unlit level requires a packed base mesh",
+                    ));
+                }
             }
             let positive = lod
                 .levels
@@ -760,6 +889,7 @@ impl SceneClient {
         self.nodes
             .remove(&id)
             .ok_or(ClientError::InvalidHandle("node"))?;
+        self.unlit_nodes.remove(&id);
         self.send(SceneCommand::DestroyNode(id));
         Ok(())
     }
@@ -885,6 +1015,43 @@ impl SceneClient {
         }
         self.send(SceneCommand::SetRenderSettings(settings));
         Ok(())
+    }
+
+    /// Queues one validated renderer profile. The returned revision identifies the
+    /// request in `render_diagnostics`; the host may refuse an unsupported budget.
+    pub fn set_renderer_profile(&mut self, profile: RendererProfile) -> Result<u64, ClientError> {
+        profile
+            .validate()
+            .map_err(|error| argument(error.to_string()))?;
+        self.room(size_of::<RendererProfile>())?;
+        let revision = self
+            .profile_request
+            .map_or(0, |(revision, _)| revision)
+            .checked_add(1)
+            .ok_or_else(|| argument(engine_render::ProfileError::RevisionExhausted.to_string()))?;
+        self.shared.profile.get_or_init(Box::default);
+        self.profile_request = Some((revision, profile));
+        self.send(SceneCommand::SetRendererProfile {
+            revision,
+            profile: Box::new(profile),
+        });
+        Ok(revision)
+    }
+
+    /// Returns the current profile request and matching evidence received from the painter.
+    /// Reads no renderer resources and never waits on the render thread.
+    pub fn render_diagnostics(&self) -> Option<RenderDiagnostics> {
+        let (revision, profile) = self.profile_request?;
+        self.shared
+            .profile
+            .get()
+            .and_then(|channel| channel.read(revision))
+            .or_else(|| Some(RenderDiagnostics::pending(revision, profile)))
+    }
+
+    /// Facts about the current device, once a profile report has observed it.
+    pub fn renderer_capabilities(&self) -> Option<engine_render::RendererCapabilities> {
+        self.render_diagnostics()?.capabilities
     }
 
     /// Sets an optional upload budget, in bytes, for the painter that draws the scene.

@@ -225,12 +225,21 @@ fn load_pack(
     bytes: Arc<[u8]>,
     limits: SessionLimits,
 ) -> (CookedInstance, StreamHub) {
+    load_pack_with_slabs(engine, bytes, limits, false)
+}
+
+fn load_pack_with_slabs(
+    engine: &mut Engine,
+    bytes: Arc<[u8]>,
+    limits: SessionLimits,
+    slabs: bool,
+) -> (CookedInstance, StreamHub) {
     let hub = StreamHub::new(Budget::new(COST), StreamLimits::default()).unwrap();
     let thread = std::thread::current();
     let consumer = hub.subscribe(Arc::new(move || thread.unpark())).unwrap();
-    engine
-        .attach_streaming(StreamSession::new(consumer, Budget::new(COST), limits).unwrap())
-        .unwrap();
+    let mut session = StreamSession::new(consumer, Budget::new(COST), limits).unwrap();
+    session.set_geometry_slab_batching(slabs).unwrap();
+    engine.attach_streaming(session).unwrap();
     engine.enable_cooked(TextureLimits::default()).unwrap();
     hub.open(
         Arc::new(MemorySource::new(SOURCE, bytes)),
@@ -519,7 +528,7 @@ fn four_ready_root_pages_use_one_exact_grant_and_one_real_metal_submission() {
     let renderer = engine.renderer();
     let cut = renderer.geometry_cut().unwrap();
     let mut pins = PassPins::default();
-    assert!(pins.geometry_slots.is_none());
+    assert!(pins.geometry_slots.is_empty());
     let mut expected = Vec::new();
     for mesh in instance.meshes().iter().rev() {
         let mesh = engine.scene().resolve(*mesh).unwrap();
@@ -563,7 +572,7 @@ fn four_ready_root_pages_use_one_exact_grant_and_one_real_metal_submission() {
         );
         expected.push(candidate.lease().id());
     }
-    assert_eq!(pins.geometry_slots.as_ref().unwrap().len(), 4);
+    assert_eq!(pins.geometry_slots.len(), 4);
     assert_eq!(
         pins.geometry
             .iter()
@@ -572,6 +581,60 @@ fn four_ready_root_pages_use_one_exact_grant_and_one_real_metal_submission() {
         expected
     );
     assert!(pins.geometry.iter().all(|pin| pin.color));
+
+    let allocated = pins.capacities();
+    pins.clear();
+    assert_eq!(pins.capacities(), allocated);
+    assert!(pins.geometry.is_empty());
+    assert!(pins.geometry_slots.iter().all(|&slot| slot == usize::MAX));
+    assert_eq!(pins.geometry_cut, None);
+
+    let (_, allocation_requests) = crate::renderer::scratch_tests::count_allocations(|| {
+        for mesh in instance.meshes() {
+            let mesh = engine.scene().resolve(*mesh).unwrap();
+            let DrawMesh::Paged(draw) =
+                DrawMesh::resolve(&renderer.mirrors, Some(&cut), mesh.index()).unwrap()
+            else {
+                panic!("published mesh had no paged draw");
+            };
+            let candidate = &draw.pages[0].candidate;
+            let last = draw.pages[0].meshlets.last().unwrap();
+            draw.pin(
+                &mut pins,
+                draw.first_page,
+                candidate,
+                last.first_vertex + last.vertex_count,
+                last.first_index + last.index_count,
+                false,
+            )
+            .unwrap();
+        }
+    });
+    assert_eq!(allocation_requests, 0);
+    assert_eq!(pins.capacities(), allocated);
+    assert!(pins.geometry.iter().all(|pin| !pin.color));
+    assert!(
+        pins.geometry
+            .iter()
+            .map(|pin| pin.candidate.lease().id())
+            .eq(expected.into_iter().rev())
+    );
+    drop(pins);
+    drop(cut);
+
+    let retained = engine.renderer().stream_pass_scratch_capacities();
+    assert!(retained[2] >= 4 && retained[3] >= 4);
+    engine.renderer_mut().trim();
+    assert_eq!(engine.renderer().stream_pass_scratch_capacities(), [0; 4]);
+    engine.request_frame();
+    let stats = loop {
+        if let FrameOutcome::Rendered(stats) = engine.render_frame(start.elapsed()).unwrap() {
+            break stats;
+        }
+        wait(start, "geometry draw after trimming pass scratch");
+    };
+    assert_eq!(stats.triangles, triangles);
+    assert_eq!(engine.renderer().stream_pass_scratch_capacities(), retained);
 }
 
 #[test]
@@ -741,3 +804,4 @@ fn one_tight_grant_rotates_all_three_families_past_a_large_geometry_head() {
 
 mod capacity;
 mod clusters;
+mod slabs;

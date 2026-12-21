@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicU64;
 use std::thread;
 
 use super::super::{Pack, Reservation};
+use super::read_ahead::Window;
 use super::state::{
     Address, Delivery, DeliveryPermit, Index, IoStats, JobPhase, OpenPhase, PAGE_OVERHEAD, State,
     Subscription,
@@ -28,7 +29,13 @@ fn work_loop(shared: &Shared, notifications: &mut Vec<Notification>) {
     loop {
         match decide(shared) {
             Action::Stop => return,
-            Action::Wait(deadline) => shared.signal.wait(deadline),
+            Action::Wait(deadline) => {
+                let deadline = match (deadline, shared.read_ahead.deadline()) {
+                    (Some(retry), Some(expiration)) => Some(retry.min(expiration)),
+                    (retry, expiration) => retry.or(expiration),
+                };
+                shared.signal.wait(deadline);
+            }
             Action::Continue => {}
             Action::Open(work) => finish_open(shared, work, notifications),
             Action::Read(work) => {
@@ -40,13 +47,31 @@ fn work_loop(shared: &Shared, notifications: &mut Vec<Notification>) {
                     permit,
                     attempts,
                     source_pin,
+                    lookahead,
                 } = work;
                 let key = ResourceKey {
                     source: pack.pack.source_id(),
                     key: entry.key,
                 };
-                let result =
-                    guarded(|| read_page(shared, key, entry, &pack.pack, memory, source_pin));
+                let mut window = None;
+                let result = guarded(|| {
+                    read_page(
+                        shared,
+                        key,
+                        entry,
+                        &pack,
+                        memory,
+                        source_pin,
+                        lookahead,
+                        &mut window,
+                    )
+                });
+                if matches!(&result, Err(StreamError::Pack(error)) if matches!(&**error, PackError::PayloadChecksum(_)))
+                {
+                    let mut trace = lock(&shared.trace);
+                    trace.read_ahead.checksum_failures =
+                        trace.read_ahead.checksum_failures.saturating_add(1);
+                }
                 finish_read(
                     shared,
                     request,
@@ -55,6 +80,7 @@ fn work_loop(shared: &Shared, notifications: &mut Vec<Notification>) {
                     result,
                     permit,
                     attempts,
+                    window,
                     notifications,
                 );
             }
@@ -99,6 +125,7 @@ struct ReadWork {
     entry: Entry,
     pack: Arc<Index>,
     source_pin: Arc<()>,
+    lookahead: Option<(u32, u64)>,
     memory: Reservation,
     permit: DeliveryPermit,
     attempts: u8,
@@ -417,6 +444,9 @@ fn dispatch(shared: &Shared, state: &mut State, candidate: Candidate) -> Action 
                 memory,
                 permit,
                 attempts,
+                lookahead: sub.lookahead.filter(|&(_, epoch)| {
+                    attempts == 0 && epoch == state.read_epoch && epoch != u64::MAX
+                }),
             });
         }
         Plan::Cached(at) => Ok(state.cache[at].clone()),
@@ -467,7 +497,7 @@ fn guarded<T>(work: impl FnOnce() -> Result<T, StreamError>) -> Result<T, Stream
 fn open_pack(
     shared: &Shared,
     work: &OpenWork,
-) -> Result<(Pack, Vec<Option<StreamError>>), StreamError> {
+) -> Result<(Pack, Vec<Option<StreamError>>, bool), StreamError> {
     guarded(|| {
         if work.source.id() != work.id || work.source.len() != work.len {
             return Err(PackError::SourceChanged.into());
@@ -488,7 +518,8 @@ fn open_pack(
             .try_reserve_exact(count)
             .map_err(|_| StreamError::Allocation)?;
         failures.resize_with(count, || None);
-        Ok((pack, failures))
+        let read_ahead = pack.supports_read_ahead();
+        Ok((pack, failures, read_ahead))
     })
 }
 
@@ -500,11 +531,11 @@ fn retry_at(attempts: u8, error: &StreamError) -> Option<Instant> {
 }
 
 fn finish_open(shared: &Shared, work: OpenWork, notifications: &mut Vec<Notification>) {
-    let result = open_pack(shared, &work).and_then(|(pack, failures)| {
+    let result = open_pack(shared, &work).and_then(|(pack, failures, read_ahead)| {
         let cpu = Index::failure_bytes(failures.capacity() as u64)
             .and_then(|bytes| pack.metadata_bytes().checked_add(bytes))
             .ok_or(StreamError::TooLarge)?;
-        Ok((pack, failures, cpu))
+        Ok((pack, failures, read_ahead, cpu))
     });
     let OpenWork {
         id,
@@ -516,13 +547,14 @@ fn finish_open(shared: &Shared, work: OpenWork, notifications: &mut Vec<Notifica
     } = work;
     // Use this local to keep custom-source destruction after the state guard.
     let _original_source = source;
-    let retained = result.and_then(|(pack, failures, cpu)| {
+    let retained = result.and_then(|(pack, failures, read_ahead, cpu)| {
         let retained = memory.split(Cost {
             cpu,
             ..Cost::default()
         })?;
         Ok(Arc::new(Index {
             pack,
+            read_ahead,
             failures: Mutex::new(failures),
             _metadata: retained,
         }))
@@ -576,13 +608,16 @@ fn finish_open(shared: &Shared, work: OpenWork, notifications: &mut Vec<Notifica
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_page(
     shared: &Shared,
     key: ResourceKey,
     entry: Entry,
-    pack: &Pack,
+    pack: &Arc<Index>,
     memory: Reservation,
     source_pin: Arc<()>,
+    lookahead: Option<(u32, u64)>,
+    window: &mut Option<(u64, Window)>,
 ) -> Result<Arc<Page>, StreamError> {
     let len = usize::try_from(entry.decoded).map_err(|_| StreamError::TooLarge)?;
     let mut bytes = Vec::new();
@@ -593,8 +628,50 @@ fn read_page(
         return Err(StreamError::Allocation);
     }
     bytes.resize(len, 0);
-    pack.read_into(key.key, &mut bytes)
-        .map_err(StreamError::from)?;
+    if let Some((end, epoch)) = lookahead.filter(|_| pack.read_ahead) {
+        if shared.read_ahead.copy(pack, entry, &mut bytes) {
+            match guarded(|| Ok(pack.pack.validate_read_ahead()?)) {
+                Ok(()) => {
+                    if let Err(error) = entry.verify(&bytes) {
+                        shared.read_ahead.clear();
+                        return Err(error.into());
+                    }
+                    record_window_page(shared);
+                }
+                Err(error) => {
+                    shared.read_ahead.clear();
+                    if matches!(&error, StreamError::Pack(error) if matches!(&**error, PackError::SourceChanged))
+                    {
+                        return Err(error);
+                    }
+                    pack.pack.read_into(key.key, &mut bytes)?;
+                }
+            }
+        } else {
+            shared.read_ahead.clear();
+            let reserve = shared.headroom(false).ok().and_then(|root| {
+                root.checked_add(Cost {
+                    cpu: memory.cost().cpu,
+                    ..Cost::default()
+                })
+            });
+            let next = match reserve {
+                Some(reserve) => Window::read(shared, pack, entry, end, reserve)?,
+                None => None,
+            };
+            if let Some(mut next) = next
+                && next.copy(entry, &mut bytes)
+            {
+                entry.verify(&bytes)?;
+                record_window_page(shared);
+                *window = Some((epoch, next));
+            } else {
+                pack.pack.read_into(key.key, &mut bytes)?;
+            }
+        }
+    } else {
+        pack.pack.read_into(key.key, &mut bytes)?;
+    }
     let page = Arc::new(Page {
         key,
         entry,
@@ -608,6 +685,11 @@ fn read_page(
     Ok(page)
 }
 
+fn record_window_page(shared: &Shared) {
+    let mut trace = lock(&shared.trace);
+    trace.read_ahead.window_pages = trace.read_ahead.window_pages.saturating_add(1);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_read(
     shared: &Shared,
@@ -617,6 +699,7 @@ fn finish_read(
     result: Result<Arc<Page>, StreamError>,
     permit: DeliveryPermit,
     attempts: u8,
+    window: Option<(u64, Window)>,
     notifications: &mut Vec<Notification>,
 ) {
     let mut state = lock(&shared.state);
@@ -666,6 +749,12 @@ fn finish_read(
             .iter()
             .any(|item| item.key == key && item.pending);
     if still_requested && let Ok(page) = &result {
+        if let Some((epoch, window)) = window
+            && epoch == state.read_epoch
+        {
+            shared.read_ahead.install(window);
+            shared.budget.notify_optional_cpu_published();
+        }
         state.cache_page(shared.limits, page);
     }
     let for_job = result.clone();
@@ -706,6 +795,14 @@ impl Source for Observed {
 
     fn external_bytes(&self) -> u64 {
         self.external
+    }
+
+    fn supports_read_ahead(&self) -> bool {
+        self.source.supports_read_ahead()
+    }
+
+    fn validate_read_ahead(&self) -> io::Result<()> {
+        self.source.validate_read_ahead()
     }
 
     fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {

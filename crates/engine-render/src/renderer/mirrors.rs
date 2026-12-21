@@ -25,6 +25,7 @@ pub(super) struct MeshMirror {
     pub(super) element_count: u32,
     pub(super) mesh_layout: u32,
     pub(super) triangles: u64,
+    pub(super) static_ranges: Option<Arc<super::static_ranges::StaticRanges>>,
 }
 
 pub(super) struct PagedMesh {
@@ -98,6 +99,8 @@ pub(super) struct LeasedGroups {
 }
 
 pub(super) enum MaterialBindings {
+    // Ordinary table-compatible Unlit. No legacy GPU resource exists yet.
+    DeferredUnlit,
     Group1(wgpu::BindGroup),
     Owned(wgpu::BindGroup, wgpu::BindGroup),
     Raw(wgpu::BindGroup, Arc<wgpu::BindGroup>),
@@ -133,9 +136,9 @@ pub(super) struct MaterialGpu {
     pub(super) state: RenderState,
     bindings: MaterialBindings,
     pub(super) group2_key: Group2Key,
-    /// `(mesh layout, target, depth only, pipeline index or failure)`,
+    /// `(mesh layout, target, depth only, sorted alpha, pipeline index or failure)`,
     /// valid for `pipelines_epoch`.
-    pub(super) pipelines: Vec<(u32, TargetKey, bool, Option<u32>)>,
+    pub(super) pipelines: Vec<(u32, TargetKey, bool, bool, Option<u32>)>,
     pub(super) pipelines_epoch: u64,
     /// Whether the depth prepass may draw this material (see
     /// `prepass_eligible`).
@@ -155,7 +158,10 @@ impl MaterialGpu {
         debug_assert!(matches!(
             (&group2, &group2_key),
             (Group2Bind::None, Group2Key::None)
-                | (Group2Bind::Owned(_), Group2Key::Buffers(_))
+                | (
+                    Group2Bind::Owned(_),
+                    Group2Key::Buffers(_) | Group2Key::Baked(_) | Group2Key::Surface(_)
+                )
                 | (Group2Bind::Raw(_), Group2Key::Raw(_))
         ));
         Self {
@@ -166,6 +172,71 @@ impl MaterialGpu {
             pipelines: Vec::new(),
             pipelines_epoch,
             prepass,
+        }
+    }
+
+    pub(super) fn deferred_unlit(state: RenderState, pipelines_epoch: u64, prepass: bool) -> Self {
+        Self {
+            shader: ShaderHandle::UNLIT,
+            state,
+            bindings: MaterialBindings::DeferredUnlit,
+            group2_key: Group2Key::None,
+            pipelines: Vec::new(),
+            pipelines_epoch,
+            prepass,
+        }
+    }
+
+    pub(super) fn has_deferred_unlit(&self) -> bool {
+        matches!(self.bindings, MaterialBindings::DeferredUnlit)
+    }
+
+    pub(super) fn bind_legacy_unlit(&mut self, group: wgpu::BindGroup) {
+        debug_assert!(self.has_deferred_unlit());
+        self.bindings = MaterialBindings::Group1(group);
+    }
+
+    pub(super) fn use_public_pbr(&mut self) {
+        if matches!(self.group2_key, Group2Key::Baked(_))
+            && let MaterialBindings::Owned(group1, _) = &self.bindings
+        {
+            self.bindings = MaterialBindings::Group1(group1.clone());
+            self.group2_key = Group2Key::None;
+            self.pipelines.clear();
+        }
+    }
+
+    pub(super) fn private_group_matches(
+        &self,
+        candidate: Option<&(Group2Key, wgpu::BindGroup)>,
+    ) -> bool {
+        match (&self.group2_key, &self.bindings, candidate) {
+            (
+                old @ (Group2Key::Baked(_) | Group2Key::Surface(_)),
+                MaterialBindings::Owned(_, group),
+                Some((key, expected)),
+            ) => old == key && group == expected,
+            (Group2Key::Baked(_) | Group2Key::Surface(_), _, _) => false,
+            (_, _, candidate) => candidate.is_none(),
+        }
+    }
+
+    pub(super) fn restore_under_surface(
+        &mut self,
+        baked: Option<(crate::scene::baked::BakedMode, &wgpu::BindGroup)>,
+    ) {
+        if matches!(self.group2_key, Group2Key::Surface(_))
+            && let MaterialBindings::Owned(group1, _) = &self.bindings
+        {
+            let group1 = group1.clone();
+            (self.bindings, self.group2_key) = match baked {
+                Some((mode, group)) => (
+                    MaterialBindings::Owned(group1, group.clone()),
+                    Group2Key::Baked(mode),
+                ),
+                None => (MaterialBindings::Group1(group1), Group2Key::None),
+            };
+            self.pipelines.clear();
         }
     }
 
@@ -227,6 +298,8 @@ pub(super) struct MaterialMirror {
     pub(super) params_len: u16,
     /// Whether the shader has a mirror of the handle's generation.
     pub(super) shader_present: bool,
+    /// The legacy buffer is absent, or needs the latest scene parameters.
+    pub(super) legacy_params_dirty: bool,
     /// The epochs of the four textures, then of the four storage buffers.
     pub(super) deps: [u64; 8],
     pub(super) params: Option<wgpu::Buffer>,
@@ -262,6 +335,8 @@ pub(crate) struct Mirrors {
     pub(super) buffers: Vec<Option<BufferMirror>>,
     pub(super) shaders: Vec<Option<ShaderMirror>>,
     pub(super) materials: Vec<Option<MaterialMirror>>,
+    /// At least one compatible Unlit uniform was deferred for this scene.
+    pub(super) deferred_unlit_params: bool,
     /// A texture or mesh could not be realised. Retry on the next resource
     /// change: another renderer's discarded batch may restore its CPU data
     /// without bumping the scene revision.

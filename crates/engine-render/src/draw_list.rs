@@ -186,6 +186,14 @@ impl<T> SortScratch<T> {
         }
     }
 
+    pub(crate) fn inventory(&self, collector: &mut crate::renderer::budget::Collector) {
+        collector.vec(&self.narrow.0);
+        collector.vec(&self.narrow.1);
+        collector.vec(&self.wide.0);
+        collector.vec(&self.wide.1);
+        collector.vec(&self.items);
+    }
+
     /// The capacities of the buffers, to tell whether any grew.
     pub(crate) fn capacities(&self) -> [usize; 5] {
         [
@@ -401,11 +409,22 @@ pub(crate) fn batches(items: &[DrawItem]) -> impl Iterator<Item = Batch> + '_ {
     })
 }
 
+#[derive(Default)]
+pub(crate) struct BatchSummary {
+    pub(crate) instances: u64,
+    pub(crate) has_prepass: bool,
+}
+
 /// Rebuilds a reusable list for render passes that need to visit the same
 /// batches in the same order.
-pub(crate) fn collect_batches(items: &[DrawItem], collected: &mut Vec<Batch>) {
+pub(crate) fn collect_batches(items: &[DrawItem], collected: &mut Vec<Batch>) -> BatchSummary {
+    let mut summary = BatchSummary::default();
     collected.clear();
-    collected.extend(batches(items));
+    collected.extend(batches(items).inspect(|batch| {
+        summary.instances += u64::from(batch.instance_count);
+        summary.has_prepass |= batch.prepass.is_some();
+    }));
+    summary
 }
 
 #[cfg(test)]

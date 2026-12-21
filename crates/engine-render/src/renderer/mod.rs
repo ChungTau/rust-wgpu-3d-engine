@@ -1,11 +1,15 @@
 //! The renderer: realises a [`Scene`] on a device and encodes frames.
 
+mod baked;
 mod batches;
 mod bloom;
+pub(crate) mod budget;
 pub(crate) mod cluster;
 mod draws;
 mod encode;
 mod features;
+mod frame_encoding;
+pub(crate) mod grade;
 mod ibl;
 mod light_grid;
 mod lights;
@@ -13,16 +17,24 @@ mod local_shadows;
 mod lod;
 mod materials;
 mod mirrors;
+pub(crate) mod mobile;
 mod occlusion;
 mod oit;
 mod pipeline_cache;
+mod post_process_quality;
+pub(crate) mod precache;
 mod samples;
 mod settings;
+mod shadow_reuse;
 mod shadows;
 mod shared;
+pub(crate) mod spatial;
+pub use spatial::{CityCellError, CityCellGrid, CityCellSide, CityCellVisibility, CityCellWall};
 mod ssao;
+mod static_ranges;
 mod stats;
 mod streaming;
+pub(crate) mod surface_effects;
 mod sync;
 mod timestamps;
 mod tone_map;
@@ -47,13 +59,33 @@ use crate::upload::Batch;
 use crate::upload::UploadQueue;
 
 pub use bloom::MAX_BLOOM_LEVELS;
+pub use budget::{
+    BudgetLimit, BudgetViolation, InventoryGap, MaterialUniformInventory, PipelineInventory,
+    RendererRetirement, ResourceBudget, ResourceInventory, ResourcePressure, ResourceRelief,
+    SampledMemoryPeak, TextureAllocation, TextureOwner, UploadInventory,
+};
 pub use encode::{EncodedFrame, EncodedFrames, needs_manual_srgb};
 pub use features::{EffectiveFeatures, FeatureStatus, RenderFeatures};
+pub use frame_encoding::{
+    AttachmentLoad, AttachmentOperations, FrameAttachment, FrameDiagnostics, FramePass,
+    FrameResource, FrameResourceLifetime, FrameResources, FrameWork, RecordedPass,
+};
+pub use grade::{ColorGradeError, ColorGradeReport, ColorGradeStatus};
 pub(crate) use light_grid::LIGHT_GRID_SIZE;
+pub use light_grid::{ForwardLightingFallback, ForwardLightingMode, ForwardLightingReport};
 pub(crate) use mirrors::Mirrors;
+pub use post_process_quality::{
+    BloomWork, PostProcessQuality, PostProcessReport, SsaoResolution, SsaoWork,
+};
+pub use precache::{
+    PipelineCapture, PipelineCreationCounts, PipelineDescriptor, PipelineManifest,
+    PipelinePriority, PipelineWarmup, PipelineWarmupCounts, PipelineWarmupReport,
+};
 pub use settings::RenderSettings;
+pub use shadow_reuse::{ShadowReuseLayers, ShadowReuseReport, ShadowReuseStatus};
 pub use stats::{RenderStats, ResourceCounts};
 pub use streaming::StreamFrameReceipt;
+pub use surface_effects::{RefractionStatus, SurfaceEffectsReport, SurfaceFallback, SurfaceStatus};
 pub use tone_map::{HDR_FORMAT, TONE_MAPPING_WGSL, ToneMapping};
 
 use pipeline_cache::Pipelines;
@@ -110,6 +142,8 @@ pub struct Renderer {
     attachments: Attachments,
     draws: Vec<DrawItem>,
     draw_batches: Vec<draw_list::Batch>,
+    unlit_table_enabled: bool,
+    static_ranges: Option<Box<static_ranges::FrameRanges>>,
     light_selection: lights::Selection,
     /// The buffers sorting [`Renderer::draws`](Self) reuses.
     sort_scratch: SortScratch<DrawItem>,
@@ -151,6 +185,7 @@ pub struct Renderer {
     timestamp_destination: Option<Destination>,
     /// The built-in tone-mapping pass, created when first needed.
     tone_mapper: Option<tone_map::ToneMapper>,
+    color_grade_report: ColorGradeReport,
     /// Whether creating the feature passes failed in the last frame that
     /// tried: they are then created one after the other until all exist
     /// (see [`Renderer::with_feature_passes`]).
@@ -158,10 +193,13 @@ pub struct Renderer {
     /// Feature-pass pipelines created so far (tests only).
     #[cfg(test)]
     feature_jobs: usize,
+    post_process_quality: PostProcessQuality,
+    post_process_report: PostProcessReport,
     bloomer: Option<bloom::Bloomer>,
     /// Each node's level of detail this frame (and the previous level, for
     /// the hysteresis).
     lod_levels: lod::LodLevels,
+    static_index: spatial::StaticIndex,
     /// The ambient occlusion passes, created when first needed.
     ssao: Option<ssao::Ssao>,
     /// The occlusion culling passes, created with the first frame that
@@ -171,8 +209,12 @@ pub struct Renderer {
     occlusion_counts: Option<(wgpu::Buffer, u64)>,
     /// The light culling grid and the tiled lights.
     light_grid: light_grid::LightGrid,
+    forward_lighting_mode: ForwardLightingMode,
+    forward_lighting_report: Option<ForwardLightingReport>,
     /// The order-independent transparency composite pipelines.
     composite: oit::Composite,
+    shadow_reuse_enabled: bool,
+    shadow_reuse_report: ShadowReuseReport,
     shadow_map: Option<shadows::ShadowMap>,
     /// The local lights' shadow map and its draws.
     local_shadow_map: Option<shadows::ShadowMap>,
@@ -189,6 +231,8 @@ pub struct Renderer {
     // Release groups that reference derived textures before their leases.
     environment: Option<ibl::BakedEnvironment>,
     cooked_environment: Option<Box<ibl::CookedEnvironmentState>>,
+    baked: Option<Box<baked::State>>,
+    surface: Option<Box<surface_effects::State>>,
     /// Source of shadow map and environment ids.
     next_group3_id: u64,
     /// Shadow casters of the frame being encoded (reused allocation).
@@ -196,6 +240,13 @@ pub struct Renderer {
     /// What the last encoded frame ran ([`Renderer::effective_features`]),
     /// until the settings or the device change.
     effective_features: Option<EffectiveFeatures>,
+    diagnostics_enabled: bool,
+    pipeline_capture: Option<Box<precache::Capture>>,
+    synced_recipe_scene_revision: u64,
+    pipeline_measurement: Option<Arc<precache::metrics::Counters>>,
+    frame_diagnostics: Option<FrameDiagnostics>,
+    resource_peak: SampledMemoryPeak,
+    resource_policy: budget::PolicyState,
 }
 
 impl std::fmt::Debug for Renderer {
@@ -227,6 +278,8 @@ impl Renderer {
             attachments: Attachments::default(),
             draws: Vec::new(),
             draw_batches: Vec::new(),
+            unlit_table_enabled: true,
+            static_ranges: None,
             light_selection: lights::Selection::default(),
             sort_scratch: SortScratch::new(),
             errors: Vec::new(),
@@ -248,16 +301,24 @@ impl Renderer {
             scene_color_generation: 0,
             timestamp_destination: None,
             tone_mapper: None,
+            color_grade_report: ColorGradeReport::default(),
             feature_passes_failed: false,
             #[cfg(test)]
             feature_jobs: 0,
+            post_process_quality: PostProcessQuality::default(),
+            post_process_report: PostProcessReport::default(),
             bloomer: None,
             lod_levels: Vec::new(),
+            static_index: spatial::StaticIndex::default(),
             ssao: None,
             occlusion: None,
             occlusion_counts: None,
             light_grid: light_grid::LightGrid::default(),
+            forward_lighting_mode: ForwardLightingMode::default(),
+            forward_lighting_report: None,
             composite: oit::Composite::default(),
+            shadow_reuse_enabled: false,
+            shadow_reuse_report: ShadowReuseReport::default(),
             shadow_map: None,
             local_shadow_map: None,
             local_shadow_draws: Vec::new(),
@@ -265,11 +326,46 @@ impl Renderer {
             ibl: None,
             environment: None,
             cooked_environment: None,
+            baked: None,
+            surface: None,
             unbakeable_environment: None,
             group3: None,
             next_group3_id: 0,
             shadow_draws: Vec::new(),
             effective_features: None,
+            diagnostics_enabled: false,
+            pipeline_capture: None,
+            synced_recipe_scene_revision: 0,
+            pipeline_measurement: None,
+            frame_diagnostics: None,
+            resource_peak: SampledMemoryPeak::default(),
+            resource_policy: budget::PolicyState::default(),
+        }
+    }
+
+    /// Enables order-preserving frustum culling within large, ordinary static
+    /// triangle-list draws. The cap reserves one draw per unchanged mesh
+    /// batch in the sorted main colour list, before material-table batching.
+    /// Remaining draw slots are shared by eligible meshes. If the cap is
+    /// insufficient, the renderer keeps the original draws. Fullscreen and
+    /// other pass draws are outside this limit.
+    ///
+    /// Disabled by default. Set before the first upload when the scene uses
+    /// CPU resource release. Meshes already released without chunk bounds
+    /// use their original draws. This control applies only to the direct main
+    /// colour pass and requires ordinary node frustum culling to be enabled.
+    pub fn set_static_range_draw_cap(&mut self, cap: Option<std::num::NonZeroUsize>) {
+        if let Some(cap) = cap {
+            if let Some(ranges) = &mut self.static_ranges {
+                ranges.set_cap(cap);
+            } else {
+                self.static_ranges = Some(Box::new(static_ranges::FrameRanges::new(cap)));
+                self.synced_revision = 0;
+            }
+        } else if self.static_ranges.take().is_some() {
+            for mesh in self.mirrors.meshes.iter_mut().flatten() {
+                mesh.static_ranges = None;
+            }
         }
     }
 
@@ -278,12 +374,29 @@ impl Renderer {
         self.settings
     }
 
+    /// Enables bounded retention of one idle forward attachment set. Zero
+    /// disables the pool and releases the idle set. Both active and idle
+    /// logical bytes contribute to a configured renderer GPU budget.
+    ///
+    /// Future reactivation needs ordered Engine submission evidence. Raw
+    /// renderer callers and custom hooks use the ordinary replacement path.
+    pub fn set_attachment_idle_budget(&mut self, max_bytes: u64) {
+        self.attachments.set_idle_cap(max_bytes);
+        self.refresh_resource_lifetime();
+    }
+
+    /// Current attachment allocation sizes, reuse counters and bypass reason.
+    pub fn attachment_pool_report(&self) -> crate::AttachmentPoolReport {
+        self.attachments.report()
+    }
+
     /// Changes the settings (attachments and pipelines are re-created
     /// lazily as needed). New settings clear
     /// [`Renderer::effective_features`] until the next encoded frame.
     pub fn set_settings(&mut self, settings: RenderSettings) {
         if settings != self.settings {
-            self.effective_features = None;
+            self.pipelines.warm.clear();
+            self.forget_effective_features();
         }
         self.settings = settings;
     }
@@ -314,10 +427,50 @@ impl Renderer {
         self.effective_features
     }
 
+    /// Enables built-in pass diagnostics for subsequent encodes. They are off
+    /// by default. Disabling clears the most recent diagnostic snapshot.
+    pub fn set_frame_diagnostics_enabled(&mut self, enabled: bool) {
+        self.diagnostics_enabled = enabled;
+        if !enabled {
+            self.frame_diagnostics = None;
+        }
+    }
+
+    /// Returns the last successful diagnostic snapshot on this device.
+    /// A failed encode preserves the previous snapshot.
+    pub fn frame_diagnostics(&self) -> Option<&FrameDiagnostics> {
+        self.frame_diagnostics.as_ref()
+    }
+
+    /// Requests local light culling. View and exhaustive modes select up to
+    /// [`crate::MAX_TILED_LIGHTS`] lights and implicitly request tiled lighting.
+    pub fn set_forward_lighting_mode(&mut self, mode: ForwardLightingMode) {
+        if self.forward_lighting_mode != mode {
+            self.forward_lighting_mode = mode;
+            self.forget_effective_features();
+        }
+    }
+
+    /// Returns the requested local light culling mode.
+    pub fn forward_lighting_mode(&self) -> ForwardLightingMode {
+        self.forward_lighting_mode
+    }
+
+    /// Returns the effective local light culling and counters of the last encoded frame.
+    pub fn forward_lighting_report(&self) -> Option<ForwardLightingReport> {
+        self.forward_lighting_report
+    }
+
+    /// Promotes a built GPU mask after the Engine confirms submission.
+    pub(crate) fn forward_lighting_submitted(&mut self) {
+        self.light_grid.submitted();
+    }
+
     /// Clears [`Renderer::effective_features`] until the next encoded
     /// frame: for a change the renderer does not see, such as new hooks.
     pub(crate) fn forget_effective_features(&mut self) {
         self.effective_features = None;
+        self.forward_lighting_report = None;
     }
 
     /// Sets the time exposed to shaders (`FrameGlobals::params.x`), in
@@ -329,8 +482,9 @@ impl Renderer {
     /// Has the next encoded frame write its main pass's GPU start and end
     /// timestamps into `queries` (a [`wgpu::QueryType::Timestamp`] set of
     /// this renderer's device): the start into query `first`, the end into
-    /// `first + 1`. With the depth prepass (or ambient occlusion, which runs
-    /// it), the start is the prepass's. Resolving and reading them is the caller's, as it needs
+    /// `first + 1`. The start is recorded at the view-light mask build when
+    /// it dispatches, or at the first draw pass (including a depth prepass).
+    /// Resolving and reading them is the caller's, as it needs
     /// the queue: resolve them only after that frame's command buffers have
     /// completed (on Metal the end timestamp is written late), then multiply
     /// the difference by `wgpu::Queue::get_timestamp_period` for nanoseconds.
@@ -426,7 +580,8 @@ impl Renderer {
 
     /// Number of frames in which any of the renderer's scratch buffers
     /// (draw list, batches and sort buffers, light selection and grid
-    /// cache, shadow passes and their sort buffers, upload arena and lists)
+    /// cache, shadow passes and their sort buffers, streaming pass pins,
+    /// upload arena and lists)
     /// changed capacity.
     /// Stays constant in the steady state.
     pub fn scratch_growth_events(&self) -> u64 {
@@ -434,14 +589,14 @@ impl Renderer {
     }
 
     /// Capacities for shadow casters, local-light frustums, and each
-    /// map's draw calls and sort buffers.
-    fn shadow_scratch_capacities(&self) -> [usize; 15] {
+    /// map's draw calls, sort buffers and optional reuse records.
+    fn shadow_scratch_capacities(&self) -> [usize; 17] {
         let map = |map: &Option<shadows::ShadowMap>| {
             map.as_ref()
-                .map_or((0, [0; 5]), shadows::ShadowMap::scratch_capacities)
+                .map_or((0, [0; 5], 0), shadows::ShadowMap::scratch_capacities)
         };
-        let (runs, sort) = map(&self.shadow_map);
-        let (local_runs, local_sort) = map(&self.local_shadow_map);
+        let (runs, sort, reuse) = map(&self.shadow_map);
+        let (local_runs, local_sort, local_reuse) = map(&self.local_shadow_map);
         [
             self.shadow_draws.capacity(),
             self.local_shadow_draws.capacity(),
@@ -458,6 +613,8 @@ impl Renderer {
             local_sort[2],
             local_sort[3],
             local_sort[4],
+            reuse,
+            local_reuse,
         ]
     }
 
@@ -496,6 +653,12 @@ impl Renderer {
     /// The hooks' device generation ([`Renderer::device_generation`])
     /// changes, so [`ext`] handles made before are refused from then on.
     pub fn invalidate_device(&mut self) {
+        if let Some(ranges) = &mut self.static_ranges {
+            ranges.invalidate();
+        }
+        self.clear_surface_gpu();
+        self.clear_baked_gpu();
+        self.reset_resource_device();
         self.clear_cooked_environment();
         self.invalidate_stream_device();
         if let Some(cluster) = &mut self.cluster {
@@ -505,9 +668,11 @@ impl Renderer {
             visibility.invalidate_device();
         }
         self.device_generation = ext::next_generation();
-        self.effective_features = None;
+        self.forget_effective_features();
+        self.frame_diagnostics = None;
         self.bloomer = None;
         self.ssao = None;
+        self.post_process_report = PostProcessReport::default();
         self.occlusion = None;
         self.occlusion_counts = None;
         self.light_grid = light_grid::LightGrid::default();
@@ -515,6 +680,7 @@ impl Renderer {
         self.device = None;
         self.core = None;
         self.mirrors = Mirrors::default();
+        self.static_index.invalidate();
         self.pipelines.reset();
         self.samplers.clear();
         self.attachments.clear();
@@ -532,9 +698,11 @@ impl Renderer {
         self.resolved_samples = None;
         self.timestamp_destination = None;
         self.tone_mapper = None;
+        self.color_grade_report = ColorGradeReport::default();
         self.feature_passes_failed = false;
         self.shadow_map = None;
         self.local_shadow_map = None;
+        self.shadow_reuse_report = ShadowReuseReport::default();
         self.ibl = None;
         self.environment = None;
         self.group3 = None;
@@ -552,6 +720,7 @@ impl Renderer {
     ///
     /// [`UploadQueue::defer_into`]: crate::UploadQueue::defer_into
     pub fn frame_dropped(&mut self) {
+        self.abandon_shadow_frame();
         self.defer_stream_recording();
         self.discard_cooked_bake();
         if self
@@ -570,13 +739,21 @@ impl Renderer {
     /// use, transient attachments, scratch capacity). Call on memory
     /// pressure.
     pub fn trim(&mut self) {
+        self.trim_stream_pass_scratch();
+        self.clear_surface_gpu();
+        self.clear_baked_gpu();
+        self.pipelines.baked = None;
+        self.pipelines.surface = None;
+        self.static_index = spatial::StaticIndex::default();
         if let Some(cluster) = &mut self.cluster {
             cluster.invalidate_view();
         }
         self.clear_cooked_environment();
         if let Some(core) = &mut self.core {
             core.instance_upload = None;
+            core.unlit_table = materials::unlit_table::Table::default();
         }
+        self.post_process_report = PostProcessReport::default();
         if let Some(bloomer) = &mut self.bloomer {
             bloomer.trim();
         }
@@ -592,8 +769,10 @@ impl Renderer {
         self.samplers.clear();
         self.attachments.clear();
         self.tone_mapper = None;
+        self.color_grade_report = ColorGradeReport::default();
         self.shadow_map = None;
         self.local_shadow_map = None;
+        self.shadow_reuse_report = ShadowReuseReport::default();
         self.ibl = None;
         self.environment = None;
         self.group3 = None;
@@ -604,6 +783,7 @@ impl Renderer {
         self.shadow_draws = Vec::new();
         self.local_shadow_draws = Vec::new();
         self.local_shadow_frusta = Vec::new();
+        self.refresh_resource_lifetime();
     }
 
     /// The colour format the main pass renders in for a target of
@@ -707,10 +887,25 @@ impl Renderer {
             .tone_mapping
             .filter(|_| self.tone_mapper.is_none())
             .map(|format| tone_map::ToneMapper::plan(&mut jobs, format));
+        let grade = needs
+            .tone_mapping
+            .filter(|_| {
+                needs.grade
+                    && self
+                        .tone_mapper
+                        .as_ref()
+                        .is_none_or(|mapper| !mapper.has_grade())
+            })
+            .map(|format| tone_map::ToneMapper::plan_grade(&mut jobs, format));
         let bloom = (needs.bloom && self.bloomer.is_none())
             .then(|| bloom::Bloomer::plan(device, &mut jobs));
-        let ssao = (needs.ambient_occlusion && self.ssao.is_none())
-            .then(|| ssao::Ssao::plan(device, &mut jobs));
+        let resolution = self.post_process_quality.ambient_occlusion;
+        let ssao = (needs.ambient_occlusion
+            && self
+                .ssao
+                .as_ref()
+                .is_none_or(|ssao| ssao.resolution() != resolution))
+        .then(|| ssao::Ssao::plan(device, &mut jobs, resolution));
         let occlusion = (needs.occlusion_culling && self.occlusion.is_none())
             .then(|| occlusion::Occlusion::plan(device, &mut jobs));
         #[cfg(test)]
@@ -740,6 +935,7 @@ impl Renderer {
         let mut created = FeatureResults(created.into_iter().map(Some).collect());
         let plans = FeaturePlans {
             tone_map,
+            grade,
             bloom,
             ssao,
             occlusion,
@@ -760,11 +956,17 @@ impl Renderer {
         if let Some(plan) = plans.tone_map {
             self.tone_mapper = Some(plan.finish(device, created)?);
         }
+        if let (Some(plan), Some(mapper)) = (plans.grade, &mut self.tone_mapper) {
+            mapper.finish_grade(plan, created)?;
+        }
         if let Some(plan) = plans.bloom {
             self.bloomer = Some(plan.finish(device, created)?);
         }
         if let Some(plan) = plans.ssao {
-            self.ssao = Some(plan.finish(device, created)?);
+            let ssao = plan.finish(device, created)?;
+            // SSAO texture identities are local to one set of passes.
+            self.group3 = None;
+            self.ssao = Some(ssao);
         }
         if let Some(plan) = plans.occlusion {
             self.occlusion = Some(plan.finish(device, created)?);
@@ -777,6 +979,7 @@ impl Renderer {
 /// [`Renderer::with_feature_passes`]).
 struct FeaturePlans {
     tone_map: Option<tone_map::ToneMapPlan>,
+    grade: Option<tone_map::ToneMapPlan>,
     bloom: Option<bloom::BloomPlan>,
     ssao: Option<ssao::SsaoPlan>,
     occlusion: Option<occlusion::OcclusionPlan>,
@@ -787,6 +990,7 @@ struct FeaturePlans {
 pub(super) struct FeatureNeeds {
     /// Tone mapping into a target of this format.
     pub(super) tone_mapping: Option<wgpu::TextureFormat>,
+    pub(super) grade: bool,
     pub(super) bloom: bool,
     pub(super) ambient_occlusion: bool,
     pub(super) occlusion_culling: bool,
@@ -799,6 +1003,7 @@ impl FeatureNeeds {
         [
             FeatureNeeds {
                 tone_mapping: self.tone_mapping,
+                grade: self.grade,
                 ..none
             },
             FeatureNeeds {
@@ -1276,7 +1481,7 @@ fn fs_main(input: FullscreenVertex) -> @location(0) vec4<f32> {
         let ssao = |failing| {
             finish_with(
                 device,
-                |jobs| ssao::Ssao::plan(device, jobs),
+                |jobs| ssao::Ssao::plan(device, jobs, SsaoResolution::Full),
                 failing,
                 |plan, created| plan.finish(device, created).map(drop),
             )

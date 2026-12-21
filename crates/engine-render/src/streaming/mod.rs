@@ -12,15 +12,17 @@ pub mod session;
 mod source;
 pub mod texture;
 
-pub use budget::{Budget, Cost, LimitError, Reservation};
+pub use budget::{Budget, Cost, LedgerAccounting, LimitError, Reservation};
 pub use pack::{
     Entry, Pack, PackError, PackLimits, PackPayload, PackWriter, PageSpec, PayloadMeta,
     write_pack_atomic,
 };
 pub use scheduler::{
-    Consumer, ConsumerId, DrainReport, Event, PageLease, Priority, PriorityClass, ReadRange,
-    RequestId, SourceStatus, StreamError, StreamHub, StreamLimits, StreamStats, TargetStamp,
+    Consumer, ConsumerId, DrainReport, Event, PageLease, Priority, PriorityClass, ReadAheadStats,
+    ReadRange, RequestId, SourceStatus, StreamError, StreamHub, StreamLimits, StreamStats,
+    TargetStamp,
 };
+pub use session::SessionAccounting;
 pub use source::{FileSource, MemorySource, Source};
 
 /// The content address of one immutable resource part within a pack.

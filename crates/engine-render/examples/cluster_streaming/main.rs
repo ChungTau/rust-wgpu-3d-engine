@@ -1,5 +1,7 @@
 //! Compare accepted ordinary, page direct, CPU oracle, and indexed indirect work.
 
+#[path = "../fixed_scene_bench/allocations.rs"]
+mod allocations;
 mod cli;
 mod evidence;
 mod input;
@@ -24,6 +26,9 @@ use workload::Workload;
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+#[global_allocator]
+static ALLOCATOR: allocations::CountingAllocator = allocations::CountingAllocator;
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     if args
@@ -34,6 +39,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let opt = Options::parse(args)?;
+    if opt.allocations {
+        allocations::enable();
+    }
     let (key, index) = input::inspect(&opt.path)?;
     let kind = if index.is_some() {
         Geometry::Paged
@@ -49,12 +57,14 @@ fn main() -> Result<()> {
     let start = Instant::now();
     let (source, log) = input::source(&opt.path, opt.source, opt.limits.cpu_bytes)?;
     println!(
-        "run\tsource={:?}\tsource_bytes={}\tsetup_ns={}\tgeometry={kind:?}\tmode={:?}\tfeedback={:?}\twidth={}\theight={}\tasset={:016x}\trevision={:016x}",
+        "run\tsource={:?}\tsource_bytes={}\tsetup_ns={}\tgeometry={kind:?}\tmode={:?}\tfeedback={:?}\tcompaction={}\tgpu_timing={}\twidth={}\theight={}\tasset={:016x}\trevision={:016x}",
         opt.source,
         source.len(),
         start.elapsed().as_nanos(),
         opt.cluster.mode(),
         opt.cluster.feedback(),
+        opt.cluster.slab_compaction(),
+        opt.gpu_timing,
         opt.size.0,
         opt.size.1,
         key.asset,
@@ -72,7 +82,12 @@ fn main() -> Result<()> {
         opt.cluster.max_bytes(),
         opt.cluster.min_slots(),
     );
-    let mut player = Player::open(source, log, key, &opt.limits, opt.size, Features::empty())?;
+    let features = if opt.gpu_timing {
+        Features::TIMESTAMP_QUERY
+    } else {
+        Features::empty()
+    };
+    let mut player = Player::open(source, log, key, &opt.limits, opt.size, features)?;
     if cfg!(target_os = "macos")
         && std::env::var("W3D_REQUIRE_GPU").as_deref() == Ok("1")
         && player.engine.context().adapter_info().backend != Backend::Metal

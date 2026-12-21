@@ -192,6 +192,11 @@ impl<T> Default for Slots<T> {
 }
 
 impl<T> Slots<T> {
+    pub(crate) fn backing_bytes(&self) -> u64 {
+        (self.slots.capacity() as u64 * size_of::<Slot<T>>() as u64)
+            .saturating_add(self.free.capacity() as u64 * size_of::<u32>() as u64)
+    }
+
     /// Inserts a value, returning `(index, generation)`.
     pub(crate) fn insert(&mut self, value: T) -> (u32, u32) {
         self.len += 1;

@@ -227,3 +227,173 @@ func encodeJSONLine<T: Encodable>(_ value: T) -> String {
     guard let data = try? encoder.encode(value) else { return "{}" }
     return String(decoding: data, as: UTF8.self)
 }
+
+/// A renderer profile's latest request, admission evidence and budget status.
+public struct RenderDiagnostics: Equatable, Sendable {
+    public enum Refusal: UInt32, Sendable {
+        case settings = 1, shadows, gpuRetirement, deferredLimit, uploadAllowance, revisionExhausted
+    }
+
+    public struct BudgetViolation: Equatable, Sendable {
+        public enum Limit: UInt32, Sendable {
+            case sceneCPU = 1, ordinaryUpload, rendererGPU, materialPipelines, unsupported
+        }
+        public let rawLimit: UInt32
+        public var limit: Limit? { Limit(rawValue: rawLimit) }
+        public let cap: UInt64?
+        public let required: UInt64?
+    }
+
+    public struct Frame: Equatable, Sendable {
+        public enum Stage: UInt32, Sendable {
+            case encoded = 1, admitted, submitted
+        }
+
+        public struct Features: Equatable, Sendable {
+            public let requested: RenderFeatures
+            public let effective: RenderFeatures
+            public let depthPrepass: RenderFeatureStatus
+            public let occlusionCulling: RenderFeatureStatus
+            public let tiledLighting: RenderFeatureStatus
+            public let orderIndependentTransparency: RenderFeatureStatus
+            public let ambientOcclusion: RenderFeatureStatus
+            public let bloom: RenderFeatureStatus
+            public let toneMapping: RenderFeatureStatus
+        }
+
+        public struct Lighting: Equatable, Sendable {
+            public enum Fallback: UInt32, Sendable {
+                case sharedInterface = 1, projection, gridLimit, computeSupport, computeCreation
+                case maskCreation, noLocalLights, worldGrid
+            }
+            public let requested: ForwardLighting?
+            public let effective: ForwardLighting?
+            public let rawFallback: UInt32
+            public var fallback: Fallback? { Fallback(rawValue: rawFallback) }
+            public let inputLights: UInt32
+            public let selectedLights: UInt32
+            public let excludedByCap: UInt32
+            public let frustumCulled: UInt32
+            public let viewCells: UInt32
+            public let viewMemberships: UInt32
+            public let viewDispatches: UInt32
+            public let viewBoundsRebuilt: Bool
+            public let viewMaskBytes: UInt64
+            public let viewUploadBytes: UInt64
+
+            init(_ value: W3DProfileLightingReport) {
+                requested = ForwardLighting(rawValue: value.requested)
+                effective = ForwardLighting(rawValue: value.effective)
+                rawFallback = value.fallback
+                inputLights = value.input_lights
+                selectedLights = value.selected_lights
+                excludedByCap = value.excluded_by_cap
+                frustumCulled = value.frustum_culled
+                viewCells = value.view_cells
+                viewMemberships = value.view_memberships
+                viewDispatches = value.view_dispatches
+                viewBoundsRebuilt = value.view_bounds_rebuilt != 0
+                viewMaskBytes = value.view_mask_bytes
+                viewUploadBytes = value.view_upload_bytes
+            }
+        }
+
+        public struct Shadow: Equatable, Sendable {
+            public enum State: UInt32, Sendable {
+                case disabled = 0, recorded, noDrawEvidence
+            }
+            public let rawState: UInt32
+            public var state: State? { State(rawValue: rawState) }
+            public let requestedMapSize: UInt32
+            public let recordedMapSize: UInt32?
+            public let casters: UInt32
+            public let drawCalls: UInt32
+
+            init(_ value: W3DProfileShadowReport) {
+                rawState = value.state
+                requestedMapSize = value.requested_size
+                recordedMapSize = value.recorded_size == 0 ? nil : value.recorded_size
+                casters = value.casters
+                drawCalls = value.draw_calls
+            }
+        }
+
+        public let rawStage: UInt32
+        public var stage: Stage? { Stage(rawValue: rawStage) }
+        public let width: UInt32
+        public let height: UInt32
+        public let sampleCount: UInt32
+        public let configuredSampleCount: UInt32
+        public let configuredDepthFormat: ProfileDepthFormat?
+        public let configuredFeatures: RenderFeatures
+        public let configuredFrustumCulling: Bool
+        public let configuredToneMapping: ToneMapping?
+        public let sceneRevision: UInt64
+        public let deviceGeneration: UInt64
+        public let features: Features?
+        public let lighting: Lighting?
+        public let directionalShadow: Shadow
+        public let localShadow: Shadow
+        public let streamingAttached: Bool
+        /// Observed display time, when available from the host.
+        public let actualPresentationNanoseconds: UInt64?
+
+        init(_ value: W3DRenderDiagnostics) {
+            let flags = value.flags
+            rawStage = value.frame_stage
+            width = value.width
+            height = value.height
+            sampleCount = value.sample_count
+            configuredSampleCount = value.configured_sample_count
+            configuredDepthFormat = ProfileDepthFormat(rawValue: value.configured_depth_format)
+            configuredFeatures = RenderFeatures(rawValue:
+                value.configured_render_flags & ~W3D_PROFILE_FRUSTUM_CULLING)
+            configuredFrustumCulling = value.configured_render_flags & W3D_PROFILE_FRUSTUM_CULLING != 0
+            configuredToneMapping = ToneMapping(rawValue: value.configured_tone_mapping)
+            sceneRevision = value.scene_revision
+            deviceGeneration = value.device_generation
+            let status = value.feature_status
+            features = flags & W3D_PROFILE_REPORT_FEATURES == 0 ? nil : Features(
+                requested: RenderFeatures(rawValue: value.resolved_features),
+                effective: RenderFeatures(rawValue: value.effective_features),
+                depthPrepass: RenderFeatureStatus(code: status.0),
+                occlusionCulling: RenderFeatureStatus(code: status.1),
+                tiledLighting: RenderFeatureStatus(code: status.2),
+                orderIndependentTransparency: RenderFeatureStatus(code: status.3),
+                ambientOcclusion: RenderFeatureStatus(code: value.ambient_occlusion),
+                bloom: RenderFeatureStatus(code: value.bloom),
+                toneMapping: RenderFeatureStatus(code: value.tone_mapping))
+            lighting = flags & W3D_PROFILE_REPORT_LIGHTING == 0 ? nil : Lighting(value.lighting)
+            directionalShadow = Shadow(value.shadows.0)
+            localShadow = Shadow(value.shadows.1)
+            streamingAttached = flags & W3D_PROFILE_REPORT_STREAM_ATTACHED != 0
+            actualPresentationNanoseconds = flags & W3D_PROFILE_REPORT_PRESENTATION == 0
+                ? nil : value.actual_presentation_ns
+        }
+    }
+
+    public let requestedRevision: UInt64
+    public let appliedRevision: UInt64?
+    public let requested: RendererProfile?
+    public let isPending: Bool
+    public let rawRefusal: UInt32
+    public var refusal: Refusal? { Refusal(rawValue: rawRefusal) }
+    public let frame: Frame?
+    public let budgetViolation: BudgetViolation?
+
+    init?(_ value: W3DRenderDiagnostics) {
+        let flags = value.flags
+        guard flags & W3D_PROFILE_REPORT_AVAILABLE != 0 else { return nil }
+        requestedRevision = value.requested_revision
+        appliedRevision = value.applied_revision == 0 ? nil : value.applied_revision
+        requested = RendererProfile(value.requested)
+        isPending = flags & W3D_PROFILE_REPORT_PENDING != 0
+        rawRefusal = value.refusal
+        frame = flags & W3D_PROFILE_REPORT_FRAME != 0 && appliedRevision == requestedRevision
+            ? Frame(value) : nil
+        budgetViolation = flags & W3D_PROFILE_REPORT_BUDGET_VIOLATION == 0 ? nil : BudgetViolation(
+            rawLimit: value.budget_limit,
+            cap: flags & W3D_PROFILE_REPORT_BUDGET_CAP == 0 ? nil : value.budget_cap,
+            required: flags & W3D_PROFILE_REPORT_BUDGET_REQUIRED == 0 ? nil : value.budget_required)
+    }
+}

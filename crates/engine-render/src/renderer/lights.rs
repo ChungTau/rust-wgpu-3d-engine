@@ -73,6 +73,17 @@ impl Selection {
             .extend(self.lights.iter().map(LocalLightRecord::new));
     }
 
+    pub(super) fn selected_slot(&self, index: usize) -> Option<u32> {
+        self.lights.get(index)?;
+        self.candidates.get(index).map(|&(_, slot)| slot)
+    }
+
+    pub(super) fn inventory(&self, collector: &mut super::budget::Collector) {
+        collector.vec(&self.candidates);
+        collector.vec(&self.records);
+        collector.vec(&self.lights);
+    }
+
     pub(super) fn capacities(&self) -> [usize; 3] {
         [
             self.candidates.capacity(),

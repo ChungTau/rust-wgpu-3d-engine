@@ -42,6 +42,7 @@ pub(super) struct Streaming {
     next_binding: u64,
     caller_upload_allowance: Option<u64>,
     host_upload_allowance: Option<u64>,
+    policy_upload_allowance: Option<u64>,
     selected: BTreeMap<BufferHandle, StreamMirror>,
     cooked: Option<Box<Cooked>>,
     admission: AdmissionCursor,
@@ -51,6 +52,7 @@ pub(super) struct Streaming {
     geometry_binding_revision: u64,
     buffer_paint_pending: bool,
     recording: Option<Recording>,
+    pass_pins: PassPins,
     pending: Option<EncodedStream>,
 }
 
@@ -145,6 +147,7 @@ impl Renderer {
             next_binding: 0,
             caller_upload_allowance: None,
             host_upload_allowance: None,
+            policy_upload_allowance: self.resource_budget().stream_upload_bytes_per_frame,
             selected: BTreeMap::new(),
             cooked: None,
             admission: AdmissionCursor::default(),
@@ -154,6 +157,7 @@ impl Renderer {
             geometry_binding_revision: 0,
             buffer_paint_pending: false,
             recording: None,
+            pass_pins: PassPins::default(),
             pending: None,
         });
         streaming.set_visibility_proof(
@@ -251,6 +255,33 @@ impl Renderer {
             streaming.caller_upload_allowance = allowance;
             streaming.wake_increased_upload_allowance(before);
         }
+    }
+
+    pub(super) fn set_policy_stream_upload_allowance(&mut self, allowance: Option<u64>) {
+        if let Some(streaming) = &mut self.streaming {
+            let before = streaming.effective_upload_allowance();
+            streaming.policy_upload_allowance = allowance;
+            streaming.wake_increased_upload_allowance(before);
+        }
+    }
+
+    pub(super) fn trim_stream_cpu_caches(&mut self) {
+        self.trim_stream_pass_scratch();
+        if let Some(streaming) = &self.streaming {
+            streaming.session.trim_optional_cpu();
+        }
+    }
+
+    pub(super) fn trim_stream_pass_scratch(&mut self) {
+        if let Some(streaming) = &mut self.streaming {
+            streaming.pass_pins = PassPins::default();
+        }
+    }
+
+    pub(super) fn stream_pass_scratch_capacities(&self) -> [usize; 4] {
+        self.streaming
+            .as_ref()
+            .map_or([0; 4], |streaming| streaming.pass_pins.capacities())
     }
 
     pub(crate) fn set_host_stream_upload_allowance(&mut self, allowance: Option<u64>) {
@@ -380,6 +411,12 @@ impl Renderer {
             .map(Some)
     }
 
+    pub(super) fn streaming_accounting(&self) -> Option<crate::streaming::SessionAccounting> {
+        self.streaming
+            .as_ref()
+            .map(|state| state.session.accounting())
+    }
+
     /// Returns stream accounting if a session is attached.
     pub fn streaming_stats(&self) -> Option<SessionStats> {
         self.streaming
@@ -395,6 +432,7 @@ impl Renderer {
         let Some(streaming) = &mut self.streaming else {
             return 0;
         };
+        streaming.pass_pins = PassPins::default();
         let removed = streaming.trim_gpu(target_bytes);
         if removed != 0 {
             streaming.prune_evicted();
@@ -580,6 +618,7 @@ impl Renderer {
             streaming.geometry_receipt_view = None;
             streaming.buffer_paint_pending = false;
             streaming.recording = None;
+            streaming.pass_pins = PassPins::default();
             streaming.pending = None;
         }
     }
@@ -764,6 +803,19 @@ impl Renderer {
             .as_ref()
             .is_some_and(|baked| baked.is_cooked())
             && scene.environment().is_some();
+        // A capacity estimate based on the camera passes cannot include
+        // shadow-only material reads. Defer admission to the caster runs.
+        let shadow_mask_reads = (self.settings.shadow_map_size != 0
+            || self.settings.local_shadow_map_size != 0)
+            && streaming.texture_runtime().is_some()
+            && scene.materials.iter().any(|(index, generation, entry)| {
+                super::shadows::has_cutoff(&entry.material)
+                    && cooked::cooked_material_slots(
+                        scene,
+                        MaterialHandle::from_raw_parts(index, generation),
+                    )[0]
+                    .is_some()
+            });
         let recording = streaming
             .begin(
                 device,
@@ -772,6 +824,7 @@ impl Renderer {
                 self.device_generation,
                 supplied,
                 environment_reads,
+                shadow_mask_reads,
             )
             .map_err(stream_error)?;
         streaming.recording = recording;
@@ -935,6 +988,28 @@ impl Renderer {
                     reads.note(BindingRead::Texture(*texture), pass, false);
                 }
             }
+        }
+    }
+
+    pub(super) fn plan_stream_mask_reads(
+        &self,
+        scene: &Scene,
+        material: MaterialHandle,
+        gpu: &MaterialGpu,
+        pass: DrawPass,
+        reads: &mut DrawReads,
+    ) {
+        if let Some(pin) = super::shadows::mask_texture_pin(gpu) {
+            reads.note(BindingRead::Texture(pin.handle), pass, true);
+        }
+        if let Some((handle, _)) = cooked::cooked_material_slots(scene, material)[0]
+            && self
+                .streaming
+                .as_ref()
+                .and_then(|streaming| streaming.texture_runtime())
+                .is_some_and(|runtime| runtime.has_coverage_binding(handle))
+        {
+            reads.note(BindingRead::Texture(handle), pass, false);
         }
     }
 
@@ -1257,11 +1332,12 @@ impl Streaming {
                 .as_ref()
                 .and_then(|runtime| runtime.oldest_idle(&self.session))
                 .map(|(clock, page)| (clock, Idle::Geometry(page)));
-            let evicted = match [buffer, texture, geometry_page]
+            let victim = [buffer, texture, geometry_page]
                 .into_iter()
                 .flatten()
-                .min_by_key(|(clock, _)| *clock)
-            {
+                .min_by_key(|(clock, _)| *clock);
+            let geometry_progress = matches!(&victim, Some((_, Idle::Geometry(_))));
+            let evicted = match victim {
                 Some((_, Idle::Buffer(target))) => self.session.evict_idle_buffer(target) != 0,
                 Some((_, Idle::Texture(handle, force))) => {
                     runtime.trim_one(&self.session, handle, force)
@@ -1275,7 +1351,9 @@ impl Streaming {
                 break;
             }
             let remaining = logical_bytes(&self.session, runtime, geometry);
-            if remaining >= total {
+            // A slab sibling can be evicted without releasing bytes while
+            // another logical page still holds the same backing allocation.
+            if remaining >= total && !geometry_progress {
                 break;
             }
             total = remaining;
@@ -1298,31 +1376,46 @@ impl Streaming {
             .map_err(stream_error)
     }
 
+    pub(super) fn take_pass_pins(&mut self) -> PassPins {
+        std::mem::take(&mut self.pass_pins)
+    }
+
     pub(super) fn record_pass_pins(
         &mut self,
-        used: &PassPins,
+        mut used: PassPins,
         main_color: bool,
         environment: Option<EnvironmentRead<'_>>,
     ) -> Result<(), RenderError> {
-        if used.buffers.is_empty()
-            && used.textures.is_empty()
-            && used.geometry.is_empty()
-            && environment.is_none()
+        if !used.buffers.is_empty()
+            || !used.textures.is_empty()
+            || !used.geometry.is_empty()
+            || environment.is_some()
         {
-            return Ok(());
+            self.recording
+                .as_mut()
+                .ok_or_else(|| stream_error(SessionError::FrameState))?
+                .record_pins(
+                    &used.buffers,
+                    &used.textures,
+                    main_color,
+                    environment,
+                    &used.geometry,
+                    used.geometry_cut,
+                )
+                .map_err(stream_error)?;
         }
-        self.recording
-            .as_mut()
-            .ok_or_else(|| stream_error(SessionError::FrameState))?
-            .record_pins(
-                &used.buffers,
-                &used.textures,
-                main_color,
-                environment,
-                &used.geometry,
-                used.geometry_cut,
-            )
-            .map_err(stream_error)
+        // Recording owns its leases. Keep only empty CPU scratch, within the
+        // session's use budget and the vectors' normal geometric growth.
+        let capacity_limit = self.session.stream_use_limit().saturating_mul(2).max(4);
+        if used
+            .capacities()
+            .into_iter()
+            .all(|size| size <= capacity_limit)
+        {
+            used.clear();
+            self.pass_pins = used;
+        }
+        Ok(())
     }
 
     fn prune_unbound(&mut self) {
@@ -1400,6 +1493,7 @@ impl Streaming {
         self.caller_upload_allowance
             .unwrap_or(u64::MAX)
             .min(self.host_upload_allowance.unwrap_or(u64::MAX))
+            .min(self.policy_upload_allowance.unwrap_or(u64::MAX))
     }
 
     fn wake_increased_upload_allowance(&self, before: u64) {
@@ -1500,7 +1594,7 @@ impl Streaming {
             let intent = chain.intent.clone();
             let handle = texture_handle(&intent);
             after = Some((runtime.resident(handle).is_some(), handle));
-            if intent.bytes() <= grant {
+            if intent.frame_upload_bytes() <= grant {
                 runtime.reject(&intent, Rejection::Capacity);
             }
         }
@@ -1536,10 +1630,46 @@ impl Streaming {
         let mut ready = false;
         for intent in runtime.ready() {
             if intent.bytes() <= available {
-                ready |= self.session.geometry_may_prepare(intent);
+                ready |= if self.session.geometry_slab_batching() && runtime.has_funded_slab(intent)
+                {
+                    self.session.geometry_placement_may_prepare(intent, true)
+                } else {
+                    self.session.geometry_may_prepare(intent)
+                };
             }
         }
         ready
+    }
+
+    pub(super) fn retry_texture_copies(&mut self) {
+        let Some((recording, runtime)) = self.recording.as_ref().zip(
+            self.cooked
+                .as_mut()
+                .and_then(|cooked| cooked.runtime.as_mut()),
+        ) else {
+            return;
+        };
+        for upload in &recording.uploads {
+            if let frames::UploadBinding::Texture(texture) = &upload.binding
+                && texture.intent.upload_mips() < texture.intent.mips()
+            {
+                runtime.disable_mip_reuse(&texture.intent);
+                self.session.notify_service();
+            }
+        }
+    }
+
+    pub(super) fn encode_texture_copies(&self, encoder: &mut wgpu::CommandEncoder) {
+        if let Some(recording) = &self.recording {
+            for upload in &recording.uploads {
+                if let frames::UploadBinding::Texture(texture) = &upload.binding
+                    && texture.intent.upload_mips() < texture.intent.mips()
+                    && let Some(guard) = &upload.guard
+                {
+                    guard.encode_texture_copy(encoder);
+                }
+            }
+        }
     }
 
     fn has_ready_textures(&self) -> bool {
@@ -1554,7 +1684,7 @@ impl Streaming {
         let mut textures = false;
         for chain in runtime.ready() {
             let intent = &chain.intent;
-            if intent.bytes() <= available {
+            if intent.frame_upload_bytes() <= available {
                 textures |= self.session.texture_may_prepare(intent);
             }
         }

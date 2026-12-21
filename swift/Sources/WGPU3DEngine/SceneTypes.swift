@@ -400,3 +400,47 @@ func withFloats<R>(_ vector: SIMD3<Float>, _ body: (UnsafePointer<Float>) throws
     -> R {
     try withUnsafeBytes(of: vector) { try body($0.baseAddress!.assumingMemoryBound(to: Float.self)) }
 }
+
+/// A built-in metallic-roughness material with independently named texture slots.
+public struct PBRMaterialDescriptor: Equatable, Sendable {
+    public var baseColor: SIMD4<Float>
+    public var emissive: SIMD3<Float> = .zero
+    public var metallic: Float = 0
+    public var roughness: Float = 0.5
+    public var normalScale: Float = 1
+    public var occlusionStrength: Float = 1
+    /// Optional opaque alpha cutoff in (0, 1].
+    public var alphaCutoff: Float?
+    public var baseColorTexture: Texture?
+    public var metallicRoughnessTexture: Texture?
+    public var normalTexture: Texture?
+    public var occlusionTexture: Texture?
+    public var blend: BlendMode = .opaque
+    public var cull: CullMode = .back
+    public var depthTest = true
+    public var depthWrite = true
+
+    public init(baseColor: SIMD4<Float> = SIMD4(repeating: 1),
+                metallic: Float = 0, roughness: Float = 0.5) {
+        self.baseColor = baseColor
+        self.metallic = metallic
+        self.roughness = roughness
+    }
+}
+
+/// A Standard opaque cutout. Colour and shadow passes use the same alpha cutoff.
+public struct AlphaMaskMaterialDescriptor: Equatable, Sendable {
+    public var baseColor: SIMD4<Float>
+    public var alphaCutoff: Float
+    public var texture: Texture?
+    public var cull: CullMode = .back
+    public var depthTest = true
+    public var depthWrite = true
+
+    public init(baseColor: SIMD4<Float> = SIMD4(repeating: 1),
+                alphaCutoff: Float = 0.5, texture: Texture? = nil) {
+        self.baseColor = baseColor
+        self.alphaCutoff = alphaCutoff
+        self.texture = texture
+    }
+}

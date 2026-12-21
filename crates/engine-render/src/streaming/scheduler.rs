@@ -11,6 +11,7 @@ use super::{
     Budget, Cost, Entry, LimitError, PackError, PackLimits, ResourceKey, Source, SourceId,
 };
 
+mod read_ahead;
 mod state;
 mod worker;
 
@@ -325,6 +326,24 @@ pub struct StreamStats {
     pub last_read: Option<ReadRange>,
 }
 
+/// Read-ahead counters independent of logical delivery and physical source I/O.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct ReadAheadStats {
+    /// Successful wider source reads, included in [`StreamStats::successful_reads`].
+    pub window_reads: u64,
+    /// Successful wider-read bytes, included in [`StreamStats::read_bytes`].
+    pub window_bytes: u64,
+    /// Pages verified from a window before normal delivery or caching.
+    pub window_pages: u64,
+    /// Unused bytes in retired windows, including alignment padding.
+    pub window_waste_bytes: u64,
+    /// Failed window attempts. Exact reads still determine page errors.
+    pub window_failures: u64,
+    /// Requested payloads rejected by the pack checksum.
+    pub checksum_failures: u64,
+}
+
 /// A verified page pin. Clones keep the same allocation and budget charge alive.
 #[derive(Debug)]
 pub struct PageLease {
@@ -472,6 +491,11 @@ impl StreamHub {
         self.0.shared.stats()
     }
 
+    /// Get the optional worker read-ahead counters.
+    pub fn read_ahead_stats(&self) -> ReadAheadStats {
+        lock(&self.0.shared.trace).read_ahead
+    }
+
     /// Drop unpinned, rereadable cache entries down to the target payload bytes.
     /// Returns the number of payload bytes evicted.
     pub fn trim(&self, target_bytes: u64) -> u64 {
@@ -520,7 +544,8 @@ impl Consumer {
         target: TargetStamp,
         priority: Priority,
     ) -> Result<RequestId, StreamError> {
-        self.shared.request(self.id, key, target, priority, false)
+        self.shared
+            .request(self.id, key, target, priority, false, None)
     }
 
     /// Request a cooked page that may be released to retry after late CPU pressure.
@@ -530,7 +555,44 @@ impl Consumer {
         target: TargetStamp,
         priority: Priority,
     ) -> Result<RequestId, StreamError> {
-        self.shared.request(self.id, key, target, priority, true)
+        self.shared
+            .request(self.id, key, target, priority, true, None)
+    }
+
+    pub(crate) fn request_geometry(
+        &self,
+        key: ResourceKey,
+        target: TargetStamp,
+        priority: Priority,
+        lookahead: Option<u32>,
+    ) -> Result<RequestId, StreamError> {
+        self.shared
+            .request(self.id, key, target, priority, true, lookahead)
+    }
+
+    pub(crate) fn invalidate_read_ahead(&self) {
+        let mut state = lock(&self.shared.state);
+        self.shared.invalidate_read_ahead(&mut state);
+    }
+
+    pub(crate) fn supports_read_ahead(&self, source: SourceId) -> bool {
+        lock(&self.shared.state)
+            .index(source)
+            .is_some_and(|index| index.read_ahead)
+    }
+
+    pub(crate) fn can_coalesce_geometry(&self, key: ResourceKey, last_part: u32) -> bool {
+        let state = lock(&self.shared.state);
+        let Some(index) = state.index(key.source).filter(|index| index.read_ahead) else {
+            return false;
+        };
+        let Some(entry) = index.pack.entry(key.key) else {
+            return false;
+        };
+        index
+            .pack
+            .read_ahead_range(*entry, last_part, read_ahead::MAX_WINDOW_BYTES)
+            .is_some()
     }
 
     pub(crate) fn limits(&self) -> StreamLimits {
@@ -761,8 +823,14 @@ impl Signal {
     }
 }
 
+pub(crate) const GEOMETRY_READ_AHEAD_PAGES: usize = 16;
+
 const RETRY_DELAY: Duration = Duration::from_millis(10);
 const MAX_RETRIES: u8 = 2;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "scheduler/read_ahead_tests.rs"]
+mod read_ahead_tests;

@@ -161,8 +161,10 @@ impl Recorded {
             .map(|diagnostic| diagnostic.lease.clone())
     }
 
-    pub(in crate::renderer) fn encode_copy(&self, encoder: &mut wgpu::CommandEncoder) {
-        let Some(copy) = &self.diagnostic else { return };
+    pub(in crate::renderer) fn encode_copy(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
+        let Some(copy) = &self.diagnostic else {
+            return false;
+        };
         let size = extent(self.extent);
         for (texture, aspect, offset, row) in [
             (
@@ -196,6 +198,7 @@ impl Recorded {
                 size,
             );
         }
+        true
     }
 }
 

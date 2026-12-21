@@ -6,9 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## Unreleased
 
-Rust frame hooks and painters are now restricted by default, a breaking change covered in [Migrating Rust extension code](#migrating-rust-extension-code). Breaking for Rust code that matches `MeshError` exhaustively (the new variant `MeshError::StripRestartIndex`). Breaking for Rust callers of `engine_ios::Outcome::completed` and for Rust struct literals that construct `engine_ios::Status`, `engine_ios::SceneStats`, `engine_ffi::W3DEngineConfig` or `engine_ffi::W3DRenderStats`. The C ABI remains at revision 1 with 72 exports. C and Rust source that names `W3DHostStatus.reserved` must migrate to the new fields. See [Migrating host status](#migrating-host-status). Swift apps now default to `.onDemand`, and continuous-mode edits appear on the next tick. See [Migrating to on-demand rendering and coalesced frames](#migrating-to-on-demand-rendering-and-coalesced-frames).
+Rust frame hooks and painters are now restricted by default, a breaking change covered in [Migrating Rust extension code](#migrating-rust-extension-code). Breaking for Rust code that matches `MeshError` exhaustively (the new variant `MeshError::StripRestartIndex`). Breaking for Rust callers of `engine_ios::Outcome::completed` and for Rust struct literals that construct `engine_ios::Status`, `engine_ios::SceneStats`, `engine_ffi::W3DEngineConfig` or `engine_ffi::W3DRenderStats`. The C ABI remains at revision 1 with 83 exports and 31 checked structure layouts. C and Rust source that names `W3DHostStatus.reserved` must migrate to the new fields. See [Migrating host status](#migrating-host-status). Swift apps now default to `.onDemand`, and continuous-mode edits appear on the next tick. See [Migrating to on-demand rendering and coalesced frames](#migrating-to-on-demand-rendering-and-coalesced-frames).
 
 ### Performance
+
+- Add opt-in Rust static mesh range culling for direct main-colour draws, preserving triangle order and budgeting ranges alongside ordinary mesh batches.
+- Share camera transforms, frustum and forward/depth batches, and use an incremental static-scene BVH with safe full-scan fallback.
+- Coalesce demanded geometry file reads and add opt-in dense scheduling, GPU slab batching and slab-backed indirect compaction with bounded storage and fixed-slot fallback.
+- Batch compatible Unlit parameters and draws, defer individual Unlit uniform buffers and bind groups until a legacy draw needs them, and expose live material uniform inventory.
+- Reuse verified native compressed mip suffixes across texture promotions without invalidating existing residency.
+- Reserve shadow instance and paged receipt scratch before use, and report warmed scratch growth separately from allocator requests.
 
 - Bind only the parameters, base texture and sampler for the built-in Unlit shader when no extra binding group is present. Keep all four public texture slots for custom shaders.
 - Overlap up to four geometry reads and ready pages within the existing budgets. Update the selection once per submitted batch and project only the hierarchy of the mesh being evaluated.
@@ -46,6 +53,29 @@ The B1, B3, B4 and B5 performance work used an Apple M5 Pro and iPhone 18 Pro, w
 - **Continuous mode draws one frame per tick (B5).** On the Apple host (and through the C ABI and Swift), a scene change, `engine_ios::wake()` and `w3d_engine_request_frame` no longer request a frame of their own in continuous mode: the next display-link tick's frame draws every change made since the previous one. Before, each change between two ticks drew an extra frame, also for edits of an engine without a view: with edits every 1 to 15 ms, 1.30 to 2.14 frames per tick on macOS (a windowless layer) and 1.85 to 2.03 on an iPhone 18 Pro ticking at 30 Hz; now 1.00 on both (1.01 on macOS where the 50 ms fallback draws the last edit of a phase); on-demand counts unchanged.
 
 ### Added
+
+- Add Rust frame diagnostics for pass order and work, resource lifetimes, attachment operations and staged uploads.
+- Add planar city HLOD sidecars, validated city-cell visibility and proof-checked automatic paged geometry inference.
+- Add optional scoped renderer resource budgets, sampled inventories, completion-aware retirement and an ordered forward attachment pool.
+- Add opt-in CPU and GPU view-space forward light culling with conservative fallbacks, and a baked-lighting sidecar and CPU baker for UV1, SH and local reflection probes with blended lighting states.
+- Add whole-layer directional and local shadow reuse with ordered Engine submission evidence, and thin PBR glass, specular antialiasing, height fog and projected mesh decals.
+- Add optional half-resolution SSAO, a bloom mip cap, exposure stops and a display-linear LUT grade with recorded work and fallback reports.
+- Add bounded in-memory material pipeline capture and warmup with per-frame creation counts.
+- Add Apple fixed and adaptive display-link cadence, typed renderer profiles, PBR materials, alpha masks and shadow casting through additive ABI 1 and Swift APIs.
+- Add optional Apple profile controls for half-resolution ambient occlusion, capped bloom and linear exposure through ABI 1.
+- Expose Swift post-processing controls for half-resolution ambient occlusion, capped bloom, and exposure, with coherent admitted-frame diagnostics.
+- Add 15 offline Unreal/Rust iPhone workloads, two separately cooked UE mobile profiles, a Rust Release runner, and validated checkpoint, timing and separate battery evidence tooling for 30 and 60 Hz comparisons.
+- Add the optional local Central IFC resident workload and separate direct 1208 × 2624 iOS alignment packs, preserving the original native packs.
+- Add an offline Rust iOS evidence archiver that preserves the signed XCArchive app and binds the IPA digest to the original install receipt and verified workload pack.
+- Add a standalone offline iOS Instruments XML diagnostic for system display intervals, direct-to-display corroboration, and explicitly attributed GPU busy time.
+- Add opt-in iOS process physical-footprint sampling to matched Rust and Unreal benchmark replays. Include the process ID and bounded Apple thermal-state observations. Invalidate thermal windows whose closing read finishes more than 50 ms after the scheduled end.
+- Add opt-in static Unlit mesh packing to the Rust Apple scene client and ABI 1, including Swift's `Engine.makeStaticUnlitMesh` and its returned vertex stride. Validate material and LOD changes and cover the packed layouts on Metal.
+- Add simulator-only IFC checkpoint comparisons of the standard and packed Unlit mesh paths. Record a separate iPhone measurement of the packed API on the all-resident IFC workload.
+- Add opt-in U03 geometry-v2 checkpoints with independently recorded original, black, white and restored backgrounds. Verify per-engine MSAA coverage and native viewport structure offline with pinned evidence.
+- Add an offline, independently pinned black-and-white endpoint coverage verifier for the archived U03 geometry-v2 controls.
+- Add a separately approved IFC Forward 60 Instruments diagnostic and an offline verifier for chronologically pinned captures and built-in display corroboration. Recheck embedded workloads against approved archives and enforce launch and diagnostic publication deadlines.
+- Recognize the approved app's signed display name in IFC Instruments traces alongside its fixed executable name. Verify the engine and bundle identity and recheck the archived `Info.plist`.
+- Reuse immutable resident indirect cluster tables during camera motion when the resident cut and ordered draw identities still match. Refresh per-frame frustum parameters and indirect arguments, with a Metal regression test for moving cameras.
 
 - Add an opt-in [visibility buffer](docs/visibility-buffer.md) for supported paged opaque PBR scenes, using original geometry and resident texture bindings with direct, CPU reference or GPU indirect drawing.
 - Reserve visibility attachments and uploads against the streaming budgets and retain bounded position data from validated geometry for projection checks.
@@ -114,7 +144,7 @@ The B1, B3, B4 and B5 performance work used an Apple M5 Pro and iPhone 18 Pro, w
   - `engine-render`: the trusted tier, opted into with `unsafe`: `FrameContext::trusted` returns a `TrustedFrame` (the device, the frame's encoder and `UploadQueue`, the output and scene colour views, the frame globals and their layout, and raw `storage_buffer`, `texture_view` and `vertex_buffer`). `Engine::gpu` and `Renderer::gpu` give owners the `ext::Gpu` their hooks get, so resources made before a frame are accepted by the hooks; `Renderer::device_generation` is its generation. `RenderError::Extension` (H1).
   - `engine-ios`: `PaintFrame` (`gpu`, `target`, `record`, `recorded`, and the `unsafe` `trusted`, which returns a `TrustedPaint`), `UploadSink::generation` and `From<RenderError> for PaintError` (H1).
   - `engine-render`: `EffectiveFeatures`, `FeatureStatus` and `RenderFeatures`, read with `Renderer::effective_features`, `Engine::effective_features` and `engine_ios::SceneClient::effective_features`: for each optional feature of the last encoded frame (depth prepass, occlusion culling, tiled lighting, order-independent transparency, ambient occlusion, bloom, tone mapping) whether it was in effect (`On`, or `Implied` for the depth prepass that ambient occlusion and occlusion culling run), and if not although requested, why (`UnsupportedBuild`, `UnsupportedDevice`, `NoDepthBuffer`, `Overridden`, `MissingPrerequisite`); and the MSAA sample count requested and in use (`EffectiveFeatures::sample_count_lowered`). `None` until a frame is encoded and again after new settings, new hooks or a new device until the next one (on the Apple host also when the painter drops hooks after their error, or gives up the writes of dropped frames and starts its renderer over; a frame that fails otherwise keeps the last report). The renderer decides the frame's passes from this same value. "In effect" does not mean the frame had work for the feature: `RenderStats` counts that (L3).
-  - C ABI: `w3d_engine_effective_render_features` with `W3DRenderFeatureReport` and `W3DFeatureStatus` (`W3D_FEATURE_STATUS_OFF`, `_ON`, `_IMPLIED`, `_UNSUPPORTED_BUILD`, `_UNSUPPORTED_DEVICE`, `_NO_DEPTH_BUFFER`, `_OVERRIDDEN`, `_MISSING_PREREQUISITE`), the same report plus `pending`, 1 while the latest request has not been through a frame (the function returns `W3D_STATUS_OK` also then). 72 functions; ABI revision 1, unchanged, since all of it is additive. The header's preamble classifies what C can add to a frame: the scene functions are restricted, native Metal hooks are trusted, MSL fragment stages are trusted input. Swift: `Engine.effectiveRenderFeatures` (`EffectiveRenderFeatures`, with `isPending`, `status(of:)` and `isSampleCountLowered`) and `RenderFeatureStatus` (with `isEffective` and `isRefused`; a status a later library adds reads as `.unknown(code)`, requested and not in effect, as the header says); `NativeMetalHooks` documents its trust tier (L3, H1).
+  - C ABI: `w3d_engine_effective_render_features` with `W3DRenderFeatureReport` and `W3DFeatureStatus` (`W3D_FEATURE_STATUS_OFF`, `_ON`, `_IMPLIED`, `_UNSUPPORTED_BUILD`, `_UNSUPPORTED_DEVICE`, `_NO_DEPTH_BUFFER`, `_OVERRIDDEN`, `_MISSING_PREREQUISITE`), the same report plus `pending`, 1 while the latest request has not been through a frame (the function returns `W3D_STATUS_OK` also then). The query was added under ABI 1. The header's preamble classifies what C can add to a frame: the scene functions are restricted, native Metal hooks are trusted, MSL fragment stages are trusted input. Swift: `Engine.effectiveRenderFeatures` (`EffectiveRenderFeatures`, with `isPending`, `status(of:)` and `isSampleCountLowered`) and `RenderFeatureStatus` (with `isEffective` and `isRefused`; a status a later library adds reads as `.unknown(code)`, requested and not in effect, as the header says); `NativeMetalHooks` documents its trust tier (L3, H1).
   - Tests: compile-fail doctests, each paired with the one-line change that compiles, show that restricted code reaches neither the device, the queue nor a handle's wgpu object (also by the `as_core` route), and that `trusted` needs `unsafe` (refused under `#![forbid(unsafe_code)]`); source scans check that the restricted surface (`ext/`, `hooks.rs`, `postfx.rs` and `material.rs` in `engine-render`; `painter.rs`, `queue.rs` and `painters.rs` in `engine-ios`) names no wgpu object outside its `trusted` sections; a lockfile check fails unless the resolved `wgpu` and `wgpu-core` are 31.0.1, the version the boundary was audited against; GPU tests (`gpu_extension_boundary.rs`) show that a raw wgpu object still leads to the queue, that a hook in a `#![forbid(unsafe_code)]` module draws, computes and stages, that a stale handle is refused rather than fatal, and that the trusted path reaches wgpu; `gpu_effective_features.rs` checks every status against what the frame ran.
 - Technical review remediation (findings H1–H5, M1–M7 and L1–L4 of the review of `bbfd94e`; the entries below name the finding they address):
   - C ABI: `w3d_library_capabilities()` and the `W3DCapability` bits `W3D_CAPABILITY_NATIVE_METAL`, `W3D_CAPABILITY_MSL_FRAGMENT` and `W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY` report what the linked build has compiled in, a constant of the build that any thread may read; the header's preamble has a table of what each experimental entry point answers when the build or the device lacks it. It was the 71st function (see below for the 72nd); ABI revision 1, unchanged, since the function is additive and no structure changed. Swift: `LibraryCapabilities` and `EngineHost.capabilities` (L3).
@@ -168,6 +198,11 @@ The B1, B3, B4 and B5 performance work used an Apple M5 Pro and iPhone 18 Pro, w
 - Tile shaders and imageblocks in native Metal stages: documented (an application render pass with its own tile size, imageblock sample length and threadgroup memory, `dispatchThreadsPerTile`, implicit and explicit imageblocks) and tested on Metal (`engine-ios/tests/metal_tile.rs`). No engine API was needed.
 
 ### Changed
+
+- Enable the Rust iOS U05 alpha-mask shadow and U08 PBR benchmark workloads. Apply native Unreal light-unit conversion in all-Lambert packs, and verify IFC vertex and index order and cooked counts.
+- Bind benchmark replays to the measured display-link window and validate pace-specific sessions, signed app payloads and raw checkpoint provenance.
+- Record a passing signed U03/1x Forward 4× image checkpoint after the Unreal recook and six passing repeated IFC image pairs. Preserve the earlier failed U03 checkpoint and the later failing full v1 and v2 gates. The separate endpoint analysis remains unavailable for the full set.
+- Preserve sorted-alpha mesh decals during OIT and prewarm their exact material pipeline variants.
 
 - **Breaking (Rust).** The workspace uses the Rust 2024 edition and Cargo resolver 3. The minimum supported Rust version rises from 1.87 to 1.100.1, and the pinned toolchain from 1.98.1 to 1.100.1. The C ABI and the Swift API are unchanged.
 - Split the restricted Rust extension implementation into modules under `ext/`, preserving the public `engine_render::ext` API. The renderer and Apple render-thread source checks cover the extension directory recursively.
@@ -292,6 +327,13 @@ The B1, B3, B4 and B5 performance work used an Apple M5 Pro and iPhone 18 Pro, w
 
 ### Fixed
 
+- Match masked shadow silhouettes to the forward UV and alpha rules, including off-camera streamed casters.
+- Correct missed-deadline accounting for the Unreal iOS benchmark and mark performance and battery conclusions as workload-scoped.
+- Reject inconsistent city HLOD payloads with checked errors and rollback.
+- Drain GPU completions and fence queued streaming deliveries before asserting desktop cluster idle. Extend the Apple render-thread source scan to baked lighting and the attachment pool.
+- Pause idle timed OnDemand Apple views using the live owner's pacing policy, and preserve explicit wakes and the switch back to legacy ticks.
+- Report extended forward lighting as implied when the legacy tiled flag was omitted, and refresh Apple device capabilities on subsequent frames under a refused profile.
+
 - Reset history on the first accepted frame that samples a new texture view or draws a new geometry selection.
 - Release optional projection data under shared CPU budget pressure, including when the owning renderer is idle. Keep positions in use charged until the projection check finishes.
 - Fall back to forward shading when perspective interpolation cannot stay above the visibility resolve’s reciprocal-w cutoff.
@@ -405,7 +447,7 @@ From this release, frame hooks and painters are restricted: they get `engine_ren
 7. `RawBindGroup { layout, group }` → `RawBindGroup::new(layout, group)` (owner code, with `engine.device()`).
 8. Only when the restricted API lacks what you need (see `ext`'s "Not available yet"): `let frame = unsafe { ctx.trusted() };` in a hook, or `unsafe { frame.trusted() }` in a painter, gives the raw device, encoder and views; `unsafe { handle.as_raw() }` gives a handle's wgpu object and `ctx.gpu.adopt_buffer(raw)` (and the other `adopt_*`) wraps raw objects back. Read the `# Safety` section of `FrameContext::trusted` first and write a `SAFETY:` comment that keeps it: create resources, encode and stage only, also with what you reach from the objects; never submit, present, write the queue, poll, wait or map; keep no queue, and keep the device or resources past the call only to use them the same way in later calls, never after device loss. The Apple host's guarantees do not cover code that breaks it. A crate with `#![forbid(unsafe_code)]` cannot opt in.
 
-C and Swift applications change nothing: the C ABI and the Swift package only gain the effective-features query (72 functions, ABI revision 1).
+Existing C and Swift applications can keep their call sequence when migrating to the restricted Rust extension API. The new effective-features query is available under ABI 1.
 
 ## 0.1.1 - 2026-12-15
 

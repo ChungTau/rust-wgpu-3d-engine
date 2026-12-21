@@ -1,5 +1,6 @@
 //! The standard painter: an `engine-render` scene, drawn through the host.
 mod cooked;
+mod profile;
 mod streaming;
 
 use std::sync::atomic::Ordering;
@@ -19,6 +20,7 @@ use crate::painter::{PaintError, PaintFrame, Painter, TrustedPaint};
 use crate::scene_client::{SceneClient, SceneHooks, SceneInbox, ScenePainterConfig, scene_channel};
 use crate::time::Nanos;
 use cooked::COOKED_BYTES;
+use profile::MobileProfile;
 use streaming::{ServiceBudget, Streaming};
 
 /// Run first on every thread the renderer spawns to compile pipelines: gives it the render
@@ -134,6 +136,7 @@ pub struct ScenePainter {
     cluster_generation: Option<(u64, u64)>,
     visibility_mode: VisibilityMode,
     visibility_generation: Option<(u64, u64)>,
+    mobile: Option<Box<MobileProfile>>,
 }
 
 impl ScenePainter {
@@ -166,6 +169,7 @@ impl ScenePainter {
             cluster_generation: None,
             visibility_mode: VisibilityMode::Disabled,
             visibility_generation: None,
+            mobile: None,
         };
         (painter, client)
     }
@@ -400,6 +404,7 @@ impl ScenePainter {
     /// Applies waiting commands, and takes the frame hooks, render settings and frame requests
     /// they set. Returns how many it applied.
     fn apply(&mut self) -> usize {
+        let ao = self.inbox.scene().ambient_occlusion().copied();
         let mut applied = 0;
         loop {
             let bytes = self.upload_allowance();
@@ -411,33 +416,50 @@ impl ScenePainter {
             let (count, payload_bytes) = self.inbox.apply_until_upload_budget_change(limit, bytes);
             applied += count;
             self.applied_since_upload = self.applied_since_upload.saturating_add(payload_bytes);
-            let Some(budget) = self.inbox.take_upload_budget() else {
+            if let Some((revision, profile)) = self.inbox.take_renderer_profile() {
+                self.apply_render_settings();
+                self.apply_profile(revision, profile);
+            } else if let Some(budget) = self.inbox.take_upload_budget() {
+                if self.mobile.is_some() && budget != self.upload_budget {
+                    self.invalidate_profile_frame(false);
+                    self.redraw = true;
+                }
+                self.set_upload_budget(budget);
+            } else {
                 break;
-            };
-            self.set_upload_budget(budget);
-        }
-        if let Some(settings) = self.inbox.take_render_settings() {
-            if settings != self.settings {
-                self.redraw = true;
-                // The last frame's report is of other settings.
-                self.inbox.shared().publish_features(None);
-            }
-            self.settings = settings;
-            if let Some(renderer) = &mut self.renderer {
-                renderer.set_settings(settings);
             }
         }
+        self.apply_render_settings();
         if let Some(hooks) = self.inbox.take_frame_hooks() {
             // The hooks replaced are dropped here, on the render thread.
             self.hooks = hooks;
             self.redraw = true;
             // Hooks with an intermediate format change what the frame runs.
             self.inbox.shared().publish_features(None);
+            self.invalidate_profile_frame(false);
         }
         if self.inbox.take_frame_request() {
             self.redraw = true;
         }
+        if self.inbox.scene().ambient_occlusion().copied() != ao {
+            self.invalidate_profile_frame(false);
+        }
+        self.publish_profile(applied != 0);
         applied
+    }
+
+    fn apply_render_settings(&mut self) {
+        if let Some(settings) = self.inbox.take_render_settings() {
+            if settings != self.settings {
+                self.redraw = true;
+                self.inbox.shared().publish_features(None);
+                self.invalidate_profile_frame(false);
+            }
+            self.settings = settings;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_settings(settings);
+            }
+        }
     }
 
     fn upload_allowance(&self) -> Option<u64> {
@@ -460,6 +482,7 @@ impl ScenePainter {
     }
 
     fn reset_discarded_uploads(&mut self) {
+        self.invalidate_profile_frame(true);
         self.uploads.discard();
         self.deferred.discard();
         if let Some(renderer) = &mut self.renderer {
@@ -504,6 +527,7 @@ impl ScenePainter {
         // Older writes first: a newer write to the same bytes wins.
         let deferred = flush(&mut self.deferred);
         let staged = flush(&mut self.uploads);
+        self.trim_profile_upload_scratch();
         let bytes = deferred.bytes + staged.bytes;
         let shared = self.inbox.shared();
         shared.upload_bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -544,6 +568,7 @@ impl ScenePainter {
                 .shared()
                 .satisfied
                 .store(covered, Ordering::Release);
+            self.profile_admitted();
         }
     }
 
@@ -578,6 +603,7 @@ impl Painter for ScenePainter {
     }
 
     fn device_lost(&mut self) {
+        self.invalidate_profile_frame(true);
         self.device_ready = false;
         self.cluster_generation = None;
         self.visibility_generation = None;
@@ -598,6 +624,7 @@ impl Painter for ScenePainter {
         self.publish_deferred();
         self.encoded = None;
         self.redraw = true;
+        self.publish_profile(false);
     }
 
     fn wants_frame(&mut self) -> bool {
@@ -706,12 +733,15 @@ impl Painter for ScenePainter {
         self.apply();
         let covered = self.inbox.received();
         let start = *self.start.get_or_insert(target.time);
-        let settings = self.settings;
-        let renderer = self.renderer.get_or_insert_with(|| {
-            let mut renderer = Renderer::new(device, settings);
+        if self.renderer.is_none() {
+            let mut renderer = Renderer::new(device, self.settings);
             renderer.set_compile_thread_setup(Some(compile_thread_setup));
-            renderer
-        });
+            self.initialize_profile_renderer(&mut renderer);
+            self.renderer = Some(renderer);
+        }
+        let Some(renderer) = &mut self.renderer else {
+            return Err(PaintError("initializing scene renderer".into()));
+        };
         if let Some(streaming) = &mut self.streaming
             && let Err(error) = streaming.attach(renderer, &mut self.inbox, self.upload_budget)
         {
@@ -805,6 +835,7 @@ impl Painter for ScenePainter {
         self.report_renderer_errors();
         match encoded {
             Ok((recorded, stats)) => {
+                self.observe_profile_frame(device, [target.width, target.height], Some(&stats));
                 self.publish(&stats);
                 self.encoded = Some(Covered { covered, revision });
                 self.encode_error = None;
@@ -820,7 +851,10 @@ impl Painter for ScenePainter {
                     // hooks. Another failed frame keeps it (settings, hooks and device are
                     // those it describes), as `Renderer::effective_features` does.
                     self.inbox.shared().publish_features(None);
+                    self.invalidate_profile_frame(false);
                 }
+                self.observe_profile_frame(device, [target.width, target.height], None);
+                self.publish_profile(false);
                 let message = format!("encoding a frame: {error}");
                 self.report_encode_error(message.clone());
                 Err(PaintError(message))
@@ -851,6 +885,7 @@ impl Painter for ScenePainter {
     }
 
     fn frame_dropped(&mut self) {
+        self.drop_profile_encoding();
         self.encoded = None;
         if let Some(renderer) = &mut self.renderer {
             renderer.frame_dropped();
@@ -890,7 +925,7 @@ impl Painter for ScenePainter {
     }
 
     fn trim(&mut self) {
-        self.trim_streaming(0);
+        self.trim_streaming(self.profile_stream_trim_target());
         if let Some(renderer) = &mut self.renderer {
             renderer.trim();
         }
@@ -1243,7 +1278,7 @@ mod tests {
 
     /// A Metal device for the tests that need one; `None` (skipped) without an adapter, unless
     /// `W3D_REQUIRE_GPU` is set.
-    fn metal() -> Option<(wgpu::Device, wgpu::Queue)> {
+    pub(super) fn metal() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::METAL,
             ..wgpu::InstanceDescriptor::new_without_display_handle()

@@ -8,6 +8,8 @@
 //! owner code and use the crate-internal types of the same names at this
 //! module's top level, which work on raw wgpu objects.
 
+use crate::renderer::precache::metrics::PipelineDevice;
+
 use crate::error::ShaderError;
 use crate::renderer::needs_manual_srgb;
 use crate::scope;
@@ -393,7 +395,7 @@ impl FullscreenPass {
                     source: wgpu::ShaderSource::Wgsl(source.into()),
                 })
             });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_feature_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&self.layout),
                 vertex: wgpu::VertexState {
@@ -520,7 +522,7 @@ impl ComputeTask {
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
             });
             let layout = pipeline_layout(device, label, bind_group_layouts);
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.create_engine_compute(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
                 layout: layout.as_ref(),
                 module: &shader,

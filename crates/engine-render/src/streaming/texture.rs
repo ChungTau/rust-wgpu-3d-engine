@@ -56,6 +56,17 @@ impl AssetTicket {
     }
 }
 
+/// Policy for staging native compressed mip promotions.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum MipReuse {
+    /// Upload every level using the existing complete-chain path.
+    #[default]
+    FullUpload,
+    /// Copy verified compressed suffixes when device capabilities and residency permit.
+    CompressedSuffix,
+}
+
 /// Bounds for cooked assets, detached CPU data and GPU streaming.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -78,6 +89,8 @@ pub struct TextureLimits {
     pub max_page_bytes: u64,
     /// Maximum bytes admitted for one texture upload or cooked scene install.
     pub max_upload_bytes: u64,
+    /// Optional GPU reuse for native compressed mip promotions.
+    pub mip_reuse: MipReuse,
     /// Maximum texture replacement candidates per frame.
     pub max_candidates_per_frame: u32,
     /// Maximum draw traversal and placement observations per cooked view service step.
@@ -106,6 +119,7 @@ impl Default for TextureLimits {
             max_chain_bytes: 16 << 20,
             max_page_bytes: 16 << 20,
             max_upload_bytes: 16 << 20,
+            mip_reuse: MipReuse::default(),
             max_candidates_per_frame: 4,
             max_view_samples: 4096,
             max_views: 4,

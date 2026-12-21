@@ -72,6 +72,7 @@
 pub use engine_core;
 pub use wgpu;
 
+pub mod baked;
 mod context;
 mod convert;
 mod draw_list;
@@ -98,6 +99,11 @@ mod uniforms;
 mod upload;
 pub mod visibility;
 
+pub use renderer::{RefractionStatus, SurfaceEffectsReport, SurfaceFallback, SurfaceStatus};
+pub use scene::surface_effects::{
+    GlassRefraction, HeightFog, SpecularAa, SurfaceEffectError, SurfaceEffects, ThinGlass,
+};
+
 pub use context::{
     GpuCapabilities, GpuConfig, GpuContext, GpuErrors, LimitsPolicy, require_immediates,
     require_passthrough_shaders,
@@ -118,21 +124,43 @@ pub use offscreen::{OffscreenTarget, PixelReadback, padded_bytes_per_row};
 pub use pipeline::TargetKey;
 pub use postfx::restricted::{ComputeTask, FullscreenPass, FullscreenPassDesc};
 pub use postfx::{FULLSCREEN_OUTPUT_WGSL, FULLSCREEN_VERTEX_WGSL};
+pub use renderer::mobile::{
+    LightingSettings, ProfileError, ProfileFrameStage, ProfilePostSettings, RenderDiagnostics,
+    RenderPolicy, RenderProfileFrame, RendererCapabilities, RendererProfile, ShadowDrawReport,
+    ShadowDrawState, StreamingSettings,
+};
 pub use renderer::{
-    EffectiveFeatures, EncodedFrame, EncodedFrames, FeatureStatus, HDR_FORMAT, MAX_BLOOM_LEVELS,
-    RenderFeatures, RenderSettings, RenderStats, Renderer, ResourceCounts, StreamFrameReceipt,
-    TONE_MAPPING_WGSL, ToneMapping, needs_manual_srgb,
+    AttachmentLoad, AttachmentOperations, BloomWork, BudgetLimit, BudgetViolation, CityCellError,
+    CityCellGrid, CityCellSide, CityCellVisibility, CityCellWall, ColorGradeError,
+    ColorGradeReport, ColorGradeStatus, EffectiveFeatures, EncodedFrame, EncodedFrames,
+    FeatureStatus, ForwardLightingFallback, ForwardLightingMode, ForwardLightingReport,
+    FrameAttachment, FrameDiagnostics, FramePass, FrameResource, FrameResourceLifetime,
+    FrameResources, FrameWork, HDR_FORMAT, InventoryGap, MAX_BLOOM_LEVELS,
+    MaterialUniformInventory, PipelineInventory, PostProcessQuality, PostProcessReport,
+    RecordedPass, RenderFeatures, RenderSettings, RenderStats, Renderer, RendererRetirement,
+    ResourceBudget, ResourceCounts, ResourceInventory, ResourcePressure, ResourceRelief,
+    SampledMemoryPeak, ShadowReuseLayers, ShadowReuseReport, ShadowReuseStatus, SsaoResolution,
+    SsaoWork, StreamFrameReceipt, TONE_MAPPING_WGSL, TextureAllocation, TextureOwner, ToneMapping,
+    UploadInventory, needs_manual_srgb,
+};
+pub use renderer::{
+    PipelineCapture, PipelineCreationCounts, PipelineDescriptor, PipelineManifest,
+    PipelinePriority, PipelineWarmup, PipelineWarmupCounts, PipelineWarmupReport,
 };
 pub use scene::{
-    AmbientOcclusion, Bloom, DEFAULT_LOD_HYSTERESIS, Environment, EnvironmentSource, ImmediateData,
-    InstanceTransform, Lod, LodLevel, MeshInfo, MeshUsage, Node, ResourceRetention, Scene,
+    AmbientOcclusion, Bloom, DEFAULT_LOD_HYSTERESIS, DecalProjector, Environment,
+    EnvironmentSource, ImmediateData, InstanceTransform, Lod, LodLevel, MeshDecalError,
+    MeshDecalHandle, MeshDecalStatus, MeshInfo, MeshUsage, Node, ResourceRetention, Scene,
     ShadowSettings, TextureInfo,
 };
 pub use surface::{
     AcquireAction, AcquireOutcome, AcquireStatus, MAX_CONSECUTIVE_LOST, RenderSurface,
     SurfaceConfig, SurfaceFrame, acquire_action,
 };
-pub use target::{FrameTarget, normalize_sample_count};
+pub use target::{
+    AttachmentAction, AttachmentIdleStatus, AttachmentPoolReport, FrameTarget,
+    normalize_sample_count,
+};
 pub use texture::{
     AddressMode, FilterMode, SamplerDesc, TextureOptions, mip_level_count, texture_format,
 };

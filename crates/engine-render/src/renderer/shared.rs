@@ -52,6 +52,7 @@ pub(super) struct Core {
     pub(super) instance_capacity: u64,
     /// Applies only to this allocation of `instances`.
     pub(super) instance_upload: Option<InstanceUpload>,
+    pub(super) unlit_table: super::materials::unlit_table::Table,
 }
 
 impl Core {
@@ -59,6 +60,21 @@ impl Core {
         self.unlit_material_layout
             .get_or_init(|| pipeline::create_material_layout(device, MaterialLayout::UnlitFiltered))
     }
+}
+
+pub(super) const INITIAL_INSTANCE_CAPACITY: u64 = 64 * INSTANCE_STRIDE;
+
+pub(super) const fn core_gpu_bytes() -> u64 {
+    // Buffer sizes already align to four bytes. The one-texel textures
+    // are white RGBA8, depth32, a cube plus one flat RGBA16F, and RGBA32Uint.
+    crate::uniforms::FRAME_GLOBALS_SIZE
+        + size_of_val(&DEFAULT_ATTRIBUTE_BYTES) as u64
+        + INITIAL_INSTANCE_CAPACITY
+        + size_of::<super::light_grid::TiledLights>() as u64
+        + 4
+        + 4
+        + 7 * 8
+        + 16
 }
 
 pub(super) fn create_buffer(
@@ -69,7 +85,7 @@ pub(super) fn create_buffer(
 ) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        size: size.max(4).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+        size: super::budget::buffer_capacity(size).unwrap_or(size),
         usage: usage | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -141,7 +157,7 @@ impl Renderer {
         for count in 1..=crate::shader::MATERIAL_BUFFER_SLOTS as u8 {
             self.pipelines.buffer_layout(device, count);
         }
-        let instance_capacity = 64 * INSTANCE_STRIDE;
+        let instance_capacity = INITIAL_INSTANCE_CAPACITY;
         let shadow_layout = super::shadows::receive_layout(device);
         let shadow_sampler = super::shadows::comparison_sampler(device);
         let shadow_placeholder = super::shadows::placeholder_view(device);
@@ -196,6 +212,7 @@ impl Renderer {
             ),
             instance_capacity,
             instance_upload: None,
+            unlit_table: Default::default(),
         });
     }
 
@@ -222,6 +239,36 @@ pub(super) fn instance_capacity(
         )));
     }
     Ok(needed.max(current.saturating_mul(2)).min(limit))
+}
+
+impl Core {
+    pub(super) fn inventory(&self, collector: &mut super::budget::Collector) {
+        use super::budget::TextureOwner;
+        for buffer in [
+            &self.frame_buffer,
+            &self.defaults_buffer,
+            &self.instances,
+            &self.tiled_lights_placeholder,
+        ] {
+            collector.buffer(buffer);
+        }
+        for view in [
+            &self.white_view,
+            &self.shadow_placeholder,
+            &self.environment_placeholders.0,
+            &self.environment_placeholders.1,
+            &self.light_grid_placeholder,
+        ] {
+            collector.view(TextureOwner::Placeholder, view);
+        }
+        collector.pipelines(
+            0,
+            0,
+            0,
+            3 + usize::from(self.unlit_material_layout.get().is_some()),
+        );
+        self.unlit_table.inventory(collector);
+    }
 }
 
 #[cfg(test)]

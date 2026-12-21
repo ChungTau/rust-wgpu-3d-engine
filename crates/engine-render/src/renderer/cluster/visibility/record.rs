@@ -8,6 +8,9 @@ use crate::renderer::streaming::stream_error;
 use crate::renderer::streaming::visibility::{Recorded, Size};
 use crate::renderer::timestamps::Destination;
 use crate::renderer::visibility::render::{BindInput, PassBindings, PassPipelines, Pipelines};
+use crate::renderer::{
+    AttachmentLoad, FrameAttachment, FrameDiagnostics, FramePass, FrameResource, FrameWork,
+};
 use crate::streaming::cluster::ClusterMode;
 use crate::streaming::session::{SessionError, TableCharge};
 use crate::upload::UploadQueue;
@@ -436,8 +439,33 @@ impl Passes {
         globals: &wgpu::BindGroup,
         clear: wgpu::Color,
         timestamps: Option<&Destination>,
+        cluster_commands: bool,
+        mut diagnostics: Option<&mut FrameDiagnostics>,
     ) -> Result<(), RenderError> {
-        self.identify(encoder, globals, timestamps)?;
+        let work = self.identify(encoder, globals, timestamps)?;
+        if let Some(diagnostics) = &mut diagnostics {
+            diagnostics.record(
+                FramePass::VisibilityIdentify,
+                1,
+                if cluster_commands {
+                    &[FrameResource::ClusterCulling]
+                } else {
+                    &[]
+                },
+                &[],
+                &[
+                    Some(FrameAttachment::stored(
+                        FrameResource::VisibilityId,
+                        AttachmentLoad::Clear,
+                    )),
+                    Some(FrameAttachment::stored(
+                        FrameResource::Depth,
+                        AttachmentLoad::Clear,
+                    )),
+                ],
+                work,
+            );
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("visibility PBR resolve"),
@@ -460,7 +488,33 @@ impl Passes {
             pass.set_bind_group(1, &self.binds.resolve, &[]);
             pass.draw(0..3, 0..1);
         }
-        self.recorded.encode_copy(encoder);
+        let copied = self.recorded.encode_copy(encoder);
+        if let Some(diagnostics) = &mut diagnostics {
+            diagnostics.record(
+                FramePass::VisibilityResolve,
+                1,
+                &[FrameResource::VisibilityId, FrameResource::Depth],
+                &[],
+                &[Some(FrameAttachment::stored(
+                    FrameResource::Output,
+                    AttachmentLoad::Clear,
+                ))],
+                FrameWork {
+                    bind_group_calls: 2,
+                    ..FrameWork::fullscreen(1)
+                },
+            );
+            if copied {
+                diagnostics.record(
+                    FramePass::VisibilityReadback,
+                    2,
+                    &[FrameResource::VisibilityId, FrameResource::Depth],
+                    &[FrameResource::Readback],
+                    &[],
+                    FrameWork::default(),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -469,7 +523,12 @@ impl Passes {
         encoder: &mut wgpu::CommandEncoder,
         globals: &wgpu::BindGroup,
         timestamps: Option<&Destination>,
-    ) -> Result<(), RenderError> {
+    ) -> Result<FrameWork, RenderError> {
+        let mut work = FrameWork {
+            pipeline_binds: 1,
+            bind_group_calls: 1,
+            ..FrameWork::default()
+        };
         let invalid = || stream_error(SessionError::InvalidUse);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("visibility ID and depth"),
@@ -519,6 +578,7 @@ impl Passes {
                     .and_then(Option::as_ref)
                     .ok_or_else(invalid)?;
                 pass.set_bind_group(1, group, &[]);
+                work.bind_group_calls += 1;
                 current = Some(run.page);
             }
             for id in run.slots.clone() {
@@ -530,6 +590,7 @@ impl Passes {
                 {
                     continue;
                 }
+                work.draws += 1;
                 let offset = u64::from(id) * 4;
                 pass.set_vertex_buffer(0, sequence.slice(offset..offset + 4));
                 if let Some(args) = args {
@@ -543,6 +604,6 @@ impl Passes {
                 }
             }
         }
-        Ok(())
+        Ok(work)
     }
 }

@@ -38,9 +38,96 @@
 //! size, the grid is not used. Points outside the bounds are reached by no
 //! ranged light, and lights without a range are in every column and slab.
 
+mod view;
+
 use bytemuck::{Pod, Zeroable};
+use engine_core::Projection;
+use engine_core::glam::Mat4;
 
 use crate::uniforms::{LocalLightRecord, MAX_TILED_LIGHTS};
+
+/// Local light culling used by the forward renderer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ForwardLightingMode {
+    /// The existing CPU world-space grid and light-selection setting.
+    #[default]
+    WorldGrid,
+    /// Perspective tiles and logarithmic view-depth slices, built on the CPU.
+    ViewCpu,
+    /// The same view clusters with GPU-built masks.
+    ViewGpu,
+    /// Evaluate all selected lights, for visual controls and comparisons.
+    Exhaustive,
+}
+
+impl ForwardLightingMode {
+    pub(super) fn uses_view(self) -> bool {
+        matches!(self, Self::ViewCpu | Self::ViewGpu)
+    }
+}
+
+/// Why the requested light culling route was replaced on a frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ForwardLightingFallback {
+    /// A custom shader, hook or visibility renderer needs the original grid interface.
+    SharedShaderInterface,
+    /// Clustering requires a finite, well-conditioned perspective camera.
+    UnsupportedProjection,
+    /// The view grid exceeded the bounded texture dimensions or memory budget.
+    GridLimit,
+    /// The device lacks the compute or storage texture limits for GPU masks.
+    ComputeUnsupported,
+    /// Scoped creation of a compute pipeline or its resources failed.
+    ComputeCreation,
+    /// Scoped creation of a CPU-built view mask texture failed.
+    MaskCreation,
+    /// There were no local lights to cluster.
+    NoLocalLights,
+    /// The existing grid declined the light distribution or count.
+    WorldGridInapplicable,
+}
+
+/// Requested and effective local-light culling of the last encoded frame.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ForwardLightingReport {
+    /// Requested mode.
+    pub requested: ForwardLightingMode,
+    /// Actual culling mode used by the recorded frame.
+    pub effective: ForwardLightingMode,
+    /// Primary reason a request could not take effect.
+    pub fallback: Option<ForwardLightingFallback>,
+    /// Number of local lights in the scene before selection.
+    pub input_lights: u32,
+    /// Number of selected lights in stable shading order.
+    pub selected_lights: u32,
+    /// Valid lights excluded by the selection cap, after frustum culling.
+    pub excluded_by_cap: u32,
+    /// Valid ranged lights rejected by the existing camera frustum culling.
+    pub frustum_culled: u32,
+    /// Logical clusters, including empty clusters, in the active view grid.
+    pub view_cells: u32,
+    /// Sum of candidate lights over all view clusters, including duplicates across cells.
+    pub view_memberships: u32,
+    /// Logical bytes in the active view mask texture.
+    pub view_mask_bytes: u64,
+    /// View mask or bounds data staged for this frame, excluding the tiled light records.
+    pub view_upload_bytes: u64,
+    /// The view bounds were rebuilt due to changed inputs or resource recreation.
+    pub view_bounds_rebuilt: bool,
+    /// Compute mask dispatches recorded for this frame.
+    pub view_dispatches: u32,
+}
+
+pub(super) struct ViewRequest {
+    pub(super) mode: ForwardLightingMode,
+    pub(super) compatible: bool,
+    pub(super) size: [u32; 2],
+    pub(super) camera: Projection,
+    pub(super) view: Mat4,
+    pub(super) projection: Mat4,
+}
 
 /// Cells along each axis of the light grid (columns per side, slabs).
 pub(crate) const LIGHT_GRID_SIZE: u32 = 64;
@@ -246,6 +333,7 @@ pub(crate) struct FrameGrid {
     pub texture: u64,
     /// The id of the bound tiled-lights buffer (0: placeholder).
     pub lights: u64,
+    pub(super) report: ForwardLightingReport,
 }
 
 /// The grid's texture and the tiled lights, kept across frames.
@@ -263,9 +351,38 @@ pub(crate) struct LightGrid {
     /// CPU storage reused when the masks are rebuilt and staged for upload.
     masks: Vec<[u32; 4]>,
     next_id: u64,
+    view_grid: view::ViewGrid,
 }
 
 impl LightGrid {
+    pub(super) fn plan_world_growth(
+        &self,
+        lights: usize,
+        tiled: bool,
+        mode: ForwardLightingMode,
+    ) -> u64 {
+        let uniform = if tiled && self.lights.is_none() {
+            size_of::<TiledLights>() as u64
+        } else {
+            0
+        };
+        if mode == ForwardLightingMode::Exhaustive || lights < MIN_LIGHTS {
+            return uniform;
+        }
+        let max = if tiled {
+            MAX_TILED_LIGHTS
+        } else {
+            crate::MAX_LOCAL_LIGHTS
+        };
+        let max_texels = (lights.min(max) as u32).div_ceil(128);
+        let current = self.texture.as_ref().map_or(0, |texture| texture.texels);
+        let new_texels = (1..=max_texels)
+            .rev()
+            .find(|&texels| texels != current)
+            .unwrap_or(0);
+        uniform + u64::from(LIGHT_GRID_SIZE * (LIGHT_GRID_SIZE + 1) * new_texels * 16)
+    }
+
     /// Builds and stages what a frame with `records` needs: the masks, when
     /// they changed, and with `tiled` (more than
     /// [`MAX_LOCAL_LIGHTS`](crate::MAX_LOCAL_LIGHTS) records), the tiled
@@ -276,8 +393,19 @@ impl LightGrid {
         uploads: &mut crate::upload::UploadQueue,
         records: &[LocalLightRecord],
         tiled: bool,
+        request: ViewRequest,
     ) -> Result<FrameGrid, crate::RenderError> {
-        let mut frame = FrameGrid::default();
+        use ForwardLightingFallback as Fallback;
+        use ForwardLightingMode as Mode;
+
+        let mut frame = FrameGrid {
+            report: ForwardLightingReport {
+                requested: request.mode,
+                effective: Mode::Exhaustive,
+                ..ForwardLightingReport::default()
+            },
+            ..FrameGrid::default()
+        };
         if tiled {
             let id = match &self.lights {
                 Some((_, id)) => *id,
@@ -306,6 +434,63 @@ impl LightGrid {
             }
             frame.lights = id;
         }
+        if request.mode == Mode::Exhaustive {
+            return Ok(frame);
+        }
+        if request.mode.uses_view() {
+            let view = if !request.compatible {
+                Err(Fallback::SharedShaderInterface)
+            } else if records.is_empty() {
+                Err(Fallback::NoLocalLights)
+            } else {
+                view::View::new(
+                    request.view,
+                    request.projection,
+                    request.size,
+                    request.camera,
+                )
+            };
+            match view {
+                Ok(view) => {
+                    let modes: &[Mode] = if request.mode == Mode::ViewGpu {
+                        &[Mode::ViewGpu, Mode::ViewCpu]
+                    } else {
+                        &[Mode::ViewCpu]
+                    };
+                    for &mode in modes {
+                        match self.view_grid.prepare(
+                            device,
+                            uploads,
+                            view,
+                            records,
+                            mode,
+                            &mut self.next_id,
+                            &mut self.masks,
+                        )? {
+                            Ok(prepared) => {
+                                frame.layout = Some(prepared.layout);
+                                frame.texture = prepared.texture;
+                                frame.report.effective = mode;
+                                frame.report.view_cells = prepared.cells;
+                                frame.report.view_memberships = prepared.memberships;
+                                frame.report.view_mask_bytes = prepared.bytes;
+                                frame.report.view_upload_bytes = prepared.upload_bytes;
+                                frame.report.view_bounds_rebuilt = prepared.bounds_rebuilt;
+                                frame.report.view_dispatches = u32::from(prepared.dispatch);
+                                return Ok(frame);
+                            }
+                            Err(reason) => {
+                                frame.report.fallback.get_or_insert(reason);
+                                if reason == Fallback::GridLimit {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(reason) => frame.report.fallback = Some(reason),
+            }
+        }
         let layout = match self.cached_layout(records) {
             Some(layout) => layout,
             None => {
@@ -320,6 +505,12 @@ impl LightGrid {
         if let (Some(layout), Some(texture)) = (layout, &self.texture) {
             frame.layout = Some(layout);
             frame.texture = texture.id;
+            frame.report.effective = Mode::WorldGrid;
+        } else {
+            frame
+                .report
+                .fallback
+                .get_or_insert(Fallback::WorldGridInapplicable);
         }
         Ok(frame)
     }
@@ -353,13 +544,14 @@ impl LightGrid {
         *cached = layout;
     }
 
-    pub(super) fn capacities(&self) -> [usize; 3] {
+    pub(super) fn capacities(&self) -> [usize; 4] {
         [
             self.built
                 .as_ref()
                 .map_or(0, |(positions, _)| positions.capacity()),
             self.staged.capacity(),
             self.masks.capacity(),
+            self.view_grid.capacity(),
         ]
     }
 
@@ -414,10 +606,12 @@ impl LightGrid {
 
     /// The grid texture's view, when a frame binds it.
     pub(crate) fn view(&self, frame: &FrameGrid) -> Option<&wgpu::TextureView> {
-        self.texture
-            .as_ref()
-            .filter(|t| frame.texture != 0 && t.id == frame.texture)
-            .map(|t| &t.view)
+        self.view_grid.texture(frame.texture).or_else(|| {
+            self.texture
+                .as_ref()
+                .filter(|t| frame.texture != 0 && t.id == frame.texture)
+                .map(|t| &t.view)
+        })
     }
 
     /// The tiled lights, when a frame binds them.
@@ -428,6 +622,22 @@ impl LightGrid {
             .map(|(b, _)| b)
     }
 
+    pub(super) fn start_frame(&mut self) {
+        self.view_grid.start_frame();
+    }
+
+    pub(super) fn submitted(&mut self) {
+        self.view_grid.submitted();
+    }
+
+    pub(super) fn encode_view(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
+        self.view_grid.encode(encoder, timestamps);
+    }
+
     /// Drops the texture and the tiled lights (made anew on next need).
     pub(crate) fn trim(&mut self) {
         self.texture = None;
@@ -435,6 +645,24 @@ impl LightGrid {
         self.built = None;
         self.staged = Vec::new();
         self.masks = Vec::new();
+        self.view_grid = view::ViewGrid::default();
+    }
+}
+
+impl LightGrid {
+    pub(super) fn inventory(&self, collector: &mut super::budget::Collector) {
+        if let Some(grid) = &self.texture {
+            collector.texture(super::budget::TextureOwner::Lighting, &grid.texture);
+        }
+        if let Some((lights, _)) = &self.lights {
+            collector.buffer(lights);
+        }
+        if let Some((positions, _)) = &self.built {
+            collector.vec(positions);
+        }
+        collector.vec(&self.staged);
+        collector.vec(&self.masks);
+        self.view_grid.inventory(collector);
     }
 }
 

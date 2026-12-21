@@ -166,6 +166,7 @@ impl Cooked {
 pub(super) struct UploadTotals {
     pub(super) flushed: AtomicU64,
     pub(super) submitted: AtomicU64,
+    pub(super) copied: AtomicU64,
     pub(super) geometry_flushed: GeometryUploadTotals,
     pub(super) geometry_submitted: GeometryUploadTotals,
 }
@@ -484,6 +485,7 @@ impl Renderer {
         let mut stats = cooked.runtime.as_ref()?.stats();
         stats.flushed_bytes = cooked.uploads.flushed.load(Ordering::Relaxed);
         stats.submitted_bytes = cooked.uploads.submitted.load(Ordering::Relaxed);
+        stats.copied_mip_bytes = cooked.uploads.copied.load(Ordering::Relaxed);
         Some(stats)
     }
 

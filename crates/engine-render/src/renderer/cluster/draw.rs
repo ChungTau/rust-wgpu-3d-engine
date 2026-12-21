@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use engine_core::glam::Mat4;
 
+use super::compact;
 use super::resources::Execution;
 use super::table::{BatchRange, ClusterTable};
 use super::{gpu::ARG_BYTES, oracle};
@@ -18,6 +19,7 @@ use crate::uniforms::INSTANCE_STRIDE;
 pub(in crate::renderer) struct ClusterPlan {
     table: Arc<ClusterTable>,
     draw: Draw,
+    compact: Option<compact::Draw>,
 }
 
 enum Draw {
@@ -32,6 +34,7 @@ pub(in crate::renderer) struct ClusterBatch<'a> {
     range: &'a BatchRange,
     table: &'a ClusterTable,
     draw: &'a Draw,
+    compact: Option<&'a compact::Draw>,
 }
 
 impl ClusterPlan {
@@ -48,6 +51,7 @@ impl ClusterPlan {
         Self {
             table,
             draw: Draw::Oracle(vp),
+            compact: None,
         }
     }
 
@@ -55,6 +59,7 @@ impl ClusterPlan {
         table: Arc<ClusterTable>,
         execution: Execution,
         arguments: ResidentLease,
+        compact: Option<compact::Draw>,
     ) -> Self {
         Self {
             table,
@@ -62,6 +67,7 @@ impl ClusterPlan {
                 execution,
                 arguments,
             },
+            compact,
         }
     }
 
@@ -70,18 +76,35 @@ impl ClusterPlan {
             range: self.table.batches.get(index)?.as_ref()?,
             table: &self.table,
             draw: &self.draw,
+            compact: self.compact.as_ref(),
         })
     }
 
-    pub(in crate::renderer) fn encode_compute(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub(in crate::renderer) fn encode_compute(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
         if let Draw::Indirect { execution, .. } = &self.draw {
             execution.encode_compute(encoder);
+            true
+        } else {
+            false
         }
     }
 
-    pub(in crate::renderer) fn encode_copy(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub(in crate::renderer) fn compact_work(&self) -> (u32, bool) {
+        if let Some(compact) = &self.compact {
+            (
+                compact.plan.dispatch_count(),
+                compact.uses_legacy_arguments(),
+            )
+        } else {
+            (0, true)
+        }
+    }
+
+    pub(in crate::renderer) fn encode_copy(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
         if let Draw::Indirect { execution, .. } = &self.draw {
-            execution.encode_copy(encoder);
+            execution.encode_copy(encoder)
+        } else {
+            false
         }
     }
 }
@@ -138,13 +161,37 @@ impl PagedDraw<'_> {
                     .ok_or_else(invalid)?,
             ),
         };
+        let compact = plan.compact;
+        let compact_buffers = compact
+            .map(|draw| {
+                let scratch = draw
+                    .scratch
+                    .downcast_resource::<wgpu::Buffer>()
+                    .ok_or_else(invalid)?;
+                Ok::<_, RenderError>((scratch, draw.argument_bytes()))
+            })
+            .transpose()?;
+        let start = plan.range.runs.start as usize;
+        let groups = compact.map_or([].as_slice(), |draw| draw.plan.groups.as_slice());
+        let first_group = groups.partition_point(|group| group.runs.end <= start);
+        let mut groups = groups.iter().enumerate().skip(first_group).peekable();
         let mut calls = 0_u32;
         let mut triangles = 0_u64;
-        for run in table
-            .runs
-            .get(plan.range.runs.start as usize..plan.range.runs.end as usize)
-            .ok_or_else(stale)?
-        {
+        for (run_index, run) in (start..).zip(
+            table
+                .runs
+                .get(start..plan.range.runs.end as usize)
+                .ok_or_else(stale)?,
+        ) {
+            while groups
+                .peek()
+                .is_some_and(|(_, group)| group.runs.end <= run_index)
+            {
+                groups.next();
+            }
+            let compact_group = groups
+                .peek()
+                .filter(|(_, group)| group.runs.contains(&run_index));
             let page = table.pages.get(run.page as usize).ok_or_else(stale)?;
             let index = page.cut_page as usize;
             let physical = index
@@ -186,12 +233,37 @@ impl PagedDraw<'_> {
             if instance_end > instances.size() {
                 return Err(invalid());
             }
-            let buffer = lease
-                .downcast_resource::<wgpu::Buffer>()
-                .ok_or_else(invalid)?;
-            pass.set_vertex_buffer(0, buffer.slice(page.range.vertex_bytes.clone()));
+            let binding = candidate.gpu_binding().ok_or_else(invalid)?;
+            if let (Some((argument, group)), Some((scratch, argument_bytes))) =
+                (compact_group, compact_buffers)
+            {
+                if run_index == group.runs.start {
+                    pass.set_vertex_buffer(0, binding.buffer.slice(..binding.slab_vertex_end));
+                    pass.set_vertex_buffer(1, instances.slice(instance_offset..instance_end));
+                    let offset = *argument as u64 * ARG_BYTES * u64::from(compact::CALLS_PER_GROUP);
+                    pass.set_index_buffer(
+                        binding.buffer.slice(binding.slab_vertex_end..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    pass.draw_indexed_indirect(scratch, offset);
+                    pass.set_index_buffer(
+                        scratch.slice(argument_bytes..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    pass.draw_indexed_indirect(scratch, offset + ARG_BYTES);
+                    calls += compact::CALLS_PER_GROUP;
+                }
+                for slot in run.slots.clone() {
+                    let meshlet = table.slots.get(slot as usize).ok_or_else(stale)?.meshlet;
+                    triangles += u64::from(meshlet.index_count / 3);
+                }
+                continue;
+            }
+            // Frozen arguments keep page-local first_index. The stored
+            // indices already address the slab's vertex prefix.
+            pass.set_vertex_buffer(0, binding.buffer.slice(..binding.slab_vertex_end));
             pass.set_index_buffer(
-                buffer.slice(page.range.index_bytes.clone()),
+                binding.buffer.slice(binding.page_indices),
                 wgpu::IndexFormat::Uint32,
             );
             pass.set_vertex_buffer(1, instances.slice(instance_offset..instance_end));

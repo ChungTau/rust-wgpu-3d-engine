@@ -7,10 +7,10 @@ use crate::streaming::budget::lock;
 use super::geometry::GeometryProposals;
 use super::visibility_proof::VisibilityProof;
 use super::{
-    Access, AllocationId, BufferCandidate, BufferTarget, DualReservation, GeometryCandidate,
-    GeometryIntent, OwnerId, PendingBuffer, PendingGeometry, PendingResource, PendingTexture,
-    ResidentLease, ResourceUse, RetirementDomain, SessionError, SessionLimits, StagingHold,
-    TextureCandidate, TextureIntent, TextureTarget, Usage, increment,
+    Access, AllocationId, AspectMask, BufferCandidate, BufferTarget, DualReservation,
+    GeometryCandidate, GeometryIntent, OwnerId, PendingBuffer, PendingGeometry, PendingResource,
+    PendingTexture, ResidentLease, ResourceRange, ResourceUse, RetirementDomain, SessionError,
+    SessionLimits, StagingHold, TextureCandidate, TextureIntent, TextureTarget, Usage, increment,
 };
 
 /// Identifies a FIFO execution lane within one renderer and device generation.
@@ -253,6 +253,20 @@ struct FrameRecord {
 }
 
 impl FrameRecord {
+    fn check_capacity(
+        &self,
+        limits: &SessionLimits,
+        passes: usize,
+        uses: usize,
+    ) -> Result<(), SessionError> {
+        if passes > limits.max_passes.saturating_sub(self.passes.len())
+            || uses > limits.max_uses.saturating_sub(self.uses.len())
+        {
+            return Err(SessionError::Capacity);
+        }
+        Ok(())
+    }
+
     fn push_use(&mut self, usage: RecordedUse) {
         let can_write = usage.usage.access != Access::Read;
         self.uses.push(usage);
@@ -695,6 +709,20 @@ impl Timeline {
         })
     }
 
+    pub(super) fn reusable_wgpu_buffer(&self, allocation: AllocationId) -> bool {
+        let state = lock(&self.state);
+        state.frames.values().all(|record| {
+            record
+                .uses
+                .iter()
+                .filter(|access| access.lease.id() == allocation)
+                .all(|access| {
+                    record.state == State::Submitted
+                        && record.passes[access.pass].lane == ExecutionLane::WGPU
+                })
+        })
+    }
+
     fn add_pass(
         &self,
         id: FrameId,
@@ -975,13 +1003,34 @@ impl FrameUses {
     pub(crate) fn check_capacity(&self, passes: usize, uses: usize) -> Result<(), SessionError> {
         let mut state = lock(&self.0.timeline.state);
         let frame = state.recording(self.0.id)?;
-        let limits = &self.0.timeline.limits;
-        if passes > limits.max_passes.saturating_sub(frame.passes.len())
-            || uses > limits.max_uses.saturating_sub(frame.uses.len())
-        {
-            return Err(SessionError::Capacity);
+        frame.check_capacity(&self.0.timeline.limits, passes, uses)
+    }
+
+    /// Checks the pass budget and reserves the first geometry pass's receipt entries.
+    pub(crate) fn prepare_geometry_reads(
+        &mut self,
+        other_uses: usize,
+        geometry_draws: usize,
+    ) -> Result<(), SessionError> {
+        // Each geometry draw contributes one vertex use and one index use.
+        let uses = other_uses.saturating_add(geometry_draws.saturating_mul(2));
+        let mut state = lock(&self.0.timeline.state);
+        let frame = state.recording(self.0.id)?;
+        frame.check_capacity(&self.0.timeline.limits, 1, uses)?;
+        // Let later passes grow geometrically. Reserving each small addition
+        // exactly would repeatedly copy the receipt in a many-shadow frame.
+        if !frame.geometry.draws.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        frame
+            .uses
+            .try_reserve_exact(uses)
+            .map_err(|_| SessionError::Capacity)?;
+        frame
+            .geometry
+            .draws
+            .try_reserve_exact(geometry_draws)
+            .map_err(|_| SessionError::Capacity)
     }
 
     pub(crate) fn fits_empty(&self, passes: usize, uses: usize) -> bool {
@@ -1089,6 +1138,36 @@ impl FrameUses {
         Ok(candidate)
     }
 
+    /// Pins the complete source suffix alongside the destination's deferred upload.
+    /// The backend re-records the copy into each attempt's actual command stream.
+    pub(crate) fn stage_texture_copy_source(
+        &mut self,
+        pass: PassId,
+        lease: &ResidentLease,
+        source_mips: u32,
+    ) -> Result<(), SessionError> {
+        self.0.timeline.record(
+            self.0.id,
+            lease.clone(),
+            pass,
+            ResourceUse {
+                range: ResourceRange::Texture {
+                    base_mip: 0,
+                    mip_count: source_mips,
+                    base_layer: 0,
+                    layer_count: 1,
+                    aspects: AspectMask::COLOR,
+                },
+                usage: Usage::COPY_SRC,
+                access: Access::Read,
+            },
+            Some(Staged {
+                reservation: None,
+                candidate: None,
+            }),
+        )
+    }
+
     pub(crate) fn texture_candidate(
         &self,
         intent: &Arc<TextureIntent>,
@@ -1106,7 +1185,9 @@ impl FrameUses {
             .cloned()
     }
 
-    /// Register the one immutable allocation before moving its payload to the backend guard.
+    /// Register the immutable logical page before moving its payload to the backend guard.
+    /// A slab lease addresses that page's vertex and index subranges as a disjoint virtual
+    /// buffer. The lease pins both physical ranges together for the full receipt lifetime.
     pub(crate) fn stage_geometry<T: Send + Sync + 'static>(
         &mut self,
         pass: PassId,
@@ -1165,6 +1246,30 @@ impl FrameUses {
         })
     }
 
+    /// Pins a published page and records only its logical index subrange.
+    /// The page lease retains the matching ranges in the shared physical slab.
+    pub(crate) fn record_slab_index_storage(
+        &mut self,
+        pass: PassId,
+        candidate: &GeometryCandidate,
+    ) -> Result<(), SessionError> {
+        if candidate.slab().is_none() {
+            return Err(SessionError::InvalidUse);
+        }
+        candidate.require_published()?;
+        let (_, vertex_bytes, index_count) = candidate.intent().layout();
+        self.record_use(
+            pass,
+            candidate.lease(),
+            ResourceUse::buffer(
+                vertex_bytes,
+                u64::from(index_count) * 4,
+                Usage::STORAGE,
+                Access::Read,
+            ),
+        )
+    }
+
     /// Records the actual complete storage range sampled by visibility resolve.
     pub(crate) fn record_geometry_storage(
         &mut self,
@@ -1172,6 +1277,9 @@ impl FrameUses {
         candidate: &GeometryCandidate,
         color: bool,
     ) -> Result<(), SessionError> {
+        if candidate.slab().is_some() {
+            return Err(SessionError::InvalidUse);
+        }
         self.record_geometry_reads(pass, candidate, color, || {
             Ok([ResourceUse::buffer(
                 0,

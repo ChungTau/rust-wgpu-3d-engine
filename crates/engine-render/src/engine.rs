@@ -20,8 +20,10 @@ use crate::target::FrameTarget;
 use crate::timing::GpuTimer;
 use crate::upload::UploadQueue;
 use crate::visibility::{FrameObserver, HistoryReset, VisibilityMode};
+use crate::{ProfileFrameStage, RenderDiagnostics};
 
 mod cluster;
+mod mobile;
 mod streaming;
 #[cfg(test)]
 mod visibility;
@@ -127,6 +129,7 @@ pub struct Engine {
     renderer: Renderer,
     scene: Scene,
     uploads: UploadQueue,
+    resource_peak: crate::SampledMemoryPeak,
     scheduler: FrameScheduler,
     surface: Option<RenderSurface>,
     headless: Option<OffscreenTarget>,
@@ -143,6 +146,7 @@ pub struct Engine {
     /// Successful [`Engine::recover_device`] calls.
     device_generation: u64,
     stream_host: Option<Box<StreamHost>>,
+    mobile_diagnostics: Option<Box<RenderDiagnostics>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -234,6 +238,7 @@ impl Engine {
             renderer,
             scene: Scene::new(),
             uploads: UploadQueue::new(),
+            resource_peak: crate::SampledMemoryPeak::default(),
             scheduler,
             surface,
             headless,
@@ -246,6 +251,7 @@ impl Engine {
             timer,
             device_generation: 0,
             stream_host: None,
+            mobile_diagnostics: None,
         };
         engine.apply_sample_count();
         Ok(engine)
@@ -352,6 +358,72 @@ impl Engine {
         &mut self.scene
     }
 
+    /// Sets independent render budget limits and requests a frame.
+    pub fn set_resource_budget(&mut self, budget: crate::ResourceBudget) {
+        self.invalidate_profile_frame();
+        self.renderer.set_resource_budget(budget);
+        self.request_frame();
+    }
+
+    /// Applies resource pressure on the engine's render thread.
+    pub fn relieve_resource_pressure(
+        &mut self,
+        pressure: crate::ResourcePressure,
+    ) -> crate::ResourceRelief {
+        let before = self.renderer.resource_pressure();
+        let result = self
+            .renderer
+            .relieve_resource_pressure(&mut self.uploads, pressure);
+        if self.renderer.resource_pressure() != before {
+            if pressure == crate::ResourcePressure::Critical {
+                self.release_image_target();
+            }
+            self.request_frame();
+        }
+        result
+    }
+
+    /// Samples logical resource usage including the engine's retained offscreen
+    /// targets. The peak covers explicit calls to this method on this engine.
+    pub fn sample_resource_inventory(&mut self) -> crate::ResourceInventory {
+        self.renderer.refresh_resource_lifetime();
+        let targets = self
+            .headless
+            .iter()
+            .chain(&self.image_target)
+            .map(OffscreenTarget::texture);
+        let mut inventory = self.renderer.inventory(&self.scene, &self.uploads, targets);
+        self.resource_peak
+            .observe(inventory.ordinary, inventory.overflowed);
+        inventory.sampled_peak = self.resource_peak;
+        inventory
+    }
+
+    /// Synchronizes ordinary scene resources if needed and warms a bounded
+    /// batch of material pipelines. New ordinary uploads are flushed before
+    /// returning. Use before timing a replay; engine feature passes are
+    /// realized by normal rendering.
+    pub fn prepare_pipeline_manifest(
+        &mut self,
+        manifest: &crate::PipelineManifest,
+        config: crate::PipelineWarmup,
+    ) -> Result<crate::PipelineWarmupReport, RenderError> {
+        if self.context.is_device_lost() {
+            return Err(RenderError::DeviceLost);
+        }
+        let report = self.renderer.prepare_pipeline_manifest(
+            self.context.device(),
+            &mut self.scene,
+            &mut self.uploads,
+            manifest,
+            config,
+        )?;
+        if report.resource_upload_batch {
+            self.uploads.flush(self.context.queue());
+        }
+        Ok(report)
+    }
+
     /// The renderer.
     pub fn renderer(&self) -> &Renderer {
         &self.renderer
@@ -359,6 +431,7 @@ impl Engine {
 
     /// The renderer, for modification.
     pub fn renderer_mut(&mut self) -> &mut Renderer {
+        self.invalidate_profile_frame();
         &mut self.renderer
     }
 
@@ -448,6 +521,15 @@ impl Engine {
         Ok(())
     }
 
+    /// Changes local light culling and requests an on-demand frame.
+    pub fn set_forward_lighting_mode(&mut self, mode: crate::ForwardLightingMode) {
+        if self.renderer.forward_lighting_mode() != mode {
+            self.renderer.set_forward_lighting_mode(mode);
+            self.invalidate_profile_frame();
+            self.scheduler.request_frame();
+        }
+    }
+
     /// Switches between continuous and on-demand rendering.
     pub fn set_render_mode(&mut self, mode: RenderMode) {
         self.config.mode = mode;
@@ -481,6 +563,7 @@ impl Engine {
     /// frame. They stay reachable through [`Engine::hooks`] and
     /// [`Engine::hooks_mut`].
     pub fn set_hooks(&mut self, hooks: Box<dyn FrameHooks>) {
+        self.invalidate_profile_frame();
         self.hooks = hooks;
         self.renderer.forget_effective_features();
         self.apply_sample_count();
@@ -502,6 +585,10 @@ impl Engine {
     pub fn hooks_mut<T: FrameHooks>(&mut self) -> Option<&mut T> {
         let hooks: &mut dyn Any = &mut *self.hooks;
         let hooks = hooks.downcast_mut::<T>()?;
+        if let Some(report) = &mut self.mobile_diagnostics {
+            report.frame = None;
+            report.budget_violation = None;
+        }
         self.scheduler.request_frame();
         Some(hooks)
     }
@@ -510,6 +597,7 @@ impl Engine {
     /// (requests a frame). The returned box can be downcast with
     /// `Box<dyn Any>` upcasting.
     pub fn take_hooks(&mut self) -> Box<dyn FrameHooks> {
+        self.invalidate_profile_frame();
         let hooks = std::mem::replace(&mut self.hooks, Box::new(NoHooks));
         self.renderer.forget_effective_features();
         self.apply_sample_count();
@@ -602,6 +690,7 @@ impl Engine {
                 self.timer.as_mut(),
                 self.stream_host.as_deref_mut(),
                 None,
+                self.mobile_diagnostics.as_deref_mut(),
             );
             if result.is_ok() {
                 self.submissions += 1;
@@ -635,6 +724,7 @@ impl Engine {
             self.timer.as_mut(),
             self.stream_host.as_deref_mut(),
             None,
+            self.mobile_diagnostics.as_deref_mut(),
         )?;
         // Headless work has no presentation to drive backend maintenance.
         let _ = poll_once(self.context.device());
@@ -655,6 +745,7 @@ impl Engine {
         mut timer: Option<&mut GpuTimer>,
         mut streaming: Option<&mut StreamHost>,
         readback: Option<(FrameUses, ReadbackCopy)>,
+        mut mobile: Option<&mut RenderDiagnostics>,
     ) -> Result<(RenderStats, Option<PixelReadback>), RenderError> {
         if let Some(host) = streaming.as_deref_mut() {
             host.prepare_cluster_frame(renderer);
@@ -701,15 +792,24 @@ impl Engine {
                 streaming,
             )?;
             stats.submit_time = elapsed;
+            let stage = if submission.is_some() {
+                ProfileFrameStage::Submitted
+            } else {
+                ProfileFrameStage::Encoded
+            };
             let readback = mapping
                 .zip(submission)
                 .map(|(mapping, index)| mapping.start(context.device(), index));
-            Ok((stats, readback))
+            Ok((stats, readback, stage))
         })();
-        let (mut stats, readback) = match attempted {
+        let (mut stats, readback, stage) = match attempted {
             Ok(result) => result,
             Err(error) => {
+                if let Some(report) = &mut mobile {
+                    report.budget_violation = renderer.resource_budget_violation();
+                }
                 uploads.discard();
+                renderer.abandon_shadow_frame();
                 renderer.invalidate_visibility_view(HistoryReset::Dropped);
                 if let (Some(timer), Some(timing)) = (timer, timing) {
                     timer.abandoned(timing);
@@ -720,6 +820,16 @@ impl Engine {
         if let (Some(timer), Some(timing)) = (timer, timing) {
             timer.submitted(context.queue(), &timing);
             stats.gpu_main_pass_time = timer.latest();
+        }
+        if let Some(report) = mobile {
+            report.budget_violation = None;
+            report.frame = Some(renderer.profile_frame(
+                context.device(),
+                scene,
+                [target.width, target.height],
+                &stats,
+                stage,
+            ));
         }
         Ok((stats, readback))
     }
@@ -749,6 +859,7 @@ impl Engine {
         }
         let started = Instant::now();
         uploads.flush(context.queue());
+        renderer.trim_idle_uploads(uploads);
         let submission = context.queue().submit(commands.into_iter().chain(copy));
         if submission.is_none() && (with_copy || native_submission_evidence(context)) {
             if let Some(receipt) = &receipt {
@@ -762,6 +873,22 @@ impl Engine {
             });
         }
         let elapsed = started.elapsed();
+        if submission.is_some() && !context.is_device_lost() {
+            renderer.shadow_frame_submitted();
+        } else {
+            renderer.abandon_shadow_frame();
+        }
+        if submission.is_some() {
+            renderer.forward_lighting_submitted();
+            if let Some(done) = renderer.resource_completion_callback() {
+                let errors = context.errors().clone();
+                context.queue().on_submitted_work_done(move || {
+                    if !errors.is_device_lost() {
+                        done();
+                    }
+                });
+            }
+        }
         if let Some(host) = streaming {
             if let Some(receipt) = receipt {
                 host.submitted(context, renderer, scene, receipt);
@@ -789,6 +916,7 @@ impl Engine {
             self.timer.as_mut(),
             self.stream_host.as_deref_mut(),
             None,
+            self.mobile_diagnostics.as_deref_mut(),
         )?;
         // Headless work has no presentation to drive backend maintenance.
         let _ = poll_once(self.context.device());
@@ -870,6 +998,7 @@ impl Engine {
             self.timer.as_mut(),
             self.stream_host.as_deref_mut(),
             readback,
+            self.mobile_diagnostics.as_deref_mut(),
         )?;
         self.submissions += 1;
         if attached {
@@ -974,6 +1103,7 @@ impl Engine {
     /// then reported and skipped until it changes, and the next frames draw
     /// the rest (see [`Renderer::encode`]).
     pub fn recover_device(&mut self) -> Result<(), RenderError> {
+        self.invalidate_profile_frame();
         self.context
             .recreate_device(self.surface.as_ref().map(RenderSurface::surface))?;
         if let Some(host) = &mut self.stream_host {
