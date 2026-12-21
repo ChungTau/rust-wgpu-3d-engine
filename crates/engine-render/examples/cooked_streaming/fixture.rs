@@ -28,6 +28,13 @@ const SIDE: u32 = 240;
 const TAIL_BASE: u32 = 2;
 
 pub fn write_pack(path: impl AsRef<Path>) -> Result<(), Box<dyn Error>> {
+    write_pack_with_dimensions(path, [SIDE; 2])
+}
+
+pub fn write_pack_with_dimensions(
+    path: impl AsRef<Path>,
+    dimensions: [u32; 2],
+) -> Result<(), Box<dyn Error>> {
     let limits = Limits::default();
     let (model, materials) = scene()?;
     let (reference, geometry) = Geometry::from_model(&model, limits)?.encode_page(ASSET, limits)?;
@@ -95,16 +102,16 @@ pub fn write_pack(path: impl AsRef<Path>) -> Result<(), Box<dyn Error>> {
         let mut variants = Vec::with_capacity(formats.len());
         for (choice, (format, decode)) in formats.into_iter().zip(decode).enumerate() {
             let key = ASSET.variant((index * formats.len() + choice + 1) as u32);
-            let mip_data = chain(index, format);
+            let mip_data = chain(index, format, dimensions);
             let levels: Vec<_> = mip_data.iter().map(Vec::as_slice).collect();
             let limits = ktx2::Limits::default();
-            let blob = ktx2::write(format, SIDE, SIDE, &levels, limits)?;
+            let blob = ktx2::write(format, dimensions[0], dimensions[1], &levels, limits)?;
             let pages = ktx2::File::parse(&blob, limits)?.pack_pages(key)?;
             variants.push(TextureVariant {
                 key,
                 encoding: TextureEncoding::native(format, decode, Sampling::Filtering),
                 blob_len: blob.len() as u64,
-                base_dimensions: [SIDE; 2],
+                base_dimensions: dimensions,
                 tail_base: TAIL_BASE,
             });
             blobs.push((blob, pages));
@@ -118,8 +125,8 @@ pub fn write_pack(path: impl AsRef<Path>) -> Result<(), Box<dyn Error>> {
                 Transfer::Linear
             },
             source_precision: SourcePrecision::Unorm(8),
-            source_dimensions: [SIDE; 2],
-            target_dimensions: [SIDE; 2],
+            source_dimensions: dimensions,
+            target_dimensions: dimensions,
             has_alpha: index == 4,
             alpha_cutoff: (index == 4).then_some(0.4),
             exact_height: false,
@@ -266,19 +273,19 @@ fn rgba(role: usize, quadrant: u32, level: u32) -> [u8; 4] {
     }
 }
 
-fn chain(role: usize, format: F) -> Vec<Vec<u8>> {
+fn chain(role: usize, format: F, dimensions: [u32; 2]) -> Vec<Vec<u8>> {
     let (block_width, block_height) = format.block_dimensions();
-    (0..SIDE.ilog2() + 1)
+    (0..dimensions[0].max(dimensions[1]).ilog2() + 1)
         .map(|level| {
-            let size = SIDE >> level;
-            let (cols, rows) = (size.div_ceil(block_width), size.div_ceil(block_height));
+            let [width, height] = dimensions.map(|dim| (dim >> level).max(1));
+            let (cols, rows) = (width.div_ceil(block_width), height.div_ceil(block_height));
             let mut bytes = Vec::with_capacity((cols * rows * format.block_bytes()) as usize);
             for row in 0..rows {
                 for col in 0..cols {
                     let x = col * block_width;
                     let y = row * block_height;
                     let quadrant =
-                        u32::from(x >= size.div_ceil(2)) + 2 * u32::from(y >= size.div_ceil(2));
+                        u32::from(x >= width.div_ceil(2)) + 2 * u32::from(y >= height.div_ceil(2));
                     push_texel(&mut bytes, format, rgba(role, quadrant, level));
                 }
             }

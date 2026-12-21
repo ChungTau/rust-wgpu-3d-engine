@@ -166,6 +166,68 @@ fn geometry(session: &mut StreamSession, count: u32) -> (Vec<GeometryCandidate>,
 }
 
 #[test]
+fn geometry_reservation_checks_budget_and_keeps_draw_leases_in_receipt() {
+    let (_hub, mut session, retirement) = session(10);
+    let (pages, uploaded) = geometry(&mut session, 4);
+    assert!(retirement.complete(uploaded));
+
+    let mut frame = session.begin_frame(1).unwrap();
+    assert!(matches!(
+        frame.prepare_geometry_reads(3, pages.len()),
+        Err(SessionError::Capacity)
+    ));
+    assert_eq!(
+        lock(&frame.0.timeline.state).frames[&frame.id()]
+            .uses
+            .capacity(),
+        0
+    );
+
+    frame.prepare_geometry_reads(0, pages.len()).unwrap();
+    let capacity = {
+        let state = lock(&frame.0.timeline.state);
+        let record = &state.frames[&frame.id()];
+        assert!(record.uses.is_empty() && record.geometry.draws.is_empty());
+        assert!(record.uses.capacity() >= 8 && record.geometry.draws.capacity() >= 4);
+        (record.uses.capacity(), record.geometry.draws.capacity())
+    };
+    let pass = frame
+        .add_pass(Phase::Draw, ExecutionLane::WGPU, &[])
+        .unwrap();
+    for page in &pages {
+        frame.record_geometry(pass, page, 0..3, 0..3, true).unwrap();
+    }
+    {
+        let state = lock(&frame.0.timeline.state);
+        let record = &state.frames[&frame.id()];
+        assert_eq!(
+            (record.uses.capacity(), record.geometry.draws.capacity()),
+            capacity
+        );
+    }
+    // A later pass can fit, but does not exact-reserve the two additional reads.
+    frame.prepare_geometry_reads(0, 1).unwrap();
+    {
+        let state = lock(&frame.0.timeline.state);
+        let record = &state.frames[&frame.id()];
+        assert_eq!(
+            (record.uses.capacity(), record.geometry.draws.capacity()),
+            capacity
+        );
+    }
+    let (mut proof, drawn) = submit(frame.seal().unwrap());
+    assert_eq!(
+        proof.take_geometry_draws(session.owner()).unwrap().len(),
+        pages.len()
+    );
+    let allocation = pages[0].lease().id();
+    drop(pages);
+    assert!(session.timeline.is_referenced(allocation));
+    assert!(retirement.complete(drawn));
+    assert!(!session.timeline.is_referenced(allocation));
+}
+
+#[test]
 fn geometry_read_only_cost_excludes_all_prior_reads() {
     let (_hub, mut session, retirement) = session(2048);
     let (pages, uploaded) = geometry(&mut session, 1024);
@@ -389,4 +451,87 @@ fn deferred_discard_remaps_writes_and_drops_transient_and_command_uses() {
     assert!(retirement.complete(token));
     probe.record_use(other, &kept, read).unwrap();
     assert!(probe.seal().unwrap().discard());
+}
+
+#[test]
+fn compact_scratch_reuses_only_ordered_submissions_and_retires_once() {
+    let (_hub, mut session, retirement) = session(12);
+    let scratch = session
+        .reserve_resource(
+            key(1),
+            1,
+            1,
+            ResourceDescriptor::buffer(64, Usage::STORAGE | Usage::INDEX | Usage::INDIRECT),
+            0,
+        )
+        .unwrap()
+        .retain_unstaged(())
+        .unwrap();
+    session.cache_cluster_scratch(&scratch);
+    let record = |session: &mut StreamSession, lease: &ResidentLease, lane| {
+        let mut frame = session.begin_frame(1).unwrap();
+        let compute = frame.add_pass(Phase::Compute, lane, &[]).unwrap();
+        frame
+            .record_use(
+                compute,
+                lease,
+                ResourceUse::buffer(0, 64, Usage::STORAGE, Access::Write),
+            )
+            .unwrap();
+        frame
+    };
+
+    let frame = record(&mut session, &scratch, ExecutionLane::WGPU);
+    assert!(matches!(
+        session.cluster_scratch(1, 64),
+        Err(SessionError::UnorderedUse)
+    ));
+    assert!(matches!(
+        session.cluster_scratch(1, 128),
+        Err(SessionError::Capacity)
+    ));
+    assert!(session.cluster_scratch(2, 64).unwrap().is_none());
+    let (_, first) = submit(frame.seal().unwrap());
+    let reused = session.cluster_scratch(1, 64).unwrap().unwrap();
+    assert_eq!(reused.id(), scratch.id());
+    let frame = record(&mut session, &reused, ExecutionLane::WGPU);
+    let (_, second) = submit(frame.seal().unwrap());
+    drop(scratch);
+    drop(reused);
+    assert!(retirement.complete(first));
+    assert_eq!(session.stats().device.gpu, 64);
+    assert!(retirement.complete(second));
+    assert_eq!(session.stats().device.gpu, 0);
+    assert!(session.cluster_scratch(1, 64).unwrap().is_none());
+
+    let scratch = session
+        .reserve_resource(
+            key(2),
+            1,
+            1,
+            ResourceDescriptor::buffer(64, Usage::STORAGE),
+            0,
+        )
+        .unwrap()
+        .retain_unstaged(())
+        .unwrap();
+    session.cache_cluster_scratch(&scratch);
+    let frame = record(&mut session, &scratch, NATIVE);
+    let mut receipt = frame.seal().unwrap();
+    receipt.mark_flushed().unwrap();
+    let native_source = CompletionSource::new(1);
+    let token = receipt.id().completion(native_source, 1);
+    let _ = receipt.mark_submitted(&[token]).unwrap();
+    assert!(matches!(
+        session.cluster_scratch(1, 64),
+        Err(SessionError::UnorderedUse)
+    ));
+    drop(scratch);
+    session.activate_device(2).unwrap();
+    assert_eq!(session.device_generation(), Some(2));
+    assert!(session.cluster_scratch(1, 64).unwrap().is_none());
+    assert!(session.cluster_scratch(2, 64).unwrap().is_none());
+    assert_eq!(session.stats().device.gpu, 64);
+    assert!(retirement.complete(token));
+    assert_eq!(session.stats().device.gpu, 0);
 }

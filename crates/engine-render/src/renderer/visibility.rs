@@ -365,6 +365,9 @@ impl Renderer {
     }
 
     pub(crate) fn advance_frame_surface(&mut self) {
+        self.attachments
+            .evict_idle(crate::target::AttachmentIdleStatus::Empty);
+        self.refresh_resource_lifetime();
         if let Some(state) = &mut self.visibility {
             if let Some(generation) = state.surface_generation.checked_add(1) {
                 state.surface_generation = generation;

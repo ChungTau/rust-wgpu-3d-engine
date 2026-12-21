@@ -191,7 +191,7 @@ fn every_function_is_defined_and_every_definition_declared() {
     assert!(missing.is_empty(), "declared, not defined: {missing:?}");
     assert!(extra.is_empty(), "defined, not declared: {extra:?}");
     println!("{} functions", declared.len());
-    assert_eq!(declared.len(), 72, "the header's function count");
+    assert_eq!(declared.len(), 83, "the header's function count");
 }
 
 #[test]
@@ -886,7 +886,7 @@ fn signature_differences(kind: &str, header: &Signatures, rust: &Signatures) -> 
 fn every_function_has_the_declared_signature() {
     let (header, _) = header_signatures(&code(&header()));
     let (rust, _) = rust_signatures();
-    assert_eq!(header.len(), 72, "the header's function count");
+    assert_eq!(header.len(), 83, "the header's function count");
     let differences = signature_differences("function", &header, &rust);
     assert!(differences.is_empty(), "\n{}", differences.join("\n"));
     let parameters: usize = header

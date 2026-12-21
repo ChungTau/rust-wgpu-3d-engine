@@ -191,7 +191,10 @@ impl Renderer {
             }
         }
         // Materials are cheap to rebuild and stage their parameters.
+        self.clear_surface_gpu();
+        self.clear_baked_gpu();
         self.mirrors.materials.clear();
+        self.pipelines.warm.clear();
         // The renderer's own per-device state written with those uploads.
         self.core = None;
         self.discard_cooked_bake();

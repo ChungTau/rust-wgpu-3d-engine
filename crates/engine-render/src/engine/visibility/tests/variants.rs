@@ -273,9 +273,24 @@ fn equal_depth_second_meshlet_exposes_both_primitives_with_perspective_and_tint(
                 .unwrap(),
         )
         .unwrap();
+    scene
+        .engine
+        .renderer_mut()
+        .set_frame_diagnostics_enabled(true);
     let reference = scene.draw();
     let fallback = scene.engine.visibility_stats().unwrap();
     assert_eq!(fallback.effective, VisibilityMode::Forward);
+    use crate::{FramePass, FrameResource};
+    let diagnostics = scene.engine.renderer().frame_diagnostics().unwrap();
+    assert_eq!(
+        diagnostics.stream_frame,
+        Some((fallback.frame, fallback.attempt))
+    );
+    assert_eq!(
+        diagnostics.passes().last().unwrap().kind,
+        FramePass::Forward
+    );
+    assert_eq!(diagnostics.work.dispatches, 0);
 
     scene
         .engine
@@ -289,6 +304,35 @@ fn equal_depth_second_meshlet_exposes_both_primitives_with_perspective_and_tint(
         (stats.effective, stats.input, stats.pages, stats.slots),
         (VisibilityMode::Visibility, ClusterMode::Indirect, 1, 6)
     );
+    let diagnostics = scene.engine.renderer().frame_diagnostics().unwrap();
+    assert_eq!(diagnostics.stream_frame, Some((stats.frame, stats.attempt)));
+    assert_eq!(diagnostics.work.dispatches, 1);
+    assert_eq!(
+        diagnostics
+            .passes()
+            .iter()
+            .map(|pass| pass.kind)
+            .collect::<Vec<_>>(),
+        [
+            FramePass::ClusterCull,
+            FramePass::ClusterReadback,
+            FramePass::VisibilityIdentify,
+            FramePass::VisibilityResolve,
+            FramePass::VisibilityReadback,
+        ],
+    );
+    assert_eq!(diagnostics.passes()[2].work.draws, stats.draws);
+    assert!(
+        diagnostics.passes()[2]
+            .reads
+            .contains(FrameResource::ClusterCulling)
+    );
+    assert!(
+        diagnostics.passes()[3]
+            .reads
+            .contains(FrameResource::VisibilityId)
+    );
+    assert_eq!(diagnostics.passes()[4].count, 2);
     let Raster { plan, ids, depth } = take(scene.engine.device());
     let (stamp, words, cpu) = take_test_arguments(scene.engine.device());
     assert_eq!((stamp.frame, stamp.attempt), (plan.frame, plan.attempt));

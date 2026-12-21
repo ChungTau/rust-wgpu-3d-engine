@@ -45,6 +45,131 @@ pub(super) fn deliver_window(rig: &mut Rig, count: usize) {
 }
 
 #[test]
+fn dense_file_window_is_opt_in_bounded_and_cancelable() {
+    use crate::streaming::{FileSource, Source};
+    use engine_core::mesh::StandardVertex;
+    use engine_core::{Indices, MeshData};
+
+    let mut vertices = Vec::new();
+    for triangle in 0..12 {
+        let x = triangle as f32 * 2.0;
+        for [x, y] in [[x, 0.0], [x + 1.0, 0.0], [x, 1.0]] {
+            vertices.push(StandardVertex::new(
+                [x, y, 0.0],
+                [0.0, 0.0, 1.0],
+                [x, y],
+                [1.0; 4],
+            ));
+        }
+    }
+    let mesh =
+        MeshData::from_standard_vertices(vertices, Some(Indices::U32((0..36).collect()))).unwrap();
+    let model = ModelData {
+        primitives: vec![ModelPrimitive {
+            mesh: Arc::new(mesh),
+            material: None,
+            transform: Mat4::IDENTITY,
+            name: None,
+        }],
+        ..ModelData::default()
+    };
+    let geometry = GeometryCompiler::compile(
+        ASSET,
+        &model,
+        &[],
+        GeometryLimits {
+            max_page_bytes: 400,
+            ..GeometryLimits::default()
+        },
+    )
+    .unwrap();
+    let file = pack_file(&geometry);
+
+    for (policy, file_backed, delivery_cap, depth, status) in [
+        (
+            GeometryScheduling::Standard,
+            true,
+            12,
+            4,
+            GeometrySchedulingStatus::Standard,
+        ),
+        (
+            GeometryScheduling::DenseFile,
+            false,
+            12,
+            4,
+            GeometrySchedulingStatus::DenseFile,
+        ),
+        (
+            GeometryScheduling::DenseFile,
+            true,
+            4,
+            4,
+            GeometrySchedulingStatus::HubCapacity,
+        ),
+        (
+            GeometryScheduling::DenseFile,
+            true,
+            12,
+            11,
+            GeometrySchedulingStatus::DenseFile,
+        ),
+    ] {
+        let source: Arc<dyn Source> = if file_backed {
+            Arc::new(FileSource::open(SOURCE, &file.0).unwrap())
+        } else {
+            Arc::new(MemorySource::new(
+                SOURCE,
+                std::fs::read(&file.0).unwrap().into(),
+            ))
+        };
+        let Some(mut rig) = Rig::with_source(source, 4096, 32, policy, delivery_cap) else {
+            return;
+        };
+        assert!(matches!(
+            rig.session.set_geometry_scheduling(policy),
+            Err(SessionError::HostAlreadyAttached)
+        ));
+        rig.bind().unwrap();
+        let consumer = rig.session.texture_consumer();
+        assert!(!rig.geometry.advance(consumer, 32));
+        assert_eq!(rig.geometry.window_depth(), depth);
+        let stats = rig.geometry.stats();
+        assert_eq!(stats.requested_pages, depth as u64);
+        assert_eq!(stats.scheduling_peak_window, depth as u32);
+        assert_eq!(stats.scheduling_status, status);
+        deliver_window(&mut rig, depth);
+        assert_eq!(rig.geometry.ready().count(), depth);
+        assert_eq!(rig.geometry.upload_page_limit(0), depth.min(8));
+        assert!(rig.geometry.cut().is_empty());
+
+        let stale = rig.geometry.ready().next().unwrap().clone();
+        assert!(rig.geometry.unbind(&rig.session, &rig.scene, &rig.instance));
+        assert!(!stale.current());
+        assert_eq!(rig.geometry.window_depth(), 0);
+        assert_eq!(rig.global.used().gpu, 0);
+        assert_eq!(rig.device.used().staging, 0);
+        rig.prior_wakes();
+        rig.quiet();
+
+        rig.bind().unwrap();
+        for completed in 0..12 {
+            assert!(
+                rig.geometry.cut().is_empty(),
+                "cut activated at {completed}"
+            );
+            rig.upload();
+        }
+        assert_eq!(rig.geometry.cut().draw_page_count(), 12);
+        assert_eq!(rig.geometry.stats().published_pages, 12);
+        rig.draw(true, true);
+        // Manual receipt submission bypasses the host's normal callback pump.
+        rig.prior_wakes();
+        rig.quiet();
+    }
+}
+
+#[test]
 fn four_requested_pages_decode_in_reverse_order_and_publish_as_one_cut() {
     let Some(mut rig) = Rig::new(packed(&roots(4), None), 4096, 32) else {
         return;

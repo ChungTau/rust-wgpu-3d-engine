@@ -1,15 +1,23 @@
 use std::time::Instant;
 
 use engine_render::streaming::cluster::{
-    ClusterFeedback, ClusterMode, ClusterOptions, ClusterStats,
+    ClusterFeedback, ClusterMode, ClusterOptions, ClusterReason, ClusterStats,
 };
 use engine_render::streaming::session::FrameId;
 use engine_render::{FrameOutcome, RenderStats};
 
 use crate::Result;
+use crate::allocations::{Requests, Scope};
 use crate::cli::Options;
 use crate::playback::{Player, WAIT, remaining, wait_gpu, wait_until};
 use crate::workload::Workload;
+
+struct Sample {
+    render: RenderStats,
+    cpu: u128,
+    cluster: Option<ClusterStats>,
+    allocation: Option<Requests>,
+}
 
 #[derive(Default)]
 pub struct Evidence {
@@ -154,6 +162,7 @@ impl Evidence {
             self.next_frame(player, opt)?;
         }
         wait_gpu(&player.engine)?;
+        let scratch_before = player.engine.renderer().scratch_growth_events();
         let start = Instant::now();
         let mut samples = Vec::with_capacity(opt.frames as usize);
         for sample in 0..opt.frames {
@@ -171,8 +180,24 @@ impl Evidence {
             completed.as_nanos(),
             completed.saturating_sub(encoding_complete).as_nanos()
         );
+        if opt.allocations {
+            let scratch_growth = player.engine.renderer().scratch_growth_events() - scratch_before;
+            println!("scratch_growth\tbefore_measured={scratch_before}\tmeasured={scratch_growth}");
+        }
         let mut printed_observation = self.observation;
-        for (index, (render, cpu, cluster)) in samples.into_iter().enumerate() {
+        for (index, sample) in samples.into_iter().enumerate() {
+            let Sample {
+                render,
+                cpu,
+                cluster,
+                allocation,
+            } = sample;
+            if let Some(counts) = allocation {
+                println!(
+                    "allocation\tindex={index}\talloc={}\trealloc={}\tbytes={}",
+                    counts.alloc, counts.realloc, counts.bytes
+                );
+            }
             println!(
                 "timing\tindex={index}\tcpu_render_ns={cpu}\tencode_ns={}\tsubmit_ns={}\tdraws={}\ttriangles_or_upper_bound={}\tstaging_bytes={}\tgpu_main_previous_ns={:?}",
                 render.encode_time.as_nanos(),
@@ -207,20 +232,17 @@ impl Evidence {
         Ok(())
     }
 
-    fn next_frame(
-        &mut self,
-        player: &mut Player,
-        opt: &Options,
-    ) -> Result<(RenderStats, u128, Option<ClusterStats>)> {
+    fn next_frame(&mut self, player: &mut Player, opt: &Options) -> Result<Sample> {
         let deadline = Instant::now() + WAIT;
         player.engine.request_frame();
         loop {
             remaining(deadline, "sample frame")?;
             let begin = Instant::now();
-            if let FrameOutcome::Rendered(render) =
-                player.engine.render_frame(player.started.elapsed())?
-            {
-                let cpu = begin.elapsed().as_nanos();
+            let scope = opt.allocations.then(Scope::start);
+            let outcome = player.engine.render_frame(player.started.elapsed())?;
+            let allocation = scope.map(Scope::finish);
+            let cpu = begin.elapsed().as_nanos();
+            if let FrameOutcome::Rendered(render) = outcome {
                 self.draw = Some(render);
                 self.stats = player.engine.cluster_stats();
                 self.desktop |= self.stats.is_some_and(|s| {
@@ -229,7 +251,12 @@ impl Evidence {
                         && s.observation.is_some()
                 });
                 self.validate(opt)?;
-                return Ok((render, cpu, self.stats));
+                return Ok(Sample {
+                    render,
+                    cpu,
+                    cluster: self.stats,
+                    allocation,
+                });
             }
             wait_until(&player.engine, deadline, "sample frame")?;
         }
@@ -240,7 +267,17 @@ fn valid_indirect(stats: ClusterStats) -> bool {
     stats.effective == ClusterMode::Indirect
         && stats.cluster_batches > 0
         && stats.indirect_calls > 0
-        && stats.indirect_calls == stats.resident_slots
+        && if stats.compact_calls == 0 {
+            stats.indirect_calls == stats.resident_slots
+        } else {
+            stats.compact_reason == ClusterReason::None
+                && stats.indirect_calls >= stats.compact_calls
+                && stats.indirect_calls < stats.resident_slots
+                && stats.compact_argument_bytes == u64::from(stats.compact_calls) * 20
+                && stats.compact_dispatches != 0
+                && stats.compact_config_bytes != 0
+                && stats.compact_index_bytes != 0
+        }
         && stats.resident_slots.checked_add(stats.request_slots) == Some(stats.argument_records)
         && stats.workgroups > 0
         && stats.argument_bytes == u64::from(stats.argument_records) * 20
@@ -248,7 +285,7 @@ fn valid_indirect(stats: ClusterStats) -> bool {
 
 fn print_cluster(phase: &str, frame: FrameId, s: ClusterStats) {
     println!(
-        "cluster\tphase={phase}\towner={:?}\tgeneration={}\tframe={}\tcut={}\trequested={:?}\teffective={:?}\treason={:?}\tfeedback_requested={:?}\tfeedback_effective={:?}\tfeedback_reason={:?}\tcluster_batches={}\tdirect_batches={}\tplacements={}\tunique_pages={}\tslots={}\trequest_slots={}\tworkgroups={}\targs={}\tindirect_calls={}\targ_bytes={}\ttriangle_upper={}\toracle_retained={:?}\tcache_hit={}\ttable_made={}\ttable_uploaded={}\tstaging_peak={}\ttable_gpu={}\toutput_gpu={}\treadback_gpu={}",
+        "cluster\tphase={phase}\towner={:?}\tgeneration={}\tframe={}\tcut={}\trequested={:?}\teffective={:?}\treason={:?}\tfeedback_requested={:?}\tfeedback_effective={:?}\tfeedback_reason={:?}\tcluster_batches={}\tdirect_batches={}\tplacements={}\tunique_pages={}\tslots={}\trequest_slots={}\tworkgroups={}\targs={}\tindirect_calls={}\targ_bytes={}\ttriangle_upper={}\toracle_retained={:?}\tcache_hit={}\ttable_made={}\ttable_uploaded={}\tstaging_peak={}\ttable_gpu={}\toutput_gpu={}\treadback_gpu={}\tcompact_reason={:?}\tcompact_calls={}\tcompact_dispatches={}\tcompact_reused={}\tcompact_config={}\tcompact_indices={}\tcompact_args={}\tcompact_cpu={}",
         frame.owner,
         frame.device_generation,
         frame.serial,
@@ -278,6 +315,14 @@ fn print_cluster(phase: &str, frame: FrameId, s: ClusterStats) {
         s.table_gpu_bytes,
         s.output_gpu_bytes,
         s.readback_gpu_bytes,
+        s.compact_reason,
+        s.compact_calls,
+        s.compact_dispatches,
+        s.compact_scratch_reused,
+        s.compact_config_bytes,
+        s.compact_index_bytes,
+        s.compact_argument_bytes,
+        s.compact_cpu_bytes,
     );
     let f = s.feedback;
     println!(

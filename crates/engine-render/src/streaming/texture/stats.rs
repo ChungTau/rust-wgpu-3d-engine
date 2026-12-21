@@ -30,6 +30,8 @@ pub enum Rejection {
     Superseded,
     /// Backend validation rejected the prepared resource.
     UploadRejected,
+    /// The backend rejected optional mip reuse and the complete upload will be retried.
+    MipReuseUnavailable,
     /// All preferred and fallback encodings failed.
     NoUsableVariant,
 }
@@ -146,6 +148,12 @@ pub struct TextureStats {
     pub shared_mip_bytes: u64,
     /// Bytes copied into detached mip owners.
     pub captured_mip_bytes: u64,
+    /// Requested native compressed promotion policy.
+    pub mip_reuse: super::MipReuse,
+    /// Optional copy attempts retried as complete uploads after backend rejection.
+    pub mip_reuse_retries: u64,
+    /// Tight bytes of compressed suffixes submitted as GPU copies.
+    pub copied_mip_bytes: u64,
     /// Local mip bytes borrowed from existing complete chains.
     pub reused_mip_bytes: u64,
     /// Delivered authenticated prefix and manifest bytes.

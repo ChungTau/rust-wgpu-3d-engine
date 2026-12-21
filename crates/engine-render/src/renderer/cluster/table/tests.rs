@@ -24,21 +24,18 @@ fn batch_walk_keeps_absolute_placements_across_ineligible_batches() {
     let draws = [draw(7, 0, 2), draw(9, 1, 3), draw(2, 1, 1), draw(8, 3, 2)];
     let mut batches: Vec<_> = draw_list::batches(&draws).collect();
     let mut visited = Vec::new();
-    walk(
-        &draws,
-        &batches,
-        &[false, true, true],
-        |at, batch, draws| {
+    walk(&draws, &batches, |at, batch, draws| {
+        if at != 0 {
             visited.push((at, batch.first_instance, draws));
-            Ok(())
-        },
-    )
+        }
+        Ok(())
+    })
     .unwrap();
     assert_eq!(visited, [(1, 2, 1..3), (2, 6, 3..4)]);
 
     batches[1].first_instance += 1;
     assert_eq!(
-        walk(&draws, &batches, &[false, true, true], |_, _, _| Ok(())),
+        walk(&draws, &batches, |_, _, _| Ok(())),
         Err(ClusterReason::StaleInput)
     );
 }

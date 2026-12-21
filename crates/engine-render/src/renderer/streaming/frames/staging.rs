@@ -13,13 +13,15 @@ use super::{
 use crate::handle::{BufferHandle, TextureHandle};
 use crate::renderer::shared::create_buffer;
 use crate::streaming::Reservation;
-use crate::streaming::geometry::{GeometryFailure, GeometryRuntime, MAX_GEOMETRY_BATCH};
+#[cfg(test)]
+use crate::streaming::geometry::MAX_GEOMETRY_BATCH;
+use crate::streaming::geometry::{GeometryFailure, GeometryRuntime, MAX_DENSE_GEOMETRY_UPLOADS};
 use crate::streaming::session::{
-    ExecutionLane, FrameUses, GeometryIntent, GeometryProposalWitness, PassId, Phase, SessionError,
-    StreamSession, TextureIntent, TextureWait, Usage,
+    ExecutionLane, FrameUses, GeometryIntent, GeometryProposalWitness, GeometrySlab, PassId, Phase,
+    SessionError, StreamSession, TextureIntent, TextureWait, Usage,
 };
 use crate::streaming::texture::{ReadyChain, Rejection, TextureRuntime};
-use crate::upload::{Batch, UploadQueue};
+use crate::upload::{Batch, StreamMipCopy, UploadQueue};
 
 #[derive(Clone, Copy, Default)]
 enum Family {
@@ -78,6 +80,7 @@ struct Staging<'a> {
 }
 
 impl Streaming {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::renderer::streaming) fn begin(
         &mut self,
         device: &wgpu::Device,
@@ -86,6 +89,7 @@ impl Streaming {
         generation: u64,
         supplied: Option<FrameUses>,
         environment_reads: bool,
+        shadow_mask_reads: bool,
     ) -> Result<Option<Recording>, SessionError> {
         let reuse = self.has_deferred_uploads();
         if supplied.is_some() && reuse {
@@ -174,8 +178,8 @@ impl Streaming {
             track_buffer_uses: self.texture_runtime().is_some(),
         };
         recording.restore_carried()?;
-        if geometry_reads {
-            // Exact geometry read footprints share the late material admission plan.
+        if geometry_reads || shadow_mask_reads {
+            // Exact shadow layers and geometry share the late material admission plan.
             recording.capacity_pending = true;
             return Ok(Some(recording));
         }
@@ -188,13 +192,18 @@ impl Streaming {
             let textures = cooked.installs.iter().fold(0usize, |n, install| {
                 n.saturating_add(install.textures().len())
             });
+            let carried_geometry = recording.geometry_upload_count();
+            let geometry_writes = cooked.geometry.as_deref().map_or(0, |geometry| {
+                geometry
+                    .upload_page_limit(carried_geometry)
+                    .saturating_sub(carried_geometry)
+            });
             let writes = buffers
-                .saturating_add(runtime.max_candidates_per_frame() as usize)
-                .saturating_add(if cooked.geometry.is_some() {
-                    MAX_GEOMETRY_BATCH.saturating_sub(recording.geometry_upload_count())
-                } else {
-                    0
-                });
+                .saturating_add(
+                    (runtime.max_candidates_per_frame() as usize)
+                        .saturating_mul(1 + usize::from(runtime.mip_copy_enabled())),
+                )
+                .saturating_add(geometry_writes);
             let reads = buffers
                 .saturating_add(textures)
                 .saturating_mul(3)
@@ -288,18 +297,22 @@ fn stage_mixed(
         .filter(|upload| matches!(upload.binding, UploadBinding::Texture(_)))
         .count() as u32;
     let mut geometry_count = recording.geometry_upload_count();
+    let geometry_limit = geometry
+        .as_deref()
+        .map_or(0, |runtime| runtime.upload_page_limit(geometry_count));
     let (geometry_batch, owed_first) = geometry_batch(
         geometry.as_deref(),
         &mut cursor.geometry_owed,
         cursor.geometry_last.as_ref(),
         staging.remaining,
+        geometry_limit,
     );
     let mut geometry_work = geometry_batch.into_iter().flatten();
     let fresh_allowance = staging.remaining;
     let limit = runtime.max_candidates_per_frame();
     let use_limit = staging.session.stream_use_limit();
     let mut changed = false;
-    let order = if owed_first && geometry_count < MAX_GEOMETRY_BATCH {
+    let order = if owed_first && geometry_count < geometry_limit {
         Family::Geometry
     } else if geometry.is_some() {
         cursor.next_family
@@ -329,17 +342,17 @@ fn stage_mixed(
                 if texture_count >= limit {
                     continue;
                 }
-                let Some(intent) = runtime
-                    .next_ready_after(previous_texture, start_texture)
-                    .map(|chain| chain.intent.clone())
-                else {
+                let Some(chain) = runtime.next_ready_after(previous_texture, start_texture) else {
                     continue;
                 };
+                let intent = chain.intent.clone();
+                let upload_uses = 1 + usize::from(chain.copy_source.is_some());
                 advanced = true;
                 let handle = texture_handle(&intent);
                 previous_texture = Some((runtime.resident(handle).is_some(), handle));
                 let binding = BindingRead::Texture(handle);
-                let Some(selection) = selection(reads.as_deref(), recording, binding)? else {
+                let Some(selection) = selection(reads.as_deref(), recording, binding, upload_uses)?
+                else {
                     continue;
                 };
                 let draw = selection.draws();
@@ -353,7 +366,7 @@ fn stage_mixed(
                     }
                 }
             } else if matches!(family, Family::Geometry) {
-                if geometry_count >= MAX_GEOMETRY_BATCH {
+                if geometry_count >= geometry_limit {
                     continue;
                 }
                 let Some(runtime) = geometry.as_deref_mut() else {
@@ -383,7 +396,18 @@ fn stage_mixed(
                 advanced = true;
                 cursor.geometry_last = Some(Arc::downgrade(&intent));
                 let proof = cursor.visibility_enabled;
-                match recording.stage_geometry(staging, &intent, proof, |witness| {
+                let slab = if staging.session.geometry_slab_batching() {
+                    runtime.prepare_slab(staging.session, &intent, !proof, |bytes| {
+                        let mut usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX;
+                        if bytes <= staging.device.limits().max_storage_buffer_binding_size {
+                            usage |= wgpu::BufferUsages::STORAGE;
+                        }
+                        create_buffer(staging.device, "streamed geometry slab", bytes, usage)
+                    })
+                } else {
+                    None
+                };
+                match recording.stage_geometry(staging, &intent, proof, slab, |witness| {
                     let (bytes, reservation) = runtime.take_upload(&intent, witness)?;
                     Ok(GeometryPayload { bytes, reservation })
                 }) {
@@ -404,7 +428,7 @@ fn stage_mixed(
             } else if let Some((&handle, &binding)) = buffer_work.next() {
                 advanced = true;
                 let read = BindingRead::Buffer(handle);
-                let Some(selection) = selection(reads.as_deref(), recording, read)? else {
+                let Some(selection) = selection(reads.as_deref(), recording, read, 1)? else {
                     continue;
                 };
                 let draw = selection.draws();
@@ -430,18 +454,26 @@ fn geometry_batch(
     owed: &mut Option<Weak<GeometryIntent>>,
     last: Option<&Weak<GeometryIntent>>,
     remaining: u64,
-) -> ([Option<Arc<GeometryIntent>>; MAX_GEOMETRY_BATCH], bool) {
+    limit: usize,
+) -> (
+    [Option<Arc<GeometryIntent>>; MAX_DENSE_GEOMETRY_UPLOADS],
+    bool,
+) {
     let mut ready = runtime
         .into_iter()
         .flat_map(GeometryRuntime::ready)
         .cloned();
-    let mut batch = std::array::from_fn(|_| ready.next());
-    let owed_first = order_geometry_batch(&mut batch, owed, last, remaining);
+    let mut batch = std::array::from_fn(|_| None);
+    let candidates = &mut batch[..limit];
+    for (slot, intent) in candidates.iter_mut().zip(&mut ready) {
+        *slot = Some(intent);
+    }
+    let owed_first = order_geometry_batch(candidates, owed, last, remaining);
     (batch, owed_first)
 }
 
 fn order_geometry_batch(
-    batch: &mut [Option<Arc<GeometryIntent>>; MAX_GEOMETRY_BATCH],
+    batch: &mut [Option<Arc<GeometryIntent>>],
     owed: &mut Option<Weak<GeometryIntent>>,
     last: Option<&Weak<GeometryIntent>>,
     remaining: u64,
@@ -468,7 +500,7 @@ fn order_geometry_batch(
                 .is_some_and(|entry| Arc::ptr_eq(entry, &last))
         })
     {
-        batch.rotate_left((position + 1) % MAX_GEOMETRY_BATCH);
+        batch.rotate_left((position + 1) % batch.len());
     }
     false
 }
@@ -486,9 +518,10 @@ fn selection(
     reads: Option<&DrawReads>,
     recording: &Recording,
     binding: BindingRead,
+    upload_uses: usize,
 ) -> Result<Option<Selection>, SessionError> {
     match reads {
-        Some(reads) => reads.candidate(recording, binding),
+        Some(reads) => reads.candidate_with_uses(recording, binding, upload_uses),
         None => Ok(Some(Selection::Draw)),
     }
 }
@@ -601,6 +634,7 @@ impl Recording {
         staging: &mut Staging<'_>,
         intent: &Arc<GeometryIntent>,
         proof: bool,
+        slab: Option<Arc<GeometrySlab>>,
         take_upload: impl FnOnce(GeometryProposalWitness) -> Result<GeometryPayload, SessionError>,
     ) -> Result<Option<GeometryProposalWitness>, SessionError> {
         let bytes = intent.bytes();
@@ -616,37 +650,68 @@ impl Recording {
             Err(SessionError::Capacity) => return Ok(None),
             Err(error) => return Err(error),
         }
-        let pending = match staging.session.prepare_geometry(intent.clone()) {
-            Ok(Some(pending)) => pending,
-            Ok(None) | Err(SessionError::Budget(_) | SessionError::Capacity) => return Ok(None),
-            Err(error) => return Err(error),
+        let mut pending = None;
+        if let Some(slab) = slab {
+            match staging
+                .session
+                .prepare_geometry_in_slab(intent.clone(), &slab)
+            {
+                Ok(prepared) => pending = prepared,
+                Err(SessionError::Budget(_) | SessionError::Capacity) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let pending = match pending {
+            Some(pending) => pending,
+            None => match staging.session.prepare_geometry(intent.clone()) {
+                Ok(Some(pending)) => pending,
+                Ok(None) | Err(SessionError::Budget(_) | SessionError::Capacity) => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            },
         };
         let witness = pending.proposal_witness();
-        let payload = take_upload(witness.clone())?;
+        let mut payload = take_upload(witness.clone())?;
         if payload.bytes.len() as u64 != bytes
             || payload.bytes.capacity() as u64 > payload.reservation.cost().cpu
         {
             return Err(SessionError::InvalidResource);
         }
         let pass = self.ensure_upload_pass()?;
-        let buffer = create_buffer(staging.device, "streamed geometry page", bytes, usage);
         let hold = pending.staging_hold();
-        let candidate = self.frame.stage_geometry(pass, pending, buffer)?;
-        if proof {
-            staging
-                .session
-                .capture_visibility_proof(&candidate, &payload.bytes);
-        }
+        let candidate = if let Some(binding) = pending.slab_binding() {
+            rebase_indices(intent, &mut payload.bytes, binding.vertex_prefix as u32)?;
+            self.frame.stage_geometry(pass, pending, ())?
+        } else {
+            let buffer = create_buffer(staging.device, "streamed geometry page", bytes, usage);
+            let candidate = self.frame.stage_geometry(pass, pending, buffer)?;
+            if proof {
+                staging
+                    .session
+                    .capture_visibility_proof(&candidate, &payload.bytes);
+            }
+            candidate
+        };
         let lease = candidate.lease();
-        let buffer = lease
-            .downcast_resource::<wgpu::Buffer>()
+        let binding = candidate
+            .gpu_binding()
             .ok_or(SessionError::InvalidResource)?;
-        let guard = staging.uploads.stage_stream_buffer(
-            buffer,
-            payload.bytes,
-            lease.clone(),
-            hold.with_payload_reservation(payload.reservation),
-        );
+        let hold = hold.with_payload_reservation(payload.reservation);
+        let guard = if binding.slab.is_some() {
+            staging.uploads.stage_slab_geometry(
+                binding.buffer,
+                payload.bytes,
+                binding.vertices,
+                binding.page_indices,
+                lease.clone(),
+                hold,
+            )
+        } else {
+            staging
+                .uploads
+                .stage_stream_buffer(binding.buffer, payload.bytes, lease.clone(), hold)
+        };
         self.uploads.push(StagedUpload {
             binding: UploadBinding::Geometry {
                 intent: intent.clone(),
@@ -667,9 +732,27 @@ impl Recording {
         intent: &Arc<TextureIntent>,
         draw: bool,
     ) -> Result<bool, SessionError> {
-        let bytes = intent.bytes();
+        let bytes = intent.frame_upload_bytes();
         if bytes > staging.remaining || self.frame.texture_candidate(intent).is_some() {
             return Ok(false);
+        }
+        let Some(ReadyChain {
+            levels,
+            copy_source,
+            ..
+        }) = runtime
+            .ready()
+            .find(|chain| Arc::ptr_eq(&chain.intent, intent))
+        else {
+            return Err(SessionError::StaleTarget);
+        };
+        match self.frame.check_capacity(
+            usize::from(self.upload_pass.is_none()),
+            1 + usize::from(copy_source.is_some()),
+        ) {
+            Ok(()) => {}
+            Err(SessionError::Capacity) => return Ok(false),
+            Err(error) => return Err(error),
         }
         let ready = match staging.session.prepare_texture(intent.clone()) {
             Ok(Some(ready)) => ready,
@@ -682,19 +765,38 @@ impl Recording {
             Err(error) => return Err(error),
         };
         let Some(resource) = PhysicalTexture::create(staging.device, intent) else {
-            runtime.reject(intent, Rejection::UploadRejected);
+            if intent.copy_src() {
+                runtime.disable_mip_reuse(intent);
+            } else {
+                runtime.reject(intent, Rejection::UploadRejected);
+            }
             staging.session.notify_service();
             return Ok(false);
         };
+        let copy = if let Some(source) = copy_source {
+            let physical = source.downcast_resource::<PhysicalTexture>();
+            let Some(copy) = physical.and_then(|physical| {
+                StreamMipCopy::new(&physical.texture, &resource.texture, intent.upload_mips())
+            }) else {
+                runtime.disable_mip_reuse(intent);
+                staging.session.notify_service();
+                return Ok(false);
+            };
+            let pass = self.ensure_upload_pass()?;
+            let mips = intent.mips() - intent.upload_mips();
+            self.frame.stage_texture_copy_source(pass, source, mips)?;
+            Some(copy)
+        } else {
+            None
+        };
+        let levels = levels
+            .iter()
+            .take(intent.upload_mips() as usize)
+            .cloned()
+            .collect();
         let epoch = runtime
             .allocate_view_epoch()
             .map_err(|_| SessionError::IdentityExhausted)?;
-        let Some(ReadyChain { levels, .. }) = runtime
-            .ready()
-            .find(|chain| Arc::ptr_eq(&chain.intent, intent))
-        else {
-            return Err(SessionError::StaleTarget);
-        };
         let pass = self.ensure_upload_pass()?;
         let hold = ready.staging_hold();
         let candidate = self.frame.stage_texture(pass, ready, resource)?;
@@ -704,7 +806,8 @@ impl Recording {
             .ok_or(SessionError::InvalidResource)?;
         let guard = staging.uploads.stage_stream_texture(
             &texture.texture,
-            levels.clone(),
+            levels,
+            copy,
             lease.clone(),
             hold,
         )?;
@@ -719,9 +822,38 @@ impl Recording {
             self.textures.insert(texture_handle(intent), selection);
         }
         staging.remaining -= bytes;
-        runtime.note_staged(bytes);
+        runtime.note_staged(intent.upload_bytes());
         Ok(true)
     }
+}
+
+// The verification witness uses the original indices. Rebasing applies only
+// to the owned upload bytes after the checked logical page was captured.
+fn rebase_indices(
+    intent: &GeometryIntent,
+    bytes: &mut [u8],
+    vertex_prefix: u32,
+) -> Result<(), SessionError> {
+    let (stride, vertex_bytes, index_count) = intent.layout();
+    let vertex_count = (vertex_bytes / u64::from(stride)) as u32;
+    let indices = bytes
+        .get_mut(vertex_bytes as usize..)
+        .ok_or(SessionError::InvalidResource)?;
+    let (words, tail) = indices.as_chunks_mut::<4>();
+    if !tail.is_empty() || words.len() != index_count as usize {
+        return Err(SessionError::InvalidResource);
+    }
+    for word in words {
+        let index = u32::from_le_bytes(*word);
+        if index >= vertex_count {
+            return Err(SessionError::InvalidResource);
+        }
+        *word = index
+            .checked_add(vertex_prefix)
+            .ok_or(SessionError::TooLarge)?
+            .to_le_bytes();
+    }
+    Ok(())
 }
 
 fn geometry_usage(

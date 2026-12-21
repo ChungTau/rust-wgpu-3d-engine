@@ -75,10 +75,31 @@ pub struct GeometryInfo {
     pub fallback: Option<GeometryFailure>,
 }
 
-/// Monotonic geometry activity counters and current logical residency.
+/// Availability of the requested geometry scheduling policy.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum GeometrySchedulingStatus {
+    /// The standard geometry window was requested.
+    #[default]
+    Standard,
+    /// The wider window is available for coalescible geometry.
+    DenseFile,
+    /// Hub limits leave no capacity above the standard window.
+    HubCapacity,
+    /// Only the standard window could reserve its CPU bookkeeping.
+    ControlBudget,
+}
+
+/// Monotonic geometry activity counters and current residency.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GeometryStats {
+    /// Availability of the requested CPU scheduling policy.
+    pub scheduling_status: GeometrySchedulingStatus,
+    /// Maximum pending and ready geometry pages allowed by this runtime.
+    pub scheduling_window_limit: u32,
+    /// Largest simultaneous pending and ready geometry workload observed.
+    pub scheduling_peak_window: u32,
     /// Authenticated geometry-index bytes represented by installs.
     pub index_bytes: u64,
     /// Content parts requested from the shared worker.
@@ -123,13 +144,13 @@ pub struct GeometryStats {
     pub published_pages: u64,
     /// Tight bytes admitted to published residency.
     pub published_bytes: u64,
-    /// Current logical geometry GPU bytes.
+    /// GPU backing bytes of resident pages, counting each shared slab once including cold slots.
     pub resident_gpu_bytes: u64,
-    /// Current logical GPU bytes in the cut.
+    /// GPU backing bytes of pages in the cut, counting each shared slab once.
     pub active_gpu_bytes: u64,
-    /// Current logical GPU bytes pinned as roots or fallback ancestors.
+    /// GPU backing bytes of pages pinned as roots or fallback ancestors.
     pub pinned_gpu_bytes: u64,
-    /// Peak logical geometry GPU bytes.
+    /// Peak GPU backing bytes of resident pages.
     pub peak_resident_gpu_bytes: u64,
     /// High-water mark in the shared renderer retained CPU ledger.
     pub peak_retained_cpu_bytes: u64,

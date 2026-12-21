@@ -15,9 +15,9 @@
  * was destroyed, or never existed, is rejected with W3D_STATUS_INVALID_HANDLE: it is never
  * undefined behaviour to pass a stale handle.
  *
- * Ownership. The library copies every buffer it is given (vertices, indices, pixels, shader
- * source, parameter blocks) exactly once, before the call returns; the caller may free its
- * memory immediately. Output parameters are written only when the call returns
+ * Ownership. Unless stated otherwise, the library copies every supplied buffer (vertices,
+ * indices, pixels, shader source, parameter blocks) exactly once before the call returns.
+ * The caller may free its memory immediately. Output parameters are written only on
  * W3D_STATUS_OK, unless stated otherwise. Every byte of a buffer given as raw bytes (`const
  * void *` with a length, and the pixels, vertices and parameter blocks of descriptions) must be
  * initialized, padding included: a structure copied into such a buffer must have its padding
@@ -54,7 +54,8 @@
  * or without a surface, once it has started (with the first surface the host opens). If an
  * engine enables upload_budget_16mib and reaches its target while it cannot draw, its remaining
  * changes wait until a frame can upload again. The functions that send a payload
- * (w3d_mesh_create, w3d_mesh_create_standard, w3d_mesh_create_primitive, w3d_mesh_update_vertices,
+ * (w3d_mesh_create, w3d_mesh_create_standard, w3d_mesh_create_static_unlit,
+ * w3d_mesh_create_primitive, w3d_mesh_update_vertices,
  * w3d_texture_create, w3d_buffer_create, w3d_buffer_update, w3d_shader_create,
  * w3d_shader_create_with_msl_fragment, w3d_node_set_instances and w3d_node_set_immediates)
  * return W3D_STATUS_REFUSED with the waiting and limit byte counts in w3d_last_error_message()
@@ -66,6 +67,8 @@
  * No other function (removals included) is refused for this reason. The calls that copy a
  * caller-supplied payload check the budget before reading it or allocating its copy. When the
  * queue is full, this refusal is reported before errors that depend on the payload's content.
+ * w3d_mesh_create_static_unlit checks admission using the original vertex and index byte sizes.
+ * The queue charges only the packed vertices and indices it receives.
  * w3d_mesh_create_primitive checks the budget for the generated mesh after reading its
  * parameters (at most four floats).
  *
@@ -138,6 +141,201 @@ extern "C" {
 
 /** ABI revision described by this header. */
 #define W3D_ABI_VERSION 1u
+
+/** Version of the additive, size-checked mobile structures. */
+#define W3D_MOBILE_STRUCT_VERSION 1u
+/** Immutable built-in metallic-roughness shader. */
+#define W3D_SHADER_PBR UINT64_C(0xFFFFFFFF00000003)
+/** Cull finite built-in draws outside the camera frustum. */
+#define W3D_PROFILE_FRUSTUM_CULLING 16u
+/** No depth buffer. */
+#define W3D_PROFILE_DEPTH_NONE 0u
+/** 32-bit floating depth. */
+#define W3D_PROFILE_DEPTH_DEPTH32_FLOAT 1u
+/** At least 24 depth bits. */
+#define W3D_PROFILE_DEPTH_DEPTH24_PLUS 2u
+/** Depth and 8-bit stencil. */
+#define W3D_PROFILE_DEPTH_DEPTH24_PLUS_STENCIL8 3u
+/** Floating depth and 8-bit stencil. */
+#define W3D_PROFILE_DEPTH_DEPTH32_FLOAT_STENCIL8 4u
+/** 16-bit normalized depth. */
+#define W3D_PROFILE_DEPTH_DEPTH16_UNORM 5u
+/** No tone mapping. */
+#define W3D_PROFILE_TONE_NONE 0u
+/** Exposure then clamp. */
+#define W3D_PROFILE_TONE_CLAMP 1u
+/** Reinhard curve. */
+#define W3D_PROFILE_TONE_REINHARD 2u
+/** ACES filmic fit. */
+#define W3D_PROFILE_TONE_ACES 3u
+/** Khronos PBR Neutral. */
+#define W3D_PROFILE_TONE_NEUTRAL 4u
+/** World-space CPU grid. */
+#define W3D_PROFILE_LIGHTING_WORLD_GRID 0u
+/** CPU-built view clusters. */
+#define W3D_PROFILE_LIGHTING_VIEW_CPU 1u
+/** GPU-built view clusters. */
+#define W3D_PROFILE_LIGHTING_VIEW_GPU 2u
+/** Evaluate all selected lights. */
+#define W3D_PROFILE_LIGHTING_EXHAUSTIVE 3u
+/** Requested route in effect. */
+#define W3D_PROFILE_LIGHTING_FALLBACK_NONE 0u
+/** Shared shader interface required. */
+#define W3D_PROFILE_LIGHTING_FALLBACK_SHARED_INTERFACE 1u
+/** Unsupported projection. */
+#define W3D_PROFILE_LIGHTING_FALLBACK_PROJECTION 2u
+/** View grid limit. */
+#define W3D_PROFILE_LIGHTING_FALLBACK_GRID_LIMIT 3u
+/** Compute unavailable. */
+#define W3D_PROFILE_LIGHTING_FALLBACK_COMPUTE_SUPPORT 4u
+/** Compute allocation or creation failed. */
+#define W3D_PROFILE_LIGHTING_FALLBACK_COMPUTE_CREATION 5u
+/** Mask creation failed. */
+#define W3D_PROFILE_LIGHTING_FALLBACK_MASK_CREATION 6u
+/** No local lights to cluster. */
+#define W3D_PROFILE_LIGHTING_FALLBACK_NO_LOCAL_LIGHTS 7u
+/** Existing grid inapplicable. */
+#define W3D_PROFILE_LIGHTING_FALLBACK_WORLD_GRID 8u
+/** Scene payload and arena cap. */
+#define W3D_PROFILE_BUDGET_SCENE_CPU 1u
+/** Ordinary upload cap per frame. */
+#define W3D_PROFILE_BUDGET_ORDINARY_UPLOAD 2u
+/** Stream staging cap per frame. */
+#define W3D_PROFILE_BUDGET_STREAM_UPLOAD 4u
+/** Logical ordinary GPU cap. */
+#define W3D_PROFILE_BUDGET_RENDERER_GPU 8u
+/** Material pipeline entry cap. */
+#define W3D_PROFILE_BUDGET_MATERIAL_PIPELINES 16u
+/** Retained idle upload capacity. */
+#define W3D_PROFILE_BUDGET_IDLE_UPLOAD 32u
+/** Target stream residence under pressure. */
+#define W3D_PROFILE_BUDGET_PRESSURE_STREAM 64u
+/** Ordered payload target. */
+#define W3D_PROFILE_STREAM_UPLOAD_BUDGET 1u
+/** Cap on retained dropped uploads. */
+#define W3D_PROFILE_STREAM_DEFERRED_LIMIT 2u
+/** A profile was requested. */
+#define W3D_PROFILE_REPORT_AVAILABLE 1u
+/** No frame for this request yet. */
+#define W3D_PROFILE_REPORT_PENDING 2u
+/** Matching frame evidence is available. */
+#define W3D_PROFILE_REPORT_FRAME 4u
+/** Effective per-feature report is available. */
+#define W3D_PROFILE_REPORT_FEATURES 8u
+/** Effective light culling is available. */
+#define W3D_PROFILE_REPORT_LIGHTING 16u
+/** Hard-budget failure is available. */
+#define W3D_PROFILE_REPORT_BUDGET_VIOLATION 32u
+/** A stream session was attached in this frame. */
+#define W3D_PROFILE_REPORT_STREAM_ATTACHED 64u
+/** Actual presentation evidence is available. */
+#define W3D_PROFILE_REPORT_PRESENTATION 128u
+/** The violation supplied a cap. */
+#define W3D_PROFILE_REPORT_BUDGET_CAP 256u
+/** The violation supplied a prospective size. */
+#define W3D_PROFILE_REPORT_BUDGET_REQUIRED 512u
+/** No refusal. */
+#define W3D_PROFILE_REFUSAL_NONE 0u
+/** Invalid render settings. */
+#define W3D_PROFILE_REFUSAL_SETTINGS 1u
+/** Invalid directional shadow settings. */
+#define W3D_PROFILE_REFUSAL_SHADOWS 2u
+/** Host cannot prove ordinary GPU retirement. */
+#define W3D_PROFILE_REFUSAL_GPU_RETIREMENT 3u
+/** Deferred cap requires the Apple host with CPU copies. */
+#define W3D_PROFILE_REFUSAL_DEFERRED_LIMIT 4u
+/** Profile upload target is zero. */
+#define W3D_PROFILE_REFUSAL_UPLOAD_ALLOWANCE 5u
+/** No new profile revision exists. */
+#define W3D_PROFILE_REFUSAL_REVISION_EXHAUSTED 6u
+/** No matching frame. */
+#define W3D_PROFILE_FRAME_NONE 0u
+/** Commands were recorded. */
+#define W3D_PROFILE_FRAME_ENCODED 1u
+/** The painter flushed admitted writes. */
+#define W3D_PROFILE_FRAME_ADMITTED 2u
+/** The queue returned positive submission evidence. */
+#define W3D_PROFILE_FRAME_SUBMITTED 3u
+/** Map disabled. */
+#define W3D_PROFILE_SHADOW_DISABLED 0u
+/** A shadow draw was recorded. */
+#define W3D_PROFILE_SHADOW_RECORDED 1u
+/** No positive shadow draw evidence. */
+#define W3D_PROFILE_SHADOW_NO_DRAW_EVIDENCE 2u
+/** No violation. */
+#define W3D_PROFILE_LIMIT_NONE 0u
+/** Scene CPU admission. */
+#define W3D_PROFILE_LIMIT_SCENE_CPU 1u
+/** Ordinary upload admission. */
+#define W3D_PROFILE_LIMIT_ORDINARY_UPLOAD 2u
+/** Renderer GPU admission. */
+#define W3D_PROFILE_LIMIT_RENDERER_GPU 3u
+/** Pipeline admission. */
+#define W3D_PROFILE_LIMIT_MATERIAL_PIPELINES 4u
+/** Unsupported budget scope. */
+#define W3D_PROFILE_LIMIT_UNSUPPORTED 5u
+/** Timestamp queries enabled. */
+#define W3D_PROFILE_DEVICE_TIMESTAMPS 1u
+/** Passthrough shader feature enabled. */
+#define W3D_PROFILE_DEVICE_PASSTHROUGH_SHADERS 2u
+/** Host has positive ordinary GPU retirement evidence. */
+#define W3D_PROFILE_DEVICE_GPU_RETIREMENT 4u
+/** Disable the depth test. */
+#define W3D_TYPED_MATERIAL_NO_DEPTH_TEST 1u
+/** Disable depth writes. */
+#define W3D_TYPED_MATERIAL_NO_DEPTH_WRITE 2u
+/** PBR alpha cutoff enabled. Standard masks always apply their cutoff. */
+#define W3D_TYPED_MATERIAL_ALPHA_MASK 4u
+/** 60 Hz, two-frame ordinary lead. */
+#define W3D_CADENCE_PROFILE_QUALITY_60 0u
+/** 60 Hz, one-frame ordinary lead. */
+#define W3D_CADENCE_PROFILE_BALANCED_60 1u
+/** 30 Hz, one-frame ordinary lead. */
+#define W3D_CADENCE_PROFILE_SAVER_30 2u
+/** No ordinary cadence target. */
+#define W3D_CADENCE_PROFILE_ON_DEMAND 3u
+/** Timing changes only on an explicit request. */
+#define W3D_CADENCE_ADAPTATION_FIXED 0u
+/** Allow lower cadence under power or thermal pressure. */
+#define W3D_CADENCE_ADAPTATION_ADAPTIVE 1u
+/** No thermal reading. */
+#define W3D_CADENCE_THERMAL_UNKNOWN 0u
+/** Nominal. */
+#define W3D_CADENCE_THERMAL_NOMINAL 1u
+/** Fair. */
+#define W3D_CADENCE_THERMAL_FAIR 2u
+/** Serious. */
+#define W3D_CADENCE_THERMAL_SERIOUS 3u
+/** Critical. */
+#define W3D_CADENCE_THERMAL_CRITICAL 4u
+/** Requested cadence is effective. */
+#define W3D_CADENCE_REASON_REQUESTED 0u
+/** Reduced for low power. */
+#define W3D_CADENCE_REASON_LOW_POWER 1u
+/** Reduced for heat. */
+#define W3D_CADENCE_REASON_THERMAL 2u
+/** Waiting for continuous cool observations. */
+#define W3D_CADENCE_REASON_COOLING 3u
+/** Host has published cadence observations. */
+#define W3D_CADENCE_REPORT_AVAILABLE 1u
+/** Live owner opted in to cadence. */
+#define W3D_CADENCE_REPORT_EFFECTIVE 2u
+/** Actual onscreen presentation is available. */
+#define W3D_CADENCE_REPORT_PRESENTATION 4u
+/** The post settings include bloom parameters. */
+#define W3D_POST_SETTINGS_BLOOM 1u
+/** Full-resolution AO estimator. */
+#define W3D_POST_SSAO_FULL 0u
+/** Half-resolution AO estimator. */
+#define W3D_POST_SSAO_HALF 1u
+/** The latest profile request includes explicit post settings. */
+#define W3D_POST_REPORT_REQUESTED 1u
+/** The matching frame recorded ambient-occlusion work. */
+#define W3D_POST_REPORT_AO 2u
+/** The matching frame recorded bloom work. */
+#define W3D_POST_REPORT_BLOOM 4u
+/** An unrecognized extension output code. Never an input value. */
+#define W3D_MOBILE_UNKNOWN 4294967295u
 
 /* ------------------------------------------------------------------------------------------
  * Handles
@@ -480,7 +678,7 @@ typedef enum W3DFeatureStatus {
     /** Requested; the device cannot run it (its limits, features or GPU), or its pipeline could
      *  not be made. */
     W3D_FEATURE_STATUS_UNSUPPORTED_DEVICE = 4,
-    /** Requested; the engine has no depth buffer (W3DEngineConfig.no_depth). */
+    /** Requested; the encoded settings have no depth buffer. */
     W3D_FEATURE_STATUS_NO_DEPTH_BUFFER = 5,
     /** Requested; frame hooks with an intermediate format own the output, so the renderer does
      *  not tone map (nor bloom) for them. */
@@ -739,31 +937,30 @@ typedef struct W3DRenderFeatureReport {
     /** W3DEngineStats.frames_encoded when the report was read: the reported frame is that one or
      *  an earlier one. 0 while no frame is reported. */
     uint64_t frame;
-    /** The W3DRenderFeature mask last set (w3d_engine_set_render_features). */
+    /** Feature mask from the latest host-installable settings request. */
     uint32_t requested;
     /** The W3DRenderFeature mask the reported frame was encoded with; 0 while no frame is
      *  reported. */
     uint32_t resolved;
     /** The W3DRenderFeature mask in effect in the reported frame (ON or IMPLIED). */
     uint32_t effective;
-    /** 1 while the latest request has not been through a frame: no frame yet (no view, nothing
-     *  drawn on demand, a device being rebuilt), or one encoded with another request. 0 when the
-     *  report is of a frame encoded with `requested` and requested_sample_count. */
+    /** 1 when no encoded report is available, or its feature mask or requested sample count
+     *  differs from the latest host-installable request. Other changes may leave this at 0. */
     uint32_t pending;
     /** A W3DFeatureStatus per W3DRenderFeature bit index: [0] depth prepass, [1] occlusion
      *  culling, [2] tiled lighting, [3] order-independent transparency; the others 0. */
     uint32_t status[8];
-    /** The MSAA sample count requested (W3DEngineConfig.sample_count; 4 for 0). */
+    /** MSAA count from the latest host-installable settings request. */
     uint32_t requested_sample_count;
-    /** The MSAA sample count of the reported frame's attachments, below the requested count
-     *  when the device does not support that; 0 while no frame is reported. */
+    /** The MSAA sample count of the reported frame's attachments, below the count requested at encode
+     *  if required by the device; 0 while no frame is reported. */
     uint32_t sample_count;
     /** W3DFeatureStatus of the scene's ambient occlusion (w3d_scene_set_ambient_occlusion):
      *  requested while its intensity is above 0. */
     uint32_t ambient_occlusion;
-    /** W3DFeatureStatus of the scene's bloom (no C function sets it yet: OFF). */
+    /** W3DFeatureStatus of the scene's bloom (w3d_engine_set_renderer_profile_with_post). */
     uint32_t bloom;
-    /** W3DFeatureStatus of tone mapping (no C function sets it yet: OFF). */
+    /** W3DFeatureStatus of tone mapping (W3DRendererProfile.tone_mapping). */
     uint32_t tone_mapping;
     /** Zero. Later revisions may fill them. */
     uint32_t reserved[7];
@@ -1075,6 +1272,428 @@ W3DStatus w3d_host_set_render_mode(W3DRenderMode mode);
 /** Reads the host's status. */
 W3DStatus w3d_host_status(W3DHostStatus *out);
 
+/** Timed owner tick. Clock offsets are relative to the paired app clock sample. */
+typedef struct W3DCadenceTick {
+    /** Size in bytes of this structure. */
+    uint32_t size;
+    /** W3D_MOBILE_STRUCT_VERSION. */
+    uint32_t version;
+    /** A W3D_CADENCE_PROFILE_* value. */
+    uint32_t profile;
+    /** A W3D_CADENCE_ADAPTATION_* value. */
+    uint32_t adaptation;
+    /** 0 or 1. */
+    uint32_t low_power;
+    /** A W3D_CADENCE_THERMAL_* value. */
+    uint32_t thermal;
+    /** Paired host uptime sampled with w3d_host_now_ns. */
+    uint64_t host_sample_ns;
+    /** Display link timestamp minus the paired application clock sample. */
+    int64_t timestamp_offset_ns;
+    /** Display link target minus the paired application clock sample. */
+    int64_t target_offset_ns;
+    /** Display link period in nanoseconds. */
+    uint64_t period_ns;
+    /** Zero. */
+    uint64_t reserved;
+} W3DCadenceTick;
+
+/** Process-scope pacing observations. The counts can advance independently. */
+typedef struct W3DCadenceStatus {
+    /** Size in bytes of this structure. */
+    uint32_t size;
+    /** W3D_MOBILE_STRUCT_VERSION. */
+    uint32_t version;
+    /** W3D_CADENCE_REPORT_* availability bits. */
+    uint32_t flags;
+    /** A W3D_CADENCE_PROFILE_* value. */
+    uint32_t requested_profile;
+    /** The effective W3D_CADENCE_PROFILE_* value. */
+    uint32_t effective_profile;
+    /** A W3D_CADENCE_ADAPTATION_* value. */
+    uint32_t adaptation;
+    /** A W3D_CADENCE_REASON_* value. */
+    uint32_t reason;
+    /** A W3D_CADENCE_THERMAL_* value. */
+    uint32_t thermal;
+    /** 0 or 1. */
+    uint32_t low_power;
+    /** Effective requested frame rate, or zero in on-demand mode. */
+    uint32_t target_fps;
+    /** Owner surface generation, or zero. */
+    uint64_t surface;
+    /** Timed ticks from a live owner. */
+    uint64_t timed_ticks;
+    /** Non-replaceable mailbox requests. */
+    uint64_t mandatory_requests;
+    /** Replaceable timed frames published. */
+    uint64_t cadence_requests;
+    /** Requests with deadlines that had passed. */
+    uint64_t late;
+    /** Duplicate or unclaimed requests coalesced. */
+    uint64_t coalesced;
+    /** Selected requests replaced before encoding. */
+    uint64_t superseded;
+    /** Ticks decimated to fit the effective rate. */
+    uint64_t rate_limited;
+    /** Invalid or stale clock inputs. */
+    uint64_t invalid_timing;
+    /** Timed requests blocked by in-flight limits. */
+    uint64_t lead_blocked;
+    /** Frame sections admitted by the host gate. */
+    uint64_t admitted;
+    /** Native frame submits with positive evidence. */
+    uint64_t submitted;
+    /** Observed command-buffer commits in frame sections. */
+    uint64_t observed_frame_commits;
+    /** Submitted frame sections with all observed work finished. */
+    uint64_t completed;
+    /** Present API calls. */
+    uint64_t present_calls;
+    /** Actual display count, valid only with its availability bit. */
+    uint64_t actual_presentation;
+    /** Zero. */
+    uint64_t reserved;
+} W3DCadenceStatus;
+
+/** Revisioned rendering request. Omitted budget fields must be zero. */
+typedef struct W3DRendererProfile {
+    /** Size in bytes of this structure. */
+    uint32_t size;
+    /** W3D_MOBILE_STRUCT_VERSION. */
+    uint32_t version;
+    /** Requested MSAA count of 1, 2, 4, 8 or 16. */
+    uint32_t sample_count;
+    /** A W3D_PROFILE_DEPTH_* value. */
+    uint32_t depth_format;
+    /** W3D_RENDER_FEATURE_* and W3D_PROFILE_FRUSTUM_CULLING bits. */
+    uint32_t render_flags;
+    /** A W3D_PROFILE_TONE_* value. */
+    uint32_t tone_mapping;
+    /** A W3D_PROFILE_LIGHTING_* value. */
+    uint32_t forward_lighting;
+    /** Directional shadow map size, or zero to turn it off. */
+    uint32_t shadow_map_size;
+    /** Local shadow map size, or zero to turn it off. */
+    uint32_t local_shadow_map_size;
+    /** Directional cascades, 1 to 4. */
+    uint32_t shadow_cascades;
+    /** Positive directional shadow distance. */
+    float shadow_distance;
+    /** Cascade split parameter in [0, 1]. */
+    float shadow_split_lambda;
+    /** Cascade blend fraction in [0, 0.5]. */
+    float shadow_cascade_blend;
+    /** Non-negative depth bias in texels. */
+    float shadow_depth_bias;
+    /** Non-negative normal bias in texels. */
+    float shadow_normal_bias;
+    /** W3D_PROFILE_BUDGET_* bits for supplied limits. */
+    uint32_t budget_flags;
+    /** W3D_PROFILE_STREAM_* bits for supplied limits. */
+    uint32_t streaming_flags;
+    /** Zero. */
+    uint32_t reserved;
+    /** Logical scene payload and arena cap. */
+    uint64_t scene_cpu_bytes;
+    /** New ordinary per-frame upload cap. */
+    uint64_t ordinary_upload_bytes_per_frame;
+    /** New stream staging cap per frame. */
+    uint64_t stream_upload_bytes_per_frame;
+    /** Logical ordinary GPU cap. The current Apple painter refuses it. */
+    uint64_t renderer_gpu_bytes;
+    /** Maximum material pipeline entries. */
+    uint64_t material_pipelines;
+    /** Idle upload arena cap. */
+    uint64_t idle_upload_bytes;
+    /** Target unpinned stream residency at pressure. */
+    uint64_t pressure_stream_gpu_bytes;
+    /** Positive target in logical queued upload bytes per frame. */
+    uint64_t upload_budget;
+    /** Maximum kept dropped-frame upload bytes with retained CPU copies. */
+    uint64_t deferred_limit;
+} W3DRendererProfile;
+
+/** Device-scoped facts from a current renderer profile observation. */
+typedef struct W3DRendererCapabilities {
+    /** Size in bytes of this structure. */
+    uint32_t size;
+    /** W3D_MOBILE_STRUCT_VERSION. */
+    uint32_t version;
+    /** 1 if a current device observation is available. */
+    uint32_t available;
+    /** W3D_PROFILE_DEVICE_* device or host capability bits. */
+    uint32_t device_flags;
+    /** Maximum 2D texture side, in pixels. */
+    uint32_t max_texture_dimension_2d;
+    /** Zero. */
+    uint32_t reserved;
+    /** Maximum storage buffer binding size, in bytes. */
+    uint64_t max_storage_buffer_binding_size;
+} W3DRendererCapabilities;
+
+/** Shadow evidence for a profile frame. */
+typedef struct W3DProfileShadowReport {
+    /** Configured map extent. */
+    uint32_t requested_size;
+    /** Recorded map extent, zero without shadow draws. */
+    uint32_t recorded_size;
+    /** Number of shadow casters counted. */
+    uint32_t casters;
+    /** Recorded shadow draw calls. */
+    uint32_t draw_calls;
+    /** A W3D_PROFILE_SHADOW_* value. */
+    uint32_t state;
+    /** Zero. */
+    uint32_t reserved;
+} W3DProfileShadowReport;
+
+/** Local lighting route actually recorded. */
+typedef struct W3DProfileLightingReport {
+    /** A W3D_PROFILE_LIGHTING_* value. */
+    uint32_t requested;
+    /** A W3D_PROFILE_LIGHTING_* value. */
+    uint32_t effective;
+    /** A W3D_PROFILE_LIGHTING_FALLBACK_* value. */
+    uint32_t fallback;
+    /** Registered local lights. */
+    uint32_t input_lights;
+    /** Local lights selected for shading. */
+    uint32_t selected_lights;
+    /** Local lights excluded by the selection cap. */
+    uint32_t excluded_by_cap;
+    /** Local lights rejected by camera selection. */
+    uint32_t frustum_culled;
+    /** View grid cells. */
+    uint32_t view_cells;
+    /** Candidate light memberships in the grid. */
+    uint32_t view_memberships;
+    /** Recorded compute dispatches. */
+    uint32_t view_dispatches;
+    /** 1 if the view grid bounds were rebuilt. */
+    uint32_t view_bounds_rebuilt;
+    /** Zero. */
+    uint32_t reserved;
+    /** Logical size of the view mask. */
+    uint64_t view_mask_bytes;
+    /** View mask and bounds staged bytes. */
+    uint64_t view_upload_bytes;
+} W3DProfileLightingReport;
+
+/** Revision-matched profile status. Apple frames are reported through upload admission. */
+typedef struct W3DRenderDiagnostics {
+    /** Size in bytes of this structure. */
+    uint32_t size;
+    /** W3D_MOBILE_STRUCT_VERSION. */
+    uint32_t version;
+    /** W3D_PROFILE_REPORT_* availability and pending bits. */
+    uint32_t flags;
+    /** A W3D_PROFILE_REFUSAL_* value. */
+    uint32_t refusal;
+    /** A W3D_PROFILE_FRAME_* value. */
+    uint32_t frame_stage;
+    /** Reported frame width in pixels. */
+    uint32_t width;
+    /** Reported frame height in pixels. */
+    uint32_t height;
+    /** MSAA actually recorded. */
+    uint32_t sample_count;
+    /** MSAA configured in the renderer. */
+    uint32_t configured_sample_count;
+    /** A W3D_PROFILE_DEPTH_* value. */
+    uint32_t configured_depth_format;
+    /** Renderer features and frustum culling configuration. */
+    uint32_t configured_render_flags;
+    /** A W3D_PROFILE_TONE_* value. */
+    uint32_t configured_tone_mapping;
+    /** Feature mask requested when the frame was encoded. */
+    uint32_t resolved_features;
+    /** Feature mask effective in the frame. */
+    uint32_t effective_features;
+    /** W3DFeatureStatus by W3DRenderFeature bit index. */
+    uint32_t feature_status[4];
+    /** The frame's W3DFeatureStatus for ambient occlusion. */
+    uint32_t ambient_occlusion;
+    /** The frame's W3DFeatureStatus for bloom. */
+    uint32_t bloom;
+    /** The frame's W3DFeatureStatus for tone mapping. */
+    uint32_t tone_mapping;
+    /** The W3D_PROFILE_LIMIT_* admission failure kind. */
+    uint32_t budget_limit;
+    /** Zero. */
+    uint32_t reserved;
+    /** Latest submitted profile revision, or zero. */
+    uint64_t requested_revision;
+    /** Latest applied revision, or zero. */
+    uint64_t applied_revision;
+    /** Scene revision of the matching frame. */
+    uint64_t scene_revision;
+    /** Renderer generation of the matching frame. */
+    uint64_t device_generation;
+    /** Reported hard budget cap when available. */
+    uint64_t budget_cap;
+    /** Reported prospective requirement when available. */
+    uint64_t budget_required;
+    /** Valid only with actual presentation evidence. */
+    uint64_t actual_presentation_ns;
+    /** Latest profile request. */
+    W3DRendererProfile requested;
+    /** Directional shadow then local shadow. */
+    W3DProfileShadowReport shadows[2];
+    /** Recorded local light selection and fallback. */
+    W3DProfileLightingReport lighting;
+} W3DRenderDiagnostics;
+
+/** Optional post-processing controls paired with one renderer profile request. */
+typedef struct W3DPostSettings {
+    /** Size in bytes of this structure. */
+    uint32_t size;
+    /** W3D_MOBILE_STRUCT_VERSION. */
+    uint32_t version;
+    /** W3D_POST_SETTINGS_BLOOM if bloom parameters are present. */
+    uint32_t flags;
+    /** W3D_POST_SSAO_* estimator. Activation is separate (w3d_scene_set_ambient_occlusion). */
+    uint32_t ssao_resolution;
+    /** Maximum bloom levels in 1..=7. */
+    uint32_t bloom_max_levels;
+    /** Finite, nonnegative linear multiplier. 1 is neutral. */
+    float exposure;
+    /** Finite and nonnegative. 0 disables bloom work. */
+    float bloom_intensity;
+    /** Finite, nonnegative brightness threshold. */
+    float bloom_threshold;
+    /** Finite, nonnegative soft knee. */
+    float bloom_knee;
+    /** Blur scale in 0.25..=4. All four bloom fields must be zero when absent. */
+    float bloom_radius;
+    /** Zero. */
+    uint32_t reserved;
+} W3DPostSettings;
+
+/** One revision-matched snapshot of the profile and post-processing evidence. */
+typedef struct W3DPostDiagnostics {
+    /** Size in bytes of this structure. */
+    uint32_t size;
+    /** W3D_MOBILE_STRUCT_VERSION. */
+    uint32_t version;
+    /** W3D_POST_REPORT_* presence bits. */
+    uint32_t flags;
+    /** Zero. */
+    uint32_t reserved;
+    /** Request, refusal, pending state and matching frame from the same snapshot. */
+    W3DRenderDiagnostics profile;
+    /** Present with W3D_POST_REPORT_REQUESTED. */
+    W3DPostSettings requested_post;
+    /** Exposure configured at encode, available with W3D_PROFILE_REPORT_FRAME
+     *  in profile.flags. See profile.tone_mapping for the frame's tone-mapping status. */
+    float configured_exposure;
+    /** W3D_POST_SSAO_* recorded estimator, available with W3D_POST_REPORT_AO. */
+    uint32_t ao_resolution;
+    /** Full-resolution depth, raw estimator and resolved visibility extents in pixels. */
+    uint32_t ao_depth_extent[2];
+    uint32_t ao_raw_extent[2];
+    uint32_t ao_output_extent[2];
+    /** First bloom mip extent in pixels and number of mips, with W3D_POST_REPORT_BLOOM. */
+    uint32_t bloom_base_extent[2];
+    uint32_t bloom_levels;
+} W3DPostDiagnostics;
+
+/** A built-in metallic-roughness material. Base colour and emissive are linear. */
+typedef struct W3DPbrMaterialDesc {
+    /** Size in bytes of this structure. */
+    uint32_t size;
+    /** W3D_MOBILE_STRUCT_VERSION. */
+    uint32_t version;
+    /** A W3DBlendMode other than programmable. */
+    uint32_t blend;
+    /** A W3DCullMode. */
+    uint32_t cull;
+    /** W3D_TYPED_MATERIAL_* flags. */
+    uint32_t flags;
+    /** Zero. */
+    uint32_t reserved;
+    /** Linear RGBA base colour. */
+    float base_color[4];
+    /** Linear RGB emission. */
+    float emissive[3];
+    /** Metallic factor in [0, 1]. */
+    float metallic;
+    /** Perceptual roughness in [0, 1]. */
+    float roughness;
+    /** Finite normal-map scale. */
+    float normal_scale;
+    /** Occlusion strength in [0, 1]. */
+    float occlusion_strength;
+    /** Cutoff in (0, 1] for an opaque alpha mask, otherwise zero. */
+    float alpha_cutoff;
+    /** Optional base, metallic-roughness, normal and occlusion texture IDs. Zero means absent. */
+    W3DTexture textures[4];
+    /** Zero. */
+    uint64_t reserved_tail[2];
+} W3DPbrMaterialDesc;
+
+/** An opaque built-in lit material with alpha testing. */
+typedef struct W3DMaskMaterialDesc {
+    /** Size in bytes of this structure. */
+    uint32_t size;
+    /** W3D_MOBILE_STRUCT_VERSION. */
+    uint32_t version;
+    /** A W3DCullMode. */
+    uint32_t cull;
+    /** W3D_TYPED_MATERIAL_NO_DEPTH_TEST or W3D_TYPED_MATERIAL_NO_DEPTH_WRITE. */
+    uint32_t flags;
+    /** Linear RGBA base colour. */
+    float base_color[4];
+    /** Cutoff in (0, 1]. */
+    float alpha_cutoff;
+    /** Zero. */
+    uint32_t reserved;
+    /** Base colour texture ID, or zero. */
+    W3DTexture texture;
+} W3DMaskMaterialDesc;
+
+/**
+ * The additive controls' input and output structures require naturally aligned
+ * pointers and initialized `size = sizeof(Type)` and `version =
+ * W3D_MOBILE_STRUCT_VERSION` fields. Set reserved input fields to zero.
+ * Rejected calls leave output storage untouched. The UI-thread rules of the
+ * corresponding legacy functions apply.
+ */
+
+/** Reads process-wide pacing state. Availability is returned in flags. */
+W3DStatus w3d_host_cadence_status(W3DCadenceStatus *out_status);
+
+/** Same view ownership rules and W3DTick output as w3d_engine_tick. */
+W3DStatus w3d_engine_tick_timed(W3DEngine engine, void *layer, const W3DViewState *view,
+                                const W3DCadenceTick *cadence, W3DTick *out_tick);
+
+/** Queues a profile transaction. The output revision identifies its diagnostics. */
+W3DStatus w3d_engine_set_renderer_profile(W3DEngine engine, const W3DRendererProfile *profile,
+                                          uint64_t *out_revision);
+/** Queues a profile with explicit post settings. Ambient occlusion activation is separate.
+ *  A later plain profile restores Apple post defaults after an explicit post request.
+ *  Refused profiles keep the previous settings. All pointers must be naturally aligned. */
+W3DStatus w3d_engine_set_renderer_profile_with_post(W3DEngine engine,
+                                                    const W3DRendererProfile *profile,
+                                                    const W3DPostSettings *post,
+                                                    uint64_t *out_revision);
+/** Reads one coherent profile and recorded post work snapshot through upload admission. */
+W3DStatus w3d_engine_post_diagnostics(W3DEngine engine, W3DPostDiagnostics *out);
+/** Reads current profile device facts. Not yet observed means available is zero. */
+W3DStatus w3d_engine_renderer_capabilities(W3DEngine engine, W3DRendererCapabilities *out_caps);
+/** Reads the current request and matching frame or typed refusal. */
+W3DStatus w3d_engine_render_diagnostics(W3DEngine engine, W3DRenderDiagnostics *out_report);
+
+/** Creates a validated built-in PBR material. No raw uniform bytes are accepted. */
+W3DStatus w3d_material_create_pbr(W3DEngine engine, const W3DPbrMaterialDesc *desc,
+                                   W3DMaterial *out_material);
+/** Creates an opaque, alpha-tested Standard material. */
+W3DStatus w3d_material_create_mask(W3DEngine engine, const W3DMaskMaterialDesc *desc,
+                                    W3DMaterial *out_material);
+/** Controls shadow casting for a node. casts must be 0 or 1. */
+W3DStatus w3d_node_set_casts_shadows(W3DEngine engine, W3DNode node, uint8_t casts);
+
+
 /**
  * Reads the lifecycle counters. Returns W3D_STATUS_REFUSED if none have been published yet.
  */
@@ -1171,20 +1790,19 @@ W3DStatus w3d_engine_render_stats(W3DEngine engine, W3DRenderStats *out);
  * that it did not run, why (W3DRenderFeatureReport). Returns W3D_STATUS_OK with a filled report
  * also while `pending` is 1.
  *
- * The report is cleared when the render thread applies new render features, native hooks or a
- * new device, when it removes native hooks that failed, and when it gives up the writes of
+ * The report is cleared when the render thread applies new render settings, a renderer profile,
+ * native hooks or a new device, when it removes native hooks that failed, and when it gives up the writes of
  * dropped frames and starts its renderer over; it is filled again by the next frame it encodes
  * (a frame that fails otherwise keeps the report of the last one encoded). While it is cleared,
  * `pending` is 1, and
  * `frame`, `resolved`, `effective` and `sample_count` are 0 and every status is OFF except what
  * needs no device: UNSUPPORTED_BUILD for order-independent transparency without
  * W3D_CAPABILITY_ORDER_INDEPENDENT_TRANSPARENCY, and NO_DEPTH_BUFFER for the other three
- * features of an engine without a depth buffer. Features set but not yet applied by the render
- * thread show the previous frame's report, with `pending` 1 (`resolved` differs from
- * `requested`). A change to the scene's ambient occlusion shows from the next frame on and does
- * not set `pending`. A change of render features makes the render thread draw a frame, also
- * on demand (W3D_RENDER_MODE_ON_DEMAND), so with a view attached it is resolved by the next
- * frame.
+ * features requested without a depth buffer. A previously encoded report remains visible until
+ * application of the new settings. For example, a tone-mapping-only change may still show the
+ * old status with `pending` 0. Scene ambient occlusion updates from the next encoded frame.
+ * Use w3d_engine_render_diagnostics or w3d_engine_post_diagnostics for revision-based pending,
+ * refusal and upload admission.
  */
 W3DStatus w3d_engine_effective_render_features(W3DEngine engine, W3DRenderFeatureReport *out);
 
@@ -1245,6 +1863,30 @@ W3DStatus w3d_mesh_create(W3DEngine engine, const W3DMeshDesc *desc, W3DMesh *ou
 W3DStatus w3d_mesh_create_standard(W3DEngine engine, const W3DStandardVertex *vertices,
                                    uint32_t vertex_count, const uint32_t *indices,
                                    uint32_t index_count, W3DMeshUsage usage, W3DMesh *out_mesh);
+
+/**
+ * Creates a static triangle-list mesh for the built-in Unlit shader. The mesh cannot be updated.
+ * A node based on this mesh may use only built-in Unlit materials. A restricted mesh may appear
+ * as a level of detail only on a node based on a restricted mesh.
+ *
+ * `standard_vertices` contains tightly packed, native-endian 48-byte W3DStandardVertex data.
+ * `vertex_bytes` must be a positive multiple of 48. All floats must be finite. `indices` are
+ * native-endian uint32_t values and must be null exactly when `index_count` is zero. The vertex
+ * and index arrays are each limited to 256 MiB. Keep the source asset if it will also be used by
+ * a shader that needs normals. The library packs directly from the input into its own vertex
+ * buffer, dropping normals and omitting UVs and colours when every vertex has the built-in
+ * defaults (positive zero UVs and RGBA of 1).
+ *
+ * Inputs must each be readable within one live allocation, fully initialized and unchanged
+ * for the call. Outputs must both be non-null and writable, with no overlap with each other
+ * or either input. No alignment is required for these pointers. On success the library writes
+ * the mesh handle and the packed stride (12, 20, 28 or 36 bytes). On failure both outputs
+ * are left untouched. The library does not retain caller memory.
+ */
+W3DStatus w3d_mesh_create_static_unlit(W3DEngine engine, const void *standard_vertices,
+                                      size_t vertex_bytes, const uint32_t *indices,
+                                      uint32_t index_count, W3DMesh *out_mesh,
+                                      uint32_t *out_stride);
 
 /**
  * Creates a procedural mesh in the standard layout. `params` points to `param_count` floats

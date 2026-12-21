@@ -30,7 +30,7 @@ impl DeviceFormats {
         }
     }
 
-    fn features(&self, format: wgpu::TextureFormat) -> wgpu::TextureFormatFeatures {
+    pub(super) fn features(&self, format: wgpu::TextureFormat) -> wgpu::TextureFormatFeatures {
         TextureFormat::ALL
             .iter()
             .zip(&self.formats)

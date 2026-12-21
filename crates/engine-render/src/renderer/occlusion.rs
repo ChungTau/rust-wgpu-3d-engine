@@ -935,12 +935,10 @@ impl Occlusion {
         depth: &wgpu::TextureView,
         samples: u32,
         generation: u64,
-    ) {
+    ) -> Option<u32> {
         let variant = usize::from(samples > 1);
         let key = generation * 2 + variant as u64;
-        let Some(pyramid) = &self.pyramid else {
-            return;
-        };
+        let pyramid = self.pyramid.as_ref()?;
         if self.depth_group.as_ref().is_none_or(|(k, _)| *k != key) {
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("engine hi-z build"),
@@ -958,9 +956,7 @@ impl Occlusion {
             });
             self.depth_group = Some((key, group));
         }
-        let Some((_, depth_group)) = &self.depth_group else {
-            return;
-        };
+        let (_, depth_group) = self.depth_group.as_ref()?;
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("engine hi-z build"),
@@ -993,6 +989,7 @@ impl Occlusion {
             }
         }
         self.dispatch(encoder, plan, &self.second);
+        Some(pyramid.levels.len() as u32)
     }
 
     /// Releases re-creatable GPU state. Command buffers already recorded
@@ -1046,6 +1043,26 @@ impl Plan {
             offset,
             Some(COUNTERS as u64 * 4),
         );
+    }
+}
+
+impl Occlusion {
+    pub(super) fn inventory(&self, collector: &mut super::budget::Collector) {
+        collector.buffer(&self.params);
+        if let Some(pyramid) = &self.pyramid {
+            collector.view(super::budget::TextureOwner::Occlusion, &pyramid.all);
+            collector.vec(&pyramid.levels);
+            collector.vec(&pyramid.storage);
+            collector.vec(&pyramid.level_groups);
+        }
+        for growable in [&self.batches, &self.state, &self.culled] {
+            if let Some(buffer) = &growable.buffer {
+                collector.buffer(buffer);
+            }
+        }
+        collector.vec(&self.layout);
+        collector.vec(&self.words);
+        collector.pipelines(7, 0, 0, 4);
     }
 }
 

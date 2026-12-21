@@ -29,6 +29,7 @@ use crate::streaming::session::{AllocationId, TableCharge};
 use crate::streaming::texture::TextureRuntime;
 use crate::{MaterialHandle, MeshHandle, PbrParams, Scene, ShaderHandle, TextureHandle};
 
+pub(super) use freeze::matches_resident;
 pub(crate) use requests::RequestDictionary;
 pub(super) use requests::{FeedbackProjection, FeedbackRows};
 
@@ -42,7 +43,6 @@ pub(super) struct TableInput<'a> {
     pub(super) geometry: &'a GeometryRuntime,
     pub(super) textures: &'a TextureRuntime,
     pub(super) sampled: &'a dyn Fn(TextureHandle) -> Option<SampledView<'a>>,
-    pub(super) eligible: &'a [bool],
     pub(super) stamp: FrameStamp,
     pub(super) feedback: bool,
 }
@@ -81,7 +81,7 @@ pub(super) struct BatchRange {
     pub(super) material: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct TextureSample {
     pub(super) handle: TextureHandle,
     pub(super) sampler: Sampler,
@@ -94,6 +94,7 @@ pub(super) struct TextureSample {
     pub(super) dimensions: [u32; 2],
 }
 
+#[derive(PartialEq)]
 pub(super) struct MaterialSample {
     pub(super) handle: MaterialHandle,
     pub(super) pipeline: u32,
@@ -117,6 +118,7 @@ pub(super) struct TablePlacement {
     pub(super) cull: bool,
 }
 
+#[derive(PartialEq)]
 pub(super) struct TablePage {
     pub(super) cut_page: u32,
     pub(super) mesh: MeshHandle,
@@ -213,8 +215,9 @@ pub(super) struct ResidentSlot {
 pub(super) fn count(
     input: &TableInput<'_>,
     limits: &ClusterOptions,
+    eligible: &[bool],
 ) -> Result<TableCost, ClusterReason> {
-    validate_input(input)?;
+    validate_input(input, eligible.len())?;
     let scan_limit = limits.max_slots() as usize * 4;
     if input.batches.len() > scan_limit
         || input.draws.len() > scan_limit
@@ -238,7 +241,10 @@ pub(super) fn count(
         resident_bytes: 0,
     };
 
-    walk(input.draws, input.batches, input.eligible, |_, batch, _| {
+    walk(input.draws, input.batches, |at, batch, _| {
+        if !eligible[at] {
+            return Ok(());
+        }
         let layout = input
             .mirrors
             .paged_meshes
@@ -305,14 +311,16 @@ pub(super) fn build(
     input: &TableInput<'_>,
     cost: TableCost,
     mut charge: TableCharge,
+    eligible: &[bool],
 ) -> Result<Arc<ClusterTable>, ClusterReason> {
-    validate_input(input)?;
+    validate_input(input, eligible.len())?;
     if charge.cpu_bytes() < cost.cpu_bytes {
         return Err(ClusterReason::Budget);
     }
     let mut table = freeze::resident(
         input,
         cost,
+        eligible,
         charge
             .split(cost.resident_bytes)
             .map_err(|_| ClusterReason::Budget)?,
@@ -325,13 +333,13 @@ pub(super) fn build(
     Ok(Arc::new(table))
 }
 
-fn validate_input(input: &TableInput<'_>) -> Result<(), ClusterReason> {
+fn validate_input(input: &TableInput<'_>, batches: usize) -> Result<(), ClusterReason> {
     if input.scene.id() != input.stamp.scene
         || input.scene.revision() != input.stamp.revision
         || input.scene.population_revision() != Some(input.stamp.population_revision)
         || input.cut.epoch() != input.stamp.cut
         || input.geometry.cut().epoch() != input.stamp.cut
-        || input.batches.len() != input.eligible.len()
+        || input.batches.len() != batches
     {
         return Err(ClusterReason::StaleInput);
     }
@@ -342,15 +350,11 @@ fn validate_input(input: &TableInput<'_>) -> Result<(), ClusterReason> {
 fn walk(
     draws: &[DrawItem],
     batches: &[Batch],
-    eligible: &[bool],
     mut visit: impl FnMut(usize, &Batch, Range<usize>) -> Result<(), ClusterReason>,
 ) -> Result<(), ClusterReason> {
-    if batches.len() != eligible.len() {
-        return Err(ClusterReason::StaleInput);
-    }
     let mut start = 0;
     let mut prefix = 0_u32;
-    for (index, (batch, eligible)) in batches.iter().zip(eligible).enumerate() {
+    for (index, batch) in batches.iter().enumerate() {
         if batch.first_instance != prefix || batch.instance_count == 0 {
             return Err(ClusterReason::StaleInput);
         }
@@ -379,9 +383,7 @@ fn walk(
         if instances != batch.instance_count {
             return Err(ClusterReason::StaleInput);
         }
-        if *eligible {
-            visit(index, batch, start..end)?;
-        }
+        visit(index, batch, start..end)?;
         prefix = prefix.checked_add(instances).ok_or(ClusterReason::Limit)?;
         start = end;
     }

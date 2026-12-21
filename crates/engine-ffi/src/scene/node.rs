@@ -133,6 +133,23 @@ pub extern "C" fn w3d_node_set_visible(engine: W3DEngine, node: W3DNode, visible
     })
 }
 
+/// Controls per-node shadow casting. `casts` must be 0 or 1.
+#[unsafe(no_mangle)]
+pub extern "C" fn w3d_node_set_casts_shadows(
+    engine: W3DEngine,
+    node: W3DNode,
+    casts: u8,
+) -> W3DStatus {
+    guard(|| {
+        engine_handle(engine)?;
+        nonzero(node, "node")?;
+        let casts = crate::mobile::strict_bool(u32::from(casts), "casts")?;
+        node_change(engine, node, |client, node| {
+            client.set_node_casts_shadows(node, casts)
+        })
+    })
+}
+
 /// Changes a node's material.
 #[unsafe(no_mangle)]
 pub extern "C" fn w3d_node_set_material(

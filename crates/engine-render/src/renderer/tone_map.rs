@@ -141,6 +141,15 @@ fn fs_main(v: FullscreenVertex) -> @location(0) vec4<f32> {
 }
 ";
 
+fn graded_source() -> String {
+    let pass = PASS_WGSL.replace(
+        "let rgb = tone_map(hdr, tone.tone_operator);",
+        "let rgb = color_grade(tone_map(hdr, tone.tone_operator));",
+    );
+    let strip = include_str!("grade/strip.wgsl");
+    format!("{TONE_MAPPING_WGSL}\n{strip}\n{pass}")
+}
+
 /// The uniform block of [`PASS_WGSL`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -159,16 +168,29 @@ pub(crate) struct BloomInput<'a> {
     pub intensity: f32,
 }
 
+pub(super) struct GradeInput<'a> {
+    pub(super) view: &'a wgpu::TextureView,
+    pub(super) epoch: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ToneBindings {
+    scene: u64,
+    bloom: u64,
+    grade: Option<u64>,
+}
+
 /// The built-in tone-mapping pass of one device.
 #[derive(Debug)]
 pub(crate) struct ToneMapper {
     pass: FullscreenPass,
+    graded: Option<FullscreenPass>,
     params: wgpu::Buffer,
     sampler: wgpu::Sampler,
     /// Bound instead of the bloom when there is none.
     no_bloom: wgpu::TextureView,
-    /// The bind group and the (scene colour generation, bloom id) it binds.
-    group: Option<((u64, u64), wgpu::BindGroup)>,
+    /// The inputs of the active output transform.
+    group: Option<(ToneBindings, wgpu::BindGroup)>,
 }
 
 /// A [`ToneMapper`] whose pipeline is being created
@@ -192,6 +214,46 @@ impl ToneMapper {
             }),
         }
     }
+
+    pub(super) fn plan_grade(jobs: &mut FeatureJobs, format: wgpu::TextureFormat) -> ToneMapPlan {
+        ToneMapPlan {
+            pass: jobs.pass(FeaturePass {
+                label: "engine graded tone mapping",
+                fragment_wgsl: graded_source(),
+                fragment_entry: None,
+                format,
+                blend: None,
+                layouts: None,
+            }),
+        }
+    }
+
+    pub(super) fn has_grade(&self) -> bool {
+        self.graded.is_some()
+    }
+
+    pub(super) fn finish_grade(
+        &mut self,
+        plan: ToneMapPlan,
+        created: &mut FeatureResults,
+    ) -> Result<(), ShaderError> {
+        self.graded = Some(created.pass(plan.pass, "engine graded tone mapping")?);
+        Ok(())
+    }
+
+    pub(super) fn clear_grade_binding(&mut self) {
+        if self
+            .group
+            .as_ref()
+            .is_some_and(|(key, _)| key.grade.is_some())
+        {
+            self.group = None;
+        }
+    }
+}
+
+pub(super) const fn allocation_bytes() -> u64 {
+    size_of::<ToneParams>() as u64 + 8
 }
 
 impl ToneMapPlan {
@@ -233,6 +295,7 @@ impl ToneMapPlan {
         });
         Ok(ToneMapper {
             pass,
+            graded: None,
             params,
             sampler,
             no_bloom,
@@ -259,9 +322,10 @@ impl ToneMapper {
         mapping: ToneMapping,
         exposure: f32,
         bloom: Option<BloomInput<'_>>,
-    ) -> Result<(), RenderError> {
+        grade: Option<GradeInput<'_>>,
+    ) -> Result<bool, RenderError> {
         let Some(tone_operator) = mapping.wgsl_operator() else {
-            return Ok(());
+            return Ok(false);
         };
         let params = ToneParams {
             exposure,
@@ -270,52 +334,81 @@ impl ToneMapper {
             pad: 0,
         };
         uploads.stage_buffer(&self.params, 0, bytemuck::bytes_of(&params))?;
-        let layout = self.pass.bind_group_layout(0).cloned().ok_or_else(|| {
-            RenderError::Shader(ShaderError::Interface {
-                name: "engine tone mapping".to_owned(),
-                message: "no bind group 0".to_owned(),
-            })
-        })?;
-        let key = (generation, bloom.as_ref().map_or(0, |b| b.id));
-        if self.group.as_ref().is_none_or(|(k, _)| *k != key) {
+        let pass = if grade.is_some() {
+            self.graded.as_mut().ok_or_else(|| {
+                RenderError::Shader(ShaderError::Interface {
+                    name: "engine graded tone mapping".to_owned(),
+                    message: "graded pass is unavailable".to_owned(),
+                })
+            })?
+        } else {
+            &mut self.pass
+        };
+        let key = ToneBindings {
+            scene: generation,
+            bloom: bloom.as_ref().map_or(0, |b| b.id),
+            grade: grade.as_ref().map(|g| g.epoch),
+        };
+        if self.group.as_ref().is_none_or(|(cached, _)| *cached != key) {
+            let layout = pass.bind_group_layout(0).ok_or_else(|| {
+                RenderError::Shader(ShaderError::Interface {
+                    name: "engine tone mapping".to_owned(),
+                    message: "no bind group 0".to_owned(),
+                })
+            })?;
             let glow = bloom.as_ref().map_or(&self.no_bloom, |b| b.view);
+            let entries = [
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(scene_hdr),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(glow),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(
+                        grade.as_ref().map_or(scene_hdr, |grade| grade.view),
+                    ),
+                },
+            ];
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("engine tone mapping"),
-                layout: &layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(scene_hdr),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(glow),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
+                layout,
+                entries: &entries[..4 + usize::from(grade.is_some())],
             });
             self.group = Some((key, group));
         }
         let Some((_, group)) = &self.group else {
-            return Ok(());
+            return Ok(false);
         };
-        self.pass
-            .draw(
-                device,
-                encoder,
-                output,
-                output_format,
-                &[group],
-                Some(wgpu::Color::BLACK),
-            )
-            .map_err(RenderError::Shader)
+        pass.draw(
+            device,
+            encoder,
+            output,
+            output_format,
+            &[group],
+            Some(wgpu::Color::BLACK),
+        )
+        .map_err(RenderError::Shader)?;
+        Ok(true)
+    }
+}
+
+impl ToneMapper {
+    pub(super) fn inventory(&self, collector: &mut super::budget::Collector) {
+        collector.view(super::budget::TextureOwner::PostProcessing, &self.no_bloom);
+        collector.buffer(&self.params);
+        collector.pipelines(1 + usize::from(self.graded.is_some()), 0, 0, 0);
     }
 }
 
@@ -334,6 +427,16 @@ mod tests {
         validate_wgsl_with_info("tone mapping", &source).unwrap();
         assert!(!contains_private_var(TONE_MAPPING_WGSL));
         assert!(!contains_private_var(PASS_WGSL));
+    }
+
+    #[test]
+    fn the_graded_pass_shader_validates() {
+        let graded = graded_source();
+        assert!(graded.contains("color_grade(tone_map"));
+        let source = format!(
+            "const FULLSCREEN_ENCODE_SRGB: bool = false;\n{FULLSCREEN_VERTEX_WGSL}\n{FULLSCREEN_OUTPUT_WGSL}\n{graded}"
+        );
+        validate_wgsl_with_info("grade", &source).unwrap();
     }
 
     #[test]

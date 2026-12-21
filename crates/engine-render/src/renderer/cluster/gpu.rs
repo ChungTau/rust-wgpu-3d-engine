@@ -1,5 +1,7 @@
 //! Fixed little-endian records consumed by the private compute shader.
 
+use crate::renderer::precache::metrics::PipelineDevice;
+
 use engine_core::{Aabb, glam::Mat4};
 
 use super::table::{ClusterTable, FeedbackProjection};
@@ -309,7 +311,7 @@ impl Pipeline {
                 label: Some("cluster culling"),
                 source: wgpu::ShaderSource::Wgsl(include_str!("cluster.wgsl").into()),
             });
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let pipeline = device.create_engine_compute(&wgpu::ComputePipelineDescriptor {
                 label: Some("cluster culling"),
                 layout: Some(&pipeline_layout),
                 module: &module,

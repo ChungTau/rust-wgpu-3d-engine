@@ -8,7 +8,7 @@ use engine_core::math::Vec3;
 use engine_core::{Aabb, AmbientLight, Camera, Color, DirectionalLight, ImageData};
 use engine_render::streaming::geometry::GeometryInfo;
 use engine_render::streaming::manifest::AssetKey;
-use engine_render::streaming::session::{SessionLimits, StreamSession};
+use engine_render::streaming::session::{GeometryScheduling, SessionLimits, StreamSession};
 use engine_render::streaming::texture::{CookedInstance, TextureLimits};
 use engine_render::streaming::{
     Budget, Cost, PackLimits, Source, SourceId, SourceStatus, StreamHub, StreamLimits,
@@ -85,7 +85,14 @@ impl Player {
                 slots: limits.slots,
             })
         };
-        let hub = StreamHub::new(budget(), StreamLimits::default())?;
+        let mut stream_limits = StreamLimits::default();
+        if let Some(cap) = std::env::var_os("W3D_GEOMETRY_DELIVERY_CAP") {
+            stream_limits.max_deliveries_per_consumer = cap
+                .to_str()
+                .ok_or("W3D_GEOMETRY_DELIVERY_CAP must be a positive integer")?
+                .parse()?;
+        }
+        let hub = StreamHub::new(budget(), stream_limits)?;
         let consumer_thread = std::thread::current();
         let wakes = Arc::new(AtomicU64::new(0));
         let count = wakes.clone();
@@ -95,7 +102,14 @@ impl Player {
         }))?;
         let mut receipt_limits = SessionLimits::default();
         receipt_limits.max_uses = limits.uses;
-        engine.attach_streaming(StreamSession::new(consumer, budget(), receipt_limits)?)?;
+        let mut session = StreamSession::new(consumer, budget(), receipt_limits)?;
+        session.set_geometry_slab_batching(
+            std::env::var_os("W3D_GEOMETRY_SLABS").is_some_and(|value| value == "1"),
+        )?;
+        if std::env::var_os("W3D_GEOMETRY_SCHEDULING").is_some_and(|value| value == "dense-file") {
+            session.set_geometry_scheduling(GeometryScheduling::DenseFile)?;
+        }
+        engine.attach_streaming(session)?;
         engine.set_cooked_ceiling(limits.upload_bytes)?;
         let mut cooked_limits = TextureLimits::default();
         cooked_limits.max_upload_bytes = limits.upload_bytes;
@@ -349,9 +363,19 @@ impl Player {
             hub.peak,
             session.device,
         );
+        let ahead = self.hub.read_ahead_stats();
+        println!(
+            "read_ahead\tphase={phase}\twindows={}\tbytes={}\tpages={}\twaste={}\tfailures={}\tchecksum_failures={}",
+            ahead.window_reads,
+            ahead.window_bytes,
+            ahead.window_pages,
+            ahead.window_waste_bytes,
+            ahead.window_failures,
+            ahead.checksum_failures,
+        );
         if let Some(s) = self.engine.geometry_stats() {
             println!(
-                "geometry\tphase={phase}\tindex={}\tfresh={}\tcache={}\tlate={}\trejected={}\tstaged={}\tflushed={}\tsubmitted={}\tpublished={}\tresident={}\tactive={}\tpeak_gpu={}\tpeak_cpu={}\tswitches={}\tmissing={}\tlimited={}\tfailed={}\tmain_draws={}\tmain_triangles={}\tdepth_draws={}\tdirectional_draws={}\tlocal_draws={}",
+                "geometry\tphase={phase}\tindex={}\tfresh={}\tcache={}\tlate={}\trejected={}\tstaged={}\tflushed={}\tsubmitted={}\tpublished={}\tresident={}\tactive={}\tpeak_gpu={}\tpeak_cpu={}\tswitches={}\tmissing={}\tlimited={}\tfailed={}\tmain_draws={}\tmain_triangles={}\tdepth_draws={}\tdirectional_draws={}\tlocal_draws={}\tscheduling={:?}\twindow_limit={}\twindow_peak={}",
                 s.index_bytes,
                 s.fresh_read_bytes,
                 s.cache_hit_bytes,
@@ -374,6 +398,9 @@ impl Player {
                 s.depth_draw_calls,
                 s.directional_shadow_draw_calls,
                 s.local_shadow_draw_calls,
+                s.scheduling_status,
+                s.scheduling_window_limit,
+                s.scheduling_peak_window,
             );
         }
         for row in self.geometry() {

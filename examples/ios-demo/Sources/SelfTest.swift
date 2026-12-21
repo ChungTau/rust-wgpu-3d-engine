@@ -308,6 +308,97 @@ struct SelfTest {
                 #endif
             }
 
+            try await step("mobile-profile-and-cadence") {
+                let initialPace = EngineHost.cadenceStatus
+                let ticksBefore = initialPace?.timedTicks ?? 0
+                let requestsBefore = initialPace?.cadenceRequests ?? 0
+                let submittedBefore = initialPace?.submitted ?? 0
+                guard let revision = try model.setMobileProfile(true) else {
+                    throw Failure(step: "mobile-profile-and-cadence", reason: "no profile request")
+                }
+                try await waitUntil("mobile-profile-and-cadence", timeout: 15) {
+                    guard let post = engine.postDiagnostics,
+                          let frame = post.profile.frame, let work = post.frame,
+                          let ao = work.ambientOcclusion, let bloom = work.bloom else { return false }
+                    let output = SIMD2(frame.width, frame.height)
+                    let raw = SIMD2(frame.width / 2 + frame.width % 2, frame.height / 2 + frame.height % 2)
+                    let pace = EngineHost.cadenceStatus
+                    return post.profile.appliedRevision == revision
+                        && frame.stage == .admitted && frame.sampleCount == 1
+                        && frame.directionalShadow.drawCalls > 0
+                        && frame.features?.toneMapping == .on
+                        && work.configuredExposure == 0.75
+                        && ao.resolution == .half && ao.rawExtent == raw && ao.outputExtent == output
+                        && bloom.levels == 2 && bloom.baseExtent == SIMD2(frame.width / 2, frame.height / 2)
+                        && pace?.effective?.profile == .saver30
+                        && pace?.effective?.adaptation == .fixed
+                        && pace?.surface == EngineHost.status.surface
+                        && (pace?.timedTicks ?? 0) >= ticksBefore + 8
+                        && (pace?.cadenceRequests ?? 0) > requestsBefore
+                        && (pace?.submitted ?? 0) > submittedBefore
+                }
+                guard let snapshot = engine.postDiagnostics, let frame = snapshot.profile.frame,
+                      let post = snapshot.frame, let ao = post.ambientOcclusion, let bloom = post.bloom,
+                      let pace = EngineHost.cadenceStatus else {
+                    throw Failure(step: "mobile-profile-and-cadence", reason: "missing profile evidence")
+                }
+                let wasAnimated = model.animate
+                model.animate = false
+                model.setCadenceForSelfTest(CadencePolicy(.onDemand))
+                try await waitUntil("timed-on-demand-owner", timeout: 8) {
+                    let status = EngineHost.cadenceStatus
+                    return status?.surface == pace.surface && status?.effective?.profile == .onDemand
+                }
+                let timedIdleSample = {
+                    SIMD2(model.displayLinkCallbacks, EngineHost.status.presented)
+                }
+                try await waitStable("timed-on-demand-idle", timeout: 8, interval: 0.35,
+                                     observe: timedIdleSample)
+                let idleCallbacks = model.displayLinkCallbacks
+                let idlePresented = EngineHost.status.presented
+                try model.mutateScene()
+                try await waitUntil("timed-on-demand-wake", timeout: 5) {
+                    model.displayLinkCallbacks > idleCallbacks && EngineHost.status.presented > idlePresented
+                }
+                try await waitStable("timed-on-demand-idle-after-wake", timeout: 8, interval: 0.35,
+                                     observe: timedIdleSample)
+                let wakeCallbacks = model.displayLinkCallbacks - idleCallbacks
+                let wakeFrames = EngineHost.status.presented - idlePresented
+                guard wakeFrames == 1, let restored = try model.setMobileProfile(false) else {
+                    throw Failure(step: "mobile-profile-and-cadence",
+                                  reason: "expected one frame after the timed idle mutation, got \(wakeFrames)")
+                }
+                model.animate = wasAnimated
+                try await waitUntil("restore-profile", timeout: 15) {
+                    guard let post = engine.postDiagnostics, let work = post.frame else { return false }
+                    return post.profile.appliedRevision == restored
+                        && post.profile.frame?.sampleCount == 4
+                        && post.profile.frame?.directionalShadow.state == .disabled
+                        && post.profile.frame?.features?.toneMapping == RenderFeatureStatus.off
+                        && post.requested == nil && work.configuredExposure == 1
+                        && work.ambientOcclusion == nil && work.bloom == nil
+                        && EngineHost.cadenceStatus?.effective == nil
+                }
+                guard let restoredPost = engine.postDiagnostics?.frame else {
+                    throw Failure(step: "mobile-profile-and-cadence", reason: "missing restored post defaults")
+                }
+                return ["revision": revision, "restoredRevision": restored,
+                        "samples": frame.sampleCount, "shadowDraws": frame.directionalShadow.drawCalls,
+                        "targetFPS": pace.effective?.targetFramesPerSecond ?? 0,
+                        "frameStage": frame.rawStage, "timedTicks": pace.timedTicks - ticksBefore,
+                        "cadenceRequests": pace.cadenceRequests - requestsBefore,
+                        "hostSubmittedDelta": pace.submitted - submittedBefore,
+                        "postConfiguredExposure": post.configuredExposure,
+                        "postAORawExtent": [ao.rawExtent.x, ao.rawExtent.y],
+                        "postAOOutputExtent": [ao.outputExtent.x, ao.outputExtent.y],
+                        "postBloomLevels": bloom.levels,
+                        "postBloomBaseExtent": [bloom.baseExtent.x, bloom.baseExtent.y],
+                        "postToneMappingStatus": frame.features?.toneMapping.rawValue ?? 0,
+                        "postRestoredExposure": restoredPost.configuredExposure,
+                        "timedOnDemandWakeCallbacks": wakeCallbacks,
+                        "timedOnDemandWakeFrames": wakeFrames]
+            }
+
             try await step("invariants") {
                 try await sleep(0.5)
                 guard let d = EngineHost.diagnostics else {
@@ -453,15 +544,20 @@ struct SelfTest {
 
     /// Waits until the presented count stays unchanged for `interval` seconds.
     private func waitStable(_ name: String, timeout: Double, interval: Double) async throws {
+        try await waitStable(name, timeout: timeout, interval: interval, observe: { EngineHost.status.presented })
+    }
+
+    private func waitStable<Value: Equatable>(_ name: String, timeout: Double, interval: Double,
+                                              observe: () -> Value) async throws {
         let deadline = Date().addingTimeInterval(timeout)
-        var last = EngineHost.status.presented
+        var last = observe()
         var since = Date()
         while Date().timeIntervalSince(since) < interval {
             if Date() > deadline {
                 throw Failure(step: name, reason: "frames never stopped")
             }
             try await sleep(0.05)
-            let now = EngineHost.status.presented
+            let now = observe()
             if now != last {
                 last = now
                 since = Date()

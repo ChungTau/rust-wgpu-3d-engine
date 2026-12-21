@@ -1461,3 +1461,56 @@ fn a_frame_request_is_taken_once_and_equal_values_change_no_revision() {
     inbox.apply(usize::MAX);
     assert!(inbox.scene().revision() > revision);
 }
+
+#[test]
+fn typed_materials_reject_forged_resources_and_invalid_factors_before_enqueue() {
+    let (mut inbox, mut client) = pair();
+    let mut pbr = PbrMaterialSpec::new(Color::WHITE);
+    assert!(client.destroy_shader(ShaderId::PBR).is_err());
+    assert!(
+        client
+            .create_material(MaterialSpec::custom(ShaderId::PBR))
+            .is_err()
+    );
+    pbr.roughness = f32::NAN;
+    assert!(client.create_pbr_material(pbr).is_err());
+    pbr.roughness = 0.5;
+    pbr.textures[0] = Some(TextureId::from_raw(1));
+    assert!(matches!(
+        client.create_pbr_material(pbr),
+        Err(ClientError::InvalidHandle("texture"))
+    ));
+    pbr.textures[0] = None;
+    assert!(
+        client
+            .create_mask_material(MaskMaterialSpec::new(Color::WHITE, 0.0))
+            .is_err()
+    );
+    let mut wrong_blend = MaskMaterialSpec::new(Color::WHITE, 0.5);
+    wrong_blend.render_state.blend = engine_render::BlendMode::AlphaBlend;
+    assert!(client.create_mask_material(wrong_blend).is_err());
+    assert_eq!(client.stats().queued_commands, 0);
+
+    let pbr = client.create_pbr_material(pbr).unwrap();
+    assert!(client.set_material_params(pbr, vec![0; 64]).is_err());
+    let mask = client
+        .create_mask_material(MaskMaterialSpec::new(Color::WHITE, 0.25))
+        .unwrap();
+    assert!(
+        client
+            .set_material_color(mask, Color::new(1.0, 1.0, 1.0, 2.0))
+            .is_err()
+    );
+    assert_eq!(inbox.apply(usize::MAX), 2);
+    let material = |id| {
+        inbox
+            .scene()
+            .material(inbox.material_handle(id).unwrap())
+            .unwrap()
+    };
+    assert_eq!(material(mask).standard_params().unwrap().alpha_cutoff, 0.25);
+    assert_eq!(material(pbr).pbr_params().unwrap().roughness, 0.5);
+}
+
+#[path = "tests/static_unlit.rs"]
+mod static_unlit;

@@ -131,6 +131,7 @@ struct ChainPlan {
     table_bytes: u64,
     admission: Admission,
     capture: CaptureRequest,
+    copy_source: Option<ResidentLease>,
 }
 
 impl Demand {
@@ -267,6 +268,7 @@ impl Demand {
                 charge,
                 table_bytes: plan.table_bytes,
                 retry_peak,
+                copy_source: plan.copy_source,
             }),
         })
     }
@@ -310,8 +312,8 @@ impl Demand {
             }) else {
                 continue;
             };
-            add_tail(&mut pinned, plan.admission.bytes);
-            add_tail(&mut future, plan.admission.bytes);
+            add_tail(&mut pinned, plan.intent.bytes());
+            add_tail(&mut future, plan.intent.bytes());
         }
         (pinned, future)
     }
@@ -356,7 +358,7 @@ impl Demand {
             largest = largest.max(entry.decoded);
             root &= priority == Priority::ROOT;
         }
-        let intent = TextureIntent::from_chain(
+        let mut intent = TextureIntent::from_chain(
             logical.target,
             epoch,
             address(base),
@@ -366,6 +368,29 @@ impl Demand {
             tight,
         )
         .map_err(CookedError::from)?;
+        let mut copy_source = None;
+        let format = variant
+            .encoding
+            .validate_native()
+            .map_err(|_| BuildError::Fault(Rejection::UploadRejected))?
+            .format;
+        if self.limits.mip_reuse == MipReuse::CompressedSuffix && format.is_compressed() {
+            let copy_src = !logical.mip_reuse_disabled
+                && format.wgpu_format().is_some_and(|format| {
+                    self.formats
+                        .features(format)
+                        .allowed_usages
+                        .contains(wgpu::TextureUsages::COPY_SRC)
+                });
+            let source = logical
+                .resident
+                .as_ref()
+                .filter(|resident| copy_src && intent.suffix_offset(&resident.intent).is_some());
+            intent = intent
+                .with_mip_reuse(copy_src, source.map(|resident| resident.intent.as_ref()))
+                .map_err(CookedError::from)?;
+            copy_source = source.map(|resident| resident.lease.clone());
+        }
         if !self.fits_limits(&intent) {
             return Err(BuildError::Fault(Rejection::TooLarge("texture chain")));
         }
@@ -405,10 +430,11 @@ impl Demand {
             .ok_or(BuildError::Fault(Rejection::TooLarge("texture chain")))?;
         let capture = CaptureRequest::new(consumer, bytes, largest, root, peak)?;
         Ok(ChainPlan {
+            admission: Admission::new(intent.frame_upload_bytes(), peak),
             intent,
             table_bytes,
-            admission: Admission::new(tight, peak),
             capture,
+            copy_source,
         })
     }
 
@@ -717,7 +743,7 @@ impl CaptureSweep {
 
     fn victim(&self, handle: TextureHandle, logical: &Logical) -> Option<Victim> {
         let (serial, admission, payload) = if let Some(ready) = &logical.ready {
-            let admission = Admission::new(ready.intent.bytes(), ready.peak);
+            let admission = Admission::new(ready.intent.frame_upload_bytes(), ready.peak);
             if !ready.intent.current() || ready.intent.pinned() || self.can_admit(admission) {
                 return None;
             }

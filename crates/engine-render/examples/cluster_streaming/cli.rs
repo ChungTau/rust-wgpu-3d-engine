@@ -8,19 +8,20 @@ use engine_render::streaming::cluster::{
 use crate::{Result, playback::Limits};
 
 pub const HELP: &str = "cluster_streaming PACK
-    [--mode direct|oracle|indirect|auto] [--feedback cpu|desktop]
+    [--mode direct|oracle|indirect|auto] [--feedback cpu|desktop] [--compact] [--gpu-timing]
     [--require-effective direct|oracle|indirect] [--require-feedback desktop]
     [--expect-fallback limit|threshold|ineligible|incompatible] [--require-all-cluster]
     [--source file|memory|slow] [--geometry auto|ordinary|paged]
     [--trace fixed-near|fixed-far|near-far|move|churn] [--height WORLD] [--far-height WORLD]
     [--center X,Y,Z] [--lod-bias FLOAT] [--size WIDTHxHEIGHT] [--expect-cut any|roots|leaves]
     [--placements COUNT] [--reject-percent 0..99] [--offscreen grouped|interleaved]
-    [--frames 0..4096] [--warmup 0..4096] [--out NEW_PNG_DIRECTORY]
+    [--allocations] [--frames 0..4096] [--warmup 0..4096] [--out NEW_PNG_DIRECTORY]
     [--cpu-mib 128] [--gpu-mib 128] [--upload-mib 16] [--slots 1024] [--uses 512]
     [--max-cluster-slots 65536] [--max-requests 4096] [--cluster-mib 16] [--min-cluster-slots 256]
 
 Default is the unchanged direct path and CPU demand. Desktop feedback success
-requires an accepted GPU observation. Use --expect-fallback for intentional
+requires an accepted GPU observation. Use W3D_GEOMETRY_SLABS=1 with --compact.
+Use --expect-fallback for intentional
 refusals. The timed batch excludes PNG capture and source tracing output.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +73,8 @@ pub struct Options {
     pub interleaved: bool,
     pub limits: Limits,
     pub cluster: ClusterOptions,
+    pub gpu_timing: bool,
+    pub allocations: bool,
     pub require: Option<ClusterMode>,
     pub require_all: bool,
     pub require_feedback: bool,
@@ -106,6 +109,7 @@ impl Options {
             defaults.max_bytes(),
         );
         let mut min_slots = defaults.min_slots();
+        let mut compact = false;
         let mut opt = Self {
             path,
             source: SourceKind::File,
@@ -125,6 +129,8 @@ impl Options {
             interleaved: false,
             limits: Limits::default(),
             cluster: defaults,
+            gpu_timing: false,
+            allocations: false,
             require: None,
             require_all: false,
             require_feedback: false,
@@ -133,6 +139,18 @@ impl Options {
         while let Some(flag) = args.next() {
             if flag == "--require-all-cluster" {
                 opt.require_all = true;
+                continue;
+            }
+            if flag == "--compact" {
+                compact = true;
+                continue;
+            }
+            if flag == "--allocations" {
+                opt.allocations = true;
+                continue;
+            }
+            if flag == "--gpu-timing" {
+                opt.gpu_timing = true;
                 continue;
             }
             let value = args
@@ -236,6 +254,7 @@ impl Options {
         }
         opt.cluster = ClusterOptions::new(mode_requested)
             .with_feedback(feedback)
+            .with_slab_compaction(compact)
             .with_limits(slots, requests, bytes)?
             .with_min_slots(min_slots);
         Ok(opt)

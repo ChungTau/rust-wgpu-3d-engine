@@ -39,7 +39,7 @@ impl Default for Bloom {
 }
 
 impl Bloom {
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         [self.intensity, self.threshold, self.knee]
             .iter()
             .all(|v| v.is_finite() && *v >= 0.0)
@@ -205,7 +205,7 @@ impl Default for ShadowSettings {
 }
 
 impl ShadowSettings {
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         self.distance.is_finite()
             && self.distance > 0.0
             && (1..=crate::MAX_SHADOW_CASCADES as u32).contains(&self.cascades)

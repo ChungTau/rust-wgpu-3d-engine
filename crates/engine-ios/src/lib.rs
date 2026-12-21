@@ -181,6 +181,8 @@ pub mod time;
 
 // Generic, and tested on every platform; only Apple builds run them.
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod cadence;
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 mod frame_times;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 mod host;
@@ -217,6 +219,11 @@ pub use barrier::{
     Barrier, BarrierConfig, Diagnostics, EpochDiagnostics, Halt, OpenConditions, Refusal, Release,
     SurfaceRetries, View, may_open,
 };
+pub use cadence::{
+    CADENCE_COOL_RECOVERY_NS, CadenceAdaptation, CadenceCounts, CadencePolicy, CadencePower,
+    CadenceProfile, CadenceReason, CadenceStatus, CadenceThermal, CadenceTick, DisplayLinkTiming,
+    EffectiveCadence,
+};
 pub use frame_times::FrameTimes;
 pub use gate::{AppPhase, CloseReason, Closing, Gate, Phase, PhaseReading, Section, Settle, Word};
 pub use host::{Destroyed, HostConfig, StartupMarks, State, Status, Ticked};
@@ -226,20 +233,24 @@ pub use ledger::{
 };
 pub use painter::{PaintError, PainterId, RenderMode};
 pub use records::{Buffer, Counters, Outcome, Records};
-pub use scene_client::SceneQueuePressure;
 pub use scene_client::{
     BufferId, ClientError, DEFAULT_QUEUE_LIMIT, LightId, LodLevelSpec, LodSpec, MAX_BUFFER_SIZE,
     MAX_QUEUED_ERRORS, MAX_TEXTURE_SIZE, MaterialId, MaterialSpec, MeshId, NodeId, SceneClient,
     SceneCommand, SceneHooks, SceneInbox, ScenePainterConfig, SceneStats, ShaderId, TextureId,
     scene_channel,
 };
+pub use scene_client::{
+    MaskMaterialSpec, PbrMaterialSpec, SceneQueuePressure, StaticUnlitError, StaticUnlitMesh,
+    TypedMaterialSpec,
+};
 pub use time::{AtomicNanos, Clock, ManualClock, MonotonicClock, Nanos};
 
 #[cfg(target_vendor = "apple")]
 pub use api::{
-    app_phase, close, configure, configure_with_textures, contained, current_surface, destroy,
-    detach, diagnostics, is_ui_thread, memory_warning, now, register_painter, request_frame,
-    set_render_mode, simulate_device_loss, status, tick, unregister_painter, wake,
+    app_phase, cadence_status, close, configure, configure_with_textures, contained,
+    current_surface, destroy, detach, diagnostics, is_ui_thread, memory_warning, now,
+    register_painter, request_frame, set_render_mode, simulate_device_loss, status, tick,
+    tick_timed, tick_timed_with_mode, unregister_painter, wake,
 };
 #[cfg(all(target_vendor = "apple", feature = "experimental-metal"))]
 pub use native::{

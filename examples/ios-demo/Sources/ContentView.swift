@@ -12,6 +12,7 @@ struct ContentView: View {
                     .cameraControls(true)
                     .preferredFrameRateRange(CAFrameRateRange(minimum: 30, maximum: 120,
                                                               preferred: 120))
+                    .cadencePolicy(model.cadencePolicy)
                     .onFrame { [model] frame in model.onFrame(frame) }
                     .onStateChange { [model] state in model.onStateChange(state) }
                     .padding(model.shrunk ? 48 : 0)
@@ -45,6 +46,9 @@ private struct Overlay: View {
             if let line = model.selfTestLine {
                 Text(line).foregroundColor(line.contains("PASS") ? .green : .red).lineLimit(2)
             }
+            if let profile = model.profileFigures {
+                Text(profile)
+            }
             HStack(spacing: 6) {
                 Button(model.renderMode == .continuous ? "Continuous" : "On demand") {
                     model.setRenderMode(model.renderMode == .continuous ? .onDemand : .continuous)
@@ -58,6 +62,10 @@ private struct Overlay: View {
             }
             .buttonStyle(.bordered)
             .padding(.top, 2)
+            Button(model.cadencePolicy == nil ? "Mobile profile" : "Default profile") {
+                model.toggleMobileProfile()
+            }
+            .buttonStyle(.bordered)
         }
         .font(.system(size: 11, design: .monospaced))
         .foregroundColor(.white)

@@ -133,6 +133,10 @@ Errors that do not stop a frame are collected: `Engine::take_errors` returns the
 
 To reduce resident memory further, use `ResourceRetention::ReleaseAfterUpload` and remove resources you no longer draw. On the Apple host, `memory_warning()` makes every painter trim on the render thread and draws one frame afterwards.
 
+### Scoped resource inventory and pressure
+
+`Engine::sample_resource_inventory` samples logical resource ownership, streaming ledgers and observed peaks. Check coverage gaps and keep the global and device streaming scopes separate. These figures exclude Metal driver storage and process physical footprint. `ResourceBudget` can limit specific ordinary and streamed admission costs. `Renderer::relieve_resource_pressure` drops optional retention and unpinned entries. Retirement of submitted resources depends on queue completion, and commands owned by a caller can delay reuse. See [resource controls](mobile-rendering.md#control-renderer-owned-resources).
+
 ## Apple surface lifecycle
 
 This section describes `engine-ios`. The host is a process-wide singleton: one render thread and, at any time, one attached surface (a *generation*) per process. It exists to make two things safe on iOS: not submitting GPU work once the app is no longer allowed to, and not freeing a surface or its `CAMetalLayer` while the GPU may still use them.

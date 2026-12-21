@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::pages::{cpu, decode_bytes, metadata_bound, page_bytes, room};
 use super::*;
 
@@ -13,6 +15,7 @@ const FRAME_SLOT: Cost = Cost {
 #[derive(Default)]
 struct Requirement {
     steady: Cost,
+    steady_slabs: BTreeSet<*const GeometrySlab>,
     future: Cost,
     read: Cost,
     decode: u64,
@@ -26,7 +29,7 @@ impl Requirement {
         runtime: &GeometryRuntime,
         consumer: &Consumer,
         part: &super::super::GeometryPart,
-        page: &PageState,
+        page: &Page,
         root: bool,
         draw: bool,
     ) -> Result<(), GeometryFailure> {
@@ -55,27 +58,39 @@ impl Requirement {
             return Err(GeometryFailure::PageTooLarge);
         }
 
-        let metadata = match page {
+        let metadata = match &page.state {
             PageState::Ready(page) => page.metadata._charge.bytes(),
             PageState::Proposed(page) => page.metadata._charge.bytes(),
             PageState::Resident(page) => page.page._metadata._charge.bytes(),
             _ => metadata_bound(part).map_err(|_| GeometryFailure::GroupBudget)?,
         };
+        let slab = match &page.state {
+            PageState::Resident(page) => page.page.candidate.slab().cloned(),
+            PageState::Proposed(page) => page.witness.slab(),
+            _ => slabs::available(&page.slab, part.key),
+        };
+        let steady_gpu = match &slab {
+            Some(slab) if self.steady_slabs.insert(Arc::as_ptr(slab)) => slab.bytes(),
+            Some(_) => 0,
+            None => upload,
+        };
         let allocation = Cost {
             cpu: metadata,
-            gpu: upload,
+            gpu: steady_gpu,
             slots: 1,
             ..Cost::default()
         };
         self.steady = add(self.steady, allocation)?;
         self.draw_pages += usize::from(draw);
-        let needs_cpu = matches!(page, PageState::Missing | PageState::Failed(_));
-        let needs_gpu = needs_cpu || matches!(page, PageState::Ready(_) | PageState::Requested);
+        let needs_cpu = matches!(page.state, PageState::Missing | PageState::Failed(_));
+        let needs_gpu =
+            needs_cpu || matches!(page.state, PageState::Ready(_) | PageState::Requested);
         if needs_gpu {
             self.future = add(
                 self.future,
                 Cost {
                     cpu: if needs_cpu { metadata } else { 0 },
+                    gpu: if slab.is_some() { 0 } else { upload },
                     ..allocation
                 },
             )?;
@@ -269,6 +284,11 @@ impl GeometryRuntime {
 
     fn relevant_geometry_frame(&self, through: u64) -> Option<u64> {
         (self.observe_retirement)(through, &|lease| {
+            if GeometryCandidate::lease_slab(lease)
+                .is_some_and(|slab| self.slab_retirement_is_funded_elsewhere(slab))
+            {
+                return false;
+            }
             let key = lease.key();
             let Some(part) = key.key.part.checked_sub(1) else {
                 return false;
@@ -419,6 +439,28 @@ impl GeometryRuntime {
         })
     }
 
+    pub(super) fn room_for_optional_slab(
+        &self,
+        consumer: &Consumer,
+        install: usize,
+        node: u32,
+        slab_bytes: u64,
+    ) -> bool {
+        let group = self.installs[install].nodes[node as usize]
+            .parent
+            .map(|parent| (install, parent));
+        let Ok(requirement) = self.requirement(consumer, None, group, true) else {
+            return false;
+        };
+        let Some(future_gpu) = requirement.future.gpu.checked_add(slab_bytes) else {
+            return false;
+        };
+        // Count the new slab on top of the standalone forecast. Some peer
+        // groups may yet be waiting for demand or retirement.
+        let need = slabs::gpu(future_gpu);
+        room(&self.global, need) && room(&self.device, need)
+    }
+
     fn check_permanent(
         &self,
         consumer: &Consumer,
@@ -548,7 +590,7 @@ impl GeometryRuntime {
                 } else {
                     root
                 };
-                requirement.add(self, consumer, part, &install.pages[page].state, root, draw)?;
+                requirement.add(self, consumer, part, &install.pages[page], root, draw)?;
             }
         }
         Ok(requirement)

@@ -9,7 +9,7 @@ use crate::fail;
 pub(crate) const HELP: &str = "texture-compiler compile INPUT --out DIR [--target apple,bc,etc2|raw] [--quality preview|balanced|high]
     [--fallback raw] [--max-edge N] [--projected-edge N] [--far] [--resident-bytes N]
     [--tail-bytes N] [--allow-vk ID,...] [--force-vk ID]
-    scene: [--geometry paged [--coarse MODEL --splits FILE]...]
+    scene: [--geometry city | --geometry paged [--automatic-lod | --coarse MODEL --splits FILE]...]
     authored paths are relative to INPUT directory, coarsest first; each split row is
     MESH PARENT CHILD or MESH PARENT CHILD_A CHILD_B CHILD_C (zero based)
     standalone: --role ROLE [--color-space auto|srgb|display-p3|linear]
@@ -40,6 +40,8 @@ pub(crate) struct Compile {
     pub standalone: Option<Standalone>,
     pub options: Options,
     pub paged_geometry: bool,
+    pub city_geometry: bool,
+    pub automatic_lod: bool,
     pub levels: Vec<LevelPaths>,
 }
 
@@ -121,6 +123,8 @@ fn compile(mut args: impl Iterator<Item = OsString>) -> Outcome<Command> {
     let mut out = None;
     let mut role = None;
     let mut paged_geometry = false;
+    let mut city_geometry = false;
+    let mut automatic_lod = false;
     let mut coarse = Vec::new();
     let mut splits = Vec::new();
     let mut color = ColorSpace::Auto;
@@ -143,7 +147,12 @@ fn compile(mut args: impl Iterator<Item = OsString>) -> Outcome<Command> {
         let flag = flag(&arg, &mut seen)?;
         match flag {
             "--out" => out = Some(path(args.next(), "--out")?),
-            "--geometry" if value(&mut args, flag)? == "paged" => paged_geometry = true,
+            "--geometry" => match value(&mut args, flag)?.as_str() {
+                "paged" => paged_geometry = true,
+                "city" => city_geometry = true,
+                _ => return Err(fail(Fault::Usage, "expected paged or city geometry")),
+            },
+            "--automatic-lod" => automatic_lod = true,
             "--role" => role = Some(parse_role(&value(&mut args, flag)?)?),
             "--target" => options.targets = targets(&value(&mut args, flag)?)?,
             "--quality" => {
@@ -188,8 +197,14 @@ fn compile(mut args: impl Iterator<Item = OsString>) -> Outcome<Command> {
             _ => return Err(fail(Fault::Usage, format!("invalid option {flag}"))),
         }
     }
-    if paged_geometry && role.is_some() {
+    if (paged_geometry || city_geometry) && role.is_some() {
         return Err(fail(Fault::Usage, "--geometry applies only to scenes"));
+    }
+    if automatic_lod && (!paged_geometry || !coarse.is_empty() || !splits.is_empty()) {
+        return Err(fail(
+            Fault::Usage,
+            "--automatic-lod requires paged geometry without authored levels",
+        ));
     }
     if coarse.len() != splits.len() || (!coarse.is_empty() && !paged_geometry) {
         return Err(fail(
@@ -257,6 +272,8 @@ fn compile(mut args: impl Iterator<Item = OsString>) -> Outcome<Command> {
         }),
         options,
         paged_geometry,
+        city_geometry,
+        automatic_lod,
         levels,
     })))
 }

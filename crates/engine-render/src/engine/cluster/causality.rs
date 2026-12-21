@@ -17,11 +17,11 @@ use crate::streaming::cluster::{
 use crate::streaming::session::{FrameId, SessionLimits, StreamSession};
 use crate::streaming::texture::{CookedInstance, TextureLimits};
 use crate::streaming::{
-    Budget, Cost, PackLimits, ResourceKey, SourceStatus, StreamHub, StreamLimits,
+    Budget, Consumer, Cost, PackLimits, ResourceKey, SourceStatus, StreamHub, StreamLimits,
 };
 use crate::{
     Engine, EngineConfig, FrameOutcome, GpuConfig, GpuError, Material, Node, RenderError,
-    RenderSettings, TextureOptions,
+    RenderSettings, SkipReason, TextureOptions,
 };
 
 use super::{FeedbackTicket, HEADER_WORDS};
@@ -387,17 +387,6 @@ impl Rig {
     }
 
     fn idle(&mut self) {
-        self.wait_for_gpu();
-        self.until("quiesce", |rig| {
-            rig.engine.streaming_service_delay().is_none() && rig.hub.stats().jobs == 0
-        });
-        let read_count = self.hub.stats().successful_reads;
-        let submissions = self.engine.submissions();
-        self.wait_for_gpu();
-
-        // A Metal completion can have notified the hub worker before the Engine
-        // observed it. The worker visits the existing consumer before a newly
-        // appended subscriber, so its acknowledgement fences those queued wakes.
         let (acknowledge, barrier) = mpsc::sync_channel(1);
         let probe = self
             .hub
@@ -405,8 +394,29 @@ impl Rig {
                 let _ = acknowledge.try_send(());
             }))
             .unwrap();
-        probe.service_notifier()();
-        barrier.recv_timeout(WAIT).expect("hub worker barrier");
+
+        let deadline = Instant::now() + WAIT;
+        let (read_count, submissions) = loop {
+            self.wait_for_gpu();
+            fence_hub_worker(&probe, &barrier);
+            let submissions = self.engine.submissions();
+            self.tick();
+            let hub = self.hub.stats();
+            // A just-submitted frame can complete before the delay query. Its
+            // completion and any queued hub deliveries still need host service.
+            if self.engine.submissions() == submissions
+                && self.engine.streaming_service_delay().is_none()
+                && hub.jobs == 0
+                && hub.deliveries == 0
+            {
+                break (hub.successful_reads, submissions);
+            }
+            assert!(Instant::now() < deadline, "quiesce: {hub:?}");
+        };
+
+        // Discard notifications for the work serviced above before measuring
+        // the quiet interval. No submissions or outstanding deliveries remain.
+        fence_hub_worker(&probe, &barrier);
         let _ = self.wakes.try_recv();
 
         assert_eq!(
@@ -414,12 +424,14 @@ impl Rig {
             Err(RecvTimeoutError::Timeout),
             "idle hub woke the host"
         );
-        self.tick();
+        assert_eq!(self.tick(), FrameOutcome::Skipped(SkipReason::Idle));
+        fence_hub_worker(&probe, &barrier);
         assert_eq!(self.wakes.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(self.hub.stats().successful_reads, read_count);
         assert_eq!(self.engine.submissions(), submissions);
         assert!(self.engine.streaming_service_delay().is_none());
-        assert_eq!(self.hub.stats().jobs, 0);
+        let hub = self.hub.stats();
+        assert_eq!((hub.jobs, hub.deliveries), (0, 0));
     }
 
     fn finish(&mut self) {
@@ -434,6 +446,72 @@ impl Rig {
         assert_eq!((stats.device.gpu, stats.device.staging), (0, 0));
         self.hub.close();
     }
+}
+
+fn fence_hub_worker(probe: &Consumer, acknowledgements: &Receiver<()>) {
+    // A wake moves its consumer to the back of the worker's order. If the
+    // host has moved behind the probe, the first acknowledgement can precede
+    // a queued host wake. It puts the probe last, so the next acknowledgement
+    // follows any host wake already queued.
+    for _ in 0..2 {
+        probe.service_notifier()();
+        acknowledgements
+            .recv_timeout(WAIT)
+            .expect("hub worker barrier");
+    }
+}
+
+#[test]
+fn idle_worker_fence_drains_a_wake_after_the_host_rotates_behind_the_probe() {
+    let hub = StreamHub::new(
+        Budget::new(Cost {
+            cpu: 128 << 20,
+            slots: 512,
+            ..Cost::default()
+        }),
+        StreamLimits::default(),
+    )
+    .unwrap();
+    let (record, events) = mpsc::channel();
+    let (started, entered) = mpsc::sync_channel(1);
+    let (resume, blocked) = mpsc::sync_channel(1);
+    let gate = std::sync::Mutex::new(Some(blocked));
+    let host = hub
+        .subscribe(Arc::new({
+            let record = record.clone();
+            move || {
+                if let Some(blocked) = gate.lock().unwrap().take() {
+                    started.send(()).unwrap();
+                    blocked.recv_timeout(WAIT).unwrap();
+                }
+                record.send("host").unwrap();
+            }
+        }))
+        .unwrap();
+    let (acknowledge, barrier) = mpsc::sync_channel(1);
+    let probe = hub
+        .subscribe(Arc::new(move || {
+            record.send("probe").unwrap();
+            acknowledge.send(()).unwrap();
+        }))
+        .unwrap();
+
+    let wake_host = host.service_notifier();
+    wake_host();
+    entered.recv_timeout(WAIT).unwrap();
+    wake_host();
+    // The first host callback has already rotated the host behind the probe.
+    // Queue the first probe wake before the worker returns from that callback.
+    probe.service_notifier()();
+    resume.send(()).unwrap();
+    barrier.recv_timeout(WAIT).unwrap();
+    probe.service_notifier()();
+    barrier.recv_timeout(WAIT).unwrap();
+
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        ["host", "probe", "host", "probe"]
+    );
 }
 
 impl Drop for Rig {

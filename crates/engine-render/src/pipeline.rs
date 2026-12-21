@@ -4,6 +4,8 @@
 //! Pipelines are created on first use for a [`PipelineKey`] and cached;
 //! nothing here runs per frame in the steady state.
 
+use crate::renderer::precache::metrics::PipelineDevice;
+
 use engine_core::{IndexFormat, PrimitiveTopology, VertexLayout};
 
 use crate::convert;
@@ -90,6 +92,10 @@ pub(crate) enum Group2Key {
     None,
     /// `n` engine-bound read-only storage buffers.
     Buffers(u8),
+    /// The private baked-lighting bindings.
+    Baked(crate::scene::baked::BakedMode),
+    /// The private optional surface effects.
+    Surface(crate::renderer::surface_effects::Mode),
     /// An application-provided layout.
     Raw(wgpu::BindGroupLayout),
 }
@@ -181,6 +187,8 @@ pub(crate) struct PipelineKey {
     pub state: RenderState,
     pub group2: Group2Key,
     pub target: TargetKey,
+    /// Keep alpha blending sorted while matching the OIT color attachments.
+    pub sorted_alpha: bool,
     /// The depth prepass variant: the vertex stage only, no colour target.
     pub depth_only: bool,
 }
@@ -395,7 +403,7 @@ pub(crate) fn create_render_pipeline(
         }),
         accumulate,
     );
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    device.create_material_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(desc.label),
         layout: Some(desc.layout),
         vertex: wgpu::VertexState {
@@ -559,6 +567,7 @@ mod tests {
                 samples,
                 oit: false,
             },
+            sorted_alpha: false,
             depth_only: false,
         }
     }

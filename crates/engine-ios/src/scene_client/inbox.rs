@@ -8,7 +8,7 @@ use std::sync::mpsc::Receiver;
 
 use engine_render::{
     BufferHandle, LightHandle, Lod, LodLevel, Material, MaterialHandle, MeshHandle, Node,
-    NodeHandle, RenderSettings, Scene, SceneError, ShaderHandle, TextureHandle,
+    NodeHandle, RenderSettings, RendererProfile, Scene, SceneError, ShaderHandle, TextureHandle,
 };
 
 use super::shared::{Queued, Shared};
@@ -49,6 +49,7 @@ pub struct SceneInbox {
     pub(super) settings: Option<RenderSettings>,
     /// An upload budget change applied but not yet taken by the painter.
     pub(super) upload_budget: Option<Option<u64>>,
+    pub(super) profile: Option<(u64, Box<RendererProfile>)>,
 }
 
 impl SceneInbox {
@@ -92,8 +93,11 @@ impl SceneInbox {
             applied += 1;
             payload_bytes = payload_bytes.saturating_add(queued.payload_bytes());
             let command = queued.open();
-            let budget_changed =
-                stop_at_budget_change && matches!(command, SceneCommand::SetUploadBudget(_));
+            let budget_changed = stop_at_budget_change
+                && matches!(
+                    command,
+                    SceneCommand::SetUploadBudget(_) | SceneCommand::SetRendererProfile { .. }
+                );
             self.apply_one(command);
             if budget_changed || bytes.is_some_and(|bytes| payload_bytes >= bytes) {
                 break;
@@ -132,6 +136,13 @@ impl SceneInbox {
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     pub(crate) fn take_upload_budget(&mut self) -> Option<Option<u64>> {
         self.upload_budget.take()
+    }
+
+    /// The last ordered profile request applied by this inbox, if any.
+    pub fn take_renderer_profile(&mut self) -> Option<(u64, RendererProfile)> {
+        self.profile
+            .take()
+            .map(|(revision, profile)| (revision, *profile))
     }
 
     /// The scene, as the commands applied so far made it.
@@ -362,6 +373,17 @@ impl SceneInbox {
                     Err(error) => Err(failed("creating a material", &error)),
                 }
             }
+            SceneCommand::CreateTypedMaterial { id, spec } => spec
+                .material(|texture| self.textures.get(&texture).copied())
+                .map_err(|error| format!("creating a typed material: {error}"))
+                .and_then(|material| {
+                    let handle = self
+                        .scene
+                        .add_material(material)
+                        .map_err(|error| failed("creating a typed material", &error))?;
+                    self.materials.insert(id, handle);
+                    Ok(())
+                }),
             // The setters compare: an equal value leaves the scene's revision alone, so the
             // painter draws no frame for it.
             SceneCommand::SetMaterialColor { id, color } => {
@@ -416,6 +438,10 @@ impl SceneInbox {
             SceneCommand::SetNodeVisible { id, visible } => {
                 let handle = node(self, id);
                 node_set(self.scene.set_node_visible(handle, visible))
+            }
+            SceneCommand::SetNodeCastsShadows { id, casts } => {
+                let handle = node(self, id);
+                node_set(self.scene.set_node_casts_shadows(handle, casts))
             }
             SceneCommand::SetNodeMaterial {
                 id,
@@ -488,6 +514,10 @@ impl SceneInbox {
             }
             SceneCommand::SetRenderSettings(settings) => {
                 self.settings = Some(settings);
+                Ok(())
+            }
+            SceneCommand::SetRendererProfile { revision, profile } => {
+                self.profile = Some((revision, profile));
                 Ok(())
             }
             SceneCommand::SetUploadBudget(bytes) => {

@@ -8,8 +8,10 @@
 //! re-realised on a new device after device loss, unless
 //! [`ResourceRetention::ReleaseAfterUpload`] is used.
 
+pub(crate) mod baked;
 mod buffers;
 pub(crate) mod cooked;
+pub(crate) mod decals;
 mod environment;
 mod immediates;
 mod lights;
@@ -19,6 +21,7 @@ mod meshes;
 mod nodes;
 mod placements;
 mod shaders;
+pub(crate) mod surface_effects;
 mod textures;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,9 +30,12 @@ use engine_core::{AmbientLight, Camera, Color, DirectionalLight, LocalLight};
 
 use crate::error::SceneError;
 use crate::handle::{Scoped, ShaderHandle, Slots};
+use crate::renderer::spatial::cells::CityPlan;
+use crate::{CityCellError, CityCellGrid, CityCellWall};
 use shaders::builtin_entry;
 
 pub(crate) use buffers::BufferEntry;
+pub use decals::{DecalProjector, MeshDecalError, MeshDecalHandle, MeshDecalStatus};
 pub use environment::{AmbientOcclusion, Bloom, Environment, EnvironmentSource, ShadowSettings};
 pub use immediates::ImmediateData;
 pub use lod::{DEFAULT_LOD_HYSTERESIS, Lod, LodLevel};
@@ -83,7 +89,11 @@ pub enum ResourceRetention {
 /// prefer the setters in code that runs every tick. Additions, removals
 /// and wholesale replacements always count as changes.
 pub struct Scene {
+    pub(crate) city_cells: Option<Box<CityPlan>>,
     pub(crate) cooked: Option<Box<cooked::CookedLedger>>,
+    pub(crate) baked: Option<Box<baked::SceneBaked>>,
+    pub(crate) surface_effects: Option<Box<surface_effects::SurfaceRequests>>,
+    pub(crate) decals: Vec<decals::DecalRecord>,
     pub(crate) meshes: Slots<MeshEntry>,
     pub(crate) textures: Slots<TextureEntry>,
     pub(crate) materials: Slots<MaterialEntry>,
@@ -96,6 +106,7 @@ pub struct Scene {
     pub(crate) lights: Slots<LocalLight>,
     clear_color: Color,
     exposure: f32,
+    pub(crate) color_grade: Option<crate::renderer::grade::GradeBinding>,
     lod_bias: f32,
     shadows: ShadowSettings,
     environment: Option<Environment>,
@@ -201,7 +212,11 @@ impl Scene {
             .map(|h| (h.index(), h.generation()))
         );
         Self {
+            city_cells: None,
             cooked: None,
+            baked: None,
+            surface_effects: None,
+            decals: Vec::new(),
             meshes: Slots::default(),
             textures: Slots::default(),
             materials: Slots::default(),
@@ -214,6 +229,7 @@ impl Scene {
             lights: Slots::default(),
             clear_color: Color::rgb(0.02, 0.02, 0.025),
             exposure: 1.0,
+            color_grade: None,
             lod_bias: 1.0,
             shadows: ShadowSettings::default(),
             environment: None,
@@ -313,6 +329,38 @@ impl Scene {
         self.retention = retention;
         self.bump();
         true
+    }
+}
+
+impl Scene {
+    /// Compiles and installs an opt-in city cell plan from ordinary scene geometry.
+    ///
+    /// Compile after adding the scene's geometry and before releasing CPU mesh
+    /// data. Camera and light motion can reuse the plan. Node and resource
+    /// edits disable the proof until a replacement is compiled. An uncovered
+    /// face, including exterior boundaries, remains open. Keep doors, windows,
+    /// alpha cutouts, and moving geometry out of the list of wall proofs.
+    ///
+    /// Use the built-in forward pass with the depth prepass and a Depth32Float
+    /// attachment. Individual culling is deliberately limited to plain static
+    /// opaque draws. A node overlapping a grid seam uses normal frustum
+    /// culling. Set a wall's [`Node::cull`](crate::Node::cull) to false when it should stay eligible
+    /// even if the ordinary frustum test would omit it.
+    pub fn set_city_cells(
+        &mut self,
+        grid: CityCellGrid,
+        walls: &[CityCellWall],
+    ) -> Result<(), CityCellError> {
+        self.city_cells = Some(Box::new(CityPlan::compile(self, grid, walls)?));
+        self.bump();
+        Ok(())
+    }
+
+    /// Removes the optional cell plan.
+    pub fn clear_city_cells(&mut self) {
+        if self.city_cells.take().is_some() {
+            self.bump();
+        }
     }
 }
 

@@ -2,6 +2,7 @@
 //! `@group(1)` / `@group(2)` bind groups of every scene material.
 
 pub(super) mod cooked;
+pub(in crate::renderer) mod unlit_table;
 
 use std::sync::Arc;
 
@@ -9,7 +10,8 @@ use cooked::CookedMaterial;
 
 use super::Renderer;
 use super::mirrors::{
-    BufferPin, Group2Bind, MaterialGpu, MaterialMirror, MaterialPins, ResourceArena, lookup, slot,
+    BufferPin, Group2Bind, MaterialGpu, MaterialMirror, MaterialPins, ResourceArena, ShaderMirror,
+    lookup, slot,
 };
 use super::shared::{Core, create_buffer};
 use crate::error::{RenderError, ShaderError};
@@ -23,6 +25,11 @@ use crate::upload::UploadQueue;
 // validated material length.
 const _: () = assert!(MAX_PARAMS_SIZE < u16::MAX as u32);
 
+struct MaterialDetails {
+    cooked: Option<CookedMaterial>,
+    private_group: Option<(Group2Key, wgpu::BindGroup)>,
+}
+
 impl Renderer {
     pub(super) fn sync_materials(
         &mut self,
@@ -35,6 +42,7 @@ impl Renderer {
         let Some(core) = self.core.as_ref() else {
             return;
         };
+        let use_table = self.wants_unlit_table(device, scene);
         let mut errors = Vec::new();
         for (index, generation, entry) in scene.materials.iter() {
             // In-place writes to other arenas preserve binding identities.
@@ -45,6 +53,33 @@ impl Renderer {
                 continue;
             }
             let material = &entry.material;
+            let compatible = (use_table || self.mirrors.deferred_unlit_params)
+                && unlit_table::compatible(material);
+            let table_material = use_table && compatible;
+            // Parameter-only updates keep pipeline identity. A deferred
+            // mirror stays deferred across a path switch until preparation
+            // can stage its latest parameters successfully.
+            if compatible
+                && let Some(mirror) = self
+                    .mirrors
+                    .materials
+                    .get_mut(index as usize)
+                    .and_then(Option::as_mut)
+                && mirror.generation == generation
+                && mirror.binding_revision == entry.binding_revision
+                && mirror.params_len as usize == unlit_table::PARAMS_BYTES
+                && let Some(gpu) = &mut mirror.gpu
+                && gpu.cooked_epoch().is_none()
+                && (use_table || gpu.has_deferred_unlit())
+            {
+                if mirror.revision != entry.revision {
+                    mirror.revision = entry.revision;
+                    mirror.legacy_params_dirty = true;
+                    self.mirrors.deferred_unlit_params = true;
+                    gpu.prepass = prepass_eligible(material);
+                }
+                continue;
+            }
             let mut cooked = if self.streaming.is_some()
                 && matches!(material.shader, ShaderHandle::PBR | ShaderHandle::UNLIT)
             {
@@ -61,6 +96,23 @@ impl Renderer {
                 emissive_unavailable = true;
             }
             let cooked_epoch = cooked.as_ref().map(|current| current.epoch);
+            let private_group = if cooked.is_none() {
+                let handle = MaterialHandle::from_raw_parts(index, generation);
+                let surface = self
+                    .surface
+                    .as_deref()
+                    .and_then(|state| state.binding(handle));
+                surface
+                    .map(|(mode, group)| (Group2Key::Surface(mode), group.clone()))
+                    .or_else(|| {
+                        self.baked
+                            .as_deref()
+                            .and_then(|state| state.binding(handle))
+                            .map(|(mode, group)| (Group2Key::Baked(mode), group.clone()))
+                    })
+            } else {
+                None
+            };
             let mut deps = [0u64; 8];
             for (i, t) in material.textures.iter().enumerate() {
                 deps[i] = t
@@ -97,6 +149,9 @@ impl Renderer {
                             .is_some_and(|gpu| gpu.cooked_matches(cooked.as_ref())));
                 let params_changed = m.revision != entry.revision;
                 if same_selection
+                    && m.gpu.as_ref().map_or(private_group.is_none(), |gpu| {
+                        gpu.private_group_matches(private_group.as_ref())
+                    })
                     && m.deps == deps
                     && m.shader_present == shader_present
                     && (!params_changed
@@ -107,6 +162,9 @@ impl Renderer {
                             continue;
                         }
                         m.revision = entry.revision;
+                        if params_changed {
+                            m.legacy_params_dirty = false;
+                        }
                         if let Some(gpu) = &mut m.gpu {
                             if params_changed {
                                 gpu.prepass = prepass_eligible(material);
@@ -133,14 +191,7 @@ impl Renderer {
                 self.quarantine.retain(|q| q.0 != index || *q == current);
                 quarantined = self.quarantine.contains(&current);
             }
-            let params = previous.and_then(|m| m.params).unwrap_or_else(|| {
-                create_buffer(
-                    device,
-                    "material params",
-                    u64::from(MAX_PARAMS_SIZE),
-                    wgpu::BufferUsages::UNIFORM,
-                )
-            });
+            let mut params = previous.and_then(|m| m.params);
             if emissive_unavailable && !quarantined {
                 errors.push(RenderError::Shader(ShaderError::Interface {
                     name: "cooked PBR".to_owned(),
@@ -160,12 +211,37 @@ impl Renderer {
                     })
                     .map_err(RenderError::Shader)
                     .and_then(|cooked| {
-                        self.build_material(device, core, material, &params, uploads, cooked)
-                            .map_err(|message| {
-                                RenderError::Scene(crate::error::SceneError::InvalidMaterial(
-                                    format!("material {index}: {message}"),
+                        let built = if table_material
+                            && params.is_none()
+                            && cooked.is_none()
+                            && private_group.is_none()
+                        {
+                            self.validate_material_shader(material).and_then(|shader| {
+                                check_group2(&shader.info, &Group2Key::None)?;
+                                Ok(MaterialGpu::deferred_unlit(
+                                    material.render_state,
+                                    self.pipelines.epoch,
+                                    prepass_eligible(material),
                                 ))
                             })
+                        } else {
+                            self.build_material(
+                                device,
+                                core,
+                                material,
+                                params.get_or_insert_with(|| create_material_params(device)),
+                                (!table_material).then_some(&mut *uploads),
+                                MaterialDetails {
+                                    cooked,
+                                    private_group,
+                                },
+                            )
+                        };
+                        built.map_err(|message| {
+                            RenderError::Scene(crate::error::SceneError::InvalidMaterial(format!(
+                                "material {index}: {message}"
+                            )))
+                        })
                     });
                 match built {
                     Ok(gpu) => Some(gpu),
@@ -175,14 +251,17 @@ impl Renderer {
                     }
                 }
             };
+            let legacy_params_dirty = gpu.is_some() && table_material;
+            self.mirrors.deferred_unlit_params |= legacy_params_dirty;
             self.mirrors.materials[index as usize] = Some(MaterialMirror {
                 generation,
                 revision: entry.revision,
                 binding_revision: entry.binding_revision,
                 params_len: u16::try_from(material.params.len()).unwrap_or(u16::MAX),
                 shader_present,
+                legacy_params_dirty,
                 deps,
-                params: Some(params),
+                params,
                 gpu,
             });
         }
@@ -191,15 +270,10 @@ impl Renderer {
         }
     }
 
-    fn build_material(
+    fn validate_material_shader(
         &self,
-        device: &wgpu::Device,
-        core: &Core,
         material: &crate::material::Material,
-        params: &wgpu::Buffer,
-        uploads: &mut UploadQueue,
-        cooked: Option<CookedMaterial>,
-    ) -> Result<MaterialGpu, String> {
+    ) -> Result<&ShaderMirror, String> {
         material.validate()?;
         let shader = lookup(
             &self.mirrors.shaders,
@@ -223,7 +297,26 @@ impl Renderer {
                 material.params.len()
             ));
         }
-        if !material.params.is_empty() {
+        Ok(shader)
+    }
+
+    fn build_material(
+        &self,
+        device: &wgpu::Device,
+        core: &Core,
+        material: &crate::material::Material,
+        params: &wgpu::Buffer,
+        uploads: Option<&mut UploadQueue>,
+        details: MaterialDetails,
+    ) -> Result<MaterialGpu, String> {
+        let MaterialDetails {
+            cooked,
+            private_group,
+        } = details;
+        let shader = self.validate_material_shader(material)?;
+        if !material.params.is_empty()
+            && let Some(uploads) = uploads
+        {
             uploads
                 .stage_buffer(params, 0, &material.params)
                 .map_err(|e| e.to_string())?;
@@ -342,15 +435,12 @@ impl Renderer {
                 entries: &entries,
             });
             (Group2Bind::Owned(group), Group2Key::Buffers(count))
+        } else if let Some((key, group)) = private_group {
+            (Group2Bind::Owned(group), key)
         } else {
             (Group2Bind::None, Group2Key::None)
         };
-        if shader.info.uses_group2 && group2_key == Group2Key::None {
-            return Err(format!(
-                "shader `{}` uses @group(2) but the material binds no buffers or bind group",
-                shader.info.name
-            ));
-        }
+        check_group2(&shader.info, &group2_key)?;
         Ok(MaterialGpu::new(
             material.shader,
             material.render_state,
@@ -364,6 +454,25 @@ impl Renderer {
             prepass_eligible(material),
         ))
     }
+}
+
+fn check_group2(info: &crate::shader::ShaderInfo, key: &Group2Key) -> Result<(), String> {
+    if info.uses_group2 && *key == Group2Key::None {
+        return Err(format!(
+            "shader `{}` uses @group(2) but the material binds no buffers or bind group",
+            info.name
+        ));
+    }
+    Ok(())
+}
+
+fn create_material_params(device: &wgpu::Device) -> wgpu::Buffer {
+    create_buffer(
+        device,
+        "material params",
+        u64::from(MAX_PARAMS_SIZE),
+        wgpu::BufferUsages::UNIFORM,
+    )
 }
 
 impl MaterialMirror {

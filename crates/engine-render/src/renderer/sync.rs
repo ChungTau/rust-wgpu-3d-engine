@@ -28,6 +28,9 @@ impl Renderer {
         uploads: &mut UploadQueue,
     ) {
         if self.synced_scene != Some(scene.id()) {
+            if let Some(ranges) = &mut self.static_ranges {
+                ranges.invalidate();
+            }
             // Revisions, slots and generations are per scene: nothing
             // mirrored from another scene can be compared with this one.
             // Pipelines are keyed by shader handle, also per scene; the
@@ -70,6 +73,13 @@ impl Renderer {
         let stream_epoch = self.stream_epoch();
         let stream_changed = stream_epoch != self.mirrors.stream_epoch;
         if scene.resource_revision == self.synced_revision && !stream_changed {
+            let baked_changed = self.sync_baked(device, scene, uploads);
+            let surface_changed = self.sync_surface(device, scene, uploads, baked_changed);
+            if baked_changed || surface_changed {
+                self.sync_materials(device, scene, uploads, true);
+                self.retain_warm_bindings(scene);
+            }
+            self.synced_recipe_scene_revision = scene.revision();
             return;
         }
         let since = self.synced_revision;
@@ -94,12 +104,23 @@ impl Renderer {
         if meshes {
             complete &= self.sync_meshes(device, scene, uploads, release);
         }
-        if materials {
-            self.sync_materials(device, scene, uploads, full || stream_changed);
+        let baked_changed = self.sync_baked(device, scene, uploads);
+        let surface_changed = self.sync_surface(device, scene, uploads, baked_changed);
+        if materials || baked_changed || surface_changed {
+            self.sync_materials(
+                device,
+                scene,
+                uploads,
+                full || stream_changed || baked_changed || surface_changed,
+            );
+        }
+        if full || stream_changed || baked_changed || surface_changed {
+            self.retain_warm_bindings(scene);
         }
         self.mirrors.resource_sync_incomplete = !complete;
         self.mirrors.stream_epoch = stream_epoch;
         self.synced_revision = scene.resource_revision;
+        self.synced_recipe_scene_revision = scene.revision();
     }
 
     fn sync_textures(
@@ -305,6 +326,10 @@ impl Renderer {
         self.mirrors.instrumentation.scan(ResourceArena::Meshes);
         let mut complete = true;
         let (scene_id, serial) = (scene.id(), self.batch_serial);
+        let range_layout = self
+            .static_ranges
+            .is_some()
+            .then(engine_core::VertexLayout::standard);
         let cooked = scene.cooked.as_deref();
         self.mirrors.paged_meshes.clear();
         if cooked.is_some() {
@@ -348,8 +373,16 @@ impl Renderer {
             {
                 // Only vertex updates can be pending.
                 if m.vertex_revision == entry.vertex_revision {
+                    if self.synced_revision == 0 && m.static_ranges.is_none() {
+                        m.static_ranges = range_layout
+                            .as_ref()
+                            .and_then(|layout| super::static_ranges::for_mesh(entry, layout));
+                    }
                     continue;
                 }
+                m.static_ranges = range_layout
+                    .as_ref()
+                    .and_then(|layout| super::static_ranges::for_mesh(entry, layout));
                 match &entry.data {
                     Some(data) => {
                         let (start, end) = DirtySpan::upload_range(
@@ -398,13 +431,8 @@ impl Renderer {
             let upload = MeshUpload::new(data, charge());
             let vertex_bytes = data.vertex_data.len() as u64;
             let dynamic = entry.info.usage == crate::scene::MeshUsage::Dynamic;
-            let capacity = |len: u64| {
-                if dynamic {
-                    len.next_power_of_two()
-                } else {
-                    len
-                }
-            };
+            let capacity =
+                |len: u64| super::budget::mesh_buffer_capacity(len, dynamic).unwrap_or(len);
             let vertex = create_buffer(
                 device,
                 "scene vertices",
@@ -436,10 +464,17 @@ impl Renderer {
                 index_format: entry.info.index_format,
             });
             let element_count = data.element_count() as u32;
+            let static_ranges = range_layout
+                .as_ref()
+                .and_then(|layout| super::static_ranges::for_mesh(entry, layout));
             entry.dirty = None;
             entry.patch_base_revision = None;
             entry.patches.clear();
-            if release {
+            if release
+                && !scene.baked.as_deref().is_some_and(|baked| {
+                    baked.retain_mesh(MeshHandle::from_raw_parts(index, generation))
+                })
+            {
                 // The batch keeps the copy until it is committed.
                 if let Some(batch) = &self.pending {
                     batch.ticket.keep(upload.released(MeshRelease {
@@ -464,6 +499,7 @@ impl Renderer {
                 element_count,
                 mesh_layout,
                 triangles: entry.info.triangle_count(),
+                static_ranges,
             });
         }
         complete

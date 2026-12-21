@@ -199,7 +199,7 @@ fn light_grid_cache_hits_allocate_nothing() {
     assert_eq!(grid.cached_layout(&records[..MAX_TILED_LIGHTS - 1]), None);
 
     grid.trim();
-    assert_eq!(grid.capacities(), [0, 0, 0]);
+    assert_eq!(grid.capacities(), [0, 0, 0, 0]);
     assert_eq!(grid.cached_layout(&records), None);
 }
 

@@ -190,6 +190,10 @@ impl Scene {
             .remove(handle.index(), handle.generation())
             .ok_or(SceneError::StaleHandle)?;
         self.forget_cooked_material(handle);
+        self.remove_baked_receiver(handle);
+        if let Some(requests) = &mut self.surface_effects {
+            requests.glass.remove(&handle);
+        }
         self.bump_removal();
         Ok(())
     }

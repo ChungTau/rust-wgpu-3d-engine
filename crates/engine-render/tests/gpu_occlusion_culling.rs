@@ -263,6 +263,17 @@ fn a_counts_request_waits_for_a_frame_with_a_cull_plan() {
     let Some(mut pair) = Pair::new(1, SIZE) else {
         return;
     };
+    use engine_render::FramePass;
+    pair.culled
+        .renderer_mut()
+        .set_frame_diagnostics_enabled(true);
+    let diagnostics = |engine: &Engine| {
+        let frame = engine.renderer().frame_diagnostics().unwrap();
+        (
+            frame.work.dispatches,
+            frame.passes().last().map(|pass| pass.kind),
+        )
+    };
     let buffer = counts_buffer(pair.culled.device());
     let unchanged = Counts {
         tested: 11,
@@ -287,12 +298,16 @@ fn a_counts_request_waits_for_a_frame_with_a_cull_plan() {
         .write_occlusion_culling_counts(&buffer, 0);
     let (empty, _, _) = frame(&mut pair.culled, SIZE, false);
     assert_eq!(empty.occlusion_tested_instances, 0);
+    assert_eq!(diagnostics(&pair.culled), (0, Some(FramePass::Forward)));
     assert_eq!(read_counts(pair.culled.device(), &buffer), unchanged);
 
     pair.edit(wall_scene);
     let (_, expected, _) = frame(&mut pair.reference, SIZE, false);
     let (counted, image, _) = frame(&mut pair.culled, SIZE, false);
     assert_eq!(counted.occlusion_tested_instances, TESTED);
+    let (dispatches, last_pass) = diagnostics(&pair.culled);
+    assert!(dispatches > 2);
+    assert_eq!(last_pass, Some(FramePass::OcclusionReadback));
     assert_eq!(
         read_counts(pair.culled.device(), &buffer),
         Counts {
@@ -307,6 +322,10 @@ fn a_counts_request_waits_for_a_frame_with_a_cull_plan() {
     set_sentinel(&pair.culled);
     let (uncounted, image, _) = frame(&mut pair.culled, SIZE, false);
     assert_eq!(uncounted.occlusion_tested_instances, TESTED);
+    assert_eq!(
+        diagnostics(&pair.culled),
+        (dispatches, Some(FramePass::Forward))
+    );
     assert_eq!(read_counts(pair.culled.device(), &buffer), unchanged);
     assert_same(&image, &expected, "no counts requested");
 }

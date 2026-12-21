@@ -192,7 +192,11 @@ fn device_error(message: String) -> ShaderError {
     }
 }
 
-fn replace(source: &mut String, anchor: &str, body: &str) -> Result<(), ShaderError> {
+pub(in crate::renderer) fn replace(
+    source: &mut String,
+    anchor: &str,
+    body: &str,
+) -> Result<(), ShaderError> {
     if source.match_indices(anchor).count() != 1 {
         return Err(interface_error(format!(
             "expected one WGSL anchor: {anchor}"
@@ -684,6 +688,7 @@ mod tests {
                         },
                         group2: Group2Key::None,
                         target: TargetKey { oit, ..target },
+                        sorted_alpha: false,
                         depth_only,
                     },
                     stage,

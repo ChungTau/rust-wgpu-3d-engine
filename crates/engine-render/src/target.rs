@@ -4,6 +4,11 @@ use std::collections::VecDeque;
 
 use crate::scope;
 
+#[path = "target_pool.rs"]
+mod pool;
+pub use pool::{AttachmentAction, AttachmentIdleStatus, AttachmentPoolReport};
+pub(crate) use pool::{AttachmentPlan, PoolAccess};
+
 /// Where a frame is rendered: a colour view (a surface texture, an
 /// [`OffscreenTarget`](crate::OffscreenTarget), or any application texture
 /// with `RENDER_ATTACHMENT` usage) plus its format and size.
@@ -47,33 +52,38 @@ pub(crate) struct AttachmentKey {
     pub intermediate: Option<wgpu::TextureFormat>,
 }
 
-/// The per-size textures the main pass needs besides the caller's target:
-/// MSAA colour, depth and (optionally) an intermediate colour texture.
-/// Base attachments are reallocated when the key changes. OIT attachments
-/// are allocated on demand at the sample count the base target supports.
+/// A validated collection of engine-owned attachment views.
 #[derive(Default)]
-pub(crate) struct Attachments {
+pub(crate) struct AttachmentSet {
     pub key: Option<AttachmentKey>,
     /// Sample count actually in use (≤ requested).
     pub samples: u32,
     pub msaa: Option<wgpu::TextureView>,
     pub depth: Option<wgpu::TextureView>,
-    /// The depth buffer's depth aspect, for sampling (only when its usage
-    /// includes `TEXTURE_BINDING`).
+    /// Separate view of the same allocation for depth-only sampling.
     pub depth_sampled: Option<wgpu::TextureView>,
     pub intermediate: Option<wgpu::TextureView>,
-    /// The order-independent transparency targets (colour sum and
-    /// revealage), memoryless where the device allows: they live in tile
-    /// memory for the main pass only.
     pub oit: Option<(wgpu::TextureView, wgpu::TextureView)>,
-    /// Recent OIT validation rejections, keyed by the target with the actual
-    /// sample count in place of the request.
-    /// Cleared with the attachments on trim and device invalidation.
+    proof: pool::SubmissionProof,
+}
+
+/// Owns the current attachments and at most one optional spare set.
+#[derive(Default)]
+pub(crate) struct Attachments {
+    pub active: AttachmentSet,
+    idle: Option<AttachmentSet>,
+    idle_cap: u64,
+    action: AttachmentAction,
+    idle_status: AttachmentIdleStatus,
+    allocations: u64,
+    hits: u64,
+    oit_allocations: u64,
+    budget_evictions: u64,
+    /// Recent OIT validation rejections, independent of individual sets.
     oit_rejections: VecDeque<AttachmentKey>,
     #[cfg(all(test, feature = "experimental-metal"))]
     pub oit_test: OitTestState,
-    /// Counts reallocations (kept across [`Attachments::clear`]), so bind
-    /// groups of the attachments can tell they are stale.
+    /// Changes whenever an active view changes, including reactivation.
     pub generation: u64,
 }
 
@@ -163,7 +173,7 @@ pub(crate) const TRANSIENT: wgpu::TextureUsages =
 /// `color` and (optionally) a depth attachment of `depth`: `requested`
 /// rounded down to a power of two, stepped down (8 → 4 → 2 → 1) while the
 /// device rejects a 1×1 probe texture. The same rule as
-/// [`Attachments::ensure`], without allocating full-size attachments.
+/// [`AttachmentSet::create`], without allocating full-size attachments.
 pub(crate) fn probe_sample_count(
     device: &wgpu::Device,
     color: wgpu::TextureFormat,
@@ -192,25 +202,10 @@ pub(crate) fn probe_sample_count(
     samples
 }
 
-impl Attachments {
-    /// Makes the attachments match `key`, stepping the sample count down
-    /// (8 → 4 → 2 → 1) when the device rejects a multisampled texture.
-    /// Returns `true` if anything was (re)allocated.
-    pub(crate) fn ensure(
-        &mut self,
-        device: &wgpu::Device,
-        key: AttachmentKey,
-    ) -> Result<bool, String> {
-        if self.key == Some(key) {
-            return Ok(false);
-        }
-        self.msaa = None;
-        self.depth = None;
-        self.depth_sampled = None;
-        self.intermediate = None;
-        self.oit = None;
-        self.key = None;
-        self.generation += 1;
+impl AttachmentSet {
+    /// Builds a complete set before replacing any of the current views.
+    fn create(device: &wgpu::Device, key: AttachmentKey) -> Result<Self, String> {
+        let mut set = Self::default();
 
         let mut samples = normalize_sample_count(key.requested_samples);
         loop {
@@ -260,9 +255,9 @@ impl Attachments {
                 depth_sampled = sampled_view;
             }
             if !failed {
-                self.msaa = msaa;
-                self.depth = depth;
-                self.depth_sampled = depth_sampled;
+                set.msaa = msaa;
+                set.depth = depth;
+                set.depth_sampled = depth_sampled;
                 break;
             }
             if samples == 1 {
@@ -288,31 +283,26 @@ impl Attachments {
             if let Some(err) = err {
                 return Err(err);
             }
-            self.intermediate = Some(view);
+            set.intermediate = Some(view);
         }
-        self.samples = samples;
-        self.key = Some(key);
-        Ok(true)
+        set.samples = samples;
+        set.key = Some(key);
+        Ok(set)
     }
+}
 
-    /// Creates the optional OIT attachments after the base attachments are
-    /// ready. A validation rejection leaves the base attachments available
-    /// for sorted transparency at the same sample count.
-    pub(crate) fn ensure_oit(
+impl Attachments {
+    /// Creates an optional OIT pair. A validation rejection leaves the
+    /// validated base attachments usable for sorted transparency.
+    fn create_oit(
         &mut self,
         device: &wgpu::Device,
         key: AttachmentKey,
-    ) -> Result<bool, String> {
-        if self.oit.is_some() {
-            return Ok(true);
-        }
-        let samples = self.samples;
-        let rejection_key = AttachmentKey {
-            requested_samples: samples,
-            ..key
-        };
+        samples: u32,
+    ) -> Result<Option<(wgpu::TextureView, wgpu::TextureView)>, String> {
+        let rejection_key = Self::oit_key(key, samples);
         if self.oit_rejections.contains(&rejection_key) {
-            return Ok(false);
+            return Ok(None);
         }
         #[cfg(all(test, feature = "experimental-metal"))]
         let (reject_revealage, injected_device_error) = {
@@ -360,17 +350,10 @@ impl Attachments {
                 self.oit_rejections.pop_front();
             }
             self.oit_rejections.push_back(rejection_key);
-            return Ok(false);
+            return Ok(None);
         }
-        self.oit = Some((accum, reveal));
-        Ok(true)
-    }
-
-    pub(crate) fn clear(&mut self) {
-        *self = Self {
-            generation: self.generation,
-            ..Self::default()
-        };
+        self.oit_allocations = self.oit_allocations.saturating_add(1);
+        Ok(Some((accum, reveal)))
     }
 }
 
@@ -395,5 +378,58 @@ mod tests {
         for (requested, expected) in pairs {
             assert_eq!(normalize_sample_count(requested), expected, "{requested}");
         }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "experimental-metal"))]
+    #[test]
+    fn oit_rejection_follows_the_attachment_key_across_an_idle_hit() {
+        let context = match crate::GpuContext::new_headless(&crate::GpuConfig::default()) {
+            Ok(context) => context,
+            Err(crate::GpuError::NoAdapter(_) | crate::GpuError::RequestDevice(_))
+                if !std::env::var("W3D_REQUIRE_GPU").is_ok_and(|value| value == "1") =>
+            {
+                return;
+            }
+            Err(error) => panic!("test GPU context: {error}"),
+        };
+        let device = context.device();
+        let a = AttachmentKey {
+            width: 8,
+            height: 8,
+            color: wgpu::TextureFormat::Rgba8UnormSrgb,
+            requested_samples: 1,
+            depth: Some(wgpu::TextureFormat::Depth32Float),
+            depth_usage: TRANSIENT,
+            intermediate: None,
+        };
+        let b = AttachmentKey { width: 12, ..a };
+        let mut attachments = Attachments::default();
+        attachments.set_idle_cap(65536);
+        attachments.oit_test.reject_revealage = true;
+        let plan = attachments.plan(a, true, PoolAccess::Ordered);
+        assert!(!attachments.ensure(device, plan).unwrap().oit);
+        assert_eq!(attachments.oit_test.attempts, 1);
+        // The views have not been encoded in this unit test. Mark the set
+        // eligible to exercise the ownership swap and rejection cache.
+        attachments.recorded(PoolAccess::Ordered);
+        attachments.submitted();
+
+        attachments.oit_test.reject_revealage = false;
+        let plan = attachments.plan(b, true, PoolAccess::Ordered);
+        assert!(attachments.ensure(device, plan).unwrap().oit);
+        assert_eq!(attachments.oit_test.attempts, 2);
+        attachments.recorded(PoolAccess::Ordered);
+        attachments.submitted();
+
+        let plan = attachments.plan(a, true, PoolAccess::Ordered);
+        assert_eq!(plan.additional_bytes(), Some(0));
+        assert!(!attachments.ensure(device, plan).unwrap().oit);
+        assert_eq!(attachments.report().action, AttachmentAction::Reused);
+        assert_eq!(attachments.oit_test.attempts, 2);
+        let plan = attachments.plan(b, true, PoolAccess::Ordered);
+        assert_eq!(plan.additional_bytes(), Some(0));
+        assert!(attachments.ensure(device, plan).unwrap().oit);
+        assert_eq!(attachments.report().action, AttachmentAction::Reused);
+        assert_eq!(attachments.oit_test.attempts, 2);
     }
 }

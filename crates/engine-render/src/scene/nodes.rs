@@ -257,6 +257,15 @@ impl Scene {
         self.set_node_field(handle, visible, |n| &mut n.visible)
     }
 
+    /// Sets shadow casting and only invalidates the node when the value changes.
+    pub fn set_node_casts_shadows(
+        &mut self,
+        handle: NodeHandle,
+        casts: bool,
+    ) -> Result<bool, SceneError> {
+        self.set_node_field(handle, casts, |node| &mut node.cast_shadows)
+    }
+
     /// Sets a node's mesh (resolved at render time). Returns whether it
     /// changed.
     pub fn set_node_mesh(

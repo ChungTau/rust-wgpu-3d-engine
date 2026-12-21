@@ -43,6 +43,201 @@ pub type W3DLight = u64;
 constants! {
     /// ABI revision of this library.
     W3D_ABI_VERSION: u32 = 1;
+
+    /// Version of the additive, size-checked mobile structures.
+    W3D_MOBILE_STRUCT_VERSION: u32 = 1;
+    /// Immutable built-in metallic-roughness shader.
+    W3D_SHADER_PBR: u64 = 0xFFFF_FFFF_0000_0003;
+    /// Cull finite built-in draws outside the camera frustum.
+    W3D_PROFILE_FRUSTUM_CULLING: u32 = 16;
+    /// No depth buffer.
+    W3D_PROFILE_DEPTH_NONE: u32 = 0;
+    /// 32-bit floating depth.
+    W3D_PROFILE_DEPTH_DEPTH32_FLOAT: u32 = 1;
+    /// At least 24 depth bits.
+    W3D_PROFILE_DEPTH_DEPTH24_PLUS: u32 = 2;
+    /// Depth and 8-bit stencil.
+    W3D_PROFILE_DEPTH_DEPTH24_PLUS_STENCIL8: u32 = 3;
+    /// Floating depth and 8-bit stencil.
+    W3D_PROFILE_DEPTH_DEPTH32_FLOAT_STENCIL8: u32 = 4;
+    /// 16-bit normalized depth.
+    W3D_PROFILE_DEPTH_DEPTH16_UNORM: u32 = 5;
+    /// No tone mapping.
+    W3D_PROFILE_TONE_NONE: u32 = 0;
+    /// Exposure then clamp.
+    W3D_PROFILE_TONE_CLAMP: u32 = 1;
+    /// Reinhard curve.
+    W3D_PROFILE_TONE_REINHARD: u32 = 2;
+    /// ACES filmic fit.
+    W3D_PROFILE_TONE_ACES: u32 = 3;
+    /// Khronos PBR Neutral.
+    W3D_PROFILE_TONE_NEUTRAL: u32 = 4;
+    /// World-space CPU grid.
+    W3D_PROFILE_LIGHTING_WORLD_GRID: u32 = 0;
+    /// CPU-built view clusters.
+    W3D_PROFILE_LIGHTING_VIEW_CPU: u32 = 1;
+    /// GPU-built view clusters.
+    W3D_PROFILE_LIGHTING_VIEW_GPU: u32 = 2;
+    /// Evaluate all selected lights.
+    W3D_PROFILE_LIGHTING_EXHAUSTIVE: u32 = 3;
+    /// Requested route in effect.
+    W3D_PROFILE_LIGHTING_FALLBACK_NONE: u32 = 0;
+    /// Shared shader interface required.
+    W3D_PROFILE_LIGHTING_FALLBACK_SHARED_INTERFACE: u32 = 1;
+    /// Unsupported projection.
+    W3D_PROFILE_LIGHTING_FALLBACK_PROJECTION: u32 = 2;
+    /// View grid limit.
+    W3D_PROFILE_LIGHTING_FALLBACK_GRID_LIMIT: u32 = 3;
+    /// Compute unavailable.
+    W3D_PROFILE_LIGHTING_FALLBACK_COMPUTE_SUPPORT: u32 = 4;
+    /// Compute allocation or creation failed.
+    W3D_PROFILE_LIGHTING_FALLBACK_COMPUTE_CREATION: u32 = 5;
+    /// Mask creation failed.
+    W3D_PROFILE_LIGHTING_FALLBACK_MASK_CREATION: u32 = 6;
+    /// No local lights to cluster.
+    W3D_PROFILE_LIGHTING_FALLBACK_NO_LOCAL_LIGHTS: u32 = 7;
+    /// Existing grid inapplicable.
+    W3D_PROFILE_LIGHTING_FALLBACK_WORLD_GRID: u32 = 8;
+    /// Scene payload and arena cap.
+    W3D_PROFILE_BUDGET_SCENE_CPU: u32 = 1;
+    /// Ordinary upload cap per frame.
+    W3D_PROFILE_BUDGET_ORDINARY_UPLOAD: u32 = 2;
+    /// Stream staging cap per frame.
+    W3D_PROFILE_BUDGET_STREAM_UPLOAD: u32 = 4;
+    /// Logical ordinary GPU cap.
+    W3D_PROFILE_BUDGET_RENDERER_GPU: u32 = 8;
+    /// Material pipeline entry cap.
+    W3D_PROFILE_BUDGET_MATERIAL_PIPELINES: u32 = 16;
+    /// Retained idle upload capacity.
+    W3D_PROFILE_BUDGET_IDLE_UPLOAD: u32 = 32;
+    /// Target stream residence under pressure.
+    W3D_PROFILE_BUDGET_PRESSURE_STREAM: u32 = 64;
+    /// Ordered payload target.
+    W3D_PROFILE_STREAM_UPLOAD_BUDGET: u32 = 1;
+    /// Cap on retained dropped uploads.
+    W3D_PROFILE_STREAM_DEFERRED_LIMIT: u32 = 2;
+    /// A profile was requested.
+    W3D_PROFILE_REPORT_AVAILABLE: u32 = 1;
+    /// No frame for this request yet.
+    W3D_PROFILE_REPORT_PENDING: u32 = 2;
+    /// Matching frame evidence is available.
+    W3D_PROFILE_REPORT_FRAME: u32 = 4;
+    /// Effective per-feature report is available.
+    W3D_PROFILE_REPORT_FEATURES: u32 = 8;
+    /// Effective light culling is available.
+    W3D_PROFILE_REPORT_LIGHTING: u32 = 16;
+    /// Hard-budget failure is available.
+    W3D_PROFILE_REPORT_BUDGET_VIOLATION: u32 = 32;
+    /// A stream session was attached in this frame.
+    W3D_PROFILE_REPORT_STREAM_ATTACHED: u32 = 64;
+    /// Actual presentation evidence is available.
+    W3D_PROFILE_REPORT_PRESENTATION: u32 = 128;
+    /// The violation supplied a cap.
+    W3D_PROFILE_REPORT_BUDGET_CAP: u32 = 256;
+    /// The violation supplied a prospective size.
+    W3D_PROFILE_REPORT_BUDGET_REQUIRED: u32 = 512;
+    /// No refusal.
+    W3D_PROFILE_REFUSAL_NONE: u32 = 0;
+    /// Invalid render settings.
+    W3D_PROFILE_REFUSAL_SETTINGS: u32 = 1;
+    /// Invalid directional shadow settings.
+    W3D_PROFILE_REFUSAL_SHADOWS: u32 = 2;
+    /// Host cannot prove ordinary GPU retirement.
+    W3D_PROFILE_REFUSAL_GPU_RETIREMENT: u32 = 3;
+    /// Deferred cap requires the Apple host with CPU copies.
+    W3D_PROFILE_REFUSAL_DEFERRED_LIMIT: u32 = 4;
+    /// Profile upload target is zero.
+    W3D_PROFILE_REFUSAL_UPLOAD_ALLOWANCE: u32 = 5;
+    /// No new profile revision exists.
+    W3D_PROFILE_REFUSAL_REVISION_EXHAUSTED: u32 = 6;
+    /// No matching frame.
+    W3D_PROFILE_FRAME_NONE: u32 = 0;
+    /// Commands were recorded.
+    W3D_PROFILE_FRAME_ENCODED: u32 = 1;
+    /// The painter flushed admitted writes.
+    W3D_PROFILE_FRAME_ADMITTED: u32 = 2;
+    /// The queue returned positive submission evidence.
+    W3D_PROFILE_FRAME_SUBMITTED: u32 = 3;
+    /// Map disabled.
+    W3D_PROFILE_SHADOW_DISABLED: u32 = 0;
+    /// A shadow draw was recorded.
+    W3D_PROFILE_SHADOW_RECORDED: u32 = 1;
+    /// No positive shadow draw evidence.
+    W3D_PROFILE_SHADOW_NO_DRAW_EVIDENCE: u32 = 2;
+    /// No violation.
+    W3D_PROFILE_LIMIT_NONE: u32 = 0;
+    /// Scene CPU admission.
+    W3D_PROFILE_LIMIT_SCENE_CPU: u32 = 1;
+    /// Ordinary upload admission.
+    W3D_PROFILE_LIMIT_ORDINARY_UPLOAD: u32 = 2;
+    /// Renderer GPU admission.
+    W3D_PROFILE_LIMIT_RENDERER_GPU: u32 = 3;
+    /// Pipeline admission.
+    W3D_PROFILE_LIMIT_MATERIAL_PIPELINES: u32 = 4;
+    /// Unsupported budget scope.
+    W3D_PROFILE_LIMIT_UNSUPPORTED: u32 = 5;
+    /// Timestamp queries enabled.
+    W3D_PROFILE_DEVICE_TIMESTAMPS: u32 = 1;
+    /// Passthrough shader feature enabled.
+    W3D_PROFILE_DEVICE_PASSTHROUGH_SHADERS: u32 = 2;
+    /// Host has positive ordinary GPU retirement evidence.
+    W3D_PROFILE_DEVICE_GPU_RETIREMENT: u32 = 4;
+    /// Disable the depth test.
+    W3D_TYPED_MATERIAL_NO_DEPTH_TEST: u32 = 1;
+    /// Disable depth writes.
+    W3D_TYPED_MATERIAL_NO_DEPTH_WRITE: u32 = 2;
+    /// PBR alpha cutoff enabled. Standard masks always apply their cutoff.
+    W3D_TYPED_MATERIAL_ALPHA_MASK: u32 = 4;
+    /// 60 Hz, two-frame ordinary lead.
+    W3D_CADENCE_PROFILE_QUALITY_60: u32 = 0;
+    /// 60 Hz, one-frame ordinary lead.
+    W3D_CADENCE_PROFILE_BALANCED_60: u32 = 1;
+    /// 30 Hz, one-frame ordinary lead.
+    W3D_CADENCE_PROFILE_SAVER_30: u32 = 2;
+    /// No ordinary cadence target.
+    W3D_CADENCE_PROFILE_ON_DEMAND: u32 = 3;
+    /// Timing changes only on an explicit request.
+    W3D_CADENCE_ADAPTATION_FIXED: u32 = 0;
+    /// Allow lower cadence under power or thermal pressure.
+    W3D_CADENCE_ADAPTATION_ADAPTIVE: u32 = 1;
+    /// No thermal reading.
+    W3D_CADENCE_THERMAL_UNKNOWN: u32 = 0;
+    /// Nominal.
+    W3D_CADENCE_THERMAL_NOMINAL: u32 = 1;
+    /// Fair.
+    W3D_CADENCE_THERMAL_FAIR: u32 = 2;
+    /// Serious.
+    W3D_CADENCE_THERMAL_SERIOUS: u32 = 3;
+    /// Critical.
+    W3D_CADENCE_THERMAL_CRITICAL: u32 = 4;
+    /// Requested cadence is effective.
+    W3D_CADENCE_REASON_REQUESTED: u32 = 0;
+    /// Reduced for low power.
+    W3D_CADENCE_REASON_LOW_POWER: u32 = 1;
+    /// Reduced for heat.
+    W3D_CADENCE_REASON_THERMAL: u32 = 2;
+    /// Waiting for continuous cool observations.
+    W3D_CADENCE_REASON_COOLING: u32 = 3;
+    /// Host has published cadence observations.
+    W3D_CADENCE_REPORT_AVAILABLE: u32 = 1;
+    /// Live owner opted in to cadence.
+    W3D_CADENCE_REPORT_EFFECTIVE: u32 = 2;
+    /// Actual onscreen presentation is available.
+    W3D_CADENCE_REPORT_PRESENTATION: u32 = 4;
+    /// The post settings include bloom parameters.
+    W3D_POST_SETTINGS_BLOOM: u32 = 1;
+    /// Full-resolution AO estimator.
+    W3D_POST_SSAO_FULL: u32 = 0;
+    /// Half-resolution AO estimator.
+    W3D_POST_SSAO_HALF: u32 = 1;
+    /// The latest profile request includes explicit post settings.
+    W3D_POST_REPORT_REQUESTED: u32 = 1;
+    /// The matching frame recorded AO work.
+    W3D_POST_REPORT_AO: u32 = 2;
+    /// The matching frame recorded bloom work.
+    W3D_POST_REPORT_BLOOM: u32 = 4;
+    /// An unrecognized extension output code. Never an input value.
+    W3D_MOBILE_UNKNOWN: u32 = 4294967295;
     /// The built-in unlit shader.
     W3D_SHADER_UNLIT: u64 = 0xFFFF_FFFF_0000_0001;
     /// The built-in lit shader.
@@ -617,6 +812,410 @@ pub struct W3DRenderFeatureReport {
     pub reserved: [u32; 7],
 }
 
+/// Timed owner tick. Clock offsets are relative to the paired app clock sample.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct W3DCadenceTick {
+    /// Size in bytes of this structure.
+    pub size: u32,
+    /// W3D_MOBILE_STRUCT_VERSION.
+    pub version: u32,
+    /// A W3D_CADENCE_PROFILE_* value.
+    pub profile: u32,
+    /// A W3D_CADENCE_ADAPTATION_* value.
+    pub adaptation: u32,
+    /// 0 or 1.
+    pub low_power: u32,
+    /// A W3D_CADENCE_THERMAL_* value.
+    pub thermal: u32,
+    /// Paired host uptime sampled with w3d_host_now_ns.
+    pub host_sample_ns: u64,
+    /// Display link timestamp minus the paired application clock sample.
+    pub timestamp_offset_ns: i64,
+    /// Display link target minus the paired application clock sample.
+    pub target_offset_ns: i64,
+    /// Display link period in nanoseconds.
+    pub period_ns: u64,
+    /// Zero.
+    pub reserved: u64,
+}
+
+/// Process-scope pacing observations. The counts can advance independently.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct W3DCadenceStatus {
+    /// Size in bytes of this structure.
+    pub size: u32,
+    /// W3D_MOBILE_STRUCT_VERSION.
+    pub version: u32,
+    /// W3D_CADENCE_REPORT_* availability bits.
+    pub flags: u32,
+    /// A W3D_CADENCE_PROFILE_* value.
+    pub requested_profile: u32,
+    /// The effective W3D_CADENCE_PROFILE_* value.
+    pub effective_profile: u32,
+    /// A W3D_CADENCE_ADAPTATION_* value.
+    pub adaptation: u32,
+    /// A W3D_CADENCE_REASON_* value.
+    pub reason: u32,
+    /// A W3D_CADENCE_THERMAL_* value.
+    pub thermal: u32,
+    /// 0 or 1.
+    pub low_power: u32,
+    /// Effective requested frame rate, or zero in on-demand mode.
+    pub target_fps: u32,
+    /// Owner surface generation, or zero.
+    pub surface: u64,
+    /// Timed ticks from a live owner.
+    pub timed_ticks: u64,
+    /// Non-replaceable mailbox requests.
+    pub mandatory_requests: u64,
+    /// Replaceable timed frames published.
+    pub cadence_requests: u64,
+    /// Requests with deadlines that had passed.
+    pub late: u64,
+    /// Duplicate or unclaimed requests coalesced.
+    pub coalesced: u64,
+    /// Selected requests replaced before encoding.
+    pub superseded: u64,
+    /// Ticks decimated to fit the effective rate.
+    pub rate_limited: u64,
+    /// Invalid or stale clock inputs.
+    pub invalid_timing: u64,
+    /// Timed requests blocked by in-flight limits.
+    pub lead_blocked: u64,
+    /// Frame sections admitted by the host gate.
+    pub admitted: u64,
+    /// Native frame submits with positive evidence.
+    pub submitted: u64,
+    /// Observed command-buffer commits in frame sections.
+    pub observed_frame_commits: u64,
+    /// Submitted frame sections with all observed work finished.
+    pub completed: u64,
+    /// Present API calls.
+    pub present_calls: u64,
+    /// Actual display count, valid only with its availability bit.
+    pub actual_presentation: u64,
+    /// Zero.
+    pub reserved: u64,
+}
+
+/// Revisioned rendering request. Omitted budget fields must be zero.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct W3DRendererProfile {
+    /// Size in bytes of this structure.
+    pub size: u32,
+    /// W3D_MOBILE_STRUCT_VERSION.
+    pub version: u32,
+    /// Requested MSAA count of 1, 2, 4, 8 or 16.
+    pub sample_count: u32,
+    /// A W3D_PROFILE_DEPTH_* value.
+    pub depth_format: u32,
+    /// W3D_RENDER_FEATURE_* and W3D_PROFILE_FRUSTUM_CULLING bits.
+    pub render_flags: u32,
+    /// A W3D_PROFILE_TONE_* value.
+    pub tone_mapping: u32,
+    /// A W3D_PROFILE_LIGHTING_* value.
+    pub forward_lighting: u32,
+    /// Directional shadow map size, or zero to turn it off.
+    pub shadow_map_size: u32,
+    /// Local shadow map size, or zero to turn it off.
+    pub local_shadow_map_size: u32,
+    /// Directional cascades, 1 to 4.
+    pub shadow_cascades: u32,
+    /// Positive directional shadow distance.
+    pub shadow_distance: f32,
+    /// Cascade split parameter in [0, 1].
+    pub shadow_split_lambda: f32,
+    /// Cascade blend fraction in [0, 0.5].
+    pub shadow_cascade_blend: f32,
+    /// Non-negative depth bias in texels.
+    pub shadow_depth_bias: f32,
+    /// Non-negative normal bias in texels.
+    pub shadow_normal_bias: f32,
+    /// W3D_PROFILE_BUDGET_* bits for supplied limits.
+    pub budget_flags: u32,
+    /// W3D_PROFILE_STREAM_* bits for supplied limits.
+    pub streaming_flags: u32,
+    /// Zero.
+    pub reserved: u32,
+    /// Logical scene payload and arena cap.
+    pub scene_cpu_bytes: u64,
+    /// New ordinary per-frame upload cap.
+    pub ordinary_upload_bytes_per_frame: u64,
+    /// New stream staging cap per frame.
+    pub stream_upload_bytes_per_frame: u64,
+    /// Logical ordinary GPU cap. The current Apple painter refuses it.
+    pub renderer_gpu_bytes: u64,
+    /// Maximum material pipeline entries.
+    pub material_pipelines: u64,
+    /// Idle upload arena cap.
+    pub idle_upload_bytes: u64,
+    /// Target unpinned stream residency at pressure.
+    pub pressure_stream_gpu_bytes: u64,
+    /// Positive target in logical queued upload bytes per frame.
+    pub upload_budget: u64,
+    /// Maximum kept dropped-frame upload bytes with retained CPU copies.
+    pub deferred_limit: u64,
+}
+
+/// Device-scoped facts from a current renderer profile observation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct W3DRendererCapabilities {
+    /// Size in bytes of this structure.
+    pub size: u32,
+    /// W3D_MOBILE_STRUCT_VERSION.
+    pub version: u32,
+    /// 1 if a current device observation is available.
+    pub available: u32,
+    /// W3D_PROFILE_DEVICE_* device or host capability bits.
+    pub device_flags: u32,
+    /// Maximum 2D texture side, in pixels.
+    pub max_texture_dimension_2d: u32,
+    /// Zero.
+    pub reserved: u32,
+    /// Maximum storage buffer binding size, in bytes.
+    pub max_storage_buffer_binding_size: u64,
+}
+
+/// Shadow evidence for a profile frame.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct W3DProfileShadowReport {
+    /// Configured map extent.
+    pub requested_size: u32,
+    /// Recorded map extent, zero without shadow draws.
+    pub recorded_size: u32,
+    /// Number of shadow casters counted.
+    pub casters: u32,
+    /// Recorded shadow draw calls.
+    pub draw_calls: u32,
+    /// A W3D_PROFILE_SHADOW_* value.
+    pub state: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+/// Local lighting route actually recorded.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct W3DProfileLightingReport {
+    /// A W3D_PROFILE_LIGHTING_* value.
+    pub requested: u32,
+    /// A W3D_PROFILE_LIGHTING_* value.
+    pub effective: u32,
+    /// A W3D_PROFILE_LIGHTING_FALLBACK_* value.
+    pub fallback: u32,
+    /// Registered local lights.
+    pub input_lights: u32,
+    /// Local lights selected for shading.
+    pub selected_lights: u32,
+    /// Local lights excluded by the selection cap.
+    pub excluded_by_cap: u32,
+    /// Local lights rejected by camera selection.
+    pub frustum_culled: u32,
+    /// View grid cells.
+    pub view_cells: u32,
+    /// Candidate light memberships in the grid.
+    pub view_memberships: u32,
+    /// Recorded compute dispatches.
+    pub view_dispatches: u32,
+    /// 1 if the view grid bounds were rebuilt.
+    pub view_bounds_rebuilt: u32,
+    /// Zero.
+    pub reserved: u32,
+    /// Logical size of the view mask.
+    pub view_mask_bytes: u64,
+    /// View mask and bounds staged bytes.
+    pub view_upload_bytes: u64,
+}
+
+/// Revision-matched profile status. Apple frames are reported through upload admission.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct W3DRenderDiagnostics {
+    /// Size in bytes of this structure.
+    pub size: u32,
+    /// W3D_MOBILE_STRUCT_VERSION.
+    pub version: u32,
+    /// W3D_PROFILE_REPORT_* availability and pending bits.
+    pub flags: u32,
+    /// A W3D_PROFILE_REFUSAL_* value.
+    pub refusal: u32,
+    /// A W3D_PROFILE_FRAME_* value.
+    pub frame_stage: u32,
+    /// Reported frame width in pixels.
+    pub width: u32,
+    /// Reported frame height in pixels.
+    pub height: u32,
+    /// MSAA actually recorded.
+    pub sample_count: u32,
+    /// MSAA configured in the renderer.
+    pub configured_sample_count: u32,
+    /// A W3D_PROFILE_DEPTH_* value.
+    pub configured_depth_format: u32,
+    /// Renderer features and frustum culling configuration.
+    pub configured_render_flags: u32,
+    /// A W3D_PROFILE_TONE_* value.
+    pub configured_tone_mapping: u32,
+    /// Feature mask requested when the frame was encoded.
+    pub resolved_features: u32,
+    /// Feature mask effective in the frame.
+    pub effective_features: u32,
+    /// W3DFeatureStatus by W3DRenderFeature bit index.
+    pub feature_status: [u32; 4],
+    /// The frame's W3DFeatureStatus for ambient occlusion.
+    pub ambient_occlusion: u32,
+    /// The frame's W3DFeatureStatus for bloom.
+    pub bloom: u32,
+    /// The frame's W3DFeatureStatus for tone mapping.
+    pub tone_mapping: u32,
+    /// The W3D_PROFILE_LIMIT_* admission failure kind.
+    pub budget_limit: u32,
+    /// Zero.
+    pub reserved: u32,
+    /// Latest submitted profile revision, or zero.
+    pub requested_revision: u64,
+    /// Latest applied revision, or zero.
+    pub applied_revision: u64,
+    /// Scene revision of the matching frame.
+    pub scene_revision: u64,
+    /// Renderer generation of the matching frame.
+    pub device_generation: u64,
+    /// Reported hard budget cap when available.
+    pub budget_cap: u64,
+    /// Reported prospective requirement when available.
+    pub budget_required: u64,
+    /// Valid only with actual presentation evidence.
+    pub actual_presentation_ns: u64,
+    /// Latest profile request.
+    pub requested: W3DRendererProfile,
+    /// Directional shadow then local shadow.
+    pub shadows: [W3DProfileShadowReport; 2],
+    /// Recorded local light selection and fallback.
+    pub lighting: W3DProfileLightingReport,
+}
+
+/// Optional post-processing controls paired with one renderer profile request.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct W3DPostSettings {
+    /// Input size in bytes.
+    pub size: u32,
+    /// W3D_MOBILE_STRUCT_VERSION.
+    pub version: u32,
+    /// W3D_POST_SETTINGS_BLOOM if bloom parameters are present.
+    pub flags: u32,
+    /// W3D_POST_SSAO_* estimator resolution.
+    pub ssao_resolution: u32,
+    /// Maximum bloom levels in 1..=7.
+    pub bloom_max_levels: u32,
+    /// Finite nonnegative linear exposure. 1 is neutral.
+    pub exposure: f32,
+    /// Finite nonnegative bloom intensity.
+    pub bloom_intensity: f32,
+    /// Finite nonnegative threshold.
+    pub bloom_threshold: f32,
+    /// Finite nonnegative soft knee.
+    pub bloom_knee: f32,
+    /// Blur radius scale in 0.25..=4.
+    pub bloom_radius: f32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+/// One revision-matched profile and recorded post-processing snapshot.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct W3DPostDiagnostics {
+    /// Output size in bytes.
+    pub size: u32,
+    /// W3D_MOBILE_STRUCT_VERSION.
+    pub version: u32,
+    /// W3D_POST_REPORT_* presence bits.
+    pub flags: u32,
+    /// Zero.
+    pub reserved: u32,
+    /// Matching profile from the same snapshot.
+    pub profile: W3DRenderDiagnostics,
+    /// Explicit request, if present.
+    pub requested_post: W3DPostSettings,
+    /// Exposure configured when the matching frame was encoded.
+    pub configured_exposure: f32,
+    /// Recorded W3D_POST_SSAO_* estimator, with W3D_POST_REPORT_AO.
+    pub ao_resolution: u32,
+    /// Full-resolution prepass depth extent, with W3D_POST_REPORT_AO.
+    pub ao_depth_extent: [u32; 2],
+    /// Raw estimator extent, with W3D_POST_REPORT_AO.
+    pub ao_raw_extent: [u32; 2],
+    /// Resolved visibility extent, with W3D_POST_REPORT_AO.
+    pub ao_output_extent: [u32; 2],
+    /// Bloom first mip extent, with W3D_POST_REPORT_BLOOM.
+    pub bloom_base_extent: [u32; 2],
+    /// Recorded mips, with W3D_POST_REPORT_BLOOM.
+    pub bloom_levels: u32,
+}
+
+/// A built-in metallic-roughness material. Base colour and emissive are linear.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct W3DPbrMaterialDesc {
+    /// Size in bytes of this structure.
+    pub size: u32,
+    /// W3D_MOBILE_STRUCT_VERSION.
+    pub version: u32,
+    /// A W3DBlendMode other than programmable.
+    pub blend: u32,
+    /// A W3DCullMode.
+    pub cull: u32,
+    /// W3D_TYPED_MATERIAL_* flags.
+    pub flags: u32,
+    /// Zero.
+    pub reserved: u32,
+    /// Linear RGBA base colour.
+    pub base_color: [f32; 4],
+    /// Linear RGB emission.
+    pub emissive: [f32; 3],
+    /// Metallic factor in [0, 1].
+    pub metallic: f32,
+    /// Perceptual roughness in [0, 1].
+    pub roughness: f32,
+    /// Finite normal-map scale.
+    pub normal_scale: f32,
+    /// Occlusion strength in [0, 1].
+    pub occlusion_strength: f32,
+    /// Cutoff in (0, 1] for an opaque alpha mask, otherwise zero.
+    pub alpha_cutoff: f32,
+    /// Optional base, metallic-roughness, normal and occlusion texture IDs. Zero means absent.
+    pub textures: [W3DTexture; 4],
+    /// Zero.
+    pub reserved_tail: [u64; 2],
+}
+
+/// An opaque built-in lit material with alpha testing.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct W3DMaskMaterialDesc {
+    /// Size in bytes of this structure.
+    pub size: u32,
+    /// W3D_MOBILE_STRUCT_VERSION.
+    pub version: u32,
+    /// A W3DCullMode.
+    pub cull: u32,
+    /// W3D_TYPED_MATERIAL_NO_DEPTH_TEST or W3D_TYPED_MATERIAL_NO_DEPTH_WRITE.
+    pub flags: u32,
+    /// Linear RGBA base colour.
+    pub base_color: [f32; 4],
+    /// Cutoff in (0, 1].
+    pub alpha_cutoff: f32,
+    /// Zero.
+    pub reserved: u32,
+    /// Base colour texture ID, or zero.
+    pub texture: W3DTexture,
+}
+
 /// One attribute of a vertex layout.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -936,6 +1535,17 @@ layouts! {
     W3DNativeHooks {
         context, stages, device_ready, device_lost, encode, frame_dropped, release,
     }
+    W3DCadenceTick { size, version, profile, adaptation, low_power, thermal, host_sample_ns, timestamp_offset_ns, target_offset_ns, period_ns, reserved }
+    W3DCadenceStatus { size, version, flags, requested_profile, effective_profile, adaptation, reason, thermal, low_power, target_fps, surface, timed_ticks, mandatory_requests, cadence_requests, late, coalesced, superseded, rate_limited, invalid_timing, lead_blocked, admitted, submitted, observed_frame_commits, completed, present_calls, actual_presentation, reserved }
+    W3DRendererProfile { size, version, sample_count, depth_format, render_flags, tone_mapping, forward_lighting, shadow_map_size, local_shadow_map_size, shadow_cascades, shadow_distance, shadow_split_lambda, shadow_cascade_blend, shadow_depth_bias, shadow_normal_bias, budget_flags, streaming_flags, reserved, scene_cpu_bytes, ordinary_upload_bytes_per_frame, stream_upload_bytes_per_frame, renderer_gpu_bytes, material_pipelines, idle_upload_bytes, pressure_stream_gpu_bytes, upload_budget, deferred_limit }
+    W3DRendererCapabilities { size, version, available, device_flags, max_texture_dimension_2d, reserved, max_storage_buffer_binding_size }
+    W3DProfileShadowReport { requested_size, recorded_size, casters, draw_calls, state, reserved }
+    W3DProfileLightingReport { requested, effective, fallback, input_lights, selected_lights, excluded_by_cap, frustum_culled, view_cells, view_memberships, view_dispatches, view_bounds_rebuilt, reserved, view_mask_bytes, view_upload_bytes }
+    W3DRenderDiagnostics { size, version, flags, refusal, frame_stage, width, height, sample_count, configured_sample_count, configured_depth_format, configured_render_flags, configured_tone_mapping, resolved_features, effective_features, feature_status, ambient_occlusion, bloom, tone_mapping, budget_limit, reserved, requested_revision, applied_revision, scene_revision, device_generation, budget_cap, budget_required, actual_presentation_ns, requested, shadows, lighting }
+    W3DPostSettings { size, version, flags, ssao_resolution, bloom_max_levels, exposure, bloom_intensity, bloom_threshold, bloom_knee, bloom_radius, reserved }
+    W3DPostDiagnostics { size, version, flags, reserved, profile, requested_post, configured_exposure, ao_resolution, ao_depth_extent, ao_raw_extent, ao_output_extent, bloom_base_extent, bloom_levels }
+    W3DPbrMaterialDesc { size, version, blend, cull, flags, reserved, base_color, emissive, metallic, roughness, normal_scale, occlusion_strength, alpha_cutoff, textures, reserved_tail }
+    W3DMaskMaterialDesc { size, version, cull, flags, base_color, alpha_cutoff, reserved, texture }
 }
 
 /// The names of the header's enumeration types; each is 32 bits wide.

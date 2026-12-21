@@ -26,6 +26,8 @@ The images are output of the examples (960x640).
 - **[Geometry streaming](docs/geometry-streaming.md)** loads static mesh pages on demand. Supply authored detail levels to draw a coarse model first. Each group of finer pages replaces its parent only when the group is complete.
 - **[GPU-driven drawing](docs/gpu-driven-rendering.md)** can cull meshlets and issue indexed indirect draws for opaque paged geometry. The desktop engine can also use GPU feedback to request missing detail. Direct drawing stays the default.
 - **[Visibility buffer](docs/visibility-buffer.md)** records which triangle is visible at each pixel, then shades it from the original geometry and streamed texture. This optional Rust path supports single-sample opaque PBR scenes and keeps forward rendering as the fallback.
+- **[Static Unlit meshes](docs/swift-integration.md#compact-static-unlit-meshes)** can omit unused vertex attributes for immutable triangle geometry. Opt in from the Rust Apple scene client, C or Swift. The mesh requires built-in Unlit materials.
+- **[Architectural rendering](docs/mobile-rendering.md)** adds offline planar city proxies and baked UV1 lighting, optional view-space light culling, and controls for shadow reuse, glass, fog and post-processing. Rust frame and resource diagnostics show which paths ran and where the renderer fell back. Compatible opaque Unlit draws can share parameters and defer individual uniform buffers until a fallback needs them.
 - **Materials** support built-in Unlit, Lambert and metallic-roughness PBR shaders, four public texture slots, alpha testing, culling, depth state and back-to-front sorting for blended surfaces. Apple GPUs also support experimental order-independent transparency. The [built-in Unlit path](docs/performance.md#unlit-material-bindings-on-metal) binds just the parameters, base texture and sampler when no extra binding group is needed. Custom WGSL shaders keep the full material layout and pass CPU validation with naga. Applications can provide storage buffers or a raw bind group.
 - **Lighting** includes one directional light with optional filtered shadows, up to 16 point and spot lights per frame with optional shadows, or up to 256 with tiled light culling. Scenes can use ambient lighting and image-based lighting from a sky gradient or an equirectangular image. PBR supports normal maps, occlusion, emission and glTF materials.
 - **Rendering**: MSAA and depth, HDR rendering with tone mapping (Reinhard, an ACES fit, Khronos PBR Neutral), exposure and bloom, a skybox, screen-space ambient occlusion, an optional depth prepass, frustum culling of nodes with built-in shaders, optional GPU occlusion culling (two-phase, against a depth pyramid, with indirect draws), distance-based levels of detail, draw-list sorting and batching, offscreen targets with pixel readback, surface presentation. Each frame reports which optional features it actually ran and why a requested one did not (`Engine::effective_features`; C `w3d_engine_effective_render_features`, Swift `Engine.effectiveRenderFeatures`).
@@ -39,7 +41,7 @@ The images are output of the examples (960x640).
 
 Applications own scene behaviour, simulation and animation. The engine includes a local asset compiler and a renderer. It has no editor, entity-component system, scripting runtime, physics, audio, skeletal animation or morph targets.
 
-Skinning and post-processing effects other than tone mapping and bloom are not included. Post-processing and compute work are possible through the extension points (see [docs/custom-rendering.md](docs/custom-rendering.md)). See [docs/roadmap.md](docs/roadmap.md) for known limitations.
+Built-in rendering stays on the wgpu path, with optional Apple native extension stages. Applications can add [post-processing and compute work through frame hooks](docs/custom-rendering.md). [Known limitations](docs/roadmap.md) include skeletal animation and morph targets.
 
 ## Crates
 
@@ -63,7 +65,7 @@ The crates are not published on crates.io; use them as git or path dependencies 
 | `engine-core` | `gltf` | off | `GltfLoader` for static glTF 2.0 geometry. |
 | `engine-render` | `experimental-metal` | off | Shaders with a Metal Shading Language fragment stage (programmable blending), and order-independent transparency. |
 | `engine-ios` | `experimental-metal` | off | The above, plus native Metal frame stages (`NativeMetal`), including tile shaders and imageblocks. |
-| `engine-ffi` | `experimental-metal` | **on** | Both of the above behind the C ABI. The header never changes: what a build has compiled in is `w3d_library_capabilities()` (Swift `EngineHost.capabilities`), and an entry point whose capability is missing answers as the [capability table](docs/getting-started.md#capabilities-of-a-build) says (for MSL fragment stages, also in the iOS simulator). Whether a requested render feature ran in a frame, and why not, is `w3d_engine_effective_render_features` (Swift `Engine.effectiveRenderFeatures`). |
+| `engine-ffi` | `experimental-metal` | **on** | Both of the above behind the C ABI. Both feature configurations use the same ABI 1 header. What a build has compiled in is `w3d_library_capabilities()` (Swift `EngineHost.capabilities`), and an entry point whose capability is missing answers as the [capability table](docs/getting-started.md#capabilities-of-a-build) says (for MSL fragment stages, also in the iOS simulator). Whether a requested render feature ran in a frame, and why not, is `w3d_engine_effective_render_features` (Swift `Engine.effectiveRenderFeatures`). |
 
 Experimental features are outside the semver guarantees: their APIs may change or go away in any release. Everything else, including per-node immediate data, frame stages and `BlendMode::Programmable`, is available without them. See [Experimental features](docs/getting-started.md#experimental-features).
 
@@ -123,7 +125,11 @@ try engine.setOrbit(target: [0, 0, 0], distance: 4, yaw: 0.6, pitch: 0.4)
 // SwiftUI: EngineView(engine: engine)    UIKit: EngineUIView(engine: engine)
 ```
 
-Requirements, a full SwiftUI and UIKit example, lifecycle rules and the C ABI are in [docs/swift-integration.md](docs/swift-integration.md). A working app is in [`examples/ios-demo`](examples/ios-demo).
+Requirements, a full SwiftUI and UIKit example, lifecycle rules and the C ABI are in [docs/swift-integration.md](docs/swift-integration.md). A working app is in [`examples/ios-demo`](examples/ios-demo). The [typed renderer profile and cadence controls](docs/swift-integration.md#renderer-profiles-and-cadence) let an app opt in to settings such as single sampling, directional shadows, half-resolution ambient occlusion, capped bloom and a fixed 30 Hz target. Query the effective revision and frame evidence after applying a profile.
+
+### Architectural scene evidence
+
+On one iPhone 18 Pro, the same signed Rust Release app rendered an all-resident 23-mesh IFC workload at 1208 × 2624 and 4× MSAA. With compact Unlit meshes, the median sampled process peak fell from 377.27 to 197.74 MiB across three paired runs. The three checked views matched byte for byte. The measurements cover one workload, at 1 Hz over 30 seconds per launch. The separate historical Unreal comparison and lit image-gate outcomes are listed in the [device benchmark results](benchmarks/unreal-ios/README.md#device-checkpoint-results).
 
 ### Upgrading an existing scene
 
@@ -173,6 +179,16 @@ cargo run --locked --offline -p engine-render --example geometry_streaming -- \
 Open `$work/view/fixed-near.png` and look for `first-complete-root-draw` in the log. Each `cut` row reports the pages and triangles selected for one mesh. To follow a moving camera, try the [six-view trace](docs/geometry-streaming.md#play-a-pack) on the same pack. For a single model with no authored levels, paging preserves the source triangles and needs every root page before drawing.
 
 For a larger model, compare the [bytes read, uploaded and drawn](docs/verification.md#geometry-content-reads) at different distances. A distant camera can skip finer levels. If the whole model fits and most placements need the same detail, try an ordinary pack first. The [side-by-side measurements](docs/performance.md#when-paging-costs-more) show how extra draws and retained parent pages affect CPU time and memory. See [how to size a session](docs/geometry-streaming.md#how-the-renderer-chooses-detail) if an asset stays at its starting level.
+
+### Cull ranges within large static meshes
+
+Rust applications can opt in to frustum culling within eligible static meshes with `Renderer::set_static_range_draw_cap`. Enable it before the first upload when the scene releases CPU mesh data.
+
+```rust
+renderer.set_static_range_draw_cap(std::num::NonZeroUsize::new(32));
+```
+
+The renderer can submit fewer triangles at the cost of additional draw calls. The cap budgets sorted main-colour mesh draws before material-table batching. If the budget is too small for a range plan, the renderer keeps the original draws. Pass `None` to restore the default. See [static mesh range culling](docs/performance.md#static-mesh-range-culling) for eligibility.
 
 ### Try GPU-driven drawing
 
@@ -227,6 +243,8 @@ The application examples live in [`examples/`](examples). Run them with `cargo r
 | [`geometry_streaming`](crates/engine-render/examples/geometry_streaming) | [Build and play a paged model](#try-geometry-streaming) | Inspect the first complete draw, detail changes, actual page reads and GPU uploads. |
 | [`cluster_streaming`](crates/engine-render/examples/cluster_streaming) | [Compare GPU culling with direct drawing](#try-gpu-driven-drawing) | Check the accepted mode, indirect commands and asynchronous requests. |
 | [`visibility_streaming`](crates/engine-render/examples/visibility_streaming) | [Try the visibility buffer](#try-the-visibility-buffer) | Generate a PBR scene, compare shading paths and inspect the accepted frame. |
+| [`city_hlod`](crates/engine-render/examples/city_hlod) | `cargo run -p engine-render --example city_hlod --locked --offline` | Compile, install and restore a planar city proxy in a generated scene. |
+| [`baked_city`](crates/engine-render/examples/baked_city.rs) | [Bake and preview the reference alley](docs/mobile-rendering.md#bake-an-atlas-and-local-lighting) | Write a sidecar, inspect it and render a lighting state. |
 | [`benchmark`](examples/benchmark) | `cargo run --release -p engine-examples --bin benchmark` | Headless measurements on the local GPU (see [docs/performance.md](docs/performance.md)). |
 
 ## Platform support
@@ -259,6 +277,8 @@ CI also runs `cargo check -p engine-core --target wasm32-unknown-unknown`, which
 | [docs/resource-lifecycle.md](docs/resource-lifecycle.md) | Handles, CPU copies and GPU realisation, deferred uploads, device loss, trimming, and the Apple surface lifecycle guarantees. |
 | [docs/coordinate-systems.md](docs/coordinate-systems.md) | Handedness, axes, depth range, winding, matrices, colour spaces, conversion from other conventions. |
 | [docs/energy.md](docs/energy.md) | Compare whole-device Power Profiler captures separately from frame timings. |
+| [docs/mobile-rendering.md](docs/mobile-rendering.md) | Architectural rendering controls, resource ownership, pipeline warmup and Apple cadence. |
+| [Unreal iOS benchmark](benchmarks/unreal-ios/README.md) | Reproduce the offline workload packs and read the limited device checkpoint results. |
 | [docs/performance.md](docs/performance.md) | Performance-relevant design decisions and measured results. |
 | [docs/swift-integration.md](docs/swift-integration.md) | C ABI and Swift package integration: building the XCFramework, SwiftUI and UIKit examples, scene API, lifecycle, diagnostics, the demo app, troubleshooting. |
 | [docs/verification.md](docs/verification.md) | Dated record of what was run, on which machines, with PASS / NOT RUN status. |
@@ -287,7 +307,9 @@ W3D_REQUIRE_GPU=1 cargo test --locked --offline -p engine-render --no-default-fe
 W3D_REQUIRE_GPU=1 cargo test --locked --offline --workspace --all-features
 ```
 
-Only the exact value `1` enables this. A skipped test is not evidence that anything works; use the strict form to check a machine that is supposed to have a GPU.
+See the [verification record](docs/verification.md#architectural-rendering-verification-2026-12-20) for Mac and simulator checks. The [signed iPhone checkpoint record](benchmarks/unreal-ios/README.md#device-checkpoint-results) retains the passing IFC comparisons, the passing lit U03/1x recook pose and the later full U03 gate failures.
+
+Only the exact value `1` enables strict GPU testing. Use the strict form to verify that the GPU tests ran on the target machine.
 
 ## Licence and contributions
 

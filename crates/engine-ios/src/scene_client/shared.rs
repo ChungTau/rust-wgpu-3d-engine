@@ -15,6 +15,7 @@ use engine_render::streaming::{
 };
 
 use super::command::queued;
+use super::profile::ProfileChannel;
 use super::{MAX_QUEUED_ERRORS, SceneCommand};
 
 /// Counters of a scene drawn through the host, as last published by the render thread.
@@ -173,6 +174,7 @@ pub(crate) struct Shared {
     /// yet, or new settings, frame hooks or device since). One atomic, so a reader sees one
     /// frame's whole report.
     features: AtomicU64,
+    pub(crate) profile: OnceLock<Box<ProfileChannel>>,
     /// Commands sent and not yet applied, and the bytes they take up (raised by the client
     /// before each send, lowered by the inbox as it takes each one), and the most bytes ever.
     pub(super) queued_commands: AtomicU64,

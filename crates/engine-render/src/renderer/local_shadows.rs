@@ -12,7 +12,8 @@ use engine_core::glam::camera::rh::view::look_to_mat4;
 use engine_core::glam::{Mat4, Vec3};
 use engine_core::{Frustum, LocalLight};
 
-use super::shadows::{SHADOW_SIZE_RANGE, ShadowMap, collect_casters};
+use super::shadow_reuse::{Assignment, FrameStamp};
+use super::shadows::{ShadowMap, collect_casters, map_size};
 use crate::scene::Scene;
 use crate::uniforms::{LocalShadowGlobals, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_LAYERS};
 
@@ -48,6 +49,43 @@ pub(super) struct LocalShadowPlan {
 impl LocalShadowPlan {
     pub(super) fn size(&self) -> u32 {
         self.size
+    }
+
+    fn assignments(
+        &self,
+        selection: &super::lights::Selection,
+        scene: &Scene,
+    ) -> [Option<Assignment>; MAX_LOCAL_SHADOW_LAYERS] {
+        let mut assignments = [None; MAX_LOCAL_SHADOW_LAYERS];
+        for (index, start, faces) in self.layer_ranges() {
+            if let Some(slot) = selection.selected_slot(index)
+                && let Some(generation) = scene.lights.live_generation(slot)
+            {
+                for (face, assignment) in assignments[start..start + faces].iter_mut().enumerate() {
+                    *assignment = Some(Assignment::Local {
+                        slot,
+                        generation,
+                        face: face as u8,
+                        faces: faces as u8,
+                    });
+                }
+            }
+        }
+        assignments
+    }
+
+    fn layer_ranges(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        self.globals
+            .lights
+            .iter()
+            .enumerate()
+            .filter_map(|(index, light)| {
+                (light[0] >= 0.0).then_some((
+                    index,
+                    light[0] as usize,
+                    if light[1] == 1.0 { 6 } else { 1 },
+                ))
+            })
     }
 
     /// Clip-from-world of each layer in use.
@@ -163,26 +201,29 @@ impl super::Renderer {
         device: &wgpu::Device,
         scene: &Scene,
         cut: Option<&crate::streaming::geometry::ResidentCut>,
+        reuse: Option<FrameStamp>,
         stats: &mut super::RenderStats,
-    ) -> Option<LocalShadowPlan> {
+    ) -> Result<Option<LocalShadowPlan>, crate::RenderError> {
         self.local_shadow_draws.clear();
         let requested = self.settings.local_shadow_map_size;
         if requested == 0 {
             self.local_shadow_map = None;
-            return None;
+            return Ok(None);
         }
         let limits = device.limits();
-        let size = requested
-            .clamp(*SHADOW_SIZE_RANGE.start(), *SHADOW_SIZE_RANGE.end())
-            .min(limits.max_texture_dimension_2d);
+        let size = map_size(requested, &limits);
         let settings = scene.shadows();
-        let plan = plan(
+        let Some(plan) = plan(
             &self.light_selection.lights,
             size,
             settings.depth_bias,
             settings.normal_bias,
-        )?;
-        self.core.as_ref()?;
+        ) else {
+            return Ok(None);
+        };
+        let Some(core) = self.core.as_ref() else {
+            return Ok(None);
+        };
         // Whole powers of two, so the map is not re-created for every change
         // in the number of layers.
         let layers = plan
@@ -191,7 +232,7 @@ impl super::Renderer {
             .min(MAX_LOCAL_SHADOW_LAYERS)
             .min(limits.max_texture_array_layers as usize);
         if plan.layers > layers {
-            return None;
+            return Ok(None);
         }
         if self
             .local_shadow_map
@@ -206,7 +247,13 @@ impl super::Renderer {
                 self.next_group3_id,
             ));
         }
-        let map = self.local_shadow_map.as_mut()?;
+        let Some(map) = self.local_shadow_map.as_mut() else {
+            return Ok(None);
+        };
+        let assignments = reuse
+            .map(|_| plan.assignments(&self.light_selection, scene))
+            .unwrap_or_default();
+        map.begin_reuse(reuse, plan.view_proj().iter().copied(), assignments);
         self.local_shadow_frusta.clear();
         self.local_shadow_frusta
             .extend(plan.view_proj().iter().map(Frustum::from_view_projection));
@@ -215,15 +262,26 @@ impl super::Renderer {
             scene,
             &self.mirrors,
             &self.pipelines,
+            core,
             &self.lod_levels,
             cut,
             map,
             &self.local_shadow_frusta,
             &mut self.local_shadow_draws,
-        );
-        stats.local_shadow_lights = plan.lights;
-        stats.local_shadow_layers = plan.layers as u32;
-        Some(plan)
+        )?;
+        let reused = map.reused_layers();
+        stats.local_shadow_lights = if reused == 0 {
+            plan.lights
+        } else {
+            plan.layer_ranges()
+                .filter(|&(_, start, faces)| {
+                    let mask = ((1 << faces) - 1) << start;
+                    mask & !reused != 0
+                })
+                .count() as u32
+        };
+        stats.local_shadow_layers = plan.layers as u32 - reused.count_ones();
+        Ok(Some(plan))
     }
 }
 

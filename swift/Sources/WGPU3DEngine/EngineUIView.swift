@@ -82,11 +82,21 @@ public final class EngineUIView: UIView {
 
     /// The frame rate range asked of the display link. Add `CADisableMinimumFrameDurationOnPhone`
     /// (true) to the app's Info.plist to let ProMotion iPhones go above 60 Hz.
+    /// A cadence policy with a refresh target supplies the range while it is enabled.
     public var preferredFrameRateRange: CAFrameRateRange = .default {
         didSet {
             if preferredFrameRateRange != oldValue {
-                driver.preferredFrameRateRange = preferredFrameRateRange
+                updatePreferredFrameRate()
             }
+        }
+    }
+
+    /// Optional view-owned pacing. A nil policy preserves the legacy display-link controls.
+    public var cadencePolicy: CadencePolicy? {
+        didSet {
+            guard cadencePolicy != oldValue else { return }
+            updatePreferredFrameRate()
+            setNeedsTick()
         }
     }
 
@@ -304,7 +314,16 @@ public final class EngineUIView: UIView {
             }
         }
         do {
-            let result = try engine.tick(layer: metalLayer, view: view)
+            let result: TickResult
+            if let policy = cadencePolicy {
+                let timing = DisplayLinkTiming.sample(
+                    timestamp: link.timestamp, targetTimestamp: link.targetTimestamp,
+                    period: link.targetTimestamp - link.timestamp)
+                result = try engine.tick(layer: metalLayer, view: view,
+                                         cadence: CadenceTick(policy: policy, power: .current, timing: timing))
+            } else {
+                result = try engine.tick(layer: metalLayer, view: view)
+            }
             // A callback inside the tick (`EngineHost.onSurfaceEvent`) may have torn the view
             // down or taken it out of its window: a surface the tick opened is not claimed for
             // it, but detached and retired at once.
@@ -328,6 +347,11 @@ public final class EngineUIView: UIView {
                 SurfaceArbiter.shared.ownerLost(self)
             }
             submittedView = view
+            if let policy = cadencePolicy, let surface, let status = EngineHost.cadenceStatus,
+               status.surface == surface, status.effective?.requested == policy.profile,
+               status.effective?.adaptation == policy.adaptation {
+                updatePreferredFrameRate(effective: status.effective?.profile)
+            }
             if view.showsDrawable && state.halt == .quarantined && result.halt == .none {
                 // The recovery tick skipped onFrame. Give the application the next refresh.
                 schedule.wake()
@@ -363,6 +387,15 @@ public final class EngineUIView: UIView {
                 pauseTicking()
                 watchVisibility()
             }
+        }
+    }
+
+    private func updatePreferredFrameRate(effective: CadenceProfile? = nil) {
+        if let fps = (effective ?? cadencePolicy?.profile)?.targetFramesPerSecond {
+            let rate = Float(fps)
+            driver.preferredFrameRateRange = CAFrameRateRange(minimum: rate, maximum: rate, preferred: rate)
+        } else {
+            driver.preferredFrameRateRange = preferredFrameRateRange
         }
     }
 

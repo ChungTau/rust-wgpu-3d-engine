@@ -8,7 +8,10 @@ use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use engine_render::prelude::*;
-use engine_render::{NoHooks, RenderFeatures, ResourceCounts, UploadStats, wgpu};
+use engine_render::{
+    ForwardLightingMode, ForwardLightingReport, NoHooks, RenderFeatures, ResourceCounts,
+    UploadStats, wgpu,
+};
 
 use allocations::{Requests, Scope};
 use gpu::{MainPassQueries, OcclusionCounts};
@@ -38,6 +41,13 @@ const USAGE: &str = "Usage: fixed_scene_bench [options]
                   unused materials in a separate frame, then measure --dirty edits
   --moving-camera Alternate between two camera positions (default: static)
   --tiled         Raise the light selection cap from 16 to 256
+  --light-grid world|view-cpu|view-gpu|exhaustive
+                  Select light culling and report its actual path per frame.
+                  Raw renderer GPU mode dispatches without submission acknowledgment.
+  --perspective-lights
+                  Use perspective for the lights/shadows camera. Required to
+                  exercise view clusters in this workload.
+  --depth-prepass Enable the renderer's depth prepass
   --wide-lights   Increase light range to exercise heavy overlap
   --pbr           Use PBR shading for lights/shadows scenes
   --occlusion     Enable GPU occlusion culling
@@ -66,7 +76,8 @@ const USAGE: &str = "Usage: fixed_scene_bench [options]
   --help          Show this message
 
 Prints one JSON object with raw frames, nanosecond timings and pixel checksums.
-Use a release build with W3D_SOURCE_FINGERPRINT set to a source SHA-256 for comparisons.";
+Use a release build with W3D_SOURCE_FINGERPRINT set to a source SHA-256 for comparisons.
+Set W3D_UNLIT_TABLE=off for the legacy Unlit material control.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SceneKind {
@@ -188,6 +199,9 @@ struct Config {
     reveal: bool,
     moving_camera: bool,
     tiled: bool,
+    light_grid: Option<ForwardLightingMode>,
+    perspective_lights: bool,
+    depth_prepass: bool,
     wide_lights: bool,
     pbr: bool,
     occlusion: bool,
@@ -218,6 +232,9 @@ impl Default for Config {
             reveal: false,
             moving_camera: false,
             tiled: false,
+            light_grid: None,
+            perspective_lights: false,
+            depth_prepass: false,
             wide_lights: false,
             pbr: false,
             occlusion: false,
@@ -276,6 +293,17 @@ impl Config {
                 "--staggered" => config.staggered = true,
                 "--reveal" => config.reveal = true,
                 "--tiled" => config.tiled = true,
+                "--light-grid" => {
+                    config.light_grid = Some(match value()?.as_str() {
+                        "world" => ForwardLightingMode::WorldGrid,
+                        "view-cpu" => ForwardLightingMode::ViewCpu,
+                        "view-gpu" => ForwardLightingMode::ViewGpu,
+                        "exhaustive" => ForwardLightingMode::Exhaustive,
+                        _ => return Err("invalid --light-grid mode".into()),
+                    });
+                }
+                "--perspective-lights" => config.perspective_lights = true,
+                "--depth-prepass" => config.depth_prepass = true,
                 "--wide-lights" => config.wide_lights = true,
                 "--pbr" => config.pbr = true,
                 "--occlusion" => config.occlusion = true,
@@ -363,7 +391,12 @@ impl Config {
         if config.staggered || config.reveal {
             config.validate_material_stress()?;
         }
-        if (config.pbr || config.local_shadows || config.tiled || config.wide_lights)
+        if (config.pbr
+            || config.local_shadows
+            || config.tiled
+            || config.wide_lights
+            || config.light_grid.is_some()
+            || config.perspective_lights)
             && !matches!(config.scene, SceneKind::Lights | SceneKind::Shadows)
         {
             return Err("light and PBR options require the lights or shadows scene".into());
@@ -502,6 +535,7 @@ impl Config {
         RenderSettings {
             sample_count: self.msaa,
             tiled_lighting: self.tiled,
+            depth_prepass: self.depth_prepass,
             occlusion_culling: self.occlusion,
             shadow_map_size: if self.shadows { 256 } else { 0 },
             local_shadow_map_size: if self.local_shadows { 128 } else { 0 },
@@ -533,6 +567,15 @@ impl Config {
             self.height,
             self.msaa,
         );
+        if let Some(mode) = self.light_grid {
+            scene.push_str(&format!(",\"light_grid\":\"{mode:?}\""));
+        }
+        if self.perspective_lights {
+            scene.push_str(",\"perspective_lights\":true");
+        }
+        if self.depth_prepass {
+            scene.push_str(",\"depth_prepass\":true");
+        }
         if let Some(visible) = self.visible {
             scene.push_str(&format!(",\"visible\":{visible}"));
         }
@@ -566,8 +609,10 @@ struct Frame {
     encode_ns: u64,
     flush_submit_wait_ns: u64,
     stats: RenderStats,
+    lighting: Option<ForwardLightingReport>,
     uploads: UploadStats,
     setter_allocations: Option<Requests>,
+    scratch_growth: u64,
     allocations: Option<Requests>,
 }
 
@@ -585,6 +630,11 @@ fn run(config: Config, mut out: impl Write) -> BenchResult<()> {
     let device = context.device();
     let mut workload = Workload::new(config)?;
     let mut renderer = Renderer::new(device, config.settings());
+    if let Some(mode) = config.light_grid {
+        renderer.set_forward_lighting_mode(mode);
+    }
+    let unlit_table = std::env::var_os("W3D_UNLIT_TABLE").as_deref() != Some("off".as_ref());
+    renderer.set_unlit_material_table(unlit_table);
     let mut uploads = UploadQueue::new();
     let target = OffscreenTarget::new(
         device,
@@ -619,6 +669,7 @@ fn run(config: Config, mut out: impl Write) -> BenchResult<()> {
         }
         let setter_allocations = setter_scope.map(Scope::finish);
         let scope = config.allocations.then(Scope::start);
+        let scratch_before = renderer.scratch_growth_events();
         let encode = Instant::now();
         let encoded = renderer.encode(
             device,
@@ -639,8 +690,12 @@ fn run(config: Config, mut out: impl Write) -> BenchResult<()> {
             encode_ns: nanos(end.duration_since(encode)),
             flush_submit_wait_ns: submit_ns,
             stats: encoded.stats,
+            lighting: config
+                .light_grid
+                .and_then(|_| renderer.forward_lighting_report()),
             uploads,
             setter_allocations,
+            scratch_growth: renderer.scratch_growth_events() - scratch_before,
             allocations,
         };
         if index >= first_sample {
@@ -732,6 +787,7 @@ fn run(config: Config, mut out: impl Write) -> BenchResult<()> {
     }
     let report = Report {
         config,
+        unlit_table,
         adapter: context.adapter_info(),
         effective_features: effective.pack(),
         image_checksum,
@@ -796,6 +852,7 @@ fn checksum(context: &GpuContext, target: &OffscreenTarget) -> BenchResult<u64> 
 
 struct Report<'a> {
     config: Config,
+    unlit_table: bool,
     adapter: wgpu::AdapterInfo,
     effective_features: u64,
     image_checksum: u64,
@@ -811,6 +868,7 @@ impl Report<'_> {
     fn write(&self, mut out: impl Write) -> BenchResult<()> {
         let Self {
             config,
+            unlit_table,
             adapter,
             effective_features,
             image_checksum,
@@ -830,9 +888,10 @@ impl Report<'_> {
         writeln!(out, "{{\"schema\":1,")?;
         writeln!(
             out,
-            "\"source_fingerprint\":{},\"release\":{},",
+            "\"source_fingerprint\":{},\"release\":{},\"unlit_table_requested\":{},",
             nullable(SOURCE.map(quoted)),
-            !cfg!(debug_assertions)
+            !cfg!(debug_assertions),
+            unlit_table
         )?;
         writeln!(
             out,
@@ -1003,6 +1062,9 @@ impl Frame {
             self.uploads.buffer_writes,
             self.uploads.texture_writes,
         )?;
+        if config.allocations {
+            write!(out, ",\"engine_scratch_growth\":{}", self.scratch_growth)?;
+        }
         if config.occlusion_layout().is_some() || config.occlusion_counts {
             write!(
                 out,
@@ -1015,6 +1077,31 @@ impl Frame {
                 out,
                 ",\"shadow_casters\":{},\"local_shadow_casters\":{},\"local_shadow_lights\":{}",
                 stats.shadow_casters, stats.local_shadow_casters, stats.local_shadow_lights,
+            )?;
+        }
+        if let Some(lighting) = self.lighting {
+            let fallback = nullable(lighting.fallback.map(|reason| format!("\"{reason:?}\"")));
+            write!(
+                out,
+                concat!(
+                    ",\"lighting\":{{\"requested\":\"{:?}\",\"effective\":\"{:?}\",\"fallback\":{},",
+                    "\"input\":{},\"selected\":{},\"excluded_by_cap\":{},\"frustum_culled\":{},",
+                    "\"view_cells\":{},\"view_memberships\":{},\"view_mask_bytes\":{},",
+                    "\"view_upload_bytes\":{},\"view_bounds_rebuilt\":{},\"view_dispatches\":{}}}"
+                ),
+                lighting.requested,
+                lighting.effective,
+                fallback,
+                lighting.input_lights,
+                lighting.selected_lights,
+                lighting.excluded_by_cap,
+                lighting.frustum_culled,
+                lighting.view_cells,
+                lighting.view_memberships,
+                lighting.view_mask_bytes,
+                lighting.view_upload_bytes,
+                lighting.view_bounds_rebuilt,
+                lighting.view_dispatches,
             )?;
         }
         write!(out, "}}")

@@ -463,6 +463,14 @@ impl TextureRuntime {
             .saturating_add(stats.retained_tail_gpu_bytes)
     }
 
+    pub(crate) fn mip_copy_enabled(&self) -> bool {
+        self.loads.limits.mip_reuse == super::MipReuse::CompressedSuffix
+    }
+
+    pub(crate) fn disable_mip_reuse(&mut self, intent: &Arc<TextureIntent>) {
+        self.demand.disable_mip_reuse(intent);
+    }
+
     pub(crate) fn resident_info(&self, handle: TextureHandle) -> Option<ResidentInfo> {
         self.demand.info(handle)
     }

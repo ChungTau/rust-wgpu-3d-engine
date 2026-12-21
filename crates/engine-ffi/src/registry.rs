@@ -43,6 +43,8 @@ pub(crate) struct Engine {
     pub(crate) view: Option<(u32, u32)>,
     /// The renderer's settings as last sent.
     pub(crate) render: engine_render::RenderSettings,
+    /// CPU-copy policy for the lifetime of this scene.
+    pub(crate) retention: engine_render::ResourceRetention,
 }
 
 impl Engine {

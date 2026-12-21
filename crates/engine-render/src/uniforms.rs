@@ -194,13 +194,9 @@ pub(crate) struct FrameGlobalsInput<'a> {
 }
 
 impl FrameGlobals {
-    pub(crate) fn new(input: &FrameGlobalsInput<'_>) -> Self {
+    pub(crate) fn new(input: &FrameGlobalsInput<'_>, view: Mat4, view_proj: Mat4) -> Self {
         let width = input.width.max(1) as f32;
         let height = input.height.max(1) as f32;
-        let aspect = width / height;
-        let view = input.camera.view_matrix();
-        let proj = input.camera.projection_matrix(aspect);
-        let view_proj = proj * view;
         let inv = view_proj.inverse();
         let inv_view_proj = if inv.is_finite() { inv } else { Mat4::IDENTITY };
         let position = input.camera.position();
@@ -398,34 +394,38 @@ mod tests {
         );
         let ambient = engine_core::AmbientLight::new(Color::WHITE, 0.25);
         let sun = engine_core::DirectionalLight::new(-glam_types::Vec3::Y, Color::RED, 2.0);
-        let g = FrameGlobals::new(&FrameGlobalsInput {
-            camera: &camera,
-            ambient: &ambient,
-            directional: &sun,
-            width: 200,
-            height: 100,
-            time_seconds: 1.5,
-            encode_srgb: true,
-            frame_index: 7,
-            local_lights: &[LocalLightRecord::new(&engine_core::LocalLight::point(
-                glam_types::Vec3::new(1.0, 2.0, 3.0),
-                Color::WHITE,
-                2.0,
-            ))],
-            shadow: None,
-            environment: None,
-            local_shadow: None,
-            ambient_occlusion: true,
-            tiled_lights: 40,
-            light_grid: Some((
-                [
-                    [1.0, 0.0, 0.0, 2.0],
-                    [0.0, 0.0, 1.0, 3.0],
-                    [0.0, 4.0, 0.0, 5.0],
-                ],
-                1,
-            )),
-        });
+        let g = FrameGlobals::new(
+            &FrameGlobalsInput {
+                camera: &camera,
+                ambient: &ambient,
+                directional: &sun,
+                width: 200,
+                height: 100,
+                time_seconds: 1.5,
+                encode_srgb: true,
+                frame_index: 7,
+                local_lights: &[LocalLightRecord::new(&engine_core::LocalLight::point(
+                    glam_types::Vec3::new(1.0, 2.0, 3.0),
+                    Color::WHITE,
+                    2.0,
+                ))],
+                shadow: None,
+                environment: None,
+                local_shadow: None,
+                ambient_occlusion: true,
+                tiled_lights: 40,
+                light_grid: Some((
+                    [
+                        [1.0, 0.0, 0.0, 2.0],
+                        [0.0, 0.0, 1.0, 3.0],
+                        [0.0, 4.0, 0.0, 5.0],
+                    ],
+                    1,
+                )),
+            },
+            camera.view_matrix(),
+            camera.view_projection(2.0),
+        );
         assert_eq!(g.viewport, [200.0, 100.0, 0.005, 0.01]);
         assert_eq!(g.params[3], 1.0);
         assert_eq!(g.local_light_count, [1, 40, 64, 1]);

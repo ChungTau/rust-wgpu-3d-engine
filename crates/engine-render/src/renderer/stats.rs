@@ -23,8 +23,8 @@ pub struct RenderStats {
     pub triangles: u64,
     /// Visible nodes drawn.
     pub nodes_drawn: u32,
-    /// Visible nodes not drawn because their bounds are outside the
-    /// camera's view ([`RenderSettings::frustum_culling`](super::RenderSettings::frustum_culling)).
+    /// Nodes rejected by camera frustum culling or the optional city cell
+    /// query. Cell-only counts are available from [`Renderer::city_cell_visibility`].
     pub nodes_culled: u32,
     /// Visible nodes drawn with one of their coarser levels of detail
     /// ([`Node::lod`](crate::Node::lod)).
@@ -36,12 +36,11 @@ pub struct RenderStats {
     /// pipeline was unavailable, or their immediate data is larger than
     /// their shader's immediate block.
     pub nodes_skipped: u32,
-    /// Local lights the frame shades with (at most
-    /// [`MAX_LOCAL_LIGHTS`](crate::MAX_LOCAL_LIGHTS)).
+    /// Selected local lights, up to [`crate::MAX_LOCAL_LIGHTS`] or
+    /// [`crate::MAX_TILED_LIGHTS`] when tiled lighting is effective.
     pub local_lights: u32,
-    /// Local lights left out because more than
-    /// [`MAX_LOCAL_LIGHTS`](crate::MAX_LOCAL_LIGHTS) could reach the view;
-    /// the nearest are kept. Lights whose range ends outside the view
+    /// Local lights excluded by the effective selection cap.
+    /// Selection keeps the nearest lights. Lights whose range ends outside the view
     /// (with [`RenderSettings::frustum_culling`](super::RenderSettings::frustum_culling))
     /// are not counted.
     pub local_lights_dropped: u32,
@@ -75,12 +74,8 @@ pub struct RenderStats {
     /// [`Scene::set_ambient_occlusion`](crate::Scene::set_ambient_occlusion),
     /// otherwise 0).
     pub ambient_occlusion_passes: u32,
-    /// Columns of the light grid the frame culled its local lights with
-    /// (64 × 64), or 0 when it shaded every local light at every fragment.
-    /// The grid is used for three or more lights when their ranges cover
-    /// little of the area they span (see "Light culling" in
-    /// `docs/performance.md`); it changes no pixel. The name dates from the
-    /// screen-tile culling it replaced.
+    /// World grid columns (64 × 64), view-space clusters, or zero when
+    /// the frame shades the full list of selected lights.
     pub light_tiles: u32,
     /// Draw calls that added to the order-independent transparency sums
     /// (see
@@ -127,9 +122,9 @@ pub struct RenderStats {
     /// a device with [`wgpu::Features::TIMESTAMP_QUERY`], once a reading has
     /// arrived; `None` otherwise, and always from [`Renderer::encode`] (see
     /// [`Renderer::write_main_pass_timestamps`]). The main pass is the
-    /// scene's draws, from the start of the depth prepass and the ambient
-    /// occlusion passes when they run; frame hooks and stages are not part
-    /// of it.
+    /// scene's draws, starting with the view-light mask compute, depth
+    /// prepass or ambient occlusion when they run before those draws. Frame
+    /// hooks and stages are outside this span.
     pub gpu_main_pass_time: Option<Duration>,
 }
 

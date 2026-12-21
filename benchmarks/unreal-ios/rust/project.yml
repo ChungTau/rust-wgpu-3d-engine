@@ -1,0 +1,49 @@
+name: W3DUnrealRustBench
+options:
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+packages:
+  WGPU3DEngine:
+    path: ../../..
+targets:
+  W3DUnrealRustBench:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+      - ../../unity-ios/rust-ios/Sources/BenchApp/BenchManifest.swift
+      - ../../unity-ios/rust-ios/Sources/BenchApp/BenchSceneBuilder.swift
+      - ../../unity-ios/rust-ios/Sources/BenchApp/CameraReplay.swift
+      - ../../unity-ios/rust-ios/Sources/BenchApp/DrawableCapture.swift
+      - ../../unity-ios/rust-ios/Sources/Common/ProcessMemory.swift
+      - path: GeneratedAssets
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - package: WGPU3DEngine
+        product: WGPU3DEngine
+    configFiles:
+      Release: ../../unity-ios/rust-ios/configuration/Release.xcconfig
+    settings:
+      base:
+        PRODUCT_NAME: W3DUnrealRustBench
+        PRODUCT_BUNDLE_IDENTIFIER: com.wgpu3d.bench.unreal.rust
+        INFOPLIST_FILE: ../../unity-ios/rust-ios/Info.plist
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: W3D Unreal Comparison
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+schemes:
+  W3DUnrealRustBench:
+    build:
+      targets:
+        W3DUnrealRustBench: all
+    run:
+      config: Release
+    archive:
+      config: Release

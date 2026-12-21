@@ -4,6 +4,7 @@ use crate::streaming::cluster::{
     feedback::{HintResult, Offered},
 };
 use crate::streaming::geometry::{GeometryPage, GeometryPart, PAGE_PAYLOAD};
+use crate::streaming::scheduler::GEOMETRY_READ_AHEAD_PAGES;
 use crate::streaming::session::{GeometryTarget, PageClient};
 use crate::streaming::{
     Entry, PackError, PageLease, Priority, RequestId, Reservation, TargetStamp,
@@ -178,7 +179,8 @@ impl GeometryRuntime {
         intent: &Arc<GeometryIntent>,
         witness: GeometryProposalWitness,
     ) -> Result<(Vec<u8>, Reservation), SessionError> {
-        let was_full = self.window_depth() == self.window_limit;
+        let depth = self.window_depth();
+        let was_full = depth == self.window_limit || depth == self.captures.len();
         let (install, page) = self
             .intent_location(intent)
             .ok_or(SessionError::StaleTarget)?;
@@ -482,7 +484,7 @@ impl GeometryRuntime {
         }
     }
 
-    fn intent_location(&self, intent: &Arc<GeometryIntent>) -> Option<(usize, usize)> {
+    pub(super) fn intent_location(&self, intent: &GeometryIntent) -> Option<(usize, usize)> {
         if !intent.current() || intent.target().device_generation != self.generation {
             return None;
         }
@@ -497,7 +499,8 @@ impl GeometryRuntime {
             PageState::Proposed(proposed) => &proposed.intent,
             _ => return None,
         };
-        (Arc::ptr_eq(current, intent) && self.wanted(install, page)).then_some((install, page))
+        (std::ptr::eq(current.as_ref(), intent) && self.wanted(install, page))
+            .then_some((install, page))
     }
 
     fn wanted(&self, install: usize, page: usize) -> bool {
@@ -615,7 +618,7 @@ impl GeometryRuntime {
         victim: PageId,
         bytes: u64,
     ) -> impl Iterator<Item = WindowRelief> + 'a {
-        let full = self.window_depth() >= self.window_limit;
+        let depth = self.window_depth();
         let roots = self.root_room(consumer).ok().flatten();
         let mut last_detail: Option<((usize, u32), Option<SetRoom>)> = None;
         self.missing().filter_map(move |(slot, page, _, _)| {
@@ -663,7 +666,7 @@ impl GeometryRuntime {
                     _ => {}
                 }
             }
-            if !full && need.ready(self, consumer) {
+            if self.window_has_room_for(consumer, depth, slot, page) && need.ready(self, consumer) {
                 return None;
             }
             // Prove the entire bounded clamped cohort could relieve the CPU
@@ -706,7 +709,7 @@ impl GeometryRuntime {
 
     fn can_schedule(&self, consumer: &Consumer) -> bool {
         self.receipt_available
-            && self.window_depth() < self.window_limit
+            && self.window_depth() < self.captures.len()
             && self.root_wait.is_none_or(|need| need.ready(self, consumer))
     }
 
@@ -721,6 +724,7 @@ impl GeometryRuntime {
                 (priority, cursor.is_some_and(|cursor| id <= cursor), id)
             });
         if let Some(lane) = &self.feedback
+            && self.window_depth() < self.window_limit
             && let Some((slot, page, _, priority)) = ordinary
             && priority != 0
         {
@@ -745,7 +749,28 @@ impl GeometryRuntime {
                 }
             }
         }
-        ordinary.map(|(slot, page, _, _)| (slot, page, DispatchOrigin::Cpu))
+        let (slot, page, _, _) = ordinary?;
+        self.window_has_room_for(consumer, self.window_depth(), slot, page)
+            .then_some((slot, page, DispatchOrigin::Cpu))
+    }
+
+    fn window_has_room_for(
+        &self,
+        consumer: &Consumer,
+        depth: usize,
+        slot: usize,
+        page: usize,
+    ) -> bool {
+        depth < self.window_limit
+            || (depth < self.captures.len()
+                && self.feedback.is_none()
+                && self
+                    .read_ahead_end(consumer, slot, page)
+                    .is_some_and(|end| {
+                        self.installs[slot].id(page).is_some_and(|id| {
+                            end > id.key.key.part && consumer.can_coalesce_geometry(id.key, end)
+                        })
+                    }))
     }
 
     fn retry_abandoned(&mut self) -> bool {
@@ -774,6 +799,46 @@ impl GeometryRuntime {
         self.installs.iter().flat_map(|install| &install.pages).any(|page| {
             matches!(&page.state, PageState::Proposed(proposed) if proposed.witness.state().is_none())
         })
+    }
+
+    fn read_ahead_end(&self, consumer: &Consumer, slot: usize, page: usize) -> Option<u32> {
+        let install = &self.installs[slot];
+        let index = install.asset.geometry_index()?;
+        let first = &index.pages()[page];
+        if !consumer.supports_read_ahead(first.key.source) {
+            return None;
+        }
+        let level = |node: u32| {
+            std::iter::successors(install.nodes[node as usize].parent, |&parent| {
+                install.nodes[parent as usize].parent
+            })
+            .count()
+        };
+        let first_level = level(first.node);
+        if first_level != 0 && self.demand_sweep_pending() {
+            return None;
+        }
+        let mesh = index.nodes()[first.node as usize].mesh;
+        let mut end = first.key.key.part;
+        for (offset, peer) in index.pages()[page + 1..]
+            .iter()
+            .take(GEOMETRY_READ_AHEAD_PAGES - 1)
+            .enumerate()
+        {
+            let candidate = &install.pages[page + offset + 1];
+            if index.nodes()[peer.node as usize].mesh != mesh
+                || level(peer.node) != first_level
+                || !install.wants_node(peer.node)
+                || !matches!(candidate.state, PageState::Missing | PageState::Requested)
+                || candidate.wait.is_some()
+                || page_bytes(peer) > self.ceiling.min(self.max_buffer_size)
+                || peer.stored > self.ceiling.min(consumer.limits().max_page_bytes)
+            {
+                break;
+            }
+            end = peer.key.key.part;
+        }
+        Some(end)
     }
 
     fn request(
@@ -878,7 +943,11 @@ impl GeometryRuntime {
         };
         #[cfg(test)]
         assert!(!self.cluster_cpu_locked(id.key) || matches!(origin, DispatchOrigin::Gpu(..)));
-        match consumer.request_cooked(id.key, stamp, priority) {
+        let ahead = match origin {
+            DispatchOrigin::Cpu => self.read_ahead_end(consumer, slot, page),
+            DispatchOrigin::Gpu(..) => None,
+        };
+        match consumer.request_geometry(id.key, stamp, priority, ahead) {
             Ok(request) => {
                 #[cfg(test)]
                 crate::streaming::cluster::dispatch_audit::record_dispatch(id.key, request, origin);
@@ -900,6 +969,10 @@ impl GeometryRuntime {
                     self.installs[slot].nodes[parent as usize].started = true;
                 }
                 self.stats.requested_pages = self.stats.requested_pages.saturating_add(1);
+                self.stats.scheduling_peak_window = self
+                    .stats
+                    .scheduling_peak_window
+                    .max(self.window_depth() as u32);
                 self.stats.requested_bytes =
                     self.stats.requested_bytes.saturating_add(entry.stored);
             }
@@ -1244,7 +1317,12 @@ impl PageClient for GeometryRuntime {
     fn may_advance(&self, consumer: &Consumer) -> bool {
         consumer.id() == self.listener
             && (self.has_abandoned()
-                || self.can_schedule(consumer) && self.available_missing(consumer).next().is_some()
+                || (self.can_schedule(consumer)
+                    && if self.window_depth() < self.window_limit {
+                        self.available_missing(consumer).next().is_some()
+                    } else {
+                        self.next_missing(consumer).is_some()
+                    })
                 || self.has_window_relief(consumer))
     }
 

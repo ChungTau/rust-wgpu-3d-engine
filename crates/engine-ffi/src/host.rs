@@ -129,7 +129,7 @@ pub(crate) fn render_mode(mode: u32) -> Outcome<RenderMode> {
 }
 
 #[cfg(not(target_vendor = "apple"))]
-fn no_host() -> Outcome {
+pub(crate) fn no_host() -> Outcome {
     Err(crate::guard::fail(
         W3D_STATUS_UNSUPPORTED,
         "there is no host on this platform (it needs CAMetalLayer)",

@@ -551,7 +551,7 @@ fn light_range_test_changes_no_pixel() {
 /// test for the grid.
 const GRID_CELL: &str = "let x = clamp(dot(row.xyz, world_position) + row.w, 0.0, f32(size - 1u));";
 const PLAIN_GRID_TEST: &str = "if frame.local_light_count.z == 0u {";
-const GENERAL_CELL: &str = "let cell = light_cell(in.world_position);";
+const GENERAL_CELL: &str = "let cell = fragment_light_cell(in.clip_position, in.world_position);";
 
 /// `source` without the light grid: the counted loop over every light in
 /// the plain case, every light (through the deprecated `light_tile`) in

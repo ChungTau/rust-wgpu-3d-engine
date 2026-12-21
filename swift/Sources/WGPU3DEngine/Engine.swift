@@ -107,12 +107,26 @@ public final class Engine {
     ///
     /// Configures the host with its defaults if the application did not configure it.
     public func tick(layer: CAMetalLayer?, view: ViewState) throws -> TickResult {
+        try performTick(layer: layer, view: view, cadence: nil)
+    }
+
+    /// Drives the same view and ownership path with an explicit pacing request and clock sample.
+    public func tick(layer: CAMetalLayer?, view: ViewState, cadence: CadenceTick) throws -> TickResult {
+        try performTick(layer: layer, view: view, cadence: cadence)
+    }
+
+    private func performTick(layer: CAMetalLayer?, view: ViewState, cadence: CadenceTick?) throws -> TickResult {
         EngineHost.ensureConfigured()
         var state = view.cValue
         var out = W3DTick()
         try withExtendedLifetime(layer) {
             let pointer = layer.map { Unmanaged.passUnretained($0).toOpaque() }
-            try check(w3d_engine_tick(rawHandle, pointer, &state, &out))
+            if let cadence {
+                var timing = cadence.cValue
+                try check(w3d_engine_tick_timed(rawHandle, pointer, &state, &timing, &out))
+            } else {
+                try check(w3d_engine_tick(rawHandle, pointer, &state, &out))
+            }
         }
         let result = TickResult(out)
         if let opened = result.opened {

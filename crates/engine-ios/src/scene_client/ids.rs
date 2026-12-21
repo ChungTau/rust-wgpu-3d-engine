@@ -87,8 +87,11 @@ impl ShaderId {
     /// The built-in lit shader, in every scene.
     pub const STANDARD: Self = Self(0xFFFF_FFFF_0000_0002);
 
+    /// The built-in metallic-roughness shader, in every scene.
+    pub const PBR: Self = Self(0xFFFF_FFFF_0000_0003);
+
     /// Whether this is one of the built-in shaders.
     pub const fn is_builtin(self) -> bool {
-        self.0 == Self::UNLIT.0 || self.0 == Self::STANDARD.0
+        self.0 == Self::UNLIT.0 || self.0 == Self::STANDARD.0 || self.0 == Self::PBR.0
     }
 }

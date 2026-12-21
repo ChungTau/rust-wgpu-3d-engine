@@ -34,7 +34,32 @@ impl Renderer {
     pub(super) fn select_lods(&mut self, scene: &Scene) {
         let camera = scene.camera().position();
         let bias = scene.lod_bias();
+        let lods = if self.spatial_is_current(scene) {
+            self.static_index.lods()
+        } else {
+            None
+        };
         let levels = &mut self.lod_levels;
+        if let Some(lods) = lods {
+            for &handle in lods {
+                let Some(node) = scene.node(handle) else {
+                    continue;
+                };
+                let slot = handle.index() as usize;
+                let Some(lod) = node.lod.as_ref() else {
+                    if let Some(level) = levels.get_mut(slot) {
+                        *level = None;
+                    }
+                    continue;
+                };
+                if levels.len() <= slot {
+                    levels.resize(slot + 1, None);
+                }
+                let distance = camera.distance(centre(scene, node)) / bias;
+                select_level(levels, slot, handle.generation(), lod, distance);
+            }
+            return;
+        }
         for (index, generation, node) in scene.nodes.iter() {
             let slot = index as usize;
             if levels.len() <= slot {
@@ -44,15 +69,25 @@ impl Renderer {
                 levels[slot] = None;
                 continue;
             };
-            let stamp = lod.stamp();
-            let previous = levels[slot]
-                .filter(|(g, s, _)| *g == generation && *s == stamp)
-                .map(|(_, _, level)| usize::from(level));
             let distance = camera.distance(centre(scene, node)) / bias;
-            let level = lod.select(distance, previous);
-            levels[slot] = Some((generation, stamp, level.min(usize::from(u16::MAX)) as u16));
+            select_level(levels, slot, generation, lod, distance);
         }
     }
+}
+
+fn select_level(
+    levels: &mut LodLevels,
+    slot: usize,
+    generation: u32,
+    lod: &crate::Lod,
+    distance: f32,
+) {
+    let stamp = lod.stamp();
+    let previous = levels[slot]
+        .filter(|(g, s, _)| *g == generation && *s == stamp)
+        .map(|(_, _, level)| usize::from(level));
+    let level = lod.select(distance, previous);
+    levels[slot] = Some((generation, stamp, level.min(usize::from(u16::MAX)) as u16));
 }
 
 /// The mesh `node` (in slot `index`) is drawn with this frame, and its

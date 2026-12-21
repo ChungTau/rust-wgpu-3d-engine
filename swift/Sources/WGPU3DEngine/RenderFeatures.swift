@@ -189,7 +189,7 @@ public enum RenderFeatureStatus: RawRepresentable, Sendable, Hashable {
     /// Requested; the device cannot run it (its limits, features or GPU), or its pipeline could
     /// not be made.
     case unsupportedDevice
-    /// Requested; the engine has no depth buffer (``EngineConfiguration/depthBuffer`` off).
+    /// Requested; the encoded settings have no depth buffer.
     case noDepthBuffer
     /// Requested; frame hooks with an intermediate format own the output, so the renderer does
     /// not tone map (nor bloom) for them.
@@ -252,32 +252,30 @@ public enum RenderFeatureStatus: RawRepresentable, Sendable, Hashable {
 /// that the frame had work for a feature (order-independent transparency is ``RenderFeatureStatus/on``
 /// in a frame without blended materials). What each pass did is ``RenderStats``.
 public struct EffectiveRenderFeatures: Equatable, Sendable {
-    /// The features last set (``Engine/setRenderFeatures(_:)``).
+    /// Feature mask from the latest host-installable settings request.
     public let requested: RenderFeatures
     /// The features the reported frame was encoded with; empty while no frame is reported.
     public let resolved: RenderFeatures
     /// The features in effect in the reported frame, requested or implied.
     public let effective: RenderFeatures
-    /// The latest request has not been through a frame yet: no frame since it (no view attached,
-    /// nothing drawn yet, a device being rebuilt), or the render thread has not applied it.
-    /// While pending with no frame, ``effective`` is empty and every status is ``RenderFeatureStatus/off``
-    /// except what needs no device (``RenderFeatureStatus/unsupportedBuild`` and
-    /// ``RenderFeatureStatus/noDepthBuffer``).
+    /// True when no encoded report is available, or its feature mask or requested sample
+    /// count differs from the latest host-installable request. Use ``Engine/renderDiagnostics``
+    /// or ``Engine/postDiagnostics`` for revision-based pending status.
     public let isPending: Bool
     /// The engine's encoded-frame count when the report was read: the reported frame is that one
     /// or an earlier one. 0 while no frame is reported.
     public let frame: UInt64
-    /// The MSAA sample count requested (``EngineConfiguration/sampleCount``).
+    /// MSAA count from the latest host-installable settings request.
     public let requestedSampleCount: Int
-    /// The MSAA sample count of the reported frame, below ``requestedSampleCount`` when the
-    /// device does not support that; 0 while no frame is reported.
+    /// The encoded frame's MSAA sample count, reduced from the count requested at encode
+    /// if required by the device. Zero while no frame is reported.
     public let sampleCount: Int
     /// The scene's ambient occlusion (``Engine/setAmbientOcclusion(_:)``): requested while its
     /// intensity is above 0.
     public let ambientOcclusion: RenderFeatureStatus
-    /// The scene's bloom (not settable through this API yet: ``RenderFeatureStatus/off``).
+    /// The encoded frame's bloom status. Set bloom through the renderer profile's post settings.
     public let bloom: RenderFeatureStatus
-    /// Tone mapping (not settable through this API yet: ``RenderFeatureStatus/off``).
+    /// The encoded frame's tone-mapping status. Choose the mapper in ``RenderPolicy/toneMapping``.
     public let toneMapping: RenderFeatureStatus
     /// The status of each ``RenderFeatures`` bit, in bit order.
     private let statuses: [RenderFeatureStatus]
@@ -336,14 +334,11 @@ extension Engine {
         return RenderStats(out)
     }
 
-    /// Which render features the most recent frame ran, and for each requested one it did not
-    /// run, why. ``EffectiveRenderFeatures/isPending`` until a frame with the latest request
-    /// was encoded: a change of ``setRenderFeatures(_:)`` shows once the render thread has drawn
-    /// a frame with it (with a view attached, the next frame, also on demand). The report is
-    /// cleared when the render thread applies new render features, native hooks or a new device,
-    /// when it removes native hooks that failed, and when it gives up the writes of dropped frames
-    /// and starts its renderer over; a frame that fails otherwise keeps the last report.
-    /// ``EffectiveRenderFeatures/pending`` if the engine cannot be read.
+    /// Feature status from the latest encoded report. A tone-mapping-only change can retain the
+    /// previous status with `isPending` false until the painter applies it. Scene ambient occlusion
+    /// updates from the next encoded frame. The painter clears the report when it applies settings,
+    /// replaces output hooks or rebuilds its renderer, and publishes again on successful encoding.
+    /// Use ``renderDiagnostics`` or ``postDiagnostics`` for request revisions and upload admission.
     public var effectiveRenderFeatures: EffectiveRenderFeatures {
         var out = W3DRenderFeatureReport()
         guard w3d_engine_effective_render_features(rawHandle, &out) == W3D_STATUS_OK else {

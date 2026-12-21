@@ -27,7 +27,7 @@ use crate::{Scene, Scoped, TextureHandle};
 use super::asset::{AssetCharge, cpu};
 use super::selection::{self, DeviceFormats};
 use super::{
-    CookedAsset, CookedError, CookedInstance, Rejection, ResidentImage, ResidentInfo,
+    CookedAsset, CookedError, CookedInstance, MipReuse, Rejection, ResidentImage, ResidentInfo,
     TextureFailure, TextureLimits, TextureState, TextureStats,
 };
 use capture::{Admission, CaptureWait};
@@ -37,6 +37,7 @@ use view::{CoverageState, VIEW_BINDING_BYTES};
 pub(crate) struct ReadyChain {
     pub(crate) intent: Arc<TextureIntent>,
     pub(crate) levels: Vec<Arc<MipBytes>>,
+    pub(crate) copy_source: Option<ResidentLease>,
     tables: AssetCharge,
     peak: (Cost, Cost),
 }
@@ -83,6 +84,7 @@ struct Logical {
     failure: Option<TextureFailure>,
     terminal: bool,
     finer_failed: bool,
+    mip_reuse_disabled: bool,
     blocked_goal: Option<u32>,
     wait: Option<Wait>,
     _charge: AssetCharge,
@@ -175,6 +177,7 @@ struct Capture {
     charge: AssetCharge,
     table_bytes: u64,
     retry_peak: CaptureWait,
+    copy_source: Option<ResidentLease>,
 }
 
 enum Phase {
@@ -523,6 +526,7 @@ impl Demand {
                     failure: None,
                     terminal: false,
                     finer_failed: false,
+                    mip_reuse_disabled: false,
                     blocked_goal: None,
                     wait: None,
                     _charge: charge.split(bytes_per_binding)?,
@@ -731,17 +735,13 @@ impl Demand {
                 self.cancel_build(consumer, handle);
             }
         }
-        let upload = self
-            .limits
-            .max_upload_bytes
-            .min(self.limits.max_chain_bytes);
+        let upload = self.limits.max_upload_bytes;
+        let chain = self.limits.max_chain_bytes;
         for logical in self.bindings.values_mut() {
             logical.wait = None;
-            if logical
-                .ready
-                .as_ref()
-                .is_some_and(|ready| ready.intent.bytes() > upload)
-            {
+            if logical.ready.as_ref().is_some_and(|ready| {
+                ready.intent.bytes() > chain || ready.intent.frame_upload_bytes() > upload
+            }) {
                 logical.cancel_ready();
             }
             let retry = logical.failure.as_ref().is_some_and(|failure| {
@@ -842,7 +842,10 @@ impl Demand {
 
     fn can_stage(&self, ready: &ReadyChain) -> bool {
         ready.intent.current()
-            && self.admission_available(Admission::new(ready.intent.bytes(), ready.peak))
+            && self.admission_available(Admission::new(
+                ready.intent.frame_upload_bytes(),
+                ready.peak,
+            ))
             && self.opportunity.as_ref().is_none_or(|query| {
                 let (frame, pinned) = query(Some(&ready.intent), false);
                 frame && !pinned
@@ -1047,6 +1050,32 @@ impl Demand {
             }
             return Ok(None);
         };
+        // The retained authored tail already owns exactly the requested view.
+        // Reuse it only when it actually replaces the finer physical selection.
+        if self.limits.mip_reuse == MipReuse::CompressedSuffix
+            && self.stats.selection_revision != u64::MAX
+            && current.is_some_and(|current| base > current)
+            && logical.tail.as_ref().is_some_and(|tail| {
+                let key = tail.intent.key();
+                tail.intent.copy_src()
+                    && tail.intent.target() == logical.target
+                    && tail.intent.encoding() == choice.variant.encoding
+                    && key.source == logical.asset.source()
+                    && key.key == choice.variant.key.mip_key(base)
+            })
+        {
+            let epoch = self
+                .allocate_view_epoch()
+                .map_err(|error| (Some(choice.variant.key), Some(base), error.into()))?;
+            if let Some(mut tail) = logical.tail.take() {
+                tail.epoch = epoch;
+                tail.draw_gate = Arc::new(AtomicBool::new(true));
+                logical.resident = Some(tail);
+                self.groups_dirty = true;
+                self.bump_selection();
+                return Ok(None);
+            }
+        }
         self.start_chain(consumer, handle, logical, choice, base)
             .map(Some)
             .map_err(|error| (Some(choice.variant.key), Some(base), error))
@@ -1054,7 +1083,7 @@ impl Demand {
 
     fn fits_limits(&self, intent: &TextureIntent) -> bool {
         intent.bytes() <= self.limits.max_chain_bytes
-            && intent.bytes() <= self.limits.max_upload_bytes
+            && intent.frame_upload_bytes() <= self.limits.max_upload_bytes
     }
 
     fn check_page(
@@ -1348,6 +1377,7 @@ impl Demand {
                 intent: capture.intent,
                 peak,
                 levels,
+                copy_source: capture.copy_source,
                 tables,
             })
         })();
@@ -1604,6 +1634,25 @@ impl Demand {
         }
     }
 
+    pub(super) fn disable_mip_reuse(&mut self, intent: &Arc<TextureIntent>) {
+        if !self.proposal_current(intent) {
+            return;
+        }
+        let target = intent.target();
+        let handle = TextureHandle::from_raw_parts(target.slot, target.generation);
+        if let Some(logical) = self.bindings.get_mut(&handle) {
+            logical.mip_reuse_disabled = true;
+            let variant = logical.checked.as_ref().map(|choice| choice.variant.key);
+            logical.set_failure(
+                variant,
+                Some(intent.key().key.part),
+                Rejection::MipReuseUnavailable,
+            );
+            logical.cancel_ready();
+            self.stats.mip_reuse_retries = self.stats.mip_reuse_retries.saturating_add(1);
+        }
+    }
+
     pub(super) fn oldest_idle(
         &self,
         session: &StreamSession,
@@ -1776,6 +1825,7 @@ impl Demand {
 
     pub(super) fn stats(&self) -> TextureStats {
         let mut stats = self.stats.clone();
+        stats.mip_reuse = self.limits.mip_reuse;
         stats.max_page_bytes = self.limits.max_page_bytes;
         stats.max_upload_bytes = self.limits.max_upload_bytes;
         stats.max_retained_bytes = self.limits.max_retained_bytes;

@@ -4,6 +4,8 @@
 mod capacity;
 #[path = "../examples/cooked_streaming/fixture.rs"]
 mod fixture;
+#[path = "gpu_stream_cooked_receipt/mip_reuse.rs"]
+mod mip_reuse;
 #[path = "gpu_stream_cooked_receipt/owners.rs"]
 mod owners;
 #[path = "gpu_stream_cooked_receipt/placements.rs"]
@@ -22,7 +24,7 @@ use engine_render::streaming::session::{
     CompletionSource, CompletionToken, Retirement, SessionLimits, StreamSession, SubmittedFrame,
 };
 use engine_render::streaming::texture::{
-    CookedInstance, ResidentInfo, TextureLimits, TextureState,
+    CookedInstance, MipReuse, ResidentInfo, TextureLimits, TextureState,
 };
 use engine_render::streaming::{
     Budget, Cost, FileSource, Key, Pack, PackLimits, PackWriter, PageSpec, ResourceKey, SourceId,
@@ -92,6 +94,7 @@ struct Fixture {
     deferred: UploadQueue,
     instance: CookedInstance,
     retirement: Retirement,
+    device_budget: Budget,
     hub: StreamHub,
     reads: trace::ReadLog,
     mip_entries: Vec<(std::ops::Range<u64>, u32)>,
@@ -111,8 +114,27 @@ impl Fixture {
     }
 
     fn with_receipt_limits(context: GpuContext, max_view_samples: u32, max_uses: usize) -> Self {
+        Self::with_textures(
+            context,
+            max_view_samples,
+            max_uses,
+            MipReuse::FullUpload,
+            None,
+        )
+    }
+
+    fn with_textures(
+        context: GpuContext,
+        max_view_samples: u32,
+        max_uses: usize,
+        mip_reuse: MipReuse,
+        dimensions: Option<[u32; 2]>,
+    ) -> Self {
         let hub = StreamHub::new(budgets(), StreamLimits::default()).unwrap();
-        let pack = source(fixture::SOURCE, |path| fixture::write_pack(path).unwrap());
+        let pack = source(fixture::SOURCE, |path| match dimensions {
+            Some(dimensions) => fixture::write_pack_with_dimensions(path, dimensions).unwrap(),
+            None => fixture::write_pack(path).unwrap(),
+        });
         let buffer_pack = source(BUFFER.source, |path| {
             let mut writer = PackWriter::new(PackLimits::default());
             let pages = [PageSpec::whole(BUFFER.key, 16)];
@@ -151,11 +173,13 @@ impl Fixture {
         let mut limits = SessionLimits::default();
         limits.max_frames = 1;
         limits.max_uses = max_uses;
-        let session = StreamSession::new(consumer, budgets(), limits).unwrap();
+        let device_budget = budgets();
+        let session = StreamSession::new(consumer, device_budget.clone(), limits).unwrap();
         let mut renderer = Renderer::new(context.device(), RenderSettings::default());
         let retirement = renderer.attach_streaming(session).unwrap();
         let mut textures = TextureLimits::default();
         textures.max_view_samples = max_view_samples;
+        textures.mip_reuse = mip_reuse;
         renderer
             .enable_cooked(context.texture_capabilities(), textures)
             .unwrap();
@@ -196,6 +220,7 @@ impl Fixture {
             deferred: UploadQueue::new(),
             instance,
             retirement,
+            device_budget,
             hub,
             reads,
             mip_entries,

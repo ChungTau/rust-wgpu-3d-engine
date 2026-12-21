@@ -7,6 +7,8 @@ use super::*;
 use crate::registry::with_engine;
 use crate::scene::counted;
 
+mod static_unlit;
+
 fn last_error() -> String {
     let mut buf = [0 as c_char; 512];
     // SAFETY: a writable buffer of its length.
@@ -449,6 +451,7 @@ fn every_entry_point_checks_ownership_input_and_thread() {
     let a = engine();
     let b = engine();
     assert_ne!(a, b);
+    static_unlit::check(a, b);
     expect(w3d_engine_request_frame(0), W3D_STATUS_INVALID_HANDLE);
     expect(
         w3d_engine_request_frame(a ^ 1 << 40),

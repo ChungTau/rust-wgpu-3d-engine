@@ -2,6 +2,8 @@
 
 Use the [benchmark tools](../benchmarks/unity-ios/README.md) to compare two builds of **one engine**. This offline importer reads a manual Power Profiler export and checks the archived trace digest. It neither opens Instruments nor contacts a device. Frame timings, GPU counters and simulator runs alone cannot establish energy savings.
 
+For a Rust/Unreal comparison, use the [separate Unreal battery evidence command](../benchmarks/unreal-ios/README.md#separate-battery-evidence). Cadence reports describe scheduling and power conditions. The [replay footprint diagnostic](../benchmarks/unreal-ios/README.md#sample-process-footprint) samples app memory. The [controlled IFC trace](../benchmarks/unreal-ios/README.md#verify-a-controlled-ifc-trace-offline) corroborates a replay window and certain display, GPU and thermal observations. Energy evidence requires paired whole-device traces at the same effective rate, brightness and scene quality.
+
 ## Import a capture
 
 From the repository root, put the JSON manifest and its source archives in one folder and run

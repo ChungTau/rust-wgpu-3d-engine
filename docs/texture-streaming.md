@@ -243,6 +243,10 @@ The default `max_view_samples` is 4,096 per service call. A much smaller value l
 
 The stored dimensions can differ from the original source dimensions. After the renderer reads the texture metadata, a new coverage estimate can select a different eventual detail level. When both estimates still require the same first tail, the active request keeps its data and identity. A changed binding or loss of demand still cancels obsolete work.
 
+### Reuse matching compressed mip levels
+
+With an attached Rust streaming session, set `TextureLimits::mip_reuse` to `MipReuse::CompressedSuffix` in the cooked asset load limits. A compatible device can copy a retained suffix into a finer native compressed allocation and upload only the new mip data. A valid retained tail can be selected again on demotion. The default `FullUpload` stages a complete chain, and unsupported formats or mismatched residency follow that path. Check padded upload demand, GPU copy bytes and peak logical residency together. Both allocations stay charged while outstanding work can still reference them.
+
 ## Read the counters
 
 Use `resident_info` on the renderer and the scoped texture handle from `CookedInstance::textures()`. The requested level describes demand. Only `image` describes the published allocation. A smaller source base means greater detail. A valid image and a failed attempt to improve it can coexist. An explicit `request_texture_base` with `Some(level)` overrides coverage until the caller restores automatic selection with `None`.

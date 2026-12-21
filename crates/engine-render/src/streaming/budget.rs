@@ -82,7 +82,7 @@ impl fmt::Display for LimitError {
 
 impl std::error::Error for LimitError {}
 
-// Only opt-in projection proof registers here. Implementations detach owned
+// Implementations detach optional retained memory, including proof and I/O caches.
 // CPU reservations without invoking an application or acquiring a worker lock.
 pub(crate) trait OptionalCpuRetention: Send + Sync {
     fn detach(&self) -> bool;
@@ -107,6 +107,17 @@ struct LedgerState {
     optional_bytes: u64,
     listeners: Vec<Weak<Signal>>,
     optional_cpu: Vec<OptionalCpu>,
+}
+
+/// One ledger's consistent current and high-water charges.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LedgerAccounting {
+    /// Hard limits, one per category.
+    pub cap: Cost,
+    /// Current charges, including active leases and work awaiting retirement.
+    pub used: Cost,
+    /// Per-category high water. Category peaks can occur at different times.
+    pub peak: Cost,
 }
 
 /// Shared accounting ledger for streaming work and retained allocations.
@@ -138,6 +149,16 @@ impl Budget {
     /// The categories may peak at different times.
     pub fn peak(&self) -> Cost {
         lock(&self.0.state).peak
+    }
+
+    /// Captures current usage and per-category peaks under the same lock.
+    pub fn accounting(&self) -> LedgerAccounting {
+        let (used, peak) = self.snapshot();
+        LedgerAccounting {
+            cap: self.0.cap,
+            used,
+            peak,
+        }
     }
 
     pub(super) fn snapshot(&self) -> (Cost, Cost) {
@@ -200,15 +221,28 @@ impl Budget {
         &self,
         bytes: u64,
     ) -> Result<OptionalCpuReservation, LimitError> {
+        self.reserve_optional_cpu_protecting(bytes, Cost::default())
+    }
+
+    pub(super) fn reserve_optional_cpu_protecting(
+        &self,
+        bytes: u64,
+        headroom: Cost,
+    ) -> Result<OptionalCpuReservation, LimitError> {
         let mut state = lock(&self.0.state);
         let used = state
             .used
-            .cpu
-            .checked_add(bytes)
+            .checked_add(Cost {
+                cpu: bytes,
+                ..Cost::default()
+            })
             .ok_or(LimitError::Overflow)?;
-        if used > self.0.cap.cpu {
-            return Err(LimitError::Exceeded);
-        }
+        let protected = used.checked_add(headroom).ok_or(LimitError::Overflow)?;
+        self.0
+            .cap
+            .checked_sub(protected)
+            .ok_or(LimitError::Exceeded)?;
+        let used = used.cpu;
         state.used.cpu = used;
         state.optional_bytes += bytes;
         state.peak.cpu = state.peak.cpu.max(used);

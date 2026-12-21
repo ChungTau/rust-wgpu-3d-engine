@@ -1,0 +1,15 @@
+{
+  "FileVersion": 3,
+  "EngineAssociation": "5.7",
+  "Category": "Benchmark",
+  "Description": "Render-only iOS comparison",
+  "Modules": [
+    { "Name": "UnrealMobileBench", "Type": "Runtime", "LoadingPhase": "Default" },
+    { "Name": "UnrealMobileBenchEditor", "Type": "Editor", "LoadingPhase": "Default" }
+  ],
+  "Plugins": [
+    { "Name": "AndroidFileServer", "Enabled": false },
+    { "Name": "Fab", "Enabled": false }
+  ],
+  "TargetPlatforms": ["IOS", "Mac"]
+}

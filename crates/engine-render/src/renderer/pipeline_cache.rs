@@ -58,11 +58,15 @@ pub(super) enum DrawStage {
 
 /// The fragment entry point of a built-in shader that adds to the
 /// order-independent transparency sums, for a pipeline of `key` that draws
-/// into them. Built-in shaders only: they declare no `@group(2)`, so the
-/// storage-binding reflection, which covers `vs_main` and `fs_main`, misses
-/// nothing an application's material binds.
+/// into them. These entry points belong to engine-owned shaders, including
+/// private variants whose group 2 layout the renderer validates and owns.
 fn oit_entry(key: &PipelineKey) -> Option<&'static str> {
-    if !key.target.oit || key.depth_only || !key.shader.is_builtin() || !key.state.color_write {
+    if !key.target.oit
+        || key.sorted_alpha
+        || key.depth_only
+        || !key.shader.is_builtin()
+        || !key.state.color_write
+    {
         return None;
     }
     match key.state.blend {
@@ -84,6 +88,8 @@ pub(super) struct Pipelines {
     /// Pipeline layouts by material layout, group-2 layout and immediate data size.
     pub(super) layouts: HashMap<(MaterialLayout, Group2Key, u32), wgpu::PipelineLayout>,
     pub(super) cooked: Option<Box<CookedCache>>,
+    pub(super) baked: Option<Box<super::baked::Pipeline>>,
+    pub(super) surface: Option<Box<super::surface_effects::Cache>>,
     mesh_layouts: HashMap<MeshLayoutKey, u32>,
     mesh_layout_list: Vec<MeshLayoutKey>,
     pub(super) buffer_layouts: [Option<wgpu::BindGroupLayout>; 5],
@@ -91,6 +97,7 @@ pub(super) struct Pipelines {
     /// Pipelines compiled by [`prepare_pipelines`] that have no entry yet:
     /// [`resolve_pipeline`] takes them in the order it meets their keys.
     prepared: HashMap<PipelineKey, Prepared>,
+    pub(super) warm: super::precache::WarmCache,
     /// Threads that compile a frame's new pipelines (0: automatic).
     compile_threads: usize,
     /// Run first on every thread started to compile pipelines.
@@ -105,7 +112,7 @@ pub(super) struct Pipelines {
 
 /// A pipeline compiled (or failed) before it was given an entry.
 #[derive(Default)]
-struct Prepared {
+pub(super) struct Prepared {
     pipeline: Option<wgpu::RenderPipeline>,
     /// Reported when the entry is made.
     error: Option<RenderError>,
@@ -137,6 +144,10 @@ impl Pipelines {
         id
     }
 
+    pub(super) fn find_mesh_layout(&self, key: &MeshLayoutKey) -> Option<u32> {
+        self.mesh_layouts.get(key).copied()
+    }
+
     /// An interned mesh layout.
     pub(super) fn mesh_layout(&self, id: u32) -> Option<&MeshLayoutKey> {
         self.mesh_layout_list.get(id as usize)
@@ -156,6 +167,7 @@ impl Pipelines {
         self.map.clear();
         self.entries.clear();
         self.prepared.clear();
+        self.warm.clear();
         self.epoch += 1;
     }
 
@@ -164,6 +176,7 @@ impl Pipelines {
     pub(super) fn retain_live_shaders(&mut self, scene: &Scene) {
         let live = |key: &PipelineKey| scene.shader_info(key.shader).is_some();
         self.prepared.retain(|key, _| live(key));
+        self.warm.retain(live);
         let mut retired = Vec::new();
         self.map.retain(|key, index| {
             if live(key) {
@@ -216,7 +229,10 @@ impl Pipelines {
     /// compile settings and the threads stay: the threads hold nothing of
     /// a device between batches.
     pub(super) fn reset(&mut self) {
+        let mut warm = std::mem::take(&mut self.warm);
+        warm.clear();
         *self = Self {
+            warm,
             epoch: self.epoch + 1,
             compile_threads: self.compile_threads,
             compile_setup: self.compile_setup,
@@ -233,6 +249,27 @@ impl Pipelines {
         if !self.prepared.is_empty() {
             self.prepared.clear();
         }
+    }
+
+    pub(super) fn failed_baked_preparation(&self) -> bool {
+        self.failed_private_preparation(|key| matches!(key, Group2Key::Baked(_)))
+    }
+
+    pub(super) fn failed_surface_preparation(&self) -> bool {
+        self.failed_private_preparation(|key| matches!(key, Group2Key::Surface(_)))
+    }
+
+    fn failed_private_preparation(&self, matches_key: impl Fn(&Group2Key) -> bool) -> bool {
+        self.prepared.iter().any(|(key, prepared)| {
+            if matches_key(&key.group2) && prepared.pipeline.is_none() && !prepared.worker_failed {
+                if let Some(error) = &prepared.error {
+                    log::debug!("optional material pipeline rejected: {error}");
+                }
+                true
+            } else {
+                false
+            }
+        })
     }
 
     /// Threads that compile one batch of new pipelines (also the feature
@@ -302,23 +339,28 @@ pub(super) fn resolve_pipeline(
     if let Some(found) = pipelines.find(&key) {
         return found;
     }
-    let (key, prepared) = match pipelines.prepared.entry(key) {
-        Entry::Occupied(mut entry) if entry.get().worker_failed => {
-            errors.extend(entry.get_mut().error.take());
-            return None;
-        }
-        Entry::Occupied(entry) => entry.remove_entry(),
-        Entry::Vacant(entry) => {
-            let key = entry.into_key();
-            let mut one = prepare(
-                device,
-                core,
-                shaders,
-                pipelines,
-                std::slice::from_ref(&key),
-                1,
-            );
-            (key, one.pop().unwrap_or_default())
+    let (key, prepared) = if let Some(prepared) = pipelines.warm.take(&key) {
+        (key, prepared)
+    } else {
+        match pipelines.prepared.entry(key) {
+            Entry::Occupied(mut entry) if entry.get().worker_failed => {
+                errors.extend(entry.get_mut().error.take());
+                return None;
+            }
+            Entry::Occupied(entry) => entry.remove_entry(),
+            Entry::Vacant(entry) => {
+                let key = entry.into_key();
+                pipelines.warm.miss();
+                let mut one = prepare(
+                    device,
+                    core,
+                    shaders,
+                    pipelines,
+                    std::slice::from_ref(&key),
+                    1,
+                );
+                (key, one.pop().unwrap_or_default())
+            }
         }
     };
     let index = pipelines.entries.len() as u32;
@@ -354,9 +396,52 @@ pub(super) fn prepare_pipelines(
     pipelines: &mut Pipelines,
     keys: Vec<PipelineKey>,
 ) {
+    let keys: Vec<_> = keys
+        .into_iter()
+        .filter(|key| {
+            if pipelines.warm.contains(key) {
+                false
+            } else {
+                pipelines.warm.miss();
+                true
+            }
+        })
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
     let threads = pipelines.threads();
     let prepared = prepare(device, core, shaders, pipelines, &keys, threads);
     pipelines.prepared.extend(keys.into_iter().zip(prepared));
+}
+
+pub(super) fn prewarm(
+    device: &wgpu::Device,
+    core: &Core,
+    shaders: &[Option<ShaderMirror>],
+    pipelines: &mut Pipelines,
+    work: Vec<(usize, super::precache::PipelinePriority, PipelineKey)>,
+    report: &mut super::precache::PipelineWarmupReport,
+) {
+    if work.is_empty() {
+        return;
+    }
+    let keys: Vec<_> = work.iter().map(|(_, _, key)| key.clone()).collect();
+    let threads = pipelines.threads();
+    let prepared = prepare(device, core, shaders, pipelines, &keys, threads);
+    for ((index, priority, key), mut result) in work.into_iter().zip(prepared) {
+        if result.pipeline.is_some() {
+            report.prepared += 1;
+            pipelines.warm.insert(key, result, priority);
+        } else {
+            let error = result.error.take().unwrap_or_else(|| {
+                RenderError::ResourceUnavailable(
+                    "material pipeline could not resolve its shader or layout".into(),
+                )
+            });
+            report.failures.push((index, error));
+        }
+    }
 }
 
 /// One pipeline to compile: everything [`pipeline::create_render_pipeline`]
@@ -433,10 +518,26 @@ fn prepare(
             key.group2 != Group2Key::None,
         );
         let cooked = pipelines.cooked.as_deref();
-        let module = if key.cooked_shader == CookedShaderKey::Public {
-            Some(module)
-        } else {
-            cooked.and_then(|cache| cache.module(key.cooked_shader))
+        let (module, info) = match key.group2 {
+            Group2Key::Baked(mode) => pipelines
+                .baked
+                .as_deref()
+                .map(|cache| cache.variant(mode))
+                .map_or((None, &shader.info), |variant| {
+                    (Some(&variant.module), &variant.info)
+                }),
+            Group2Key::Surface(mode) => pipelines
+                .surface
+                .as_deref()
+                .and_then(|cache| cache.variant(mode))
+                .map_or((None, &shader.info), |variant| {
+                    (Some(&variant.module), &variant.info)
+                }),
+            _ if key.cooked_shader == CookedShaderKey::Public => (Some(module), &shader.info),
+            _ => (
+                cooked.and_then(|cache| cache.module(key.cooked_shader)),
+                &shader.info,
+            ),
         };
         let material_layout = match material_shape {
             MaterialLayout::Public => Some(&core.material_layout),
@@ -446,16 +547,17 @@ fn prepare(
         let (Some(module), Some(material_layout)) = (module, material_layout) else {
             out[slot].error = Some(RenderError::Shader(ShaderError::Interface {
                 name: shader.info.name.clone(),
-                message: "missing prepared cooked material shader or layout".to_owned(),
+                message: "missing prepared private material shader or layout".to_owned(),
             }));
             continue;
         };
         let module = module.clone();
+        let info = Arc::clone(info);
         let material_layout = material_layout.clone();
         // Shaders whose block the device cannot hold have no module (see
         // `sync_shaders`), so this fits.
-        let immediate_size = shader.info.immediate_size.unwrap_or(0);
-        let plan = match pipeline::plan_vertex_inputs(&mesh.layout, &shader.info) {
+        let immediate_size = info.immediate_size.unwrap_or(0);
+        let plan = match pipeline::plan_vertex_inputs(&mesh.layout, &info) {
             Ok(plan) => plan,
             Err(message) => {
                 out[slot].error = Some(RenderError::Shader(ShaderError::Interface {
@@ -467,43 +569,49 @@ fn prepare(
         };
         let group2_layout = match &key.group2 {
             Group2Key::None => None,
+            Group2Key::Baked(_) => pipelines.baked.as_deref().map(|baked| baked.layout.clone()),
+            Group2Key::Surface(mode) => pipelines
+                .surface
+                .as_deref()
+                .and_then(|cache| cache.layout(*mode))
+                .cloned(),
             Group2Key::Buffers(n) => Some(pipelines.buffer_layout(device, *n).clone()),
             Group2Key::Raw(layout) => Some(layout.clone()),
         };
-        // In a scope: a raw bind group layout of another (lost) device
-        // fails here. A failed layout stays cached, as it always has: the
-        // pipelines made with it fail in turn.
-        let (layout, error) = scope::capture(device, || {
-            pipelines
-                .layouts
-                .entry((material_shape, key.group2.clone(), immediate_size))
-                .or_insert_with(|| {
-                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("engine material pipeline"),
-                        bind_group_layouts: &[
-                            Some(&core.frame_layout),
-                            Some(&material_layout),
-                            group2_layout.as_ref(),
-                            Some(&core.shadow_layout),
-                        ],
-                        immediate_size,
-                    })
+        // A precache failure must not publish an invalid layout for the
+        // next normal draw. Keep only validated device layouts.
+        let layout_key = (material_shape, key.group2.clone(), immediate_size);
+        let layout = if let Some(layout) = pipelines.layouts.get(&layout_key) {
+            layout.clone()
+        } else {
+            let (layout, error) = scope::capture(device, || {
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("engine material pipeline"),
+                    bind_group_layouts: &[
+                        Some(&core.frame_layout),
+                        Some(&material_layout),
+                        group2_layout.as_ref(),
+                        Some(&core.shadow_layout),
+                    ],
+                    immediate_size,
                 })
-                .clone()
-        });
-        if let Some(message) = error {
-            out[slot].error = Some(RenderError::Shader(ShaderError::Device {
-                name: shader.info.name.clone(),
-                message,
-            }));
-            continue;
-        }
+            });
+            if let Some(message) = error {
+                out[slot].error = Some(RenderError::Shader(ShaderError::Device {
+                    name: shader.info.name.clone(),
+                    message,
+                }));
+                continue;
+            }
+            pipelines.layouts.insert(layout_key, layout.clone());
+            layout
+        };
         out[slot].needs_defaults = !plan.defaults.is_empty();
         out[slot].immediate_size = immediate_size;
         jobs.push(Job {
             slot,
             key: key.clone(),
-            info: shader.info.clone(),
+            info,
             module,
             msl_fragment: shader.msl_fragment.clone(),
             layout,
@@ -552,6 +660,31 @@ fn prepare(
     out
 }
 
+impl Pipelines {
+    pub(super) fn inventory(&self, collector: &mut super::budget::Collector) {
+        let installed = self
+            .entries
+            .iter()
+            .filter(|entry| entry.pipeline.is_some())
+            .count();
+        collector.pipelines(
+            installed,
+            self.entries.len() - installed,
+            self.prepared.len() + self.warm.counts().resident,
+            self.layouts.len()
+                + self.buffer_layouts.iter().flatten().count()
+                + usize::from(self.baked.is_some())
+                + self
+                    .surface
+                    .as_deref()
+                    .map_or(0, super::surface_effects::Cache::layout_count),
+        );
+        collector.vec(&self.entries);
+        collector.vec(&self.mesh_layout_list);
+        self.warm.inventory(collector);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,6 +712,7 @@ mod tests {
                 samples: 1,
                 oit: false,
             },
+            sorted_alpha: false,
             depth_only: false,
         };
         let pipelines = &mut renderer.pipelines;

@@ -71,9 +71,16 @@ impl UploadBinding {
             | Self::BakeUniform(_)
             | Self::ClusterInput(_)
             | Self::Geometry { .. } => 0,
-            Self::Texture(texture) => texture.intent.bytes(),
+            Self::Texture(texture) => texture.intent.upload_bytes(),
         }
     }
+    fn copied_mip_bytes(&self) -> u64 {
+        match self {
+            Self::Texture(texture) => texture.intent.bytes() - texture.intent.upload_bytes(),
+            _ => 0,
+        }
+    }
+
     fn geometry_bytes(&self) -> u64 {
         match self {
             Self::Geometry { intent, .. } => intent.bytes(),
@@ -88,9 +95,32 @@ pub(in crate::renderer) struct PassPins {
     pub(in crate::renderer) textures: Vec<TextureHandle>,
     pub(in crate::renderer) color_write: bool,
     pub(in crate::renderer) geometry: Vec<GeometryDrawPin>,
-    pub(super) geometry_slots: Option<Box<[usize]>>,
+    pub(super) geometry_slots: Vec<usize>,
     pub(in crate::renderer) geometry_cut: Option<u64>,
     pub(in crate::renderer) geometry_work: [u64; 2],
+}
+
+impl PassPins {
+    pub(super) fn capacities(&self) -> [usize; 4] {
+        [
+            self.buffers.capacity(),
+            self.textures.capacity(),
+            self.geometry.capacity(),
+            self.geometry_slots.capacity(),
+        ]
+    }
+
+    pub(super) fn clear(&mut self) {
+        for pin in &self.geometry {
+            self.geometry_slots[pin.slot] = usize::MAX;
+        }
+        self.geometry.clear();
+        self.buffers.clear();
+        self.textures.clear();
+        self.color_write = false;
+        self.geometry_cut = None;
+        self.geometry_work = [0; 2];
+    }
 }
 
 pub(super) struct Reselection {
@@ -157,6 +187,7 @@ pub struct StreamFrameReceipt {
 struct ReceiptUpload {
     guard: Arc<StreamUpload>,
     texture_bytes: u64,
+    copied_mip_bytes: u64,
     geometry_bytes: u64,
 }
 
@@ -188,6 +219,12 @@ impl ReceiptUploads {
                 &totals.submitted,
                 &totals.geometry_submitted,
             );
+            let copied = self.writes.iter().fold(0_u64, |bytes, write| {
+                bytes.saturating_add(write.copied_mip_bytes)
+            });
+            if copied != 0 {
+                UploadTotals::add(&totals.copied, copied);
+            }
         }
     }
 }
@@ -402,6 +439,7 @@ impl EncodedStream {
                 Ok(ReceiptUpload {
                     guard,
                     texture_bytes: upload.binding.texture_bytes(),
+                    copied_mip_bytes: upload.binding.copied_mip_bytes(),
                     geometry_bytes: upload.binding.geometry_bytes(),
                 })
             })
@@ -514,36 +552,66 @@ impl Recording {
             Phase::Depth
         };
         if !geometry.is_empty() {
-            self.frame.check_capacity(
-                1,
+            self.frame.prepare_geometry_reads(
                 handles
                     .len()
                     .saturating_add(textures.len())
-                    .saturating_add(geometry.len().saturating_mul(2))
                     .saturating_add(2 * usize::from(environment.is_some()))
-                    .saturating_add(usize::from(main_color && self.cluster_draw.is_some())),
+                    .saturating_add(self.cluster_draw.as_ref().filter(|_| main_color).map_or(
+                        0,
+                        |cluster| {
+                            cluster
+                                .compact
+                                .as_ref()
+                                .map_or(1, |read| 2 + usize::from(read.legacy))
+                        },
+                    )),
+                geometry.len(),
             )?;
         }
         let cluster = main_color.then_some(self.cluster_draw.as_ref()).flatten();
-        let pass = match (after, cluster) {
-            (Some(after), Some(cluster)) => {
+        let compute = cluster.map(|cluster| {
+            cluster
+                .compact
+                .as_ref()
+                .map_or(cluster.compute, |read| read.compute)
+        });
+        let pass = match (after, compute) {
+            (Some(after), Some(compute)) => {
                 self.frame
-                    .add_pass(phase, ExecutionLane::WGPU, &[after, cluster.compute])?
+                    .add_pass(phase, ExecutionLane::WGPU, &[after, compute])?
             }
-            (None, Some(cluster)) => {
-                self.frame
-                    .add_pass(phase, ExecutionLane::WGPU, &[cluster.compute])?
-            }
+            (None, Some(compute)) => self
+                .frame
+                .add_pass(phase, ExecutionLane::WGPU, &[compute])?,
             (_, None) => self
                 .frame
                 .add_pass(phase, ExecutionLane::WGPU, after.as_slice())?,
         };
         if let Some(cluster) = cluster {
-            self.frame.record_use(
-                pass,
-                &cluster.lease,
-                ResourceUse::buffer(0, cluster.lease.bytes(), Usage::INDIRECT, Access::Read),
-            )?;
+            if cluster.compact.as_ref().is_none_or(|read| read.legacy) {
+                self.frame.record_use(
+                    pass,
+                    &cluster.lease,
+                    ResourceUse::buffer(0, cluster.lease.bytes(), Usage::INDIRECT, Access::Read),
+                )?;
+            }
+            if let Some(read) = &cluster.compact {
+                for (offset, size, usage) in [
+                    (0, read.argument_bytes, Usage::INDIRECT),
+                    (
+                        read.argument_bytes,
+                        read.scratch.bytes() - read.argument_bytes,
+                        Usage::INDEX,
+                    ),
+                ] {
+                    self.frame.record_use(
+                        pass,
+                        &read.scratch,
+                        ResourceUse::buffer(offset, size, usage, Access::Read),
+                    )?;
+                }
+            }
         }
         if let Some(reads) = environment {
             reads.record(&mut self.frame, pass)?;
@@ -746,6 +814,7 @@ mod tests {
             next_binding: 0,
             caller_upload_allowance: None,
             host_upload_allowance: None,
+            policy_upload_allowance: None,
             selected: BTreeMap::new(),
             cooked: None,
             admission: AdmissionCursor::default(),
@@ -755,6 +824,7 @@ mod tests {
             geometry_binding_revision: 0,
             buffer_paint_pending: false,
             recording: Some(recording),
+            pass_pins: PassPins::default(),
             pending: None,
         };
         (streaming, pins, retirement)

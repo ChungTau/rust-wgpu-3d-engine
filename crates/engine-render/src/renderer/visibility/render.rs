@@ -1,5 +1,7 @@
 //! Bounded device pipeline cache and the private ID/resolve bindings.
 
+use crate::renderer::precache::metrics::PipelineDevice;
+
 use crate::visibility::VisibilityReason;
 
 use super::shader;
@@ -200,7 +202,7 @@ fn create_pipeline(
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![0 => Uint32],
         })];
-        let render = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let render = device.create_feature_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(if id {
                 "visibility ID pipeline"
             } else {

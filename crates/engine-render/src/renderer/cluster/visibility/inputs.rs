@@ -46,6 +46,11 @@ pub(super) fn page<'a>(
     {
         return Err(VisibilityReason::Stale);
     }
+    // R10's storage shader still assumes a standalone page with its
+    // original vertex/index layout. The caller can fall back to R9/draws.
+    if candidate.slab().is_some() {
+        return Err(VisibilityReason::Layout);
+    }
     let buffer = lease
         .downcast_resource::<wgpu::Buffer>()
         .ok_or(VisibilityReason::Stale)?;

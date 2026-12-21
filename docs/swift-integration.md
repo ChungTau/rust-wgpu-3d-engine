@@ -215,6 +215,29 @@ final class CubeViewController: UIViewController {
 
 `EngineUIView` ticks the engine from a display link, opens a surface on its layer once the app is active, the view is in a window and sized, and detaches the surface when the view leaves its window. Call `tearDown()` before discarding a view that is still in a window.
 
+## Compact static Unlit meshes
+
+Use `Engine.makeStaticUnlitMesh(standardVertexData:indices:)` for immutable triangle lists that use built-in Unlit materials. Pass tightly packed native-endian 48-byte standard vertices with finite floats and, optionally, a nonempty `[UInt32]` index list. A non-indexed mesh is valid when its vertices form complete triangles.
+
+```swift
+import Foundation
+import WGPU3DEngine
+
+@MainActor
+func addStaticProp(to engine: Engine, vertices: Data, indices: [UInt32]?) throws -> Node {
+    let packed = try engine.makeStaticUnlitMesh(standardVertexData: vertices, indices: indices)
+    let material = try engine.makeMaterial(.unlit(color: [0.8, 0.3, 0.2, 1]))
+    print("Packed vertex stride is \(packed.vertexStride) bytes")
+    return try engine.makeNode(mesh: packed.mesh, material: material)
+}
+```
+
+The engine preserves positions and index order and drops normals. It keeps all UVs if any vertex has a UV other than positive zero, and all colours if any vertex has a colour other than unit RGBA. The resulting stride is 12 bytes for position, 20 with UV, 28 with colour, or 36 with both. The caller can release the input bytes on return. Keep the original asset for other shaders or dynamic updates. Device recovery uses the retained packed geometry under the usual scene copy policy.
+
+Mesh creation and subsequent scene edits can throw. Nodes based on a packed mesh require built-in Unlit on creation and material changes. A packed mesh can be used as an LOD only on a node based on a packed mesh. Custom vertex consumers must use the resulting layout. When opaque surfaces overlap at exactly the same depth, switching layouts can change sort order and which surface wins. Avoid exact depth ties when a particular winner is required.
+
+The additive C entry point `w3d_mesh_create_static_unlit` returns the mesh and packed stride on success and leaves both outputs untouched on failure. It applies admission checks to the original input sizes before reading or packing them. See [the C header](../include/w3d_engine.h) for pointer and size requirements.
+
 ## Scene API tour
 
 All scene calls are methods of `Engine`. They validate their arguments before returning and throw `EngineError` on failure. The render thread applies queued changes in order. In on-demand mode a scene edit requests a frame for that engine's view. An edit that leaves the scene unchanged requests no frame, and editing one engine leaves other engines' idle views alone. A call that carries data (meshes, vertices, textures, storage buffers and writes to them, shaders, instances, immediate data) throws `.refused` when the changes waiting for the render thread would pass 512 MiB with it; nothing changed, so try again later, once the render thread has applied what waits (it starts with the first view shown, so a scene larger than that cannot be loaded before).
@@ -485,6 +508,86 @@ The renderer's optional passes are reached with `w3d_engine_set_render_features`
 | `deferred_peak_kib` | 60 | 32-bit unsigned KiB | `deferredPeakKiB` |
 
 The first three offsets are relative to `W3DHostStatus`. [Swift diagnostics](../swift/Sources/WGPU3DEngine/Diagnostics.swift) convert milliseconds to seconds and zero to `nil`. All other offsets are relative to `W3DRenderStats`. [Swift render statistics](../swift/Sources/WGPU3DEngine/RenderFeatures.swift) preserve their units. The [header conformance tests](../crates/engine-ffi/tests/header_conformance.rs) check both layouts independently against fixed offsets and the C compiler.
+
+## Renderer profiles and cadence
+
+Use `RendererProfile` to queue a change to render settings, shadow configuration, lighting and scoped resource limits. The default Swift profile requests 4× MSAA, Depth32Float, frustum culling, the world-space light grid and no shadow maps or tone mapping. A SwiftUI view can opt into timed display-link requests with `cadencePolicy`. UIKit sets the same property on `EngineUIView`.
+
+```swift
+var profile = RendererProfile()
+profile.policy.sampleCount = 1
+profile.shadows.directionalMapSize = 1024
+let revision = try engine.setRendererProfile(profile)
+let view = EngineView(engine: engine).cadencePolicy(CadencePolicy(.saver30))
+```
+
+After the view has rendered, read `engine.renderDiagnostics`. Use `requestedRevision` and `appliedRevision` to match the returned revision and check `isPending`, `refusal` and `frame`. A matching Apple frame reports upload admission. Read the effective sample count, feature and light fallback in that frame, and query `engine.rendererCapabilities` for device facts after observation. Capabilities can refresh after recovery even while the latest profile remains refused. Use the revision and refusal together with the frame field to check acceptance. The profile's ordinary GPU byte cap is refused asynchronously. A hard deferred-upload limit requires retained CPU copies, and an explicit upload target must be positive. Keep `engine.renderFeatures` for its legacy setter values and read the matching profile frame for a profile's effective features.
+
+Use `engine.makePBRMaterial(PBRMaterialDescriptor(...))` for metallic-roughness factors and individually named base, metallic-roughness, normal and occlusion textures. Use `engine.makeMaskMaterial(AlphaMaskMaterialDescriptor(...))` for an opaque Standard cutout. PBR can also opt into an alpha cutoff under opaque blending. Cutoffs must be greater than zero and no greater than one. Set `engine.setCastsShadows(_:of:)` on each node whose casting needs to change. Colour edits on those typed materials preserve the other factors and the cutoff.
+
+Use `.fixed` for a stable cadence request and `.adaptive` to permit a temporary power- or thermal-driven reduction. A timed `CadencePolicy(.onDemand)` lets the owning view pause its display link once idle, even if the process-wide legacy render mode is continuous. Changes and `engine.requestFrame()` wake it. A foreign layer cannot apply the owning view's cadence. Clear the SwiftUI or UIKit cadence policy to return to legacy ticks. For a custom UIKit or macOS display-link driver, pair its timestamps with `DisplayLinkTiming.sample`, then call `Engine.tick(layer:view:cadence:)` with a `CadenceTick`. Read `EngineHost.cadenceStatus` for tick, admission, submission, commit, completion and present-call counters. Availability of actual presentation is separate. See [cadence policies and lifecycle](mobile-rendering.md#set-an-apple-cadence).
+
+### Post-processing profile settings
+
+For the current view, configure ambient occlusion on the scene and queue the post settings together with a renderer profile. Start from the profile your app already uses so unrelated settings stay explicit.
+
+```swift
+var profile = RendererProfile()
+profile.policy.toneMapping = .reinhard
+try engine.setAmbientOcclusion(AmbientOcclusion())
+let post = PostProcessingSettings(
+    ambientOcclusionResolution: .half,
+    bloomMaxLevels: 2,
+    bloom: BloomSettings(intensity: 0.25),
+    exposure: 0.75
+)
+let revision = try engine.setRendererProfile(profile, post: post)
+```
+
+On a subsequent view update, read the matching revision from one coherent `postDiagnostics` snapshot.
+
+```swift
+if let report = engine.postDiagnostics,
+   report.profile.requestedRevision == revision,
+   report.profile.appliedRevision == revision,
+   let frame = report.frame {
+    print(frame.ambientOcclusion?.rawExtent as Any, frame.bloom?.levels as Any)
+    print(report.profile.frame?.features?.toneMapping as Any)
+}
+```
+
+The SSAO setting controls estimator size. `setAmbientOcclusion` controls activation independently. Bloom requires a compatible built-in tone mapper and supported HDR work. A nil bloom setting or zero bloom intensity disables bloom work. The bloom mip cap accepts 1 through 7 and the chosen extent can limit the recorded levels further. Exposure is a finite nonnegative multiplier. The diagnostic reports its configured value, with effective tone mapping reported separately. Pending, refused and stale requests have no matching post frame. An absent SSAO or bloom work field can also reflect an inactive effect or fallback. Check the matching profile's feature report before treating a request as effective.
+
+When restoring defaults after an explicit post override, call the plain `setRendererProfile(_:)` with the desired render policy. It restores Apple post defaults after an accepted override. Restore scene AO separately with `setAmbientOcclusion(nil)` if the previous scene had AO off. Legacy render-feature state remains available through `renderFeatures`. Use the profile or post diagnostics for the effective frame.
+
+### Versioned C controls
+
+The profile, material and cadence calls are additive within ABI 1. Build against the header and XCFramework from the same revision. Zero-initialize each top-level structure with natural alignment, fill its `size` and set its `version` to `W3D_MOBILE_STRUCT_VERSION`. This applies to writable query outputs as well. Leave reserved fields and unused optional fields zero. Set the relevant presence bit for each supplied optional input.
+
+```c
+W3DStatus set_single_sample_profile(W3DEngine engine, uint64_t *revision) {
+    W3DRendererProfile profile = {0};
+    profile.size = sizeof profile;
+    profile.version = W3D_MOBILE_STRUCT_VERSION;
+    profile.sample_count = 1;
+    profile.depth_format = W3D_PROFILE_DEPTH_DEPTH32_FLOAT;
+    profile.render_flags = W3D_PROFILE_FRUSTUM_CULLING;
+    profile.shadow_map_size = 1024;
+    profile.shadow_cascades = 3;
+    profile.shadow_distance = 20.0f;
+    profile.shadow_split_lambda = 0.75f;
+    profile.shadow_cascade_blend = 0.1f;
+    profile.shadow_depth_bias = 1.0f;
+    profile.shadow_normal_bias = 1.5f;
+    return w3d_engine_set_renderer_profile(engine, &profile, revision);
+}
+```
+
+After queuing a change, check `w3d_engine_render_diagnostics` for availability, refusal, pending state and a reported frame whose applied revision matches the request. `w3d_engine_renderer_capabilities` reports independent device facts and can refresh after a refusal without changing the request outcome. Extended forward lighting can appear as `W3D_FEATURE_STATUS_IMPLIED` in the effective feature report when the tiled-lighting request bit is clear. An implied bit does not keep matching legacy frame settings pending. Read the profile lighting report for the actual route and fallback. Use `w3d_material_create_pbr` and `w3d_material_create_mask` with initialized typed descriptors, and pass byte 0 or 1 to `w3d_node_set_casts_shadows`.
+
+For timed ticks, sample `w3d_host_now_ns()` near a `CACurrentMediaTime()` reading on the UI thread. Convert the display-link timestamp and target timestamp to signed nanosecond offsets from the application sample. Supply the positive link period separately in `W3DCadenceTick`. Call `w3d_engine_tick_timed` with the usual view state and tick output. Follow `W3DTick.wants_tick` for the owning view. After timed OnDemand goes idle, arrange for explicit requests and scene changes to resume ticking. Use `w3d_engine_tick` on the next owner tick to restore legacy pacing. Use `w3d_host_cadence_status` with its availability flags and live owner identity. Compare changes in process-wide counters over an interval belonging to the same owner.
+
+For explicit post-processing overrides, pass `W3DPostSettings` to `w3d_engine_set_renderer_profile_with_post`. Set `W3D_POST_SETTINGS_BLOOM` when supplying the four bloom parameters. Exposure is a nonnegative linear multiplier and is used with tone mapping. Ambient occlusion activation still comes from `w3d_scene_set_ambient_occlusion`. Query `w3d_engine_post_diagnostics` for a coherent profile snapshot, configured exposure and available SSAO and bloom work. Check the matching frame and presence bits before reading each result. A refused request keeps the active settings. A subsequent accepted plain profile restores Apple post defaults after an explicit override.
 
 ## The demo app
 

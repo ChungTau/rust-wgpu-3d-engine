@@ -37,6 +37,12 @@ pub(super) struct View {
 }
 
 impl GeometryRuntime {
+    pub(super) fn demand_sweep_pending(&self) -> bool {
+        self.views
+            .iter()
+            .any(|view| view.front.is_none() && view.working.is_some())
+    }
+
     pub(crate) fn begin_view(&mut self, view: u32, restart: bool) -> Result<(), CookedError> {
         let index = self
             .views
@@ -227,15 +233,19 @@ impl GeometryRuntime {
         // leaves its already published parent selectable.
         let mut retry = false;
         let mut changed_info = false;
+        let mut lost_demand = false;
         for install in &mut self.installs {
-            changed_info |= update_demand(install, &self.views);
+            changed_info |= update_demand(install, &self.views, &mut lost_demand);
             let outcome =
                 verify_groups(consumer, &self.retained, install, &mut self.selection_wait);
             retry |= outcome.blocked;
             if outcome.rejected {
                 changed_info = true;
-                update_demand(install, &self.views);
+                update_demand(install, &self.views, &mut lost_demand);
             }
+        }
+        if lost_demand {
+            consumer.invalidate_read_ahead();
         }
         self.cancel_unwanted(consumer);
         let switched = match self.build_cut(consumer, ReceiptBuild::Current) {
@@ -717,26 +727,21 @@ impl GeometryRuntime {
     pub(crate) fn stats(&self) -> GeometryStats {
         let mut stats = self.stats.clone();
         stats.resident_gpu_bytes = self.logical_bytes();
-        stats.active_gpu_bytes = self
-            .cut
-            .meshes
-            .iter()
-            .filter_map(|mesh| self.cut.pages(mesh.mesh))
-            .flatten()
-            .map(|page| page.candidate.intent().bytes())
-            .sum();
-        stats.pinned_gpu_bytes = self
-            .installs
-            .iter()
-            .flat_map(|install| {
-                install.pages.iter().filter_map(|page| {
-                    let resident = page.state.resident()?;
-                    let row = &install.nodes[resident.page.node as usize];
-                    (row.parent.is_none() || row.verified)
-                        .then_some(resident.page.candidate.intent().bytes())
-                })
+        stats.active_gpu_bytes = slabs::physical_bytes(
+            self.cut
+                .meshes
+                .iter()
+                .filter_map(|mesh| self.cut.pages(mesh.mesh))
+                .flatten()
+                .map(|page| &page.candidate),
+        );
+        stats.pinned_gpu_bytes = slabs::physical_bytes(self.installs.iter().flat_map(|install| {
+            install.pages.iter().filter_map(|page| {
+                let resident = page.state.resident()?;
+                let row = &install.nodes[resident.page.node as usize];
+                (row.parent.is_none() || row.verified).then_some(&resident.page.candidate)
             })
-            .sum();
+        }));
         stats.peak_retained_cpu_bytes = self.retained.peak().cpu;
         stats.missing_pages = self.cut.missing().len() as u64;
         stats.limited_groups = 0;
@@ -861,7 +866,7 @@ fn count_failure(stats: &mut GeometryStats, failure: GeometryFailure) {
     *counter = counter.saturating_add(1);
 }
 
-fn update_demand(install: &mut Install, views: &[View]) -> bool {
+fn update_demand(install: &mut Install, views: &[View], lost_demand: &mut bool) -> bool {
     let Some(index) = install.asset.geometry_index() else {
         return false;
     };
@@ -904,6 +909,7 @@ fn update_demand(install: &mut Install, views: &[View]) -> bool {
             });
         let row = &mut install.nodes[id];
         changed_info |= row.wanted != wanted;
+        *lost_demand |= row.wanted && !wanted;
         row.wanted = wanted;
         changed_info |= row.pixels as f32 != pixels as f32;
         row.pixels = pixels;
@@ -925,6 +931,7 @@ fn update_demand(install: &mut Install, views: &[View]) -> bool {
         let refine =
             wanted && row.error.is_none() && (preserve || should_refine(row.refine, pixels));
         changed_info |= row.refine != refine;
+        *lost_demand |= row.refine && !refine;
         row.refine = refine;
     }
     changed_info

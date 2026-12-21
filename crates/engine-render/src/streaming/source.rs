@@ -30,6 +30,22 @@ pub trait Source: Send + Sync + 'static {
     /// may have modified part of `dst`.
     fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()>;
 
+    /// Whether the worker may coalesce adjacent demanded geometry payloads.
+    ///
+    /// Opt in only when reading a wider exact range is equivalent to reading
+    /// its constituent ranges. The default preserves custom source behavior.
+    fn supports_read_ahead(&self) -> bool {
+        false
+    }
+
+    /// Validate any source-specific invariants before reusing read-ahead bytes.
+    ///
+    /// The pack separately checks the source ID and length. Override this when
+    /// exact reads also validate invariants beyond those cached queries.
+    fn validate_read_ahead(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Bytes of source-owned backing storage that remain pinned externally.
     fn external_bytes(&self) -> u64 {
         0
@@ -73,6 +89,18 @@ impl Source for FileSource {
 
     fn len(&self) -> u64 {
         self.len
+    }
+
+    fn supports_read_ahead(&self) -> bool {
+        true
+    }
+
+    fn validate_read_ahead(&self) -> io::Result<()> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("pack source file lock is poisoned"))?;
+        check_file_length(&file, self.len)
     }
 
     fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {

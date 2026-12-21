@@ -134,7 +134,15 @@ fn geometry_guard_reopens_exactly_once_and_releases_revoked_payloads() {
         let batch = uploads.observe(&mut None);
         let frame = stream.session.begin_frame(generation).unwrap();
         let mut recording = stream
-            .begin(device, &mut uploads, &batch, generation, Some(frame), false)
+            .begin(
+                device,
+                &mut uploads,
+                &batch,
+                generation,
+                Some(frame),
+                false,
+                false,
+            )
             .unwrap()
             .unwrap();
         let mut staging = Staging {
@@ -146,7 +154,7 @@ fn geometry_guard_reopens_exactly_once_and_releases_revoked_payloads() {
         };
         assert!(
             recording
-                .stage_geometry(&mut staging, first, false, |_| panic!(
+                .stage_geometry(&mut staging, first, false, None, |_| panic!(
                     "short grant took the payload"
                 ))
                 .unwrap()
@@ -162,7 +170,7 @@ fn geometry_guard_reopens_exactly_once_and_releases_revoked_payloads() {
                 .unwrap()
         };
         assert!(matches!(
-            recording.stage_geometry(&mut staging, first, false, |_| Ok(GeometryPayload {
+            recording.stage_geometry(&mut staging, first, false, None, |_| Ok(GeometryPayload {
                 bytes: vec![0_u8; BYTES as usize],
                 reservation: charge(BYTES - 1),
             })),
@@ -175,7 +183,7 @@ fn geometry_guard_reopens_exactly_once_and_releases_revoked_payloads() {
             .iter()
             .map(|intent| {
                 recording
-                    .stage_geometry(&mut staging, intent, false, |witness| {
+                    .stage_geometry(&mut staging, intent, false, None, |witness| {
                         assert_eq!(witness.state(), Some(GeometryProposalState::Recording));
                         Ok(GeometryPayload {
                             bytes: vec![0_u8; BYTES as usize],
@@ -226,7 +234,7 @@ fn geometry_guard_reopens_exactly_once_and_releases_revoked_payloads() {
         let batch = uploads.observe(&mut None);
         stream.caller_upload_allowance = Some(0);
         let recording = stream
-            .begin(device, &mut uploads, &batch, generation, None, false)
+            .begin(device, &mut uploads, &batch, generation, None, false, false)
             .unwrap()
             .unwrap();
         assert_eq!(recording.upload_remaining, 0);

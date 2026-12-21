@@ -24,8 +24,8 @@ use engine_render::{
 };
 
 use super::{
-    ASSET, Cooked, Limits, SIZE, SOURCE, camera, content_reads, exact_image, fixture, playback,
-    player,
+    ASSET, Cooked, Limits, SIZE, SOURCE, camera, content_read_windows, content_reads, exact_image,
+    fixture, playback, player,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -95,7 +95,12 @@ impl Texture {
             source_precision: SourcePrecision::Unorm(8),
             source_dimensions: [self.size; 2],
             target_dimensions: [self.size; 2],
-            has_alpha: false,
+            has_alpha: self
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|texel| texel[3] != 255),
             alpha_cutoff: None,
             exact_height: false,
             signed_hdr: false,
@@ -350,7 +355,11 @@ fn flat_texture_color_normal_tangent_and_mask_splits_reach_exact_source_pixels()
         player.drain("flat-leaves").unwrap();
         let row = &player.geometry()[0];
         assert_eq!((row.active_pages, row.triangles), (3, 3), "{channel:?}");
-        assert_eq!(content_reads(&log, &ranges), [0, 1, 2, 3], "{channel:?}");
+        assert_eq!(
+            content_read_windows(&log, &ranges),
+            [vec![0], vec![1, 2, 3]],
+            "{channel:?}"
+        );
         let leaves = player.capture().unwrap();
         exact_image(&leaves, &reference(&fine, close, texture.as_ref()));
         let clear = playback::CLEAR.to_srgb_u8();
@@ -434,15 +443,16 @@ fn receiver(engine: &mut Engine, local: bool) {
     scene.add_node(Node::new(mesh, material).with_cast_shadows(false));
 }
 
-fn receiver_reference(local: bool, source: Option<&ModelData>) -> ImageData {
+fn receiver_reference(local: bool, source: Option<(&ModelData, &Texture)>) -> ImageData {
     let mut engine = playback::make_engine(SIZE, wgpu::Features::empty()).unwrap();
     receiver(&mut engine, local);
-    let scene = engine.scene_mut();
-    if let Some(model) = source {
+    if let Some((model, texture)) = source {
+        let texture = texture.reference(&mut engine);
+        let scene = engine.scene_mut();
         let caster = &model.primitives[0];
         let mesh = scene.add_mesh((*caster.mesh).clone()).unwrap();
         let material = scene
-            .add_material(Material::from_desc(&model.materials[0], None))
+            .add_material(Material::from_desc(&model.materials[0], Some(texture)))
             .unwrap();
         scene.add_node(Node::new(mesh, material).with_transform(caster.transform));
     }
@@ -467,13 +477,50 @@ fn off_camera_flat_caster_refines_from_each_shadow_domain_and_matches_independen
     );
     for model in [&mut coarse, &mut fine] {
         model.primitives[0].transform = transform;
-        // The normal shadow path treats cutout geometry as a solid caster.
         model.materials[0].double_sided = true;
     }
-    let (cooked, ranges) = super::cook(&coarse, &fine);
+    let texture = Texture {
+        format: TextureFormat::Rgba8UnormSrgb,
+        role: TextureRole::BaseColor,
+        size: 2,
+        rgba: vec![
+            255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 255,
+        ],
+    };
+    let mut limits = GeometryLimits::default();
+    limits.max_page_bytes = 390;
+    let cooked = Cooked::write_with(
+        &fine,
+        &[AuthoredLevel {
+            model: &coarse,
+            splits: &[MeshSplits {
+                mesh: 0,
+                children: vec![vec![0, 1, 2]],
+            }],
+        }],
+        limits,
+        |manifest| Some(texture.cook(manifest)),
+    );
+    let pack = cooked.open_file();
+    let manifest = AssetManifest::read(&pack, ASSET, limits.manifest).unwrap();
+    let index = GeometryIndex::read(&pack, ASSET, manifest.geometry.unwrap(), limits).unwrap();
+    let ranges = index
+        .pages()
+        .iter()
+        .map(|part| {
+            let entry = pack.entry(part.key.key).unwrap();
+            (entry.offset, entry.stored)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ranges.len(), 4);
+    // At the refined cut one layer reads six geometry ranges and one mask.
+    let tight = Limits {
+        uses: 7,
+        ..Limits::default()
+    };
     for local in [false, true] {
         let source = FileSource::open(SOURCE, &cooked.pack).unwrap();
-        let Some((mut player, log)) = player(source, &Limits::default()) else {
+        let Some((mut player, log)) = player(source, &tight) else {
             return;
         };
         receiver(&mut player.engine, local);
@@ -481,8 +528,19 @@ fn off_camera_flat_caster_refines_from_each_shadow_domain_and_matches_independen
         player.drain("off-camera-root").unwrap();
         assert_eq!(player.geometry()[0].triangles, 1);
         assert_eq!(content_reads(&log, &ranges), [0]);
+        let texture_handle = player.instance.textures()[0];
+        let image = player
+            .engine
+            .resident_info(texture_handle)
+            .unwrap()
+            .image
+            .expect("an off-camera caster must request its actual mask");
+        assert!(
+            !image.visible_use,
+            "a shadow read is not a camera color read"
+        );
         let root = player.capture().unwrap();
-        exact_image(&root, &receiver_reference(local, Some(&coarse)));
+        exact_image(&root, &receiver_reference(local, Some((&coarse, &texture))));
         let clear = receiver_reference(local, None);
         let shadowed = root
             .pixels
@@ -500,7 +558,10 @@ fn off_camera_flat_caster_refines_from_each_shadow_domain_and_matches_independen
         player.engine.scene_mut().set_lod_bias(1.0);
         player.drain("off-camera-leaves").unwrap();
         assert_eq!(player.geometry()[0].triangles, 3);
-        assert_eq!(content_reads(&log, &ranges), [0, 1, 2, 3]);
+        assert_eq!(
+            content_read_windows(&log, &ranges),
+            [vec![0], vec![1, 2, 3]]
+        );
         let stats = player.engine.geometry_stats().unwrap();
         assert_eq!(stats.main_draw_calls, 0);
         assert_eq!(stats.depth_draw_calls, 0);
@@ -508,7 +569,7 @@ fn off_camera_flat_caster_refines_from_each_shadow_domain_and_matches_independen
         assert_eq!(stats.local_shadow_draw_calls > 0, local);
         exact_image(
             &player.capture().unwrap(),
-            &receiver_reference(local, Some(&fine)),
+            &receiver_reference(local, Some((&fine, &texture))),
         );
         println!("appearance_caster\tlocal={local}\tvisible_receiver_difference={shadowed}");
         player.check_idle().unwrap();
